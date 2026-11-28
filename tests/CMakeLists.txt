@@ -130,6 +130,7 @@ add_executable(test_formidvectortables test_formidvectortables.cpp
   ${CMAKE_SOURCE_DIR}/src/view/widgets/formcomponentwidget.cpp
   ${CMAKE_SOURCE_DIR}/src/view/widgets/formpickerwidget.cpp
   ${CMAKE_SOURCE_DIR}/src/view/window/formideditorwidget.cpp
+  ${CMAKE_SOURCE_DIR}/src/view/window/thememanager.cpp
 )
 target_link_libraries(test_formidvectortables PRIVATE openck_model openck_esm test_stubs Qt6::Test Qt6::Widgets)
 target_include_directories(test_formidvectortables PRIVATE
@@ -544,6 +545,7 @@ openck_add_test(test_editor_lifecycle)
 add_executable(test_qtformdialog test_qtformdialog.cpp
     ${CMAKE_SOURCE_DIR}/src/view/window/qtformdialog.cpp
     ${CMAKE_SOURCE_DIR}/src/view/window/qtformdialogmanager.cpp
+    ${CMAKE_SOURCE_DIR}/src/view/window/thememanager.cpp
     ${CMAKE_SOURCE_DIR}/src/view/widgets/editorpropertygrid.cpp
     ${CMAKE_SOURCE_DIR}/src/view/widgets/formcomponentwidget.cpp
     ${CMAKE_SOURCE_DIR}/src/view/widgets/formpickerwidget.cpp

@@ -55,13 +55,13 @@ jobs:
       shell: pwsh
       run: |
         cd build
-        cmake --build . --config Release --target openck
+        cmake --build . --config Release --target openck --parallel
 
     - name: Build tests
       shell: pwsh
       run: |
         cd build
-        cmake --build . --config Release --target all_tests
+        cmake --build . --config Release --target all_tests --parallel
 
     - name: Run tests
       shell: pwsh

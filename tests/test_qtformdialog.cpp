@@ -106,7 +106,8 @@ int main(int argc, char** argv)
                 committed = true;
                 committedComponents = edited;
             });
-        auto* edit = dialog.findChild<QLineEdit*>();
+        auto* grid = dialog.findChild<EditorPropertyGrid*>();
+        auto* edit = grid ? grid->findChild<QLineEdit*>() : nullptr;
         CHECK(edit != nullptr);
         if (edit) {
             edit->setText(QStringLiteral("Edited"));
@@ -127,7 +128,8 @@ int main(int argc, char** argv)
         bool committed = false;
         QtFormDialog dialog(QStringLiteral("0x000CANCEL"), &components, nullptr,
             [&committed](const FormComponents&) { committed = true; });
-        auto* edit = dialog.findChild<QLineEdit*>();
+        auto* grid = dialog.findChild<EditorPropertyGrid*>();
+        auto* edit = grid ? grid->findChild<QLineEdit*>() : nullptr;
         if (edit) {
             edit->setText(QStringLiteral("Discard"));
             QMetaObject::invokeMethod(edit, "editingFinished", Qt::DirectConnection);
