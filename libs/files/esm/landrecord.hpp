@@ -41,6 +41,10 @@ struct LandRecord {
 
     TextureLayer textureLayers[4] = {};
     int numTextureLayers = 0;
+    QByteArray vtexRaw;
+    quint8 colorChannels = 3;
+    QByteArray heightExtra;
+    QVector<NAME> loadOrder;
 
     QVector<RawSubRecord> rawSubRecords;
 
@@ -48,6 +52,9 @@ struct LandRecord {
     void save(ESMWriter& esm) const;
     void blank();
     void initComponents();
+    void getDecodedHeights(float out[33][33]) const;
+    void setFromDecodedHeights(float baseH, const float in[33][33]);
+    float sampleHeight(float relX, float relY) const;
 };
 
 inline bool operator==(const LandRecord& l, const LandRecord& r)
@@ -57,6 +64,8 @@ inline bool operator==(const LandRecord& l, const LandRecord& r)
         || l.baseHeight != r.baseHeight
         || l.hasHeightData != r.hasHeightData || l.hasNormalData != r.hasNormalData
         || l.hasColorData != r.hasColorData || l.numTextureLayers != r.numTextureLayers
+        || l.colorChannels != r.colorChannels || l.heightExtra != r.heightExtra
+        || l.vtexRaw != r.vtexRaw
         || l.rawSubRecords != r.rawSubRecords || l.components != r.components)
         return false;
 

@@ -8,6 +8,9 @@
 #include <QTabWidget>
 #include <QVBoxLayout>
 #include <utility>
+#include <QLineEdit>
+#include <QCheckBox>
+#include <QHBoxLayout>
 
 #include "../widgets/formcomponentwidget.hpp"
 
@@ -63,6 +66,50 @@ QtFormDialog::QtFormDialog(const QString& formIdKey, FormComponents* components,
     setModal(false);
 
     m_layout = new QVBoxLayout(this);
+    auto* headerGroup = new QWidget(this);
+    auto* headerVBox = new QVBoxLayout(headerGroup);
+    headerVBox->setContentsMargins(4, 4, 4, 4);
+    headerVBox->setSpacing(4);
+
+    auto* idRow = new QHBoxLayout();
+    idRow->addWidget(new QLabel(tr("Editor ID:"), headerGroup));
+    m_editorIdEdit = new QLineEdit(headerGroup);
+    m_editorIdEdit->setObjectName(QStringLiteral("formEditorId"));
+    if (m_session)
+        m_editorIdEdit->setText(m_session->editorId());
+    idRow->addWidget(m_editorIdEdit, 1);
+
+    idRow->addSpacing(8);
+    idRow->addWidget(new QLabel(tr("Form ID:"), headerGroup));
+    m_formIdLabel = new QLabel(headerGroup);
+    m_formIdLabel->setObjectName(QStringLiteral("formIdLabel"));
+    m_formIdLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    quint32 fid = m_session ? m_session->formId() : 0;
+    m_formIdLabel->setText(fid != 0 ? QStringLiteral("0x%1").arg(fid, 8, 16, QChar('0')).toUpper() : formIdKey);
+    m_formIdLabel->setProperty("role", "monospace");
+    idRow->addWidget(m_formIdLabel);
+    headerVBox->addLayout(idRow);
+
+    auto* flagsRow = new QHBoxLayout();
+    auto* flagsLbl = new QLabel(tr("Flags:"), headerGroup);
+    flagsLbl->setProperty("role", "muted");
+    flagsRow->addWidget(flagsLbl);
+    quint32 flags = m_session ? m_session->flags() : 0;
+    m_initiallyDisabledCheck = new QCheckBox(tr("Initially Disabled"), headerGroup);
+    m_initiallyDisabledCheck->setChecked((flags & 0x00000800) != 0);
+    flagsRow->addWidget(m_initiallyDisabledCheck);
+
+    m_compressedCheck = new QCheckBox(tr("Compressed"), headerGroup);
+    m_compressedCheck->setChecked((flags & 0x00040000) != 0);
+    flagsRow->addWidget(m_compressedCheck);
+
+    m_deletedCheck = new QCheckBox(tr("Deleted"), headerGroup);
+    m_deletedCheck->setChecked((flags & 0x00000020) != 0);
+    flagsRow->addWidget(m_deletedCheck);
+    flagsRow->addStretch();
+    headerVBox->addLayout(flagsRow);
+
+    m_layout->addWidget(headerGroup);
 
     m_tabs = new QTabWidget(this);
 
@@ -152,6 +199,28 @@ void QtFormDialog::setCustomWidget(QWidget* widget)
 
 void QtFormDialog::onApply()
 {
+    if (m_editorIdEdit && m_session)
+        m_session->setEditorId(m_editorIdEdit->text().trimmed());
+    if (m_session)
+    {
+        quint32 flags = m_session->flags();
+        if (m_initiallyDisabledCheck)
+        {
+            if (m_initiallyDisabledCheck->isChecked()) flags |= 0x00000800;
+            else flags &= ~0x00000800;
+        }
+        if (m_compressedCheck)
+        {
+            if (m_compressedCheck->isChecked()) flags |= 0x00040000;
+            else flags &= ~0x00040000;
+        }
+        if (m_deletedCheck)
+        {
+            if (m_deletedCheck->isChecked()) flags |= 0x00000020;
+            else flags &= ~0x00000020;
+        }
+        m_session->setFlags(flags);
+    }
     if (m_basicGrid) m_basicGrid->apply();
     if (m_componentsGrid) m_componentsGrid->apply();
     if (m_keywordsGrid) m_keywordsGrid->apply();
@@ -190,9 +259,9 @@ bool QtFormDialog::commitChanges()
 
 void QtFormDialog::onOk()
 {
-    // commitChanges() returning false only means the working set was left
-    // untouched, which is not a failure — OK must still close the dialog.
     onApply();
+    if (m_session)
+        m_session->finish();
     accept();
 }
 

@@ -25,8 +25,11 @@ struct ShouRecord {
     QString editorId;
     quint32 formId = 0;
     QString fullName;
+    QByteArray fullRaw;
+    bool hasFull = false;
     QVector<ShoutWord> words;
     QVector<RawSubRecord> rawSubRecords;
+    QVector<NAME> loadOrder;
     void load(ESMReader& esm, bool base);
     void save(ESMWriter& esm) const;
     void blank();

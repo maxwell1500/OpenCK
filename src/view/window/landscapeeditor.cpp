@@ -63,8 +63,8 @@ LandscapeEditor::LandscapeEditor(QWidget* parent) :
     brushType(0),
     heightLimit(100),
     currentCell(nullptr),
-    viewRotX(0),
-    viewRotY(0),
+    viewRotX(35.0f),
+    viewRotY(45.0f),
     viewZoom(1.0f),
     dragging(false),
     hasOriginalState(false),
@@ -473,9 +473,11 @@ void LandscapeEditor::loadLand(LandRecord* land)
     if (!land || !land->hasHeightData) {
         return;
     }
-
     const int landSize = 33;
     const int mapSize = 257;
+
+    float decodedHeights[33][33];
+    land->getDecodedHeights(decodedHeights);
 
     for (int y = 0; y < mapSize; ++y) {
         for (int x = 0; x < mapSize; ++x) {
@@ -490,10 +492,10 @@ void LandscapeEditor::loadLand(LandRecord* land)
             float dx = fx - x0;
             float dy = fy - y0;
 
-            float h00 = static_cast<float>(land->heightData[y0][x0]) * 8.0f + land->baseHeight;
-            float h10 = static_cast<float>(land->heightData[y0][x1]) * 8.0f + land->baseHeight;
-            float h01 = static_cast<float>(land->heightData[y1][x0]) * 8.0f + land->baseHeight;
-            float h11 = static_cast<float>(land->heightData[y1][x1]) * 8.0f + land->baseHeight;
+            float h00 = decodedHeights[y0][x0];
+            float h10 = decodedHeights[y0][x1];
+            float h01 = decodedHeights[y1][x0];
+            float h11 = decodedHeights[y1][x1];
 
             float h0 = h00 + (h10 - h00) * dx;
             float h1 = h01 + (h11 - h01) * dx;
@@ -525,6 +527,7 @@ void LandscapeEditor::saveToLand(LandRecord* land)
     }
     land->baseHeight = (minH + maxH) / 2.0f;
 
+    float sampledHeights[33][33];
     for (int y = 0; y < landSize; ++y) {
         for (int x = 0; x < landSize; ++x) {
             float fx = (static_cast<float>(x) / static_cast<float>(landSize - 1)) * (mapSize - 1);
@@ -545,14 +548,10 @@ void LandscapeEditor::saveToLand(LandRecord* land)
 
             float h0 = h00 + (h10 - h00) * dx;
             float h1 = h01 + (h11 - h01) * dx;
-            float height = h0 + (h1 - h0) * dy;
-
-            float offset = height - land->baseHeight;
-            qint8 byteVal = static_cast<qint8>(qBound(-128.0f, offset / 8.0f, 127.0f));
-            land->heightData[y][x] = byteVal;
+            sampledHeights[y][x] = h0 + (h1 - h0) * dy;
         }
     }
-
+    land->setFromDecodedHeights(land->baseHeight, sampledHeights);
     land->hasHeightData = true;
 }
 
@@ -858,15 +857,12 @@ void LandscapeEditor::renderTerrain()
     shaderProgram->enableAttributeArray(1);
     normalVbo.release();
 
-    QMatrix4x4 model;
-    QMatrix4x4 view;
-    view.rotate(viewRotX, 1.0f, 0.0f, 0.0f);
-    view.rotate(viewRotY, 0.0f, 1.0f, 0.0f);
-    view.scale(viewZoom);
+    QMatrix4x4 model, view, proj;
+    computeViewMatrices(model, view, proj);
 
     shaderProgram->setUniformValue("mModel", model);
     shaderProgram->setUniformValue("mView", view);
-    shaderProgram->setUniformValue("mProjection", QMatrix4x4());
+    shaderProgram->setUniformValue("mProjection", proj);
 
     glDrawElements(GL_TRIANGLES, terrainIndices.size(), GL_UNSIGNED_INT, nullptr);
 
@@ -875,6 +871,28 @@ void LandscapeEditor::renderTerrain()
 
     glWidget->doneCurrent();
 }
+void LandscapeEditor::computeViewMatrices(QMatrix4x4& model, QMatrix4x4& view, QMatrix4x4& proj) const
+{
+    model = QMatrix4x4();
+
+    const float scale = 10.0f;
+    const float halfExt = (terrainSize - 1) * scale * 0.5f;
+    const QVector3D center(halfExt, 0.0f, halfExt);
+    const float dist = 450.0f / qMax(0.01f, viewZoom);
+
+    view = QMatrix4x4();
+    view.translate(0.0f, 0.0f, -dist);
+    view.rotate(viewRotX, 1.0f, 0.0f, 0.0f);
+    view.rotate(viewRotY, 0.0f, 1.0f, 0.0f);
+    view.translate(-center);
+
+    proj = QMatrix4x4();
+    const float aspect = (glWidget && glWidget->height() > 0)
+        ? static_cast<float>(glWidget->width()) / static_cast<float>(glWidget->height())
+        : 1.0f;
+    proj.perspective(45.0f, aspect, 1.0f, 50000.0f);
+}
+
 
 void LandscapeEditor::paintEvent(QPaintEvent* event)
 {
@@ -1148,13 +1166,8 @@ QPoint LandscapeEditor::screenToTerrain(const QPoint& screenPos) const
         return QPoint(screenPos.x() / terrainSize, screenPos.y() / terrainSize);
     }
 
-    // Construct unprojected view-space transform matching renderTerrain
-    QMatrix4x4 model;
-    QMatrix4x4 view;
-    view.rotate(viewRotX, 1.0f, 0.0f, 0.0f);
-    view.rotate(viewRotY, 0.0f, 1.0f, 0.0f);
-    view.scale(viewZoom);
-    QMatrix4x4 proj; // Identity ortho as in renderTerrain
+    QMatrix4x4 model, view, proj;
+    computeViewMatrices(model, view, proj);
 
     gizmo::ViewTransform vt{ view, model, proj, glWidget->size() };
     gizmo::PickRay ray = gizmo::pickRay(vt, QPointF(screenPos));
@@ -1251,12 +1264,9 @@ void LandscapeEditor::renderBrushRing()
         }
     }
 
-    QMatrix4x4 model;
-    QMatrix4x4 view;
-    view.rotate(viewRotX, 1.0f, 0.0f, 0.0f);
-    view.rotate(viewRotY, 0.0f, 1.0f, 0.0f);
-    view.scale(viewZoom);
-    QMatrix4x4 mvp = QMatrix4x4() * view * model;
+    QMatrix4x4 model, view, proj;
+    computeViewMatrices(model, view, proj);
+    QMatrix4x4 mvp = proj * view * model;
 
     ringShaderProgram->bind();
     ringShaderProgram->setUniformValue("mvp", mvp);

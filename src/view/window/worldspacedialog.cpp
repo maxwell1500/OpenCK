@@ -10,36 +10,90 @@
 #include <QHeaderView>
 #include <QMessageBox>
 
-class WorldspaceTableModel : public QAbstractItemModel
+struct WorldspaceEntry
+{
+    quint32 formId = 0;
+    QString editorId;
+    QString name;
+};
+
+class WorldspaceTableModel : public QAbstractTableModel
 {
     Q_OBJECT
 
 public:
-    explicit WorldspaceTableModel(const Data* data, QObject* parent = nullptr)
-        : QAbstractItemModel(parent), mData(data)
+    explicit WorldspaceTableModel(Data* data, QObject* parent = nullptr)
+        : QAbstractTableModel(parent), mData(data)
     {
+        refresh();
+    }
+
+    void refresh()
+    {
+        beginResetModel();
+        mEntries.clear();
+        if (!mData)
+        {
+            endResetModel();
+            return;
+        }
+
+        if (mData->currentGame() == GameFormat::Game::Morrowind)
+        {
+            mEntries.append({ 1, QStringLiteral("Morrowind"), QStringLiteral("Vvardenfell") });
+        }
+        else
+        {
+            mData->ensureTypeLoaded(static_cast<int>(CkId::Type_WRLD_));
+            const auto& collection = mData->getWorldspaceCollection();
+            const int n = collection.size();
+            for (int i = 0; i < n; ++i)
+            {
+                const auto& rec = collection.getRecord(i);
+                if (rec.isDeleted())
+                    continue;
+                const auto& ws = rec.get();
+                mEntries.append({ ws.formId, ws.editorId, ws.name });
+            }
+        }
+        endResetModel();
+    }
+
+    const WorldspaceEntry* entry(int row) const
+    {
+        if (row >= 0 && row < mEntries.size())
+            return &mEntries[row];
+        return nullptr;
+    }
+
+    int rowCount(const QModelIndex& parent = QModelIndex()) const override
+    {
+        if (parent.isValid())
+            return 0;
+        return mEntries.size();
+    }
+
+    int columnCount(const QModelIndex& parent = QModelIndex()) const override
+    {
+        Q_UNUSED(parent)
+        return 3;
     }
 
     QVariant data(const QModelIndex& index, int role) const override
     {
-        if (!index.isValid())
+        if (!index.isValid() || index.row() < 0 || index.row() >= mEntries.size())
             return {};
 
         if (role == Qt::DisplayRole)
         {
-            auto& collection = mData->getWorldspaceCollection();
-            if (index.row() >= 0 && index.row() < collection.size())
+            const auto& rec = mEntries[index.row()];
+            switch (index.column())
             {
-                const auto& rec = collection.getRecord(index.row()).get();
-                switch (index.column())
-                {
-                case 0: return QStringLiteral("0x%1").arg(rec.formId, 8, 16, QChar('0'));
-                case 1: return rec.editorId;
-                case 2: return rec.name;
-                }
+            case 0: return QStringLiteral("0x%1").arg(rec.formId, 8, 16, QChar('0'));
+            case 1: return rec.editorId;
+            case 2: return rec.name;
             }
         }
-
         return {};
     }
 
@@ -59,35 +113,9 @@ public:
         return {};
     }
 
-    QModelIndex index(int row, int column, const QModelIndex& parent) const override
-    {
-        if (!hasIndex(row, column, parent))
-            return {};
-        if (row < 0 || row >= rowCount(parent))
-            return {};
-        return createIndex(row, column);
-    }
-
-    QModelIndex parent(const QModelIndex& child) const override
-    {
-        Q_UNUSED(child)
-        return {};
-    }
-
-    int rowCount(const QModelIndex& parent) const override
-    {
-        if (parent.isValid())
-            return 0;
-        return mData->getWorldspaceCollection().size();
-    }
-
-    int columnCount(const QModelIndex& parent) const override
-    {
-        Q_UNUSED(parent)
-        return 3;
-    }
 private:
-    const Data* mData;
+    Data* mData;
+    QVector<WorldspaceEntry> mEntries;
 };
 
 WorldspacesDialog::WorldspacesDialog(Data* data, QWidget* parent)
@@ -134,33 +162,29 @@ WorldspacesDialog::WorldspacesDialog(Data* data, QWidget* parent)
 
 void WorldspacesDialog::onOpenInCellView()
 {
-    if (!mData || !mTreeView) return;
+    if (!mData || !mTreeView || !mModel) return;
     QModelIndex idx = mTreeView->currentIndex();
     if (!idx.isValid()) return;
-    int row = idx.row();
-    const auto& collection = mData->getWorldspaceCollection();
-    if (row < 0 || row >= collection.size()) return;
+    const auto* rec = mModel->entry(idx.row());
+    if (!rec) return;
 
-    const auto& ws = collection.getRecord(row).get();
-    QString id = ws.editorId.isEmpty() ? QStringLiteral("0x%1").arg(ws.formId, 8, 16, QChar('0')) : ws.editorId;
+    QString id = rec->editorId.isEmpty() ? QStringLiteral("0x%1").arg(rec->formId, 8, 16, QChar('0')) : rec->editorId;
     emit worldspaceSelected(id);
     accept();
 }
 
 void WorldspacesDialog::onEditDetails()
 {
-    if (!mData || !mTreeView) return;
+    if (!mData || !mTreeView || !mModel) return;
     QModelIndex idx = mTreeView->currentIndex();
     if (!idx.isValid()) return;
-    int row = idx.row();
-    auto& collection = mData->getWorldspaceCollection();
-    if (row < 0 || row >= collection.size()) return;
+    const auto* rec = mModel->entry(idx.row());
+    if (!rec) return;
 
-    auto& record = collection.getRecord(row).get();
-    QString formIdKey = QStringLiteral("0x%1").arg(record.formId, 8, 16, QChar('0'));
+    QString formIdKey = QStringLiteral("0x%1").arg(rec->formId, 8, 16, QChar('0'));
     QMessageBox::information(this, tr("Worldspace"),
         tr("Worldspace: %1 (FormID %2)\nUse the Object Window to edit full properties.")
-            .arg(record.editorId, formIdKey));
+            .arg(rec->editorId, formIdKey));
 }
 
 void WorldspacesDialog::onItemDoubleClicked(const QModelIndex& index)

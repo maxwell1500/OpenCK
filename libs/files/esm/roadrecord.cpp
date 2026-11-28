@@ -14,7 +14,8 @@ void RoadRecord::load(ESMReader& esm, bool) {
     }
 }
 void RoadRecord::save(ESMWriter& esm) const {
-    esm.writeSubZString('EDID', editorId);
+    if (!editorId.isEmpty())
+        esm.writeSubZString('EDID', editorId);
     components.saveAll(esm);
     for (const auto& raw : rawSubRecords) { esm.writeRawSubRecord(raw); }
 }

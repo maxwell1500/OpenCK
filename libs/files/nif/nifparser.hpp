@@ -311,6 +311,11 @@ public:
     void setVersion(quint32 v) { m_version = v; }
     QString getVersionString() const;
 
+    // Why the last load() failed. Empty after a successful load. Without it a
+    // rejected shipped NIF is indistinguishable from an empty one.
+    QString lastError() const { return m_lastError; }
+    void setLoadError(const QString& e) { m_lastError = e; }
+
     // External mesh references recorded by the Gamebryo reader: Starfield
     // BSGeometry blocks point at .mesh files (shipped inside BA2 archives),
     // so a static NIF loads as a named node hierarchy with these paths and
@@ -333,6 +338,9 @@ public:
 
 private:
     bool loadFile(const QString& fileName);
+    // The invented "NNIF" dialect: last resort after both shipped-container
+    // readers rejected the file.
+    bool loadDialectFile(const QString& fileName);
     bool parseHeader(QDataStream& stream, quint32* parsedVersion = nullptr);
     bool writeHeader(QDataStream& stream, const QString& fileName) const;
     void writeShape(QDataStream& stream, const TriShape& shape) const;
@@ -343,6 +351,7 @@ private:
     Node* root = nullptr;
     quint32 m_version = 0;
     QStringList m_externalMeshes;
+    QString m_lastError;
 };
 
 } // namespace Nif

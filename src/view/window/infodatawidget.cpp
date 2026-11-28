@@ -240,10 +240,13 @@ void InfoDataWidget::syncConditionsToRecord()
     if (!m_recordPtr || !m_condTable) return;
     auto* rec = static_cast<InfoRecord*>(m_recordPtr);
 
+    QVector<CtdaCondition> oldConditions = rec->conditions;
     rec->conditions.clear();
     for (int i = 0; i < m_condTable->rowCount(); ++i)
     {
         CtdaCondition c;
+        if (i < oldConditions.size())
+            c = oldConditions[i];
 
         if (auto* fn = qobject_cast<QComboBox*>(m_condTable->cellWidget(i, 0)))
         {

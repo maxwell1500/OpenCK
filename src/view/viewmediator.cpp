@@ -164,6 +164,13 @@ ViewMediator::ViewMediator(DocumentMediator& docMed) :
     });
 
     w->show();
+
+    // On startup, if no document is loaded, display the main loading window
+    // so the user can immediately select an installed game and plugins to load.
+    QTimer::singleShot(50, this, [this]() {
+        if (!this->docMed.getCurrentDocument())
+            showDataDialog();
+    });
 }
 
 ViewMediator::~ViewMediator()
@@ -213,9 +220,10 @@ void ViewMediator::showDataDialog()
     }
 }
 
-void ViewMediator::dataDialogAccepted(const QStringList& files, const QString& savePath, bool isNew)
+void ViewMediator::dataDialogAccepted(const QStringList& files, const QString& savePath, bool isNew,
+                                      GameId gameId, const QString& dataDir, const QString& programDir)
 {
-    emit addDocument(files, savePath, isNew);
+    emit addDocument(files, savePath, isNew, gameId, dataDir, programDir);
 }
 
 void ViewMediator::showSaveDialog()

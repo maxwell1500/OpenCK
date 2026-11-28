@@ -10,13 +10,13 @@
 #include <QResizeEvent>
 #include <QPaintEvent>
 #include <QFileDialog>
-#include <QDebug>
 #include <QPainter>
 #include <QFont>
 
 #include "../../libs/files/nif/nifparser.hpp"
 #include "../../libs/files/nif/nifskinning.hpp"
 #include "../../libs/files/nif/matfile.hpp"
+#include "../../libs/files/nif/bgsmfile.hpp"
 #include "../../libs/files/nif/ddsdecoder.hpp"
 #include "../../libs/files/nifanim/nifanimation.hpp"
 #include "../../libs/files/nif/particle/particleeffects.hpp"
@@ -57,12 +57,68 @@
 #include <QDragMoveEvent>
 #include <QDropEvent>
 #include <QMenu>
+#include <QToolButton>
+#include <QWidgetAction>
+#include <QFormLayout>
+#include "../widgets/iconhelper.hpp"
 #include "mesheditordialog.hpp"
 #include <cmath>
 #include <cstddef>
 #include <functional>
 
 namespace {
+
+// Resolves a NIF's texture reference to a file on disk: as given, then beside
+// the NIF, then through the data dir's archives. Morrowind NIFs name the .tga
+// while the shipped archives carry the .dds, so that sibling is the last try.
+QString resolveNifTexture(const QString& rel, const QString& dataDir, const QString& nifDir)
+{
+    if (rel.isEmpty())
+        return QString();
+
+    QString norm = rel;
+    norm.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    while (norm.startsWith(QLatin1Char('/')))
+        norm.remove(0, 1);
+
+    const int texIdx = norm.indexOf(QLatin1String("textures/"), 0, Qt::CaseInsensitive);
+    if (texIdx > 0)
+        norm = norm.mid(texIdx);
+
+    if (QFileInfo::exists(norm))
+        return norm;
+    if (QFileInfo::exists(rel))
+        return rel;
+    if (!nifDir.isEmpty()) {
+        // Beside the NIF, one level up, and in the Data dir a meshes/ path
+        // sits under (loose mod installs put textures there, not in archives).
+        const QStringList candidates{
+            nifDir + "/" + QFileInfo(norm).fileName(),
+            nifDir + "/../" + norm,
+            nifDir + "/../../Data/" + norm,
+        };
+        for (const QString& cand : candidates) {
+            if (QFileInfo::exists(cand))
+                return cand;
+        }
+    }
+    if (dataDir.isEmpty())
+        return QString();
+
+    auto lookup = [&dataDir](const QString& path) {
+        QString r = AssetResolver::resolveOrExtract(path, dataDir);
+        if (r.isEmpty() && !path.startsWith(QLatin1String("textures/"), Qt::CaseInsensitive))
+        {
+            r = AssetResolver::resolveOrExtract(QStringLiteral("textures/") + path, dataDir);
+        }
+        return r;
+    };
+
+    QString resolved = lookup(norm);
+    if (resolved.isEmpty() && norm.endsWith(QLatin1String(".tga"), Qt::CaseInsensitive))
+        resolved = lookup(norm.left(norm.size() - 4) + QLatin1String(".dds"));
+    return resolved;
+}
 
 // Minimal TGA loader (uncompressed RGB types 2, and RLE types 10), 24/32-bit.
 // Qt's QImage cannot decode TGA, a common Bethesda asset format.
@@ -140,9 +196,9 @@ QImage loadTga(const QString& path)
 
 
 static const char* overlayVertexShaderSrc = R"(
-    #version 330 core
-    layout(location = 0) in vec3 aPos;
-    layout(location = 1) in vec3 aColor;
+    #version 130
+    in vec3 aPos;
+    in vec3 aColor;
     uniform mat4 mvp;
     out vec3 vColor;
     void main() {
@@ -152,7 +208,7 @@ static const char* overlayVertexShaderSrc = R"(
 )";
 
 static const char* overlayFragmentShaderSrc = R"(
-    #version 330 core
+    #version 130
     in vec3 vColor;
     out vec4 FragColor;
     void main() {
@@ -170,6 +226,12 @@ void OverlayVBO::build(const QVector<OverlayVertex>& vertices, unsigned int mode
     vertexCount = vertices.size();
     primitiveMode = mode;
     dirty = false;
+}
+
+void OverlayVBO::stage(const QVector<OverlayVertex>& vertices, unsigned int mode) {
+    pending = vertices;
+    primitiveMode = mode;   // remembered so paint rebuilds with the same topology
+    dirty = true;
 }
 
 void OverlayVBO::draw(QOpenGLShaderProgram* shader, const QMatrix4x4& mvp) {
@@ -193,6 +255,74 @@ void OverlayVBO::clear() {
     vertexCount = 0;
     dirty = true;
 }
+void TerrainMeshVBO::stage(const QVector<TerrainVertex>& vertices) {
+    pending = vertices;
+    dirty = true;
+}
+
+void TerrainMeshVBO::build(const QVector<TerrainVertex>& vertices) {
+    if (vertices.isEmpty()) {
+        clear();
+        return;
+    }
+    if (!buffer.isCreated()) {
+        buffer.create();
+        buffer.setUsagePattern(QOpenGLBuffer::StaticDraw);
+    }
+    buffer.bind();
+    buffer.allocate(vertices.constData(), static_cast<int>(vertices.size() * sizeof(TerrainVertex)));
+    buffer.release();
+    vertexCount = vertices.size();
+    dirty = false;
+}
+
+void TerrainMeshVBO::draw(QOpenGLShaderProgram* shader, const QMatrix4x4& mvp,
+                          const QVector3D& lightDir, const QVector3D& lightColor, float ambient,
+                          QOpenGLTexture* tex) {
+    if (vertexCount <= 0 || !buffer.isCreated() || !shader) return;
+    shader->bind();
+    shader->setUniformValue("u_mvp", mvp);
+    shader->setUniformValue("u_lightDir", lightDir);
+    shader->setUniformValue("u_lightColor", lightColor);
+    shader->setUniformValue("u_ambient", ambient);
+
+    const bool hasTex = (tex && tex->isCreated());
+    shader->setUniformValue("u_useTexture", hasTex);
+    shader->setUniformValue("u_diffuse", 0);
+    if (hasTex) {
+        tex->bind(0);
+    }
+
+    buffer.bind();
+    const int stride = static_cast<int>(sizeof(TerrainVertex));
+    shader->enableAttributeArray(0);
+    shader->setAttributeBuffer(0, GL_FLOAT, offsetof(TerrainVertex, position), 3, stride);
+    shader->enableAttributeArray(1);
+    shader->setAttributeBuffer(1, GL_FLOAT, offsetof(TerrainVertex, normal), 3, stride);
+    shader->enableAttributeArray(2);
+    shader->setAttributeBuffer(2, GL_FLOAT, offsetof(TerrainVertex, texCoord), 2, stride);
+    shader->enableAttributeArray(3);
+    shader->setAttributeBuffer(3, GL_FLOAT, offsetof(TerrainVertex, color), 3, stride);
+
+    glDrawArrays(GL_TRIANGLES, 0, vertexCount);
+
+    shader->disableAttributeArray(0);
+    shader->disableAttributeArray(1);
+    shader->disableAttributeArray(2);
+    shader->disableAttributeArray(3);
+    buffer.release();
+    if (hasTex) {
+        tex->release(0);
+    }
+    shader->release();
+}
+
+void TerrainMeshVBO::clear() {
+    if (buffer.isCreated()) buffer.destroy();
+    vertexCount = 0;
+    dirty = true;
+}
+
 
 QImage NifViewportWidget::loadTextureImage(const QString& path)
 {
@@ -233,6 +363,7 @@ struct CellModel {
     bool gpuReady = false;
     bool loaded = false;
     bool failed = false;
+    QString nifDir;
 
     void cleanup() {
         if (vbo.isCreated()) vbo.destroy();
@@ -256,7 +387,6 @@ struct CellModel {
     }
 };
 
-static QHash<QString, std::shared_ptr<CellModel>> s_cellModelCache;
 
 static void extractNodeGeometry(Nif::Node* node, const QMatrix4x4& parentTransform,
                                 CellModel& model)
@@ -334,20 +464,30 @@ void NifViewportWidget::setDataDir(const QString& dir)
 {
     if (mDataDir != dir) {
         mDataDir = dir;
-        for (auto it = s_cellModelCache.begin(); it != s_cellModelCache.end(); ++it) {
-            if (it.value()) it.value()->cleanup();
-        }
-        s_cellModelCache.clear();
+        m_flushCellModels = true;   // destroyed while current in paintGlScene
         m_cellRefVBO.dirty = true;
         m_cellRefSolidVBO.dirty = true;
         if (glWidget) glWidget->update();
     }
 }
 
-void NifViewportWidget::uploadCellModelGpu(CellModel& model, const QString& nifDir)
+void NifViewportWidget::flushCellModelCache()
 {
-    if (model.vertices.isEmpty() || model.indices.isEmpty() || model.gpuReady)
-        return;
+    for (auto it = m_cellModelCache.begin(); it != m_cellModelCache.end(); ++it) {
+        if (CellModel* m = it.value()) {
+            m->cleanup();
+            delete m;
+        }
+    }
+    m_cellModelCache.clear();
+}
+
+bool NifViewportWidget::uploadCellModelGpu(CellModel& model, const QString& nifDir)
+{
+    if (model.vertices.isEmpty() || model.indices.isEmpty())
+        return false;
+    if (model.gpuReady)
+        return true;
 
     // Interleaved layout: Pos(3) + Normal(3) + TexCoord(2) + Color(4) = 12 floats (48 bytes)
     QVector<float> interleaved;
@@ -367,46 +507,53 @@ void NifViewportWidget::uploadCellModelGpu(CellModel& model, const QString& nifD
         interleaved.append(1.0f);
     }
 
-    model.vbo.create();
-    model.vbo.bind();
-    model.vbo.allocate(interleaved.constData(), interleaved.size() * sizeof(float));
-    model.vbo.release();
+    bool buffersOk = model.vbo.create();
+    if (buffersOk) buffersOk = model.vbo.bind();
+    if (buffersOk) {
+        model.vbo.allocate(interleaved.constData(), interleaved.size() * sizeof(float));
+        model.vbo.release();
+    }
+    if (!buffersOk) {
+        // Failed upload stays retryable: no gpuReady mark, CPU geometry intact.
+        model.vbo.destroy();
+        return false;
+    }
 
-    model.ibo.create();
-    model.ibo.bind();
-    model.ibo.allocate(model.indices.constData(), model.indices.size() * sizeof(quint32));
-    model.ibo.release();
+    if (buffersOk) buffersOk = model.ibo.create();
+    if (buffersOk) buffersOk = model.ibo.bind();
+    if (buffersOk) {
+        model.ibo.allocate(model.indices.constData(), model.indices.size() * sizeof(quint32));
+        model.ibo.release();
+    }
+    if (!buffersOk) {
+        model.ibo.destroy();
+        return false;
+    }
 
-    // Resolves an install-relative texture path to a file on disk, trying the
-    // path as given, then the directory the NIF came from, then the data dir's
-    // archives.
     auto resolveTextureFile = [&](const QString& rel) -> QString {
-        if (rel.isEmpty())
-            return QString();
-        if (QFileInfo::exists(rel))
-            return rel;
-        if (!nifDir.isEmpty()) {
-            const QString cand = nifDir + "/" + QFileInfo(rel).fileName();
-            if (QFileInfo::exists(cand))
-                return cand;
-        }
-        if (mDataDir.isEmpty())
-            return QString();
-        QString resolved = AssetResolver::resolveOrExtract(rel, mDataDir);
-        if (resolved.isEmpty() &&
-            !rel.startsWith(QStringLiteral("textures/"), Qt::CaseInsensitive) &&
-            !rel.startsWith(QStringLiteral("textures\\"), Qt::CaseInsensitive))
-        {
-            resolved = AssetResolver::resolveOrExtract(QStringLiteral("textures/") + rel, mDataDir);
-        }
-        return resolved;
+        return resolveNifTexture(rel, mDataDir, nifDir);
     };
 
+    bool texOk = true;
     for (auto& shape : model.shapes) {
+        // Fallout 4 names a .bgsm/.bgem material rather than a texture; the
+        // diffuse map is only recorded in that file's slots. Starfield's .mat
+        // graph is a different format and keeps its own path below.
+        const bool bgsmMaterial =
+            shape.materialPath.endsWith(QLatin1String(".bgsm"), Qt::CaseInsensitive)
+            || shape.materialPath.endsWith(QLatin1String(".bgem"), Qt::CaseInsensitive);
+        if (bgsmMaterial && shape.texturePath.isEmpty() && !mDataDir.isEmpty()) {
+            BgsmFile::Textures tex;
+            const QString matPath = AssetResolver::resolveOrExtract(
+                BgsmFile::normalizeMaterialPath(shape.materialPath), mDataDir);
+            if (!matPath.isEmpty() && BgsmFile::read(matPath, tex))
+                shape.texturePath = tex.diffuse;
+        }
+
         // Starfield NIFs name a .mat instead of a texture or a colour. Its
         // layer graph gives the albedo map and a tint; a painted material has
         // only the tint, so the shape still gets its paint colour.
-        if (!shape.materialPath.isEmpty()) {
+        if (!shape.materialPath.isEmpty() && !bgsmMaterial) {
             if (shape.texturePath.isEmpty())
                 shape.texturePath = MatFile::colorTexture(shape.materialPath, mDataDir);
             const QColor tint = MatFile::baseTint(shape.materialPath, mDataDir);
@@ -422,6 +569,11 @@ void NifViewportWidget::uploadCellModelGpu(CellModel& model, const QString& nifD
                 if (!img.isNull()) {
                     shape.texture = new QOpenGLTexture(img);
                     applyFilterToTexture(*shape.texture);
+                    if (!shape.texture->isCreated()) {
+                        delete shape.texture;
+                        shape.texture = nullptr;
+                        texOk = false;   // retry the whole upload next paint
+                    }
                 }
             }
         }
@@ -439,13 +591,19 @@ void NifViewportWidget::uploadCellModelGpu(CellModel& model, const QString& nifD
                     if (!img.isNull()) {
                         shape.alphaTexture = new QOpenGLTexture(img);
                         applyFilterToTexture(*shape.alphaTexture);
+                        if (!shape.alphaTexture->isCreated()) {
+                            delete shape.alphaTexture;
+                            shape.alphaTexture = nullptr;
+                            texOk = false;
+                        }
                     }
                 }
             }
         }
     }
 
-    model.gpuReady = true;
+    model.gpuReady = texOk;   // every required buffer and texture exists here
+    return model.gpuReady;
 }
 
 CellModel* NifViewportWidget::getOrLoadCellModel(const QString& modelPath)
@@ -458,18 +616,15 @@ CellModel* NifViewportWidget::getOrLoadCellModel(const QString& modelPath)
     while (norm.startsWith(QLatin1Char('/')))
         norm.remove(0, 1);
 
-    auto it = s_cellModelCache.find(norm);
-    if (it != s_cellModelCache.end()) {
-        CellModel* m = it.value().get();
-        if (m->failed) return nullptr;
-        if (!m->gpuReady && m->loaded) {
-            uploadCellModelGpu(*m, QString());
-        }
-        return m->gpuReady ? m : nullptr;
-    }
+    auto it = m_cellModelCache.find(norm);
+    if (it != m_cellModelCache.end())
+        return it.value()->failed ? nullptr : it.value();
 
-    auto model = std::make_shared<CellModel>();
-    s_cellModelCache.insert(norm, model);
+    // The cache owns the model from here on, including the failure paths below:
+    // a unique_ptr here freed the object while m_cellModelCache kept the
+    // pointer, so the next paint dereferenced freed memory.
+    CellModel* model = new CellModel;
+    m_cellModelCache.insert(norm, model);
 
     QString resolved;
     if (QFileInfo::exists(norm)) {
@@ -511,6 +666,10 @@ CellModel* NifViewportWidget::getOrLoadCellModel(const QString& modelPath)
         QVector3D bmin( 1e9f,  1e9f,  1e9f);
         QVector3D bmax(-1e9f, -1e9f, -1e9f);
         for (const auto& v : model->vertices) {
+            if (!std::isfinite(v.x()) || !std::isfinite(v.y()) || !std::isfinite(v.z()))
+                continue;
+            if (std::abs(v.x()) > 100000.f || std::abs(v.y()) > 100000.f || std::abs(v.z()) > 100000.f)
+                continue;
             bmin.setX(std::min(bmin.x(), v.x()));
             bmin.setY(std::min(bmin.y(), v.y()));
             bmin.setZ(std::min(bmin.z(), v.z()));
@@ -518,16 +677,56 @@ CellModel* NifViewportWidget::getOrLoadCellModel(const QString& modelPath)
             bmax.setY(std::max(bmax.y(), v.y()));
             bmax.setZ(std::max(bmax.z(), v.z()));
         }
-        model->boundsMin = bmin;
-        model->boundsMax = bmax;
-        model->centerOffset = (bmin + bmax) * 0.5f;
-        model->extents = (bmax - bmin) * 0.5f;
+        if (bmin.x() <= bmax.x()) {
+            model->boundsMin = bmin;
+            model->boundsMax = bmax;
+            model->centerOffset = (bmin + bmax) * 0.5f;
+            model->extents = (bmax - bmin) * 0.5f;
+        } else {
+            model->boundsMin = QVector3D(-32.f, -32.f, -32.f);
+            model->boundsMax = QVector3D(32.f, 32.f, 32.f);
+            model->centerOffset = QVector3D(0.f, 0.f, 0.f);
+            model->extents = QVector3D(32.f, 32.f, 32.f);
+        }
     }
-    const QString nifDir = QFileInfo(resolved).absolutePath();
-    uploadCellModelGpu(*model, nifDir);
-
-    return model->gpuReady ? model.get() : nullptr;
+    model->nifDir = QFileInfo(resolved).absolutePath();
+    // No GPU work here: paintGlScene uploads loaded models while its context is
+    // current, so the caller only sees CPU state plus bounds.
+    return model;
 }
+
+// Child viewport owning the three GL entry points: Qt makes the widget's
+// context current only inside initializeGL/resizeGL/paintGL, so buffers must be
+// created and drawn there (the parent's paintEvent had no such guarantee).
+class ViewportGL : public QOpenGLWidget
+{
+public:
+    explicit ViewportGL(NifViewportWidget* owner)
+        : QOpenGLWidget(owner), m_owner(owner) {}
+
+protected:
+    void initializeGL() override { m_owner->setupOpenGL(); }
+    void resizeGL(int, int) override { m_owner->updateCamera(); }
+    void paintGL() override { m_owner->paintGlScene(); }
+
+    // Teardown runs while the child's framebuffer (and therefore its context) is
+    // still alive, so cached buffers are destroyed while current. shortcut: if a
+    // future Qt revision tears the FBO down before this point, move cleanup into
+    // a pre-destruction hook instead.
+    ~ViewportGL() {
+        if (m_owner->m_cellModelCache.isEmpty())
+            return;
+        auto* child = static_cast<QOpenGLWidget*>(this);
+        // makeCurrent()/doneCurrent() pair: Qt 6 gives no success flag, and the
+        // object is still fully alive inside this body.
+        child->makeCurrent();
+        m_owner->flushCellModelCache();
+        child->doneCurrent();
+    }
+
+private:
+    NifViewportWidget* m_owner;
+};
 
 NifViewportWidget::NifViewportWidget(QWidget* parent) :
     QWidget(parent),
@@ -566,8 +765,11 @@ NifViewportWidget::NifViewportWidget(QWidget* parent) :
     layout->setSpacing(0);
 
     auto* toolbar = new QToolBar(this);
-    toolbar->setIconSize(QSize(16, 16));
+    m_viewportBar = toolbar;
+    toolbar->setIconSize(QSize(15, 15));
+    toolbar->setMovable(false);
 
+    // Keep edit-mode & snap actions alive for internal keybinding / master toolbar sync
     mEditModeGroup = new QActionGroup(this);
     mEditModeGroup->setExclusive(true);
     mActionSelect = mEditModeGroup->addAction(tr("Select"));
@@ -579,10 +781,6 @@ NifViewportWidget::NifViewportWidget(QWidget* parent) :
     mActionRotate->setCheckable(true);
     mActionScale->setCheckable(true);
     mActionSelect->setChecked(true);
-    toolbar->addAction(mActionSelect);
-    toolbar->addAction(mActionMove);
-    toolbar->addAction(mActionRotate);
-    toolbar->addAction(mActionScale);
     connect(mEditModeGroup, &QActionGroup::triggered, this, [this](QAction* a) {
         if (a == mActionSelect) setEditMode(EditMode::Select);
         else if (a == mActionMove) setEditMode(EditMode::Move);
@@ -590,165 +788,115 @@ NifViewportWidget::NifViewportWidget(QWidget* parent) :
         else if (a == mActionScale) setEditMode(EditMode::Scale);
     });
 
-    toolbar->addSeparator();
-    mActionSnapGrid = toolbar->addAction(tr("Snap to Grid"));
+    // 1. Compact Snap popover (grid + angle toggles & spinboxes)
+    auto* snapBtn = new QToolButton(toolbar);
+    snapBtn->setText(tr("Snap"));
+    snapBtn->setIcon(openck::IconHelper::icon(QStringLiteral("snap-grid")));
+    snapBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    snapBtn->setPopupMode(QToolButton::InstantPopup);
+    auto* snapMenu = new QMenu(snapBtn);
+
+    mActionSnapGrid = snapMenu->addAction(tr("Snap to Grid"));
     mActionSnapGrid->setCheckable(true);
-    connect(mActionSnapGrid, &QAction::toggled, this, [this](bool on) {
-        mSnapToGrid = on;
-    });
-    mActionSnapAngle = toolbar->addAction(tr("Snap to Angle"));
+    connect(mActionSnapGrid, &QAction::toggled, this, [this](bool on) { mSnapToGrid = on; });
+
+    mActionSnapAngle = snapMenu->addAction(tr("Snap to Angle"));
     mActionSnapAngle->setCheckable(true);
-    connect(mActionSnapAngle, &QAction::toggled, this, [this](bool on) {
-        mSnapToAngle = on;
-    });
+    connect(mActionSnapAngle, &QAction::toggled, this, [this](bool on) { mSnapToAngle = on; });
 
-    mSnapAngleSpin = new QSpinBox(toolbar);
-    mSnapAngleSpin->setRange(1, 180);
-    mSnapAngleSpin->setValue(mSnapAngleIncrement);
-    mSnapAngleSpin->setSuffix(QStringLiteral("\u00b0"));
-    toolbar->addWidget(mSnapAngleSpin);
-    connect(mSnapAngleSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
-        [this](int v) { mSnapAngleIncrement = v; });
-
-    mSnapGridSpin = new QDoubleSpinBox(toolbar);
+    snapMenu->addSeparator();
+    auto* snapWidget = new QWidget(snapMenu);
+    auto* snapForm = new QFormLayout(snapWidget);
+    snapForm->setContentsMargins(8, 4, 8, 6);
+    mSnapGridSpin = new QDoubleSpinBox(snapWidget);
     mSnapGridSpin->setRange(0.01, 4096.0);
     mSnapGridSpin->setDecimals(3);
     mSnapGridSpin->setValue(mSnapGridSize);
-    toolbar->addWidget(mSnapGridSpin);
     connect(mSnapGridSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this,
         [this](double v) { mSnapGridSize = v; });
+    snapForm->addRow(tr("Grid Step:"), mSnapGridSpin);
 
-    toolbar->addSeparator();
+    mSnapAngleSpin = new QSpinBox(snapWidget);
+    mSnapAngleSpin->setRange(1, 180);
+    mSnapAngleSpin->setValue(mSnapAngleIncrement);
+    mSnapAngleSpin->setSuffix(QStringLiteral("\u00b0"));
+    connect(mSnapAngleSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
+        [this](int v) { mSnapAngleIncrement = v; });
+    snapForm->addRow(tr("Angle Step:"), mSnapAngleSpin);
 
-    auto* exportAction = toolbar->addAction(tr("Export NIF..."));
-    connect(exportAction, &QAction::triggered, this, &NifViewportWidget::exportNif);
+    auto* snapWidgetAct = new QWidgetAction(snapMenu);
+    snapWidgetAct->setDefaultWidget(snapWidget);
+    snapMenu->addAction(snapWidgetAct);
+    snapBtn->setMenu(snapMenu);
+    m_snapMenuAction = toolbar->addWidget(snapBtn);
 
-    auto* editAction = toolbar->addAction(tr("Edit Mesh..."));
-    connect(editAction, &QAction::triggered, this, [this]() {
-        if (!nifParser) {
-            LOG_ERROR("No NIF loaded to edit");
-            return;
-        }
-        MeshEditorDialog dialog(nifParser.get(), this, this);
-        dialog.exec();
-    });
+    // 2. Compact Overlays & Shading popover (replaces 10 separate buttons)
+    auto* overlaysBtn = new QToolButton(toolbar);
+    overlaysBtn->setText(tr("Overlays"));
+    overlaysBtn->setIcon(openck::IconHelper::icon(QStringLiteral("grid")));
+    overlaysBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    overlaysBtn->setPopupMode(QToolButton::InstantPopup);
+    auto* overlaysMenu = new QMenu(overlaysBtn);
 
-    toolbar->addSeparator();
-    auto* filterLabel = new QLabel(tr("Filter:"));
-    filterLabel->setObjectName("filterLabel");
-    toolbar->addWidget(filterLabel);
+    auto addOverlayToggle = [overlaysMenu](const QString& label, bool initial, std::function<void(bool)> fn) {
+        QAction* act = overlaysMenu->addAction(label);
+        act->setCheckable(true);
+        act->setChecked(initial);
+        QObject::connect(act, &QAction::toggled, fn);
+        return act;
+    };
+    addOverlayToggle(tr("Wireframe"), false, [this](bool on) { setWireframeMode(on); });
+    addOverlayToggle(tr("Ground Grid"), false, [this](bool on) { setGridEnabled(on); });
+    addOverlayToggle(tr("Cell Grid"), false, [this](bool on) { cellGridEnabled = on; if (glWidget) glWidget->update(); });
+    addOverlayToggle(tr("Axis"), false, [this](bool on) { axisEnabled = on; if (glWidget) glWidget->update(); });
+    addOverlayToggle(tr("Bounds"), false, [this](bool on) { setBoundsEnabled(on); });
+    addOverlayToggle(tr("Collision"), false, [this](bool on) { setCollisionEnabled(on); });
+    overlaysMenu->addSeparator();
+    addOverlayToggle(tr("GPU Skinning"), gpuSkinning, [this](bool on) { setGpuSkinningEnabled(on); });
 
-    auto* filterCombo = new QComboBox();
+    auto* filterWidget = new QWidget(overlaysMenu);
+    auto* filterRow = new QHBoxLayout(filterWidget);
+    filterRow->setContentsMargins(8, 4, 8, 6);
+    filterRow->addWidget(new QLabel(tr("Texture:"), filterWidget));
+    auto* filterCombo = new QComboBox(filterWidget);
     filterCombo->setObjectName("filterCombo");
-    filterCombo->addItems({tr("Linear (default)"), tr("Nearest"), tr("Mipmap")});
-    filterCombo->setCurrentIndex(0);
-    toolbar->addWidget(filterCombo);
-
+    filterCombo->addItems({tr("Linear"), tr("Nearest"), tr("Mipmap")});
     connect(filterCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &NifViewportWidget::onFilterChanged);
+    filterRow->addWidget(filterCombo);
+    auto* filterAct = new QWidgetAction(overlaysMenu);
+    filterAct->setDefaultWidget(filterWidget);
+    overlaysMenu->addAction(filterAct);
+    overlaysBtn->setMenu(overlaysMenu);
+    toolbar->addWidget(overlaysBtn);
 
-    auto* shapePickerLabel = new QLabel(tr("Shape:"), toolbar);
-    shapePickerLabel->setObjectName("shapePickerLabel");
-    toolbar->addWidget(shapePickerLabel);
-
-    m_shapePickerCombo = new QComboBox(toolbar);
-    m_shapePickerCombo->setObjectName("shapePickerCombo");
-    m_shapePickerCombo->setMinimumWidth(140);
-    toolbar->addWidget(m_shapePickerCombo);
-    connect(m_shapePickerCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            [this](int index) {
-        if (index < 0) return;
-        setSelectedShapeByName(m_shapePickerCombo->itemText(index));
-    });
-
-    toolbar->addSeparator();
-    auto* wireframeBtn = new QPushButton(tr("Wireframe"));
-    wireframeBtn->setCheckable(true);
-    wireframeBtn->setObjectName("wireframeBtn");
-    toolbar->addWidget(wireframeBtn);
-    connect(wireframeBtn, &QPushButton::toggled, this, &NifViewportWidget::setWireframeMode);
-
-    auto* gpuSkinBtn = new QPushButton(tr("GPU Skin"));
-    gpuSkinBtn->setCheckable(true);
-    gpuSkinBtn->setChecked(gpuSkinning);
-    gpuSkinBtn->setObjectName("gpuSkinBtn");
-    gpuSkinBtn->setToolTip(tr("Deform skinned meshes in the vertex shader"));
-    toolbar->addWidget(gpuSkinBtn);
-    connect(gpuSkinBtn, &QPushButton::toggled, this, [this](bool checked) {
-        setGpuSkinningEnabled(checked);
-    });
-
-    auto* gridBtn = new QPushButton(tr("Grid"));
-    gridBtn->setCheckable(true);
-    gridBtn->setObjectName("gridBtn");
-    toolbar->addWidget(gridBtn);
-    connect(gridBtn, &QPushButton::toggled, this, &NifViewportWidget::setGridEnabled);
-
-    toolbar->addSeparator();
-    auto* todLabel = new QLabel(tr("Sun:"), toolbar);
-    toolbar->addWidget(todLabel);
-
+    // 3. Sun / Lighting compact group
     auto* todCombo = new QComboBox(toolbar);
     todCombo->setObjectName("todCombo");
-    todCombo->addItems({tr("Day (Noon)"), tr("Morning (Dawn)"), tr("Sunset (Dusk)"), tr("Night")});
+    todCombo->addItems({tr("Day"), tr("Dawn"), tr("Dusk"), tr("Night")});
     todCombo->setCurrentIndex(0);
+    todCombo->setToolTip(tr("Time of Day lighting preset"));
     toolbar->addWidget(todCombo);
     connect(todCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
         setTimeOfDay(static_cast<TimeOfDay>(idx));
     });
 
-    auto* defaultLightBtn = new QPushButton(tr("Light (A)"), toolbar);
+    auto* defaultLightBtn = new QToolButton(toolbar);
+    defaultLightBtn->setText(tr("Light (A)"));
+    defaultLightBtn->setIcon(openck::IconHelper::icon(QStringLiteral("light")));
+    defaultLightBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     defaultLightBtn->setCheckable(true);
     defaultLightBtn->setChecked(mDefaultLighting);
     defaultLightBtn->setObjectName("defaultLightBtn");
     defaultLightBtn->setToolTip(tr("Toggle Creation Kit bright default lighting"));
     toolbar->addWidget(defaultLightBtn);
-    connect(defaultLightBtn, &QPushButton::toggled, this, &NifViewportWidget::setDefaultLightingEnabled);
-    auto* axisBtn = new QPushButton(tr("Axis"));
-    axisBtn->setCheckable(true);
-    axisBtn->setObjectName("axisBtn");
-    toolbar->addWidget(axisBtn);
-    connect(axisBtn, &QPushButton::toggled, this, [this](bool checked) {
-        axisEnabled = checked;
-        glWidget->update();
-    });
+    connect(defaultLightBtn, &QToolButton::toggled, this, &NifViewportWidget::setDefaultLightingEnabled);
 
-    auto* boundsBtn = new QPushButton(tr("Bounds"));
-    boundsBtn->setCheckable(true);
-    boundsBtn->setObjectName("boundsBtn");
-    toolbar->addWidget(boundsBtn);
-    connect(boundsBtn, &QPushButton::toggled, this, &NifViewportWidget::setBoundsEnabled);
-
-    auto* collisionBtn = new QPushButton(tr("Collision"));
-    collisionBtn->setCheckable(true);
-    collisionBtn->setObjectName("collisionBtn");
-    toolbar->addWidget(collisionBtn);
-    connect(collisionBtn, &QPushButton::toggled, this, &NifViewportWidget::setCollisionEnabled);
-
-    auto* cellGridBtn = new QPushButton(tr("Cell Grid"));
-    cellGridBtn->setCheckable(true);
-    cellGridBtn->setObjectName("cellGridBtn");
-    toolbar->addWidget(cellGridBtn);
-    connect(cellGridBtn, &QPushButton::toggled, this, [this](bool checked) {
-        cellGridEnabled = checked;
-        glWidget->update();
-    });
-
-    toolbar->addSeparator();
-    auto* hierarchyBtn = new QPushButton(tr("Hierarchy"));
-    hierarchyBtn->setCheckable(true);
-    hierarchyBtn->setObjectName("hierarchyBtn");
-    toolbar->addWidget(hierarchyBtn);
-    connect(hierarchyBtn, &QPushButton::toggled, this, &NifViewportWidget::toggleHierarchy);
-
-    toolbar->addSeparator();
-    auto* cameraLabel = new QLabel(tr("Camera:"), toolbar);
-    cameraLabel->setObjectName("cameraLabel");
-    toolbar->addWidget(cameraLabel);
-
+    // 4. Camera preset dropdown
     m_cameraPresetCombo = new QComboBox(toolbar);
     m_cameraPresetCombo->setObjectName("cameraPresetCombo");
     m_cameraPresetCombo->addItems({tr("Front"), tr("Top"), tr("Side"), tr("Isometric"), tr("Reset")});
+    m_cameraPresetCombo->setToolTip(tr("Camera view preset"));
     toolbar->addWidget(m_cameraPresetCombo);
     connect(m_cameraPresetCombo, QOverload<int>::of(&QComboBox::activated), this,
             [this](int index) {
@@ -763,9 +911,57 @@ NifViewportWidget::NifViewportWidget(QWidget* parent) :
         updateCamera();
     });
 
-    toolbar->addSeparator();
+    // 5. Compact Mesh & Hierarchy popover
+    auto* meshBtn = new QToolButton(toolbar);
+    meshBtn->setText(tr("Mesh"));
+    meshBtn->setPopupMode(QToolButton::InstantPopup);
+    auto* meshMenu = new QMenu(meshBtn);
+
+    QAction* hierarchyAct = meshMenu->addAction(tr("Toggle Node Hierarchy"));
+    hierarchyAct->setCheckable(true);
+    connect(hierarchyAct, &QAction::toggled, this, &NifViewportWidget::toggleHierarchy);
+
+    QAction* editAction = meshMenu->addAction(tr("Edit Mesh..."));
+    connect(editAction, &QAction::triggered, this, [this]() {
+        if (!nifParser) {
+            LOG_ERROR("No NIF loaded to edit");
+            return;
+        }
+        MeshEditorDialog dialog(nifParser.get(), this, this);
+        dialog.exec();
+    });
+
+    QAction* exportAction = meshMenu->addAction(tr("Export NIF..."));
+    connect(exportAction, &QAction::triggered, this, &NifViewportWidget::exportNif);
+
+    meshMenu->addSeparator();
+    auto* shapeWidget = new QWidget(meshMenu);
+    auto* shapeRow = new QHBoxLayout(shapeWidget);
+    shapeRow->setContentsMargins(8, 4, 8, 6);
+    shapeRow->addWidget(new QLabel(tr("Shape:"), shapeWidget));
+    m_shapePickerCombo = new QComboBox(shapeWidget);
+    m_shapePickerCombo->setObjectName("shapePickerCombo");
+    m_shapePickerCombo->setMinimumWidth(140);
+    connect(m_shapePickerCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int index) {
+        if (index < 0) return;
+        setSelectedShapeByName(m_shapePickerCombo->itemText(index));
+    });
+    shapeRow->addWidget(m_shapePickerCombo);
+    auto* shapeAct = new QWidgetAction(meshMenu);
+    shapeAct->setDefaultWidget(shapeWidget);
+    meshMenu->addAction(shapeAct);
+    meshBtn->setMenu(meshMenu);
+    m_meshMenuAction = toolbar->addWidget(meshBtn);
+
+    // Right-aligned coordinate readout
+    auto* spacer = new QWidget(toolbar);
+    spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    toolbar->addWidget(spacer);
+
     m_coordLabel = new QLabel(toolbar);
     m_coordLabel->setObjectName("coordLabel");
+    m_coordLabel->setProperty("role", "muted");
     m_coordLabel->setToolTip(tr("Camera and selected reference position (game units)"));
     toolbar->addWidget(m_coordLabel);
     updateCoordinateReadout();
@@ -779,7 +975,7 @@ NifViewportWidget::NifViewportWidget(QWidget* parent) :
     mainSplitter = new QSplitter(Qt::Horizontal, this);
 
     setAcceptDrops(true);
-    glWidget = new QOpenGLWidget(this);
+    glWidget = new ViewportGL(this);
     glWidget->setAcceptDrops(true);
     glWidget->setMouseTracking(true);
     glWidget->setFocusPolicy(Qt::StrongFocus);
@@ -851,25 +1047,33 @@ NifViewportWidget::~NifViewportWidget()
     m_particleSystem = nullptr;
 }
 
-void NifViewportWidget::loadNif(const QString& fileName)
+bool NifViewportWidget::loadNif(const QString& fileName)
 {
     LOG_INFO(QString("Loading NIF: %1").arg(fileName));
 
     nifParser.reset(new Nif::NifParser());
-    if (nifParser->load(fileName)) {
-        currentNifFile = fileName;
-        nifFileDir = QFileInfo(fileName).absolutePath();
-        LOG_INFO("NIF loaded successfully");
-        clearPreviewPrimitive();
-        buildMesh();
-        buildHierarchyTree();
-        initAnimationState();
-        initParticleSystems();
-        resetViewToObject();
-        glWidget->update();
-    } else {
-        LOG_ERROR("Failed to load NIF");
+    mLastLoadError.clear();
+    if (!nifParser->load(fileName)) {
+        mLastLoadError = nifParser->lastError();
+        if (mLastLoadError.isEmpty())
+            mLastLoadError = QStringLiteral("unknown");
+        LOG_ERROR(QString("Failed to load NIF %1: %2").arg(fileName, mLastLoadError));
+        // Nothing was drawn, so nothing is left pointing at a dead parser.
+        nifParser.reset();
+        return false;
     }
+
+    currentNifFile = fileName;
+    nifFileDir = QFileInfo(fileName).absolutePath();
+    LOG_INFO("NIF loaded successfully");
+    clearPreviewPrimitive();
+    buildMesh();
+    buildHierarchyTree();
+    initAnimationState();
+    initParticleSystems();
+    resetViewToObject();
+    glWidget->update();
+    return true;
 }
 
 bool NifViewportWidget::saveNif(const QString& fileName)
@@ -933,6 +1137,8 @@ int NifViewportWidget::vertexCount() const
 {
     if (m_primitiveVBO.vertexCount > 0)
         return m_primitiveVBO.vertexCount;
+    if (!m_primitiveVBO.pending.isEmpty())
+        return m_primitiveVBO.pending.size();
     return nifParser ? nifParser->totalVertexCount() : 0;
 }
 
@@ -987,7 +1193,7 @@ void NifViewportWidget::showPreviewPrimitive(PrimitiveMeshGenerator::Type type, 
         verts.append({ v2, faceColor });
     }
 
-    m_primitiveVBO.build(verts, GL_TRIANGLES);
+    m_primitiveVBO.stage(verts, GL_TRIANGLES);   // built in paintGlScene, where current
     resetViewToObject();
     glWidget->update();
     LOG_INFO(QString("Showing preview primitive (%1 triangles)")
@@ -1048,19 +1254,33 @@ void NifViewportWidget::setTimeOfDay(TimeOfDay tod)
 void NifViewportWidget::setDefaultLightingEnabled(bool enabled)
 {
     mDefaultLighting = enabled;
+    if (enabled) {
+        setTimeOfDay(mTimeOfDay);
+    }
+    if (glWidget) glWidget->update();
+}
+
+void NifViewportWidget::setCellLighting(const QVector3D& ambientColor, const QVector3D& dirColor, const QVector3D& dir)
+{
+    mAmbientStrength = qBound(0.05f, (ambientColor.x() + ambientColor.y() + ambientColor.z()) / 3.0f, 1.0f);
+    mLightColor = dirColor;
+    if (dir.lengthSquared() > 0.01f) {
+        mLightDir = dir.normalized();
+    }
+    mDefaultLighting = false;
     if (glWidget) glWidget->update();
 }
 
 void NifViewportWidget::clearPreviewPrimitive()
 {
-    if (m_primitiveVBO.vertexCount == 0) return;
-    m_primitiveVBO.clear();
+    if (m_primitiveVBO.pending.isEmpty() && m_primitiveVBO.vertexCount == 0) return;
+    m_primitiveVBO.stage(QVector<OverlayVertex>(), GL_TRIANGLES);   // freed at next paint
     glWidget->update();
 }
 
 bool NifViewportWidget::isShowingPreviewPrimitive() const
 {
-    return m_primitiveVBO.vertexCount > 0;
+    return !m_primitiveVBO.pending.isEmpty() || m_primitiveVBO.vertexCount > 0;
 }
 
 const Nif::NifParser* NifViewportWidget::getNifParser() const
@@ -1151,88 +1371,215 @@ void NifViewportWidget::setCellReferences(const QVector<ViewportCellRef>& refs)
     // every new cell blocks the UI thread once per unique model. Warm the cache
     // here instead: it is still the UI thread, but it happens once, and the
     // subsequent frames are pure draws.
-    for (const ViewportCellRef& ref : cellReferences) {
+    for (const ViewportCellRef& ref : refs) {
         if (ref.enabled && !ref.modelPath.isEmpty())
             getOrLoadCellModel(ref.modelPath);
     }
     glWidget->update();
 }
 
-void NifViewportWidget::setTerrainHeightData(qint32 cellX, qint32 cellY, float baseHeight, const qint8 heightData[33][33])
+void NifViewportWidget::setTerrainRing(qint32 centerCellX, qint32 centerCellY, const QVector<TerrainTileInput>& ring, float cellUnits)
 {
-    m_terrain.hasTerrain = true;
-    m_terrain.cellX = cellX;
-    m_terrain.cellY = cellY;
-    m_terrain.baseHeight = baseHeight;
+    m_terrain.hasTerrain = false;
+    m_terrain.centerCellX = centerCellX;
+    m_terrain.centerCellY = centerCellY;
+    m_terrain.cellX = centerCellX;
+    m_terrain.cellY = centerCellY;
+    m_terrain.cellUnits = cellUnits;
 
-    const float minX = cellX * 4096.0f;
-    const float minY = cellY * 4096.0f;
+    for (int ty = 0; ty < 3; ++ty)
+        for (int tx = 0; tx < 3; ++tx)
+            m_terrain.tiles[ty][tx].active = false;
 
-    QVector3D worldPos[33][33];
-    for (int y = 0; y < 33; ++y) {
-        for (int x = 0; x < 33; ++x) {
-            float z = baseHeight + static_cast<float>(heightData[y][x]) * 8.0f;
-            m_terrain.heightGrid[y][x] = z;
-            worldPos[y][x] = QVector3D(minX + x * 128.0f, minY + y * 128.0f, z);
+    for (const auto& input : ring)
+    {
+        int dx = input.cellX - centerCellX;
+        int dy = input.cellY - centerCellY;
+        if (dx < -1 || dx > 1 || dy < -1 || dy > 1)
+            continue;
+        auto& tile = m_terrain.tiles[dy + 1][dx + 1];
+        tile.active = true;
+        tile.cellX = input.cellX;
+        tile.cellY = input.cellY;
+        tile.baseHeight = input.baseHeight;
+
+        if (input.isDecoded)
+        {
+            for (int r = 0; r < 33; ++r)
+                for (int c = 0; c < 33; ++c)
+                    tile.heights[r][c] = input.decodedHeights[r][c];
+        }
+        else if (input.heightData)
+        {
+            // Decode cumulative deltas
+            float rowHeight = input.baseHeight;
+            for (int row = 0; row < 33; ++row)
+            {
+                rowHeight += static_cast<float>(input.heightData[row][0]) * 8.0f;
+                tile.heights[row][0] = rowHeight;
+                float colHeight = rowHeight;
+                for (int col = 1; col < 33; ++col)
+                {
+                    colHeight += static_cast<float>(input.heightData[row][col]) * 8.0f;
+                    tile.heights[row][col] = colHeight;
+                }
+            }
+        }
+        else
+        {
+            tile.active = false;
+            continue;
+        }
+
+        if (dx == 0 && dy == 0)
+        {
+            m_terrain.hasTerrain = true;
+            m_terrain.baseHeight = input.baseHeight;
+            for (int r = 0; r < 33; ++r)
+                for (int c = 0; c < 33; ++c)
+                    m_terrain.heightGrid[r][c] = tile.heights[r][c];
         }
     }
 
-    QVector<OverlayVertex> solidVerts;
-    solidVerts.reserve(32 * 32 * 6);
-    QVector<OverlayVertex> wireVerts;
-    wireVerts.reserve(32 * 32 * 4);
+    if (!m_terrain.hasTerrain && !ring.isEmpty())
+        m_terrain.hasTerrain = true;
 
-    const QVector3D baseColor(0.28f, 0.35f, 0.22f); // Earthy foliage green
+    QVector<TerrainVertex> terrainVerts;
+    QVector<OverlayVertex> solidVerts;
+    QVector<OverlayVertex> wireVerts;
+    const QVector3D baseColor(0.28f, 0.35f, 0.22f); // Earthy foliage green fallback
     const QVector3D lightDir = QVector3D(0.3f, 0.4f, 0.86f).normalized();
     const QVector3D wireColor(0.20f, 0.25f, 0.16f);
+    const float quadStep = cellUnits / 32.0f;
+    const float uvScale = 1.0f / 512.0f;
 
-    for (int y = 0; y < 32; ++y) {
-        for (int x = 0; x < 32; ++x) {
-            const QVector3D& p00 = worldPos[y][x];
-            const QVector3D& p10 = worldPos[y][x + 1];
-            const QVector3D& p11 = worldPos[y + 1][x + 1];
-            const QVector3D& p01 = worldPos[y + 1][x];
+    for (int ty = 0; ty < 3; ++ty)
+    {
+        for (int tx = 0; tx < 3; ++tx)
+        {
+            const auto& tile = m_terrain.tiles[ty][tx];
+            if (!tile.active)
+                continue;
 
-            // Tri 1: p00, p10, p11
-            QVector3D n1 = QVector3D::crossProduct(p10 - p00, p11 - p00).normalized();
-            float diff1 = qBound(0.40f, 0.5f + 0.5f * QVector3D::dotProduct(n1, lightDir), 1.0f);
-            QVector3D c1 = baseColor * diff1;
+            const float minX = tile.cellX * cellUnits;
+            const float minY = tile.cellY * cellUnits;
+            QVector3D worldPos[33][33];
+            for (int y = 0; y < 33; ++y)
+            {
+                for (int x = 0; x < 33; ++x)
+                {
+                    worldPos[y][x] = QVector3D(minX + x * quadStep, minY + y * quadStep, tile.heights[y][x]);
+                }
+            }
+            for (int y = 0; y < 32; ++y)
+            {
+                for (int x = 0; x < 32; ++x)
+                {
+                    const QVector3D& p00 = worldPos[y][x];
+                    const QVector3D& p10 = worldPos[y][x + 1];
+                    const QVector3D& p11 = worldPos[y + 1][x + 1];
+                    const QVector3D& p01 = worldPos[y + 1][x];
 
-            solidVerts.append({p00, c1});
-            solidVerts.append({p10, c1});
-            solidVerts.append({p11, c1});
+                    const QVector2D uv00(p00.x() * uvScale, p00.y() * uvScale);
+                    const QVector2D uv10(p10.x() * uvScale, p10.y() * uvScale);
+                    const QVector2D uv11(p11.x() * uvScale, p11.y() * uvScale);
+                    const QVector2D uv01(p01.x() * uvScale, p01.y() * uvScale);
 
-            // Tri 2: p00, p11, p01
-            QVector3D n2 = QVector3D::crossProduct(p11 - p00, p01 - p00).normalized();
-            float diff2 = qBound(0.40f, 0.5f + 0.5f * QVector3D::dotProduct(n2, lightDir), 1.0f);
-            QVector3D c2 = baseColor * diff2;
+                    // Tri 1: p00, p10, p11
+                    QVector3D n1 = QVector3D::crossProduct(p10 - p00, p11 - p00).normalized();
+                    float diff1 = qBound(0.40f, 0.5f + 0.5f * QVector3D::dotProduct(n1, lightDir), 1.0f);
+                    QVector3D c1 = baseColor * diff1;
 
-            solidVerts.append({p00, c2});
-            solidVerts.append({p11, c2});
-            solidVerts.append({p01, c2});
+                    terrainVerts.append({p00, n1, uv00, c1});
+                    terrainVerts.append({p10, n1, uv10, c1});
+                    terrainVerts.append({p11, n1, uv11, c1});
 
-            // Wire edges
-            wireVerts.append({p00, wireColor});
-            wireVerts.append({p10, wireColor});
-            wireVerts.append({p00, wireColor});
-            wireVerts.append({p01, wireColor});
+                    solidVerts.append({p00, c1});
+                    solidVerts.append({p10, c1});
+                    solidVerts.append({p11, c1});
+
+                    // Tri 2: p00, p11, p01
+                    QVector3D n2 = QVector3D::crossProduct(p11 - p00, p01 - p00).normalized();
+                    float diff2 = qBound(0.40f, 0.5f + 0.5f * QVector3D::dotProduct(n2, lightDir), 1.0f);
+                    QVector3D c2 = baseColor * diff2;
+
+                    terrainVerts.append({p00, n2, uv00, c2});
+                    terrainVerts.append({p11, n2, uv11, c2});
+                    terrainVerts.append({p01, n2, uv01, c2});
+
+                    solidVerts.append({p00, c2});
+                    solidVerts.append({p11, c2});
+                    solidVerts.append({p01, c2});
+
+                    // Wire edges
+                    wireVerts.append({p00, wireColor});
+                    wireVerts.append({p10, wireColor});
+                    wireVerts.append({p00, wireColor});
+                    wireVerts.append({p01, wireColor});
+                }
+            }
         }
     }
 
-    m_terrainSolidVBO.build(solidVerts, GL_TRIANGLES);
-    m_terrainWireVBO.build(wireVerts, GL_LINES);
+    m_terrainMeshVBO.stage(terrainVerts);
+    m_terrainSolidVBO.stage(solidVerts, GL_TRIANGLES);
+    m_terrainWireVBO.stage(wireVerts, GL_LINES);
     if (glWidget) glWidget->update();
+}
+
+void NifViewportWidget::setTerrainHeightData(qint32 cellX, qint32 cellY, float baseHeight, const qint8 heightData[33][33])
+{
+    TerrainTileInput input;
+    input.cellX = cellX;
+    input.cellY = cellY;
+    input.baseHeight = baseHeight;
+    input.heightData = heightData;
+    setTerrainRing(cellX, cellY, {input});
 }
 
 void NifViewportWidget::clearTerrain()
 {
     m_terrain.hasTerrain = false;
-    m_terrainSolidVBO.clear();
-    m_terrainWireVBO.clear();
+    for (int ty = 0; ty < 3; ++ty)
+        for (int tx = 0; tx < 3; ++tx)
+            m_terrain.tiles[ty][tx].active = false;
+    m_terrainMeshVBO.stage(QVector<TerrainVertex>());
+    m_terrainSolidVBO.stage(QVector<OverlayVertex>(), GL_TRIANGLES);
+    m_terrainWireVBO.stage(QVector<OverlayVertex>(), GL_LINES);
     if (glWidget) glWidget->update();
 }
 
-void NifViewportWidget::setWaterPlane(bool enabled, float waterHeight, qint32 cellX, qint32 cellY)
+void NifViewportWidget::setTerrainTexture(const QString& texturePath)
+{
+    if (m_terrainTexturePath == texturePath && m_terrainTexture)
+        return;
+
+    m_terrainTexturePath = texturePath;
+    if (m_terrainTexture) {
+        delete m_terrainTexture;
+        m_terrainTexture = nullptr;
+    }
+
+    if (texturePath.isEmpty()) {
+        if (glWidget) glWidget->update();
+        return;
+    }
+
+    QImage img = loadTextureImage(texturePath);
+    if (!img.isNull()) {
+        m_terrainTexture = new QOpenGLTexture(img);
+        m_terrainTexture->setMinificationFilter(QOpenGLTexture::LinearMipMapLinear);
+        m_terrainTexture->setMagnificationFilter(QOpenGLTexture::Linear);
+        m_terrainTexture->setWrapMode(QOpenGLTexture::Repeat);
+        m_terrainTexture->generateMipMaps();
+        LOG_INFO(QString("NifViewportWidget: loaded landscape texture: %1").arg(texturePath));
+    } else {
+        LOG_WARNING(QString("NifViewportWidget: failed to load landscape texture: %1").arg(texturePath));
+    }
+    if (glWidget) glWidget->update();
+}
+
+void NifViewportWidget::setWaterPlane(bool enabled, float waterHeight, qint32 cellX, qint32 cellY, float cellUnits)
 {
     m_terrain.hasWater = enabled;
     m_terrain.waterHeight = waterHeight;
@@ -1240,15 +1587,15 @@ void NifViewportWidget::setWaterPlane(bool enabled, float waterHeight, qint32 ce
     m_terrain.waterCellY = cellY;
 
     if (!enabled) {
-        m_waterSolidVBO.clear();
+        m_waterSolidVBO.stage(QVector<OverlayVertex>(), GL_TRIANGLES);
         if (glWidget) glWidget->update();
         return;
     }
 
-    const float minX = cellX * 4096.0f;
-    const float minY = cellY * 4096.0f;
-    const float maxX = minX + 4096.0f;
-    const float maxY = minY + 4096.0f;
+    const float minX = (cellX - 1) * cellUnits;
+    const float maxX = (cellX + 2) * cellUnits;
+    const float minY = (cellY - 1) * cellUnits;
+    const float maxY = (cellY + 2) * cellUnits;
     const float z = waterHeight;
 
     const QVector3D waterCol(0.12f, 0.38f, 0.55f);
@@ -1268,7 +1615,7 @@ void NifViewportWidget::setWaterPlane(bool enabled, float waterHeight, qint32 ce
     waterVerts.append({w11, waterCol});
     waterVerts.append({w01, waterCol});
 
-    m_waterSolidVBO.build(waterVerts, GL_TRIANGLES);
+    m_waterSolidVBO.stage(waterVerts, GL_TRIANGLES);
     if (glWidget) glWidget->update();
 }
 
@@ -1277,10 +1624,24 @@ float NifViewportWidget::terrainHeightAt(float worldX, float worldY, float defau
     if (!m_terrain.hasTerrain)
         return defaultZ;
 
-    const float minX = m_terrain.cellX * 4096.0f;
-    const float minY = m_terrain.cellY * 4096.0f;
-    const float fx = (worldX - minX) / 128.0f;
-    const float fy = (worldY - minY) / 128.0f;
+    const float cUnits = (m_terrain.cellUnits > 0.0f) ? m_terrain.cellUnits : 4096.0f;
+    float relCellX = (worldX - m_terrain.centerCellX * cUnits) / cUnits;
+    float relCellY = (worldY - m_terrain.centerCellY * cUnits) / cUnits;
+    int dx = static_cast<int>(std::floor(relCellX));
+    int dy = static_cast<int>(std::floor(relCellY));
+
+    if (dx < -1 || dx > 1 || dy < -1 || dy > 1)
+        return defaultZ;
+
+    const auto& tile = m_terrain.tiles[dy + 1][dx + 1];
+    if (!tile.active)
+        return defaultZ;
+
+    const float minX = tile.cellX * cUnits;
+    const float minY = tile.cellY * cUnits;
+    const float quadStep = cUnits / 32.0f;
+    const float fx = (worldX - minX) / quadStep;
+    const float fy = (worldY - minY) / quadStep;
     if (fx < 0.0f || fx > 32.0f || fy < 0.0f || fy > 32.0f)
         return defaultZ;
 
@@ -1290,10 +1651,10 @@ float NifViewportWidget::terrainHeightAt(float worldX, float worldY, float defau
     int y1 = y0 + 1;
     float tx = fx - x0;
     float ty = fy - y0;
-    float h00 = m_terrain.heightGrid[y0][x0];
-    float h10 = m_terrain.heightGrid[y0][x1];
-    float h01 = m_terrain.heightGrid[y1][x0];
-    float h11 = m_terrain.heightGrid[y1][x1];
+    float h00 = tile.heights[y0][x0];
+    float h10 = tile.heights[y0][x1];
+    float h01 = tile.heights[y1][x0];
+    float h11 = tile.heights[y1][x1];
     float h0 = h00 * (1.0f - tx) + h10 * tx;
     float h1 = h01 * (1.0f - tx) + h11 * tx;
     return h0 * (1.0f - ty) + h1 * ty;
@@ -1461,16 +1822,16 @@ void NifViewportWidget::clear()
         m_cellGridVBO.clear();
         m_cellRefVBO.clear();
         m_cellRefSolidVBO.clear();
-        m_primitiveVBO.clear();
+        m_primitiveVBO.stage(QVector<OverlayVertex>(), GL_TRIANGLES);
         m_nodeAxisVBO_R.clear();
         m_nodeAxisVBO_G.clear();
         m_nodeAxisVBO_B.clear();
         m_translateGizmoVBO.clear();
         m_rotateGizmoVBO.clear();
         m_scaleGizmoVBO.clear();
-        m_terrainSolidVBO.clear();
-        m_terrainWireVBO.clear();
-        m_waterSolidVBO.clear();
+        m_terrainSolidVBO.stage(QVector<OverlayVertex>(), GL_TRIANGLES);
+        m_terrainWireVBO.stage(QVector<OverlayVertex>(), GL_LINES);
+        m_waterSolidVBO.stage(QVector<OverlayVertex>(), GL_TRIANGLES);
         clearTextures();
 
     hierarchyTree->clear();
@@ -1518,15 +1879,42 @@ void NifViewportWidget::clear()
 
 void NifViewportWidget::setupOpenGL()
 {
-    if (!glWidget || !glWidget->context()) {
-        return;
+    // Tear down any previous GL resources so both context recreation (e.g. ADS
+    // dock reparenting/tabbing) and retry after a failed link start clean and
+    // never accumulate duplicate shader sources into the same program.
+    if (shaderProgram) {
+        shaderProgram->release();
+        delete shaderProgram;
+        shaderProgram = nullptr;
     }
+    if (m_overlayShader) {
+        m_overlayShader->release();
+        delete m_overlayShader;
+        m_overlayShader = nullptr;
+    }
+    if (m_terrainShader) {
+        m_terrainShader->release();
+        delete m_terrainShader;
+        m_terrainShader = nullptr;
+    }
+    if (vbo.isCreated()) vbo.destroy();
+    if (ibo.isCreated()) ibo.destroy();
+    if (vao.isCreated()) vao.destroy();
 
-    glWidget->makeCurrent();
+    vbo.create();
+    ibo.create();
+    vao.create();
+    m_meshDirty = true;
+    texturesBuilt = false;
+    m_flushCellModels = true;
+    m_cellRefVBO.dirty = true;
+    m_cellRefSolidVBO.dirty = true;
+    m_cellGridVBO.dirty = true;
 
     setupShaders();
     if (!shaderProgram || !shaderProgram->isLinked()) {
-        glWidget->doneCurrent();
+        m_lastRenderError = shaderProgram ? shaderProgram->log()
+                                          : QStringLiteral("no mesh shader program");
         return;
     }
 
@@ -1534,14 +1922,63 @@ void NifViewportWidget::setupOpenGL()
         m_overlayShader = new QOpenGLShaderProgram(this);
         m_overlayShader->addShaderFromSourceCode(QOpenGLShader::Vertex, overlayVertexShaderSrc);
         m_overlayShader->addShaderFromSourceCode(QOpenGLShader::Fragment, overlayFragmentShaderSrc);
-        m_overlayShader->link();
+        // Index bindings replace layout(location=) so the sources stay GLSL 1.30.
+        m_overlayShader->bindAttributeLocation("aPos", 0);
+        m_overlayShader->bindAttributeLocation("aColor", 1);
+        if (!m_overlayShader->link()) {
+            m_lastRenderError = m_overlayShader->log();
+            return;
+        }
+    }
+    if (!m_terrainShader) {
+        static const char* terrainVertexShaderSrc =
+            "#version 130\n"
+            "attribute vec3 aPos;\n"
+            "attribute vec3 aNormal;\n"
+            "attribute vec2 aTexCoord;\n"
+            "attribute vec3 aColor;\n"
+            "varying vec2 vTexCoord;\n"
+            "varying vec3 vNormal;\n"
+            "varying vec3 vColor;\n"
+            "uniform mat4 u_mvp;\n"
+            "void main() {\n"
+            "    vTexCoord = aTexCoord;\n"
+            "    vNormal = aNormal;\n"
+            "    vColor = aColor;\n"
+            "    gl_Position = u_mvp * vec4(aPos, 1.0);\n"
+            "}\n";
+
+        static const char* terrainFragmentShaderSrc =
+            "#version 130\n"
+            "varying vec2 vTexCoord;\n"
+            "varying vec3 vNormal;\n"
+            "varying vec3 vColor;\n"
+            "uniform sampler2D u_diffuse;\n"
+            "uniform bool u_useTexture;\n"
+            "uniform vec3 u_lightDir;\n"
+            "uniform vec3 u_lightColor;\n"
+            "uniform float u_ambient;\n"
+            "void main() {\n"
+            "    vec3 n = normalize(vNormal);\n"
+            "    float diff = clamp(dot(n, u_lightDir) * 0.5 + 0.5, 0.25, 1.0);\n"
+            "    vec4 texColor = u_useTexture ? texture2D(u_diffuse, vTexCoord) : vec4(vColor, 1.0);\n"
+            "    vec3 lighting = u_lightColor * diff + vec3(u_ambient);\n"
+            "    gl_FragColor = vec4(texColor.rgb * lighting, 1.0);\n"
+            "}\n";
+
+        m_terrainShader = new QOpenGLShaderProgram(this);
+        m_terrainShader->addShaderFromSourceCode(QOpenGLShader::Vertex, terrainVertexShaderSrc);
+        m_terrainShader->addShaderFromSourceCode(QOpenGLShader::Fragment, terrainFragmentShaderSrc);
+        m_terrainShader->bindAttributeLocation("aPos", 0);
+        m_terrainShader->bindAttributeLocation("aNormal", 1);
+        m_terrainShader->bindAttributeLocation("aTexCoord", 2);
+        m_terrainShader->bindAttributeLocation("aColor", 3);
+        if (!m_terrainShader->link()) {
+            LOG_WARNING(QString("Failed to link terrain shader: %1").arg(m_terrainShader->log()));
+        }
     }
 
-    vbo.create();
-    ibo.create();
-    vao.create();
-
-    glWidget->doneCurrent();
+    m_lastRenderError.clear();
     LOG_DEBUG("OpenGL initialized");
 }
 
@@ -1549,18 +1986,20 @@ void NifViewportWidget::setupShaders()
 {
     if (!shaderProgram) {
         shaderProgram = new QOpenGLShaderProgram();
+    } else {
+        shaderProgram->removeAllShaders();
     }
 
     const QString vertexShaderSource = R"(
-        #version 330 core
-        layout(location = 0) in vec3 aPosition;
-        layout(location = 1) in vec3 aNormal;
-        layout(location = 2) in vec2 aTexCoord;
-        layout(location = 3) in vec4 aColor;
-        layout(location = 4) in vec4 aBoneIndices0;
-        layout(location = 5) in vec4 aBoneWeights0;
-        layout(location = 6) in vec4 aBoneIndices1;
-        layout(location = 7) in vec4 aBoneWeights1;
+        #version 130
+        in vec3 aPosition;
+        in vec3 aNormal;
+        in vec2 aTexCoord;
+        in vec4 aColor;
+        in vec4 aBoneIndices0;
+        in vec4 aBoneWeights0;
+        in vec4 aBoneIndices1;
+        in vec4 aBoneWeights1;
 
         uniform mat4 mModel;
         uniform mat4 mView;
@@ -1577,13 +2016,14 @@ void NifViewportWidget::setupShaders()
             vec4 position = vec4(aPosition, 1.0);
             vec3 normal = aNormal;
             if (uSkinned) {
-                mat4 skin = mat4(0.0);
-                for (int i = 0; i < 4; ++i) {
-                    skin += aBoneWeights0[i] * uBones[int(aBoneIndices0[i])];
-                    skin += aBoneWeights1[i] * uBones[int(aBoneIndices1[i])];
-                }
+                // Unrolled: GLSL 1.30 forbids variable indexing into vectors, and
+                // mat3(mat4) is a 3.x-only conversion.
+                mat4 skin = aBoneWeights0.x * uBones[int(aBoneIndices0.x)] + aBoneWeights0.y * uBones[int(aBoneIndices0.y)]
+                          + aBoneWeights0.z * uBones[int(aBoneIndices0.z)] + aBoneWeights0.w * uBones[int(aBoneIndices0.w)]
+                          + aBoneWeights1.x * uBones[int(aBoneIndices1.x)] + aBoneWeights1.y * uBones[int(aBoneIndices1.y)]
+                          + aBoneWeights1.z * uBones[int(aBoneIndices1.z)] + aBoneWeights1.w * uBones[int(aBoneIndices1.w)];
                 position = skin * position;
-                normal = mat3(skin) * aNormal;
+                normal = (skin * vec4(aNormal, 0.0)).xyz;
             }
             gl_Position = mProjection * mView * mModel * position;
             vNormal = normal;
@@ -1593,7 +2033,7 @@ void NifViewportWidget::setupShaders()
     )";
 
     const QString fragmentShaderSource = R"(
-        #version 330 core
+        #version 130
         in vec3 vNormal;
         in vec2 vTexCoord;
         in vec4 vColor;
@@ -1645,7 +2085,19 @@ void NifViewportWidget::setupShaders()
 
     shaderProgram->addShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource);
     shaderProgram->addShaderFromSourceCode(QOpenGLShader::Fragment, fragmentShaderSource);
-    shaderProgram->link();
+    // Index bindings replace layout(location=) so the sources stay GLSL 1.30.
+    shaderProgram->bindAttributeLocation("aPosition", 0);
+    shaderProgram->bindAttributeLocation("aNormal", 1);
+    shaderProgram->bindAttributeLocation("aTexCoord", 2);
+    shaderProgram->bindAttributeLocation("aColor", 3);
+    shaderProgram->bindAttributeLocation("aBoneIndices0", 4);
+    shaderProgram->bindAttributeLocation("aBoneWeights0", 5);
+    shaderProgram->bindAttributeLocation("aBoneIndices1", 6);
+    shaderProgram->bindAttributeLocation("aBoneWeights1", 7);
+    if (!shaderProgram->link()) {
+        LOG_ERROR(QString("Mesh shader link failed: %1").arg(shaderProgram->log()));
+        return;
+    }
 
     shaderProgram->bind();
 
@@ -1856,30 +2308,20 @@ void NifViewportWidget::buildMeshFromNode(Nif::Node* node, const QMatrix4x4& par
             qBound(0.0f, shape.baseColor.r, 1.0f),
             qBound(0.0f, shape.baseColor.g, 1.0f),
             qBound(0.0f, shape.baseColor.b, 1.0f)));
-        QString resolvedPath;
-        if (!shape.texture.isEmpty()) {
-            const QString& texPath = shape.texture;
-            QFileInfo fi(texPath);
-            if (fi.isAbsolute()) {
-                resolvedPath = texPath;
-            } else {
-                QStringList candidates;
-                if (texPath.startsWith("Textures\\", Qt::CaseInsensitive)
-                    || texPath.startsWith("Textures/", Qt::CaseInsensitive)) {
-                    candidates.append(nifFileDir + "/../../Data/" + texPath);
-                }
-                candidates.append(nifFileDir + "/" + QFileInfo(texPath).fileName());
-                candidates.append(nifFileDir + "/../" + texPath);
-                candidates.append(texPath);
-
-                resolvedPath = texPath;
-                for (const auto& cand : candidates) {
-                    if (QFile::exists(cand)) {
-                        resolvedPath = cand;
-                        break;
-                    }
-                }
-            }
+        // Kept as the NIF names it: ensureTextureIn resolves it against the
+        // NIF's directory and then the data dir's archives.
+        QString resolvedPath = shape.texture;
+        // Fallout 4 names a .bgsm/.bgem rather than a texture; the diffuse map
+        // is only recorded in that file's slots.
+        const bool bgsmMaterial =
+            shape.materialPath.endsWith(QLatin1String(".bgsm"), Qt::CaseInsensitive)
+            || shape.materialPath.endsWith(QLatin1String(".bgem"), Qt::CaseInsensitive);
+        if (resolvedPath.isEmpty() && bgsmMaterial && !mDataDir.isEmpty()) {
+            BgsmFile::Textures tex;
+            const QString matPath = AssetResolver::resolveOrExtract(
+                BgsmFile::normalizeMaterialPath(shape.materialPath), mDataDir);
+            if (!matPath.isEmpty() && BgsmFile::read(matPath, tex))
+                resolvedPath = tex.diffuse;
         }
         shapeTexturePaths.append(resolvedPath);
         // A Starfield NIF names a .mat instead of a texture or a colour, and
@@ -1888,7 +2330,7 @@ void NifViewportWidget::buildMeshFromNode(Nif::Node* node, const QMatrix4x4& par
         // without this the model draws flat grey. A painted material has no
         // albedo, only the tint, and an alpha-only decal carries only a mask.
         shapeAlphaMaskPaths.append(QString());
-        if (!shape.materialPath.isEmpty() && !mDataDir.isEmpty()) {
+        if (!shape.materialPath.isEmpty() && !bgsmMaterial && !mDataDir.isEmpty()) {
             const QColor tint = MatFile::baseTint(shape.materialPath, mDataDir);
             if (tint.isValid()) {
                 shapeBaseColors.last() = tint;
@@ -1959,42 +2401,10 @@ void NifViewportWidget::ensureTextureIn(QVector<QOpenGLTexture*>& cache,
     }
     if (cache[index]) return;
 
-    QString resolvedPath = path;
-    {
-        QFileInfo fi(path);
-        if (!fi.isAbsolute() && !nifFileDir.isEmpty()) {
-            QStringList candidates;
-            if (path.startsWith("Textures\\", Qt::CaseInsensitive)
-                || path.startsWith("Textures/", Qt::CaseInsensitive)) {
-                candidates.append(nifFileDir + "/../../Data/" + path);
-            }
-            candidates.append(nifFileDir + "/" + QFileInfo(path).fileName());
-            candidates.append(nifFileDir + "/../" + path);
-            for (const auto& cand : candidates) {
-                if (QFile::exists(cand)) {
-                    resolvedPath = cand;
-                    break;
-                }
-            }
-        }
-    }
-
-    QImage img(resolvedPath);
-    if (img.isNull()) {
-        img = loadTga(resolvedPath);
-    }
-    if (img.isNull()) {
-        img = DdsDecoder::decodeFile(resolvedPath);
-    }
-    if (img.isNull() && !mDataDir.isEmpty()) {
-        QString ext = AssetResolver::resolveOrExtract(path, mDataDir);
-        if (ext.isEmpty() && !path.startsWith(QLatin1String("textures/"), Qt::CaseInsensitive)
-            && !path.startsWith(QLatin1String("textures\\"), Qt::CaseInsensitive)) {
-            ext = AssetResolver::resolveOrExtract(QStringLiteral("textures/") + path, mDataDir);
-        }
-        if (!ext.isEmpty()) {
-            img = loadTextureImage(ext);
-        }
+    const QString resolvedPath = resolveNifTexture(path, mDataDir, nifFileDir);
+    QImage img;
+    if (!resolvedPath.isEmpty()) {
+        img = loadTextureImage(resolvedPath);
     }
     if (img.isNull()) {
         LOG_WARNING(QString("Failed to load texture: %1").arg(path));
@@ -2037,13 +2447,7 @@ void NifViewportWidget::onFilterChanged(int index)
     default: return;
     }
 
-    clearTextures();
-    ensureDefaultTexture();
-    for (int i = 0; i < shapeTexturePaths.size(); ++i) {
-        if (!shapeTexturePaths[i].isEmpty()) {
-            ensureTexture(i, shapeTexturePaths[i]);
-        }
-    }
+    m_filterDirty = true;   // texture rebuild happens in renderMesh (paint time)
     glWidget->update();
 }
 
@@ -2055,6 +2459,10 @@ void NifViewportWidget::renderMesh()
 
     if (animState && animState->state() != NifAnimationState::Stopped) {
         applyAnimationFrame();
+    }
+    if (m_filterDirty) {
+        clearTextures();          // destroyed here, while paint's context is current
+        m_filterDirty = false;    // renderMesh recreates lazily below
     }
 
     ensureDefaultTexture();
@@ -2443,22 +2851,16 @@ void NifViewportWidget::renderMesh()
     }
 
 }
-
-void NifViewportWidget::paintEvent(QPaintEvent* event)
+void NifViewportWidget::paintGlScene()
 {
-    Q_UNUSED(event);
-
-    // A repaint can still arrive while the widget tree is being destroyed, by
-    // which point the destructor has released the GL state; bail out instead of
-    // touching it.
-    if (!glWidget || !glWidget->context())
+    // Runs inside ViewportGL::paintGL, so the context is already current. The
+    // parent no longer paints a GL scene.
+    if (!glWidget)
         return;
 
-    if (!shaderProgram) {
-        setupOpenGL();
-    }
     if (!shaderProgram || !shaderProgram->isLinked())
-        return;
+        setupOpenGL();   // retry while the context is current
+
 
     const gizmo::ViewTransform t = currentViewTransform();
     const QMatrix4x4 model = t.model;
@@ -2467,11 +2869,61 @@ void NifViewportWidget::paintEvent(QPaintEvent* event)
     const QMatrix4x4 modelView = t.modelView();
     const QMatrix4x4 mvp = proj * modelView;
 
-    glWidget->makeCurrent();
     vao.bind();
     const QColor clearCol = (m_skyEnabled && !mDefaultLighting) ? mSkyColor : QColor(42, 46, 54);
     glClearColor(clearCol.redF(), clearCol.greenF(), clearCol.blueF(), 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    if (!shaderProgram || !shaderProgram->isLinked()) {
+        // Present the frame with a readable diagnostic; never leave a black FBO
+        // as the only failure signal.
+        vao.release();
+        m_lastRenderError = shaderProgram ? shaderProgram->log()
+                                         : QStringLiteral("no mesh shader program");
+        LOG_ERROR(QString("Renderer error: %1").arg(m_lastRenderError));
+        if (m_coordLabel)
+            m_coordLabel->setText(tr("Render error: %1").arg(m_lastRenderError));
+        QPainter painter(glWidget);
+        painter.setPen(QColor(255, 60, 60));
+        painter.drawText(8, 18, tr("Renderer error: %1").arg(m_lastRenderError));
+        glWidget->doneCurrent();
+        return;
+    }
+    // Upload loaded cell models here, while this viewport's context is current.
+    if (m_flushCellModels) {
+        flushCellModelCache();
+        m_flushCellModels = false;
+    }
+    for (auto it = m_cellModelCache.begin(); it != m_cellModelCache.end(); ++it) {
+        CellModel* model = it.value();
+        if (model && model->loaded && !model->gpuReady)
+            uploadCellModelGpu(*model, model->nifDir);
+    }
+    // Handlers only stage CPU vertices; the GL objects themselves are created or
+    // freed here, where this viewport's context is current.
+    auto takePending = [](OverlayVBO& vbo) {
+        if (!vbo.dirty) return;
+        if (vbo.pending.isEmpty()) {
+            vbo.clear();          // hide/clear request, now safe to free
+            return;
+        }
+        vbo.build(vbo.pending, vbo.primitiveMode);
+        vbo.pending.clear();
+    };
+    auto takePendingTerrain = [](TerrainMeshVBO& vbo) {
+        if (!vbo.dirty) return;
+        if (vbo.pending.isEmpty()) {
+            vbo.clear();
+            return;
+        }
+        vbo.build(vbo.pending);
+        vbo.pending.clear();
+    };
+    takePendingTerrain(m_terrainMeshVBO);
+    takePending(m_primitiveVBO);
+    takePending(m_terrainSolidVBO);
+    takePending(m_terrainWireVBO);
+    takePending(m_waterSolidVBO);
 
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
@@ -2754,14 +3206,19 @@ void NifViewportWidget::paintEvent(QPaintEvent* event)
     }
 
     // Render exterior terrain and water plane
-    if (m_terrain.hasTerrain && m_terrainSolidVBO.vertexCount > 0) {
+    if (m_terrain.hasTerrain) {
         glEnable(GL_DEPTH_TEST);
         glEnable(GL_POLYGON_OFFSET_FILL);
         glPolygonOffset(2.0f, 2.0f);
-        m_terrainSolidVBO.draw(m_overlayShader, mvp);
+        if (m_terrainMeshVBO.vertexCount > 0) {
+            m_terrainMeshVBO.draw(m_terrainShader ? m_terrainShader : m_overlayShader, mvp,
+                                  mLightDir, mLightColor, mAmbientStrength, m_terrainTexture);
+        } else if (m_terrainSolidVBO.vertexCount > 0) {
+            m_terrainSolidVBO.draw(m_overlayShader, mvp);
+        }
         glDisable(GL_POLYGON_OFFSET_FILL);
 
-        if (m_terrainWireVBO.vertexCount > 0) {
+        if (wireframeMode && m_terrainWireVBO.vertexCount > 0) {
             glLineWidth(1.0f);
             m_terrainWireVBO.draw(m_overlayShader, mvp);
         }
@@ -2799,7 +3256,10 @@ void NifViewportWidget::paintEvent(QPaintEvent* event)
             if (!ref.enabled) continue;
 
             CellModel* model = getOrLoadCellModel(ref.modelPath);
-            if (!model || !model->gpuReady) continue;
+            if (!model) continue;
+            if (!model->gpuReady)
+                uploadCellModelGpu(*model, model->nifDir);   // context is current here
+            if (!model->gpuReady) continue;                  // failed upload: retry next paint
 
             refHasModel[i] = true;
 
@@ -3054,7 +3514,6 @@ void NifViewportWidget::paintEvent(QPaintEvent* event)
     }
 
     vao.release();
-    glWidget->doneCurrent();
 
     if (axisEnabled) {
         QRect vp(QPoint(0, 0), glWidget->size());
@@ -3078,6 +3537,9 @@ void NifViewportWidget::paintEvent(QPaintEvent* event)
         label(yScreen, "Y", QColor(50, 255, 50));
         label(zScreen, "Z", QColor(50, 50, 255));
     }
+    // Overlay text was drawn above, so keep the context current until it is done.
+    glWidget->doneCurrent();
+
 }
 
 void NifViewportWidget::resizeEvent(QResizeEvent* event)
@@ -3112,13 +3574,61 @@ gizmo::ViewTransform NifViewportWidget::currentViewTransform() const
 
     if (isCellMode)
     {
-        proj.perspective(60.0f, aspect, 10.0f, 250000.0f);
-
-        const float dist = 1200.0f / qMax(0.05f, zoom);
-        view.translate(0.0f, 0.0f, -dist);
-        view.rotate(rotationX, 1.0f, 0.0f, 0.0f);
-        view.rotate(rotationY, 0.0f, 0.0f, 1.0f);
-        view.translate(-cameraPos);
+        float radius = 0.f;
+        QVector3D center(0.f, 0.f, 0.f);
+        int counted = 0;
+        for (const ViewportCellRef& ref : cellReferences) {
+            const QPair<QVector3D, QVector3D> obb = refObb(ref);
+            if (std::isfinite(obb.first.x()) && std::isfinite(obb.first.y()) && std::isfinite(obb.first.z())) {
+                center += obb.first;
+                ++counted;
+            }
+        }
+        if (counted > 0) {
+            center /= float(counted);
+            for (const ViewportCellRef& ref : cellReferences) {
+                const QPair<QVector3D, QVector3D> obb = refObb(ref);
+                if (std::isfinite(obb.first.x()) && std::isfinite(obb.first.y()) && std::isfinite(obb.first.z())
+                    && std::isfinite(obb.second.x()))
+                {
+                    const float reach = (obb.first - center).length() + obb.second.length();
+                    if (std::isfinite(reach))
+                        radius = qMax(radius, reach);
+                }
+            }
+            radius = qMax(radius, 1.0f);
+            if (m_terrain.hasTerrain)
+                radius = qMax(radius, 2048.0f);
+            // Cell contents span wildly different unit scales across families
+            // (Starfield NIFs are ~2 units vs Oblivion props in the hundreds),
+            // so orbit from the staged references' own bounds, not a fixed 1200.
+            const float offCam = QVector3D(center - cameraPos).length();
+            const float dist = qMax(2.0f, radius * 2.2f + offCam) / qMax(0.05f, zoom);
+            proj.perspective(60.0f, aspect, qMax(0.05f, dist / 2000.f), dist * 10.f + 100.f);
+            view.translate(0.f, 0.f, -dist);
+            view.rotate(rotationX, 1.f, 0.f, 0.f);
+            view.rotate(rotationY, 0.f, 0.f, 1.f);
+            view.translate(-center);
+        } else if (m_terrain.hasTerrain) {
+            center = QVector3D(m_terrain.centerCellX * 4096.0f + 2048.0f,
+                               m_terrain.centerCellY * 4096.0f + 2048.0f,
+                               m_terrain.baseHeight);
+            radius = 2896.0f;
+            const float offCam = QVector3D(center - cameraPos).length();
+            const float dist = qMax(2.0f, radius * 2.2f + offCam) / qMax(0.05f, zoom);
+            proj.perspective(60.0f, aspect, qMax(0.05f, dist / 2000.f), dist * 10.f + 100.f);
+            view.translate(0.f, 0.f, -dist);
+            view.rotate(rotationX, 1.f, 0.f, 0.f);
+            view.rotate(rotationY, 0.f, 0.f, 1.f);
+            view.translate(-center);
+        } else {
+            proj.perspective(60.0f, aspect, 10.f, 250000.f);
+            const float dist = 1200.f / qMax(0.05f, zoom);
+            view.translate(0.f, 0.f, -dist);
+            view.rotate(rotationX, 1.f, 0.f, 0.f);
+            view.rotate(rotationY, 0.f, 0.f, 1.f);
+            view.translate(-cameraPos);
+        }
     }
     else
     {
@@ -3299,26 +3809,29 @@ QMatrix4x4 NifViewportWidget::refRotationMatrix(const ViewportCellRef& ref)
     return rotation;
 }
 
-QPair<QVector3D, QVector3D> NifViewportWidget::refObb(const ViewportCellRef& ref)
+QPair<QVector3D, QVector3D> NifViewportWidget::refObb(const ViewportCellRef& ref) const
 {
-    float scale = (ref.scale > 0.001f) ? ref.scale : 1.0f;
+    float scale = (ref.scale > 0.001f && std::isfinite(ref.scale)) ? ref.scale : 1.0f;
     if (!ref.modelPath.isEmpty()) {
         QString norm = ref.modelPath;
         norm.replace(QLatin1Char('\\'), QLatin1Char('/'));
         while (norm.startsWith(QLatin1Char('/')))
             norm.remove(0, 1);
-        auto it = s_cellModelCache.find(norm);
-        if (it != s_cellModelCache.end() && it.value() && it.value()->loaded) {
-            const auto& m = it.value();
+        auto it = m_cellModelCache.find(norm);
+        if (it != m_cellModelCache.end() && it.value()->loaded) {
+            CellModel* m = it.value();
             QVector3D worldCenter = ref.position + refRotationMatrix(ref).map(m->centerOffset * scale);
             QVector3D extents = m->extents * scale;
-            return { worldCenter, extents };
+            if (std::isfinite(worldCenter.x()) && std::isfinite(worldCenter.y()) && std::isfinite(worldCenter.z())
+                && std::isfinite(extents.x()) && std::isfinite(extents.y()) && std::isfinite(extents.z()))
+            {
+                return { worldCenter, extents };
+            }
         }
     }
     const float half = 32.0f * scale;
     return { ref.position, QVector3D(half, half, half) };
 }
-
 int NifViewportWidget::pickRefMarker(const QPoint& pos, const gizmo::ViewTransform& t)
 {
     const gizmo::PickRay ray = gizmo::pickRay(t, QPointF(pos));
@@ -4756,4 +5269,45 @@ void NifViewportWidget::updatePivotInfo()
         .arg(m_pivotPosition.x(), 0, 'f', 3)
         .arg(m_pivotPosition.y(), 0, 'f', 3)
         .arg(m_pivotPosition.z(), 0, 'f', 3));
+}
+
+// Integration-test view of the per-viewport cache (see test_viewport_render):
+// GL buffers belong to one widget only, so two widgets must map one asset to
+// distinct objects.
+int NifViewportWidget::cellModelsOnGpu() const
+{
+    int n = 0;
+    for (auto* m : m_cellModelCache) {
+        if (m && m->gpuReady) ++n;
+    }
+    return n;
+}
+
+quint64 NifViewportWidget::cellModelHandleFor(const QString& modelPath)
+{
+    // Loads on demand: this accessor exists for the integration gate below.
+    return reinterpret_cast<quint64>(getOrLoadCellModel(modelPath));
+}
+
+void NifViewportWidget::setViewportMode(ViewportMode mode)
+{
+    m_viewportMode = mode;
+    const bool isEditor = (mode == ViewportMode::SceneEditor);
+    if (m_snapMenuAction) m_snapMenuAction->setVisible(isEditor);
+    if (m_meshMenuAction) m_meshMenuAction->setVisible(isEditor);
+    if (m_coordLabel) m_coordLabel->setVisible(isEditor);
+}
+
+void NifViewportWidget::setSnapToGrid(bool enabled)
+{
+    mSnapToGrid = enabled;
+    if (mActionSnapGrid && mActionSnapGrid->isChecked() != enabled)
+        mActionSnapGrid->setChecked(enabled);
+}
+
+void NifViewportWidget::setSnapToAngle(bool enabled)
+{
+    mSnapToAngle = enabled;
+    if (mActionSnapAngle && mActionSnapAngle->isChecked() != enabled)
+        mActionSnapAngle->setChecked(enabled);
 }

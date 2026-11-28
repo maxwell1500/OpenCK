@@ -2,11 +2,11 @@
 #define WARNINGSDOCKWIDGET_HPP
 
 #include <QWidget>
-
 #include <QVector>
 
 class QTableWidget;
 class QPushButton;
+class QLineEdit;
 struct Message;
 class Messages;
 
@@ -22,13 +22,23 @@ public:
     void clear();
     int count() const;
 
+signals:
+    void recordDoubleClicked(const QString& recordId);
+
 private slots:
     void onExport();
+    void applyFilters();
 
 private:
     void setupUI();
     QTableWidget* mTable;
+    QLineEdit* mFilterEdit = nullptr;
+    QPushButton* mAllBtn = nullptr;
+    QPushButton* mErrorsBtn = nullptr;
+    QPushButton* mWarningsBtn = nullptr;
+    QPushButton* mClearButton = nullptr;
     QPushButton* mExportButton;
+    int mSeverityFilter = 0; // 0 = All, 1 = Errors, 2 = Warnings
     QVector<Message> mStoredMessages;
 };
 

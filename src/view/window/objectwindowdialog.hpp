@@ -1,7 +1,7 @@
 #ifndef OBJECTWINDOWDIALOG_H
 #define OBJECTWINDOWDIALOG_H
 
-#include <QDockWidget>
+#include <QWidget>
 #include <memory>
 #include <QTreeView>
 #include <QLineEdit>
@@ -29,7 +29,7 @@ namespace openck { class FormComponents; }
 
 class BlenderBridge;
 
-class ObjectWindowDialog : public QDockWidget
+class ObjectWindowDialog : public QWidget
 {
     Q_OBJECT
 

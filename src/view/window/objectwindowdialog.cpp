@@ -1,4 +1,6 @@
 #include "objectwindowdialog.hpp"
+#include "../widgets/iconhelper.hpp"
+#include <QToolButton>
 #include <QSplitter>
 #include <QTableView>
 #include <QSortFilterProxyModel>
@@ -52,6 +54,10 @@
 #include "navmesheditordialog.hpp"
 #include "rawsubrecordwidget.hpp"
 #include "tes3recorddatawidget.hpp"
+#include "../../model/tools/navmeshtoolkit.hpp"
+#include <QInputDialog>
+#include "../../libs/files/esm/tactrecord.hpp"
+#include "../../libs/files/esm/gmst.hpp"
 
 #include "../../model/world/ckid.hpp"
 
@@ -376,7 +382,7 @@ void openTransactionalForm(Data* data, const QString& formIdKey,
 }
 
 ObjectWindowDialog::ObjectWindowDialog(Data* data, QWidget* parent)
-    : QDockWidget(parent),
+    : QWidget(parent),
       mData(data),
       mModel(nullptr),
       mTreeView(nullptr),
@@ -473,6 +479,11 @@ ObjectWindowDialog::ObjectWindowDialog(Data* data, QWidget* parent)
                 return new LocationDataWidget(recPtr, comps, parent);
             });
         QtFormDialogManager::instance().registerFactory(
+            QStringLiteral("CELL"),
+            [](FormComponents* comps, void* recPtr, QWidget* parent) -> QWidget* {
+                return new CellDataWidget(recPtr, comps, parent);
+            });
+        QtFormDialogManager::instance().registerFactory(
             QStringLiteral("EFSH"),
             [](FormComponents*, void* recPtr, QWidget* parent) -> QWidget* {
                 auto* w = new RawSubrecordWidget(parent);
@@ -539,63 +550,98 @@ ObjectWindowDialog::~ObjectWindowDialog()
 
 void ObjectWindowDialog::setupUI()
 {
-    setMinimumSize(800, 600);
+    setMinimumSize(320, 300);
 
-    auto* centralWidget = new QWidget();
-    auto* mainLayout = new QVBoxLayout(centralWidget);
-    mainLayout->setContentsMargins(8, 8, 8, 8);
+    auto* mainLayout = new QVBoxLayout(this);
+    mainLayout->setContentsMargins(6, 6, 6, 6);
+    mainLayout->setSpacing(6);
 
+    // Compact Option C single-row filter bar + Filters/Columns popover menus
     auto* filterLayout = new QHBoxLayout();
-    filterLayout->addWidget(new QLabel("Filter:"));
-    mFilterEdit = new QLineEdit();
-    mFilterEdit->setPlaceholderText("Search by Editor ID or Form ID...");
+    filterLayout->setSpacing(4);
+    mFilterEdit = new QLineEdit(this);
+    mFilterEdit->setPlaceholderText("Filter Editor ID or Form ID...");
     mFilterEdit->setClearButtonEnabled(true);
     filterLayout->addWidget(mFilterEdit, 1);
 
-    mSavedFilterCombo = new QComboBox();
-    mSavedFilterCombo->setToolTip("Saved filters (user-created, persisted)");
-    mSavedFilterCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
-    filterLayout->addWidget(mSavedFilterCombo);
+    // Keep legacy combos parented (hidden) so saved-filter / column-layout slots stay 100% compatible
+    mSavedFilterCombo = new QComboBox(this);
+    mSavedFilterCombo->setVisible(false);
+    mColumnLayoutCombo = new QComboBox(this);
+    mColumnLayoutCombo->setVisible(false);
 
-    QPushButton* saveFilterButton = new QPushButton("Save");
-    QPushButton* deleteFilterButton = new QPushButton("Delete");
-    saveFilterButton->setToolTip("Save the current filter text under a name");
-    deleteFilterButton->setToolTip("Delete the selected saved filter");
-    filterLayout->addWidget(saveFilterButton);
-    filterLayout->addWidget(deleteFilterButton);
+    auto* filtersBtn = new QToolButton(this);
+    filtersBtn->setIcon(openck::IconHelper::icon(QStringLiteral("filter")));
+    filtersBtn->setText(tr("Filters"));
+    filtersBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    filtersBtn->setPopupMode(QToolButton::InstantPopup);
+    filtersBtn->setToolTip(tr("Saved filters & .filter files"));
+    auto* filtersMenu = new QMenu(filtersBtn);
+    connect(filtersMenu, &QMenu::aboutToShow, this, [this, filtersMenu]() {
+        filtersMenu->clear();
+        QAction* saveAct = filtersMenu->addAction(tr("Save Current Filter..."));
+        connect(saveAct, &QAction::triggered, this, &ObjectWindowDialog::saveFilter);
+        QAction* delAct = filtersMenu->addAction(tr("Delete Selected Saved Filter"));
+        connect(delAct, &QAction::triggered, this, &ObjectWindowDialog::deleteSavedFilter);
+        filtersMenu->addSeparator();
+        QAction* loadFileAct = filtersMenu->addAction(tr("Load .filter File..."));
+        connect(loadFileAct, &QAction::triggered, this, &ObjectWindowDialog::loadFilterFile);
+        QAction* saveFileAct = filtersMenu->addAction(tr("Save .filter File..."));
+        connect(saveFileAct, &QAction::triggered, this, &ObjectWindowDialog::saveFilterFile);
+        if (mSavedFilterCombo && mSavedFilterCombo->count() > 1)
+        {
+            filtersMenu->addSeparator();
+            for (int i = 1; i < mSavedFilterCombo->count(); ++i)
+            {
+                const QString name = mSavedFilterCombo->itemText(i);
+                QAction* presetAct = filtersMenu->addAction(name);
+                connect(presetAct, &QAction::triggered, this, [this, i]() {
+                    mSavedFilterCombo->setCurrentIndex(i);
+                    loadFilter();
+                });
+            }
+        }
+    });
+    filtersBtn->setMenu(filtersMenu);
+    filterLayout->addWidget(filtersBtn);
 
-    QPushButton* loadFilterFileButton = new QPushButton("Load .filter File...");
-    loadFilterFileButton->setToolTip(
-        "Read an Object Window keyword filter file (DataViews\\ObjectWindow\\*.filter)");
-    filterLayout->addWidget(loadFilterFileButton);
-
-    QPushButton* saveFilterFileButton = new QPushButton("Save .filter File...");
-    saveFilterFileButton->setToolTip(
-        "Write the current filter rules to an Object Window keyword filter file");
-    filterLayout->addWidget(saveFilterFileButton);
+    auto* columnsBtn = new QToolButton(this);
+    columnsBtn->setIcon(openck::IconHelper::icon(QStringLiteral("columns")));
+    columnsBtn->setText(tr("Columns"));
+    columnsBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    columnsBtn->setPopupMode(QToolButton::InstantPopup);
+    columnsBtn->setToolTip(tr("Column layouts"));
+    auto* columnsMenu = new QMenu(columnsBtn);
+    connect(columnsMenu, &QMenu::aboutToShow, this, [this, columnsMenu]() {
+        columnsMenu->clear();
+        QAction* saveAct = columnsMenu->addAction(tr("Save Column Layout..."));
+        connect(saveAct, &QAction::triggered, this, &ObjectWindowDialog::saveColumnLayout);
+        QAction* delAct = columnsMenu->addAction(tr("Delete Selected Column Layout"));
+        connect(delAct, &QAction::triggered, this, &ObjectWindowDialog::deleteColumnLayout);
+        if (mColumnLayoutCombo && mColumnLayoutCombo->count() > 1)
+        {
+            columnsMenu->addSeparator();
+            for (int i = 1; i < mColumnLayoutCombo->count(); ++i)
+            {
+                const QString name = mColumnLayoutCombo->itemText(i);
+                QAction* layoutAct = columnsMenu->addAction(name);
+                connect(layoutAct, &QAction::triggered, this, [this, i]() {
+                    mColumnLayoutCombo->setCurrentIndex(i);
+                    loadColumnLayout();
+                });
+            }
+        }
+    });
+    columnsBtn->setMenu(columnsMenu);
+    filterLayout->addWidget(columnsBtn);
 
     mainLayout->addLayout(filterLayout);
-
-    auto* layoutRow = new QHBoxLayout();
-    layoutRow->addWidget(new QLabel("Layout:"));
-    mColumnLayoutCombo = new QComboBox();
-    mColumnLayoutCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
-    layoutRow->addWidget(mColumnLayoutCombo);
-
-    QPushButton* saveLayoutButton = new QPushButton("Save");
-    QPushButton* deleteLayoutButton = new QPushButton("Delete");
-    saveLayoutButton->setToolTip("Save the current column widths/visibility under a name");
-    deleteLayoutButton->setToolTip("Delete the selected column layout");
-    layoutRow->addWidget(saveLayoutButton);
-    layoutRow->addWidget(deleteLayoutButton);
-    layoutRow->addStretch();
-    mainLayout->addLayout(layoutRow);
 
     mModel = new ObjectWindowModel(this);
     mModel->setData(mData);
 
     // Two-pane horizontal split: Left = Category Tree, Right = Record Table (Dialog 122)
-    mSplitter = new QSplitter(Qt::Horizontal, centralWidget);
+    mSplitter = new QSplitter(Qt::Horizontal, this);
 
     auto* leftPane = new QWidget(mSplitter);
     auto* leftLayout = new QVBoxLayout(leftPane);
@@ -648,52 +694,58 @@ void ObjectWindowDialog::setupUI()
     mainLayout->addWidget(mSplitter, 1);
 
     auto* buttonLayout = new QHBoxLayout();
-    buttonLayout->addStretch();
+    buttonLayout->setSpacing(4);
 
-    mAddButton = new QPushButton("Add...");
+    mStatusLabel = new QLabel(this);
+    mStatusLabel->setProperty("role", "muted");
+    buttonLayout->addWidget(mStatusLabel, 1);
+
+    mAddButton = new QPushButton("Add...", this);
     mAddButton->setToolTip("Create a new record of the selected category");
     buttonLayout->addWidget(mAddButton);
 
-    mEditButton = new QPushButton("Edit...");
+    mEditButton = new QPushButton("Edit...", this);
     mEditButton->setToolTip("Edit the selected record");
     buttonLayout->addWidget(mEditButton);
 
-    mCloneButton = new QPushButton("Clone");
+    mCloneButton = new QPushButton("Clone", this);
     mCloneButton->setToolTip("Clone the selected record");
     buttonLayout->addWidget(mCloneButton);
 
-    mDeleteButton = new QPushButton("Delete");
+    mDeleteButton = new QPushButton("Delete", this);
     mDeleteButton->setToolTip("Delete the selected record");
     buttonLayout->addWidget(mDeleteButton);
 
     mainLayout->addLayout(buttonLayout);
 
-    mStatusLabel = new QLabel();
-    mainLayout->addWidget(mStatusLabel);
-
-    connect(mFilterEdit, &QLineEdit::textChanged, this, [this](const QString& text) {
+    auto applyFilterNow = [this]() {
         if (mModel)
-            mModel->applyFilter(text);
+            mModel->applyFilter(mFilterEdit->text());
         updateStatus();
+    };
+    auto* filterDebounce = new QTimer(this);
+    filterDebounce->setSingleShot(true);
+    filterDebounce->setInterval(180);
+    connect(filterDebounce, &QTimer::timeout, this, applyFilterNow);
+    connect(mFilterEdit, &QLineEdit::textChanged, this, [this, filterDebounce, applyFilterNow](const QString&) {
+        if (mFilterEdit->hasFocus())
+            filterDebounce->start();
+        else
+        {
+            filterDebounce->stop();
+            applyFilterNow();
+        }
     });
-    connect(saveFilterButton, &QPushButton::clicked, this, &ObjectWindowDialog::saveFilter);
     connect(mSavedFilterCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
         this, &ObjectWindowDialog::loadFilter);
-    connect(deleteFilterButton, &QPushButton::clicked, this, &ObjectWindowDialog::deleteSavedFilter);
-    connect(loadFilterFileButton, &QPushButton::clicked,
-        this, &ObjectWindowDialog::loadFilterFile);
-    connect(saveFilterFileButton, &QPushButton::clicked,
-        this, &ObjectWindowDialog::saveFilterFile);
     refreshSavedFilters();
 
     connect(mEditButton, &QPushButton::clicked, this, &ObjectWindowDialog::editSelected);
     connect(mDeleteButton, &QPushButton::clicked, this, &ObjectWindowDialog::deleteSelected);
     connect(mCloneButton, &QPushButton::clicked, this, &ObjectWindowDialog::cloneSelected);
     connect(mAddButton, &QPushButton::clicked, this, &ObjectWindowDialog::addRecordInSelectedCategory);
-    connect(saveLayoutButton, &QPushButton::clicked, this, &ObjectWindowDialog::saveColumnLayout);
     connect(mColumnLayoutCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
         this, &ObjectWindowDialog::loadColumnLayout);
-    connect(deleteLayoutButton, &QPushButton::clicked, this, &ObjectWindowDialog::deleteColumnLayout);
     refreshColumnLayouts();
 
     mRefreshTimer = new QTimer(this);
@@ -789,8 +841,6 @@ void ObjectWindowDialog::setupUI()
 
     rebuildNav();
     updateContextMenu(QModelIndex());
-
-    setWidget(centralWidget);
 }
 
 void ObjectWindowDialog::updateContextMenu(const QModelIndex& index)
@@ -1335,7 +1385,7 @@ void ObjectWindowDialog::editSelected()
             auto& record = collection.getRecord(recordIndex);
             WeaponRecord& weap = record.get();
             QString formIdKey = QStringLiteral("0x%1").arg(weap.formId, 8, 16, QChar('0'));
-            openTransactionalForm(mData, formIdKey, QString(), collection,
+            openTransactionalForm(mData, formIdKey, QStringLiteral("WEAP"), collection,
                 recordIndex, weap, this);
         }
         break;
@@ -1348,7 +1398,7 @@ void ObjectWindowDialog::editSelected()
             auto& record = collection.getRecord(recordIndex);
             ArmorRecord& armor = record.get();
             QString formIdKey = QStringLiteral("0x%1").arg(armor.formId, 8, 16, QChar('0'));
-            openTransactionalForm(mData, formIdKey, QString(), collection,
+            openTransactionalForm(mData, formIdKey, QStringLiteral("ARMO"), collection,
                 recordIndex, armor, this);
         }
         break;
@@ -1361,7 +1411,7 @@ void ObjectWindowDialog::editSelected()
             auto& record = collection.getRecord(recordIndex);
             SpellRecord& rec = record.get();
             QString formIdKey = QStringLiteral("0x%1").arg(rec.formId, 8, 16, QChar('0'));
-            openTransactionalForm(mData, formIdKey, QString(), collection,
+            openTransactionalForm(mData, formIdKey, QStringLiteral("SPEL"), collection,
                 recordIndex, rec, this);
         }
         break;
@@ -1410,7 +1460,7 @@ void ObjectWindowDialog::editSelected()
             auto& record = collection.getRecord(recordIndex);
             TreeRecord& rec = record.get();
             QString formIdKey = QStringLiteral("0x%1").arg(rec.formId, 8, 16, QChar('0'));
-            openTransactionalForm(mData, formIdKey, QString(), collection,
+            openTransactionalForm(mData, formIdKey, QStringLiteral("TREE"), collection,
                 recordIndex, rec, this);
         }
         break;
@@ -1423,7 +1473,7 @@ void ObjectWindowDialog::editSelected()
             auto& record = collection.getRecord(recordIndex);
             StatRecord& stat = record.get();
             QString formIdKey = QStringLiteral("0x%1").arg(stat.formId, 8, 16, QChar('0'));
-            openTransactionalForm(mData, formIdKey, QString(), collection,
+            openTransactionalForm(mData, formIdKey, QStringLiteral("STAT"), collection,
                 recordIndex, stat, this);
         }
         break;
@@ -1436,7 +1486,7 @@ void ObjectWindowDialog::editSelected()
             auto& record = collection.getRecord(recordIndex);
             ActiRecord& acti = record.get();
             QString formIdKey = QStringLiteral("0x%1").arg(acti.formId, 8, 16, QChar('0'));
-            openTransactionalForm(mData, formIdKey, QString(), collection,
+            openTransactionalForm(mData, formIdKey, QStringLiteral("ACTI"), collection,
                 recordIndex, acti, this);
         }
         break;
@@ -1449,7 +1499,7 @@ void ObjectWindowDialog::editSelected()
             auto& record = collection.getRecord(recordIndex);
             MiscRecord& misc = record.get();
             QString formIdKey = QStringLiteral("0x%1").arg(misc.formId, 8, 16, QChar('0'));
-            openTransactionalForm(mData, formIdKey, QString(), collection,
+            openTransactionalForm(mData, formIdKey, QStringLiteral("MISC"), collection,
                 recordIndex, misc, this);
         }
         break;
@@ -1462,7 +1512,7 @@ void ObjectWindowDialog::editSelected()
             auto& record = collection.getRecord(recordIndex);
             AlchRecord& alch = record.get();
             QString formIdKey = QStringLiteral("0x%1").arg(alch.formId, 8, 16, QChar('0'));
-            openTransactionalForm(mData, formIdKey, QString(), collection,
+            openTransactionalForm(mData, formIdKey, QStringLiteral("ALCH"), collection,
                 recordIndex, alch, this);
         }
         break;
@@ -1475,7 +1525,7 @@ void ObjectWindowDialog::editSelected()
             auto& record = collection.getRecord(recordIndex);
             IngrRecord& rec = record.get();
             QString formIdKey = QStringLiteral("0x%1").arg(rec.formId, 8, 16, QChar('0'));
-            openTransactionalForm(mData, formIdKey, QString(), collection,
+            openTransactionalForm(mData, formIdKey, QStringLiteral("INGR"), collection,
                 recordIndex, rec, this);
         }
         break;
@@ -1488,7 +1538,7 @@ void ObjectWindowDialog::editSelected()
             auto& record = collection.getRecord(recordIndex);
             BookRecord& book = record.get();
             QString formIdKey = QStringLiteral("0x%1").arg(book.formId, 8, 16, QChar('0'));
-            openTransactionalForm(mData, formIdKey, QString(), collection,
+            openTransactionalForm(mData, formIdKey, QStringLiteral("BOOK"), collection,
                 recordIndex, book, this);
         }
         break;
@@ -1501,7 +1551,7 @@ void ObjectWindowDialog::editSelected()
             auto& record = collection.getRecord(recordIndex);
             EnchRecord& rec = record.get();
             QString formIdKey = QStringLiteral("0x%1").arg(rec.formId, 8, 16, QChar('0'));
-            openTransactionalForm(mData, formIdKey, QString(), collection,
+            openTransactionalForm(mData, formIdKey, QStringLiteral("ENCH"), collection,
                 recordIndex, rec, this);
         }
         break;
@@ -1514,7 +1564,7 @@ void ObjectWindowDialog::editSelected()
             auto& record = collection.getRecord(recordIndex);
             ContRecord& cont = record.get();
             QString formIdKey = QStringLiteral("0x%1").arg(cont.formId, 8, 16, QChar('0'));
-            openTransactionalForm(mData, formIdKey, QString(), collection,
+            openTransactionalForm(mData, formIdKey, QStringLiteral("CONT"), collection,
                 recordIndex, cont, this);
         }
         break;
@@ -1540,7 +1590,7 @@ void ObjectWindowDialog::editSelected()
             auto& record = collection.getRecord(recordIndex);
             PerkRecord& rec = record.get();
             QString formIdKey = QStringLiteral("0x%1").arg(rec.formId, 8, 16, QChar('0'));
-            openTransactionalForm(mData, formIdKey, QString(), collection,
+            openTransactionalForm(mData, formIdKey, QStringLiteral("PERK"), collection,
                 recordIndex, rec, this);
         }
         break;
@@ -1553,7 +1603,7 @@ void ObjectWindowDialog::editSelected()
             auto& record = collection.getRecord(recordIndex);
             MagicRecord& rec = record.get();
             QString formIdKey = QStringLiteral("0x%1").arg(rec.formId, 8, 16, QChar('0'));
-            openTransactionalForm(mData, formIdKey, QString(), collection,
+            openTransactionalForm(mData, formIdKey, QStringLiteral("MGEF"), collection,
                 recordIndex, rec, this);
         }
         break;
@@ -1615,7 +1665,7 @@ void ObjectWindowDialog::editSelected()
             auto& record = collection.getRecord(recordIndex);
             CellRecord& rec = record.get();
             QString formIdKey = QStringLiteral("0x%1").arg(rec.formId, 8, 16, QChar('0'));
-            openTransactionalForm(mData, formIdKey, QString(), collection,
+            openTransactionalForm(mData, formIdKey, QStringLiteral("CELL"), collection,
                 recordIndex, rec, this);
         }
         break;
@@ -1829,13 +1879,28 @@ void ObjectWindowDialog::editSelected()
                 editedRecord.vertices = edited.vertices;
                 editedRecord.triangles.clear();
                 editedRecord.triangles.reserve(edited.triangles.size());
+                QVector<NavMeshTools::MeshTriangle> meshTriangles;
+                meshTriangles.reserve(edited.triangles.size());
                 for (const auto& nt : edited.triangles)
                 {
+                    meshTriangles.append({nt.v0, nt.v1, nt.v2});
+                }
+                QVector<QVector<int>> adjacency = NavMeshTools::rebuildAdjacency(edited.vertices, meshTriangles);
+                for (int ti = 0; ti < edited.triangles.size(); ++ti)
+                {
+                    const auto& nt = edited.triangles[ti];
                     NavmTriangle t;
                     t.v0 = static_cast<qint16>(nt.v0);
                     t.v1 = static_cast<qint16>(nt.v1);
                     t.v2 = static_cast<qint16>(nt.v2);
                     t.flags = nt.walkable ? 1 : 0;
+                    if (ti < adjacency.size())
+                    {
+                        const auto& adj = adjacency[ti];
+                        t.edge0 = adj.size() > 0 ? static_cast<qint16>(adj[0]) : -1;
+                        t.edge1 = adj.size() > 1 ? static_cast<qint16>(adj[1]) : -1;
+                        t.edge2 = adj.size() > 2 ? static_cast<qint16>(adj[2]) : -1;
+                    }
                     editedRecord.triangles.append(t);
                 }
 
@@ -1889,6 +1954,62 @@ void ObjectWindowDialog::editSelected()
             QString formIdKey = QStringLiteral("0x%1").arg(rec.formId, 8, 16, QChar('0'));
             openTransactionalForm(mData, formIdKey, QStringLiteral("SCEN"),
                 collection, recordIndex, rec, this);
+        }
+        break;
+    }
+    case CkId::Type_Tact_:
+    {
+        auto& collection = mData->getTactCollection();
+        if (recordIndex >= 0 && recordIndex < collection.size())
+        {
+            auto& record = collection.getRecord(recordIndex);
+            TactRecord& tact = record.get();
+            QString formIdKey = QStringLiteral("0x%1").arg(tact.formId, 8, 16, QChar('0'));
+            openTransactionalForm(mData, formIdKey, QStringLiteral("TACT"), collection,
+                recordIndex, tact, this);
+        }
+        break;
+    }
+    case CkId::Type_Gmst:
+    {
+        auto& collection = mData->getGameSettings();
+        if (recordIndex >= 0 && recordIndex < collection.size())
+        {
+            GameSetting original = collection.getRecord(recordIndex).get();
+            QString currentVal = original.value.getData().toString();
+            bool ok = false;
+            QString newVal = QInputDialog::getText(this, tr("Edit Game Setting: %1").arg(original.editorId),
+                tr("Value:"), QLineEdit::Normal, currentVal, &ok);
+            if (ok && newVal != currentVal)
+            {
+                GameSetting edited = original;
+                switch (original.value.getType())
+                {
+                case Var_Bool:
+                    edited.value.setBool(newVal == "1" || newVal.compare("true", Qt::CaseInsensitive) == 0);
+                    break;
+                case Var_Short:
+                    edited.value.setShort(static_cast<quint16>(newVal.toUShort()));
+                    break;
+                case Var_Int:
+                case Var_Long:
+                    edited.value.setInt(newVal.toUInt());
+                    break;
+                case Var_Float:
+                    edited.value.setFloat(newVal.toFloat());
+                    break;
+                case Var_String:
+                default:
+                    edited.value.setString(newVal);
+                    break;
+                }
+                auto* cmd = new EditRecordCommand<GameSetting>(&collection, recordIndex, original, edited,
+                    "Edit GMST: " + original.editorId);
+                if (cmd->hasChanged() && mData->getUndoStack())
+                    mData->getUndoStack()->push(cmd);
+                else
+                    delete cmd;
+            }
         }
         break;
     }
@@ -2410,9 +2531,36 @@ int ObjectWindowDialog::getCategoryType(int categoryId) const
 
 QString ObjectWindowDialog::getModelPathForRecord(int categoryId, int recordIndex) const
 {
-    if (mModel)
-        return mModel->getRecordModelPath(categoryId, recordIndex);
-    return QString();
+    QString path = mModel ? mModel->getRecordModelPath(categoryId, recordIndex) : QString();
+    if (!mData || !mModel)
+        return path;
+
+    const bool isDummy = path.isEmpty() || path.contains(QLatin1String("Dummy"), Qt::CaseInsensitive);
+    if (!isDummy)
+        return path;
+
+    const CkId::Type type = static_cast<CkId::Type>(mModel->getCategoryType(categoryId));
+    if (type == CkId::Type_Weap_)
+    {
+        const auto& coll = mData->getWeaponCollection();
+        if (recordIndex >= 0 && recordIndex < coll.size())
+        {
+            QString resolved = mData->resolveOmodTemplateModel(coll.getRecord(recordIndex).get().rawSubRecords);
+            if (!resolved.isEmpty())
+                return resolved;
+        }
+    }
+    else if (type == CkId::Type_Armor_)
+    {
+        const auto& coll = mData->getArmorCollection();
+        if (recordIndex >= 0 && recordIndex < coll.size())
+        {
+            QString resolved = mData->resolveOmodTemplateModel(coll.getRecord(recordIndex).get().rawSubRecords);
+            if (!resolved.isEmpty())
+                return resolved;
+        }
+    }
+    return path;
 }
 
 void ObjectWindowDialog::openInBlender()

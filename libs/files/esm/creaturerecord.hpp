@@ -58,8 +58,10 @@ struct CreatureRecord {
     CreaData creaData = {};
     bool hasData = false;
     QString fullName;
+    QString modelPath;
 
     QVector<RawSubRecord> rawSubRecords;
+    QVector<NAME> loadOrder;
 
     openck::FormComponents components;
 
@@ -74,6 +76,7 @@ inline bool operator==(const CreatureRecord& l, const CreatureRecord& r)
         && std::memcmp(&l.creaData, &r.creaData, sizeof(CreaData)) == 0
         && l.hasData == r.hasData
         && l.fullName == r.fullName
+        && l.modelPath == r.modelPath
         && l.rawSubRecords == r.rawSubRecords && l.components == r.components;
 }
 inline bool operator!=(const CreatureRecord& l, const CreatureRecord& r) { return !(l == r); }

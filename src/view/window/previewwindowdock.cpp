@@ -1,6 +1,7 @@
 #include "previewwindowdock.hpp"
 #include "nifviewportwidget.hpp"
 #include "../../model/world/data.hpp"
+#include "../../model/tools/assetresolver.hpp"
 #include "logger.hpp"
 
 #include <QLabel>
@@ -49,6 +50,7 @@ void PreviewWindowDock::setupUI()
 
     mViewport = new NifViewportWidget(this);
     mViewport->setObjectName(QStringLiteral("PreviewWindowViewport"));
+    mViewport->setViewportMode(NifViewportWidget::ViewportMode::AssetPreview);
     mainLayout->addWidget(mViewport, 1);
 
     auto* controlsLayout = new QHBoxLayout();
@@ -107,40 +109,44 @@ void PreviewWindowDock::previewRecord(const QString& editorId, quint32 formId,
     mCurrentResolvedPath = resolvedNifPath;
     mCurrentType = type;
 
-    updateInfoLabel();
-
     if (!mViewport)
+    {
+        updateInfoLabel();
         return;
+    }
 
     mViewport->setCellReferences({});
 
     bool loaded = false;
+    mLoadError.clear();
     if (!resolvedNifPath.isEmpty() && QFileInfo::exists(resolvedNifPath))
     {
-        mViewport->loadNif(resolvedNifPath);
-        loaded = true;
+        loaded = mViewport->loadNif(resolvedNifPath);
     }
     else if (!modelPath.isEmpty() && !mDataDir.isEmpty())
     {
-        QString candidate = mDataDir + QLatin1Char('/') + modelPath;
-        if (QFileInfo::exists(candidate))
-        {
-            mViewport->loadNif(candidate);
-            loaded = true;
-        }
+        QString candidate = AssetResolver::resolveOrExtract(modelPath, mDataDir);
+        if (candidate.isEmpty() && !modelPath.startsWith("meshes/", Qt::CaseInsensitive))
+            candidate = AssetResolver::resolveOrExtract(QStringLiteral("meshes/") + modelPath, mDataDir);
+        if (candidate.isEmpty() && QFileInfo::exists(mDataDir + QLatin1Char('/') + modelPath))
+            candidate = mDataDir + QLatin1Char('/') + modelPath;
+        if (!candidate.isEmpty() && QFileInfo::exists(candidate))
+            loaded = mViewport->loadNif(candidate);
     }
 
     if (!loaded)
     {
+        mLoadError = mViewport->lastLoadError();
         PrimitiveMeshGenerator::Type prim = PrimitiveMeshGenerator::Type::Cube;
-        if (type == CkId::Type_Weap_) prim = PrimitiveMeshGenerator::Type::Cylinder;
-        else if (type == CkId::Type_Spel_ || type == CkId::Type_Ligh_) prim = PrimitiveMeshGenerator::Type::Sphere;
-        else if (type == CkId::Type_Acti_ || type == CkId::Type_Door_) prim = PrimitiveMeshGenerator::Type::Cylinder;
+        if (type == CkId::Type_Weap_ || type == CkId::Type_Proj_ || type == CkId::Type_Appa_) prim = PrimitiveMeshGenerator::Type::Cylinder;
+        else if (type == CkId::Type_Spel_ || type == CkId::Type_Ligh_ || type == CkId::Type_Expl_ || type == CkId::Type_Hdpt_ || type == CkId::Type_Hair_) prim = PrimitiveMeshGenerator::Type::Sphere;
+        else if (type == CkId::Type_Acti_ || type == CkId::Type_Tact_ || type == CkId::Type_Door_) prim = PrimitiveMeshGenerator::Type::Cylinder;
         else if (type == CkId::Type_Npc_ || type == CkId::Type_Crea_) prim = PrimitiveMeshGenerator::Type::Cylinder;
         mViewport->showPreviewPrimitive(prim, 50.0f);
     }
 
     mViewport->zoomToFit();
+    updateInfoLabel();
     emit previewUpdated(editorId, formId);
 }
 
@@ -152,14 +158,25 @@ void PreviewWindowDock::loadNif(const QString& filePath, const QString& title)
     mCurrentResolvedPath = filePath;
     mCurrentType = CkId::Type_None;
 
-    updateInfoLabel();
-
     if (mViewport && QFileInfo::exists(filePath))
     {
         mViewport->setCellReferences({});
-        mViewport->loadNif(filePath);
+        if (mViewport->loadNif(filePath))
+        {
+            mLoadError.clear();
+        }
+        else
+        {
+            mLoadError = mViewport->lastLoadError();
+            mViewport->clear();
+        }
         mViewport->zoomToFit();
+        updateInfoLabel();
         emit previewUpdated(mCurrentEditorId, 0);
+    }
+    else
+    {
+        updateInfoLabel();
     }
 }
 
@@ -189,6 +206,7 @@ void PreviewWindowDock::clear()
     mCurrentModelPath.clear();
     mCurrentResolvedPath.clear();
     mCurrentType = CkId::Type_None;
+    mLoadError.clear();
 
     if (mViewport)
     {
@@ -285,6 +303,11 @@ void PreviewWindowDock::updateInfoLabel()
             .arg(tris)
             .arg(!mCurrentModelPath.isEmpty() ? mCurrentModelPath : QStringLiteral("none"));
     }
+
+    // A shipped mesh the reader rejects used to look like a load that simply
+    // had no geometry; naming the reason is the only way to tell them apart.
+    if (!mLoadError.isEmpty())
+        text += QStringLiteral(" - model failed to load: %1").arg(mLoadError);
 
     mInfoLabel->setText(text);
 }

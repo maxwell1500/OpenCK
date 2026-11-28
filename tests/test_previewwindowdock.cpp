@@ -1,6 +1,8 @@
 #include <QtTest>
 #include <QSignalSpy>
 #include <QPushButton>
+#include <QTemporaryDir>
+#include <QFile>
 
 #include "../../src/view/window/previewwindowdock.hpp"
 #include "../../src/view/window/nifviewportwidget.hpp"
@@ -18,6 +20,7 @@ private slots:
     void testShowPreviewPrimitive();
     void testResetCamera();
     void testGroundPlaneControls();
+    void testLoadFailureReportsReason();
 };
 
 void TestPreviewWindowDock::testStartsEmpty()
@@ -114,6 +117,28 @@ void TestPreviewWindowDock::testGroundPlaneControls()
 
     dock.setGroundPlaneEnabled(false);
     QVERIFY(!dock.isGroundPlaneEnabled());
+}
+
+void TestPreviewWindowDock::testLoadFailureReportsReason()
+{
+    // A file with the Gamebryo magic line and nothing behind it: the load must
+    // fail and the banner must say so, not report a successful empty preview.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("junk.nif"));
+    QFile f(path);
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write("Gamebryo File Format, Version 20.2.0.7\n");
+    f.write(QByteArray(32, '\x01'));
+    f.close();
+
+    PreviewWindowDock dock;
+    dock.loadNif(path, QStringLiteral("Junk"));
+
+    QVERIFY(dock.infoText().contains(QStringLiteral("model failed to load")));
+    // The banner is still a banner: the file form, with the reason appended.
+    QVERIFY(dock.infoText().startsWith(QStringLiteral("Preview File: \"Junk\"")));
+    QCOMPARE(dock.triangleCount(), 0);
 }
 
 #include "test_previewwindowdock.moc"

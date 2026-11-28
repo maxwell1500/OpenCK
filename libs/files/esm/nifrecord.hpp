@@ -73,6 +73,10 @@ public:
     quint32 refControllers = 0;
     QList<quint32> children;
     QList<quint32> controllers;
+    // NiAVObject property blocks (NiMaterialProperty, NiTexturingProperty, ...).
+    // Present on the old stream generations only, where they - not the
+    // controller list - are where a mesh's material and texture live.
+    QList<quint32> properties;
 
     // Local TRS as NIF stores on every NiAVObject: a 3x3 row-major
     // rotation matrix, a translation, and a uniform scale. The Gamebryo
@@ -144,6 +148,10 @@ public:
     // (meshes live in BA2s). Filled by the Gamebryo reader; resolved to
     // vertex data by Nif::MeshArchiveResolver.
     QStringList externalMeshPaths;
+    // Texture slots of the BSShaderTextureSet this shape's shader property
+    // points at. Slot 0 is the diffuse map; the rest (normal, specular) are
+    // kept for callers that care.
+    QStringList texturePaths;
 
     void parse(QIODevice& device, quint32 version, const QByteArray& fileHeader) override;
     void write(QIODevice& device, quint32 version) const override;
@@ -348,6 +356,23 @@ public:
 class NifMaterialRef : public NifObject {
 public:
     QString materialPath;
+    // BSShaderTextureSet this shader names (0xFFFFFFFF = none). Skyrim SE and
+    // Fallout 4 keep the texture paths here rather than in the shader block.
+    quint32 refTextureSet = 0xFFFFFFFFu;
+};
+
+// BSShaderTextureSet: a flat slot list whose order is fixed by the shader
+// type — 0 diffuse, 1 normal, 7 specular on the generations read here.
+class NifTextureSet : public NifObject {
+public:
+    QStringList texturePaths;
+};
+
+// NiTexturingProperty (Oblivion / Skyrim LE): only the base (diffuse) slot is
+// kept. It holds a ref to the NiSourceTexture that names the file.
+class NifTexturingProperty : public NifObject {
+public:
+    quint32 refBaseTexture = 0xFFFFFFFFu;
 };
 
 class NifSkinAttach : public NifObject {

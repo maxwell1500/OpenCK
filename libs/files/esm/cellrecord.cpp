@@ -18,21 +18,10 @@ void CellRecord::load(ESMReader& esm, bool)
 {
     esm.readHeader(); formId = esm.currentFormId();
     initComponents();
-    qint64 filePos = esm.filePos();
-    qint64 recLeft = esm.recLeft();
-    quint64 peek = esm.peekType<quint64>();
-    LOG_DEBUG(QString("CellRecord::load: formId=0x%1 recLeft=%2 filePos=0x%3 peek=0x%4")
-        .arg(formId, 8, 16, QChar('0'))
-        .arg(recLeft)
-        .arg(filePos, 0, 16)
-        .arg(peek, 16, 16, QChar('0')));
-    int iter = 0;
     loadOrder.clear();
     while (esm.isRecLeft())
     {
         NAME sub = esm.readNSubHeader();
-        LOG_DEBUG(QString("CellRecord::load iter %1 sub=0x%2 recLeft=%3 subLeft=%4")
-            .arg(iter).arg(QString::number(sub, 16)).arg(esm.recLeft()).arg(esm.subLeft()));
         // readNSubHeader returns 0 when the record is drained or its tail
         // is a run of zero subrecords (some Starfield mods pad records with
         // zeros). Stop here and drain whatever remains so the reader stays
@@ -129,16 +118,9 @@ void CellRecord::load(ESMReader& esm, bool)
             break;
         }
         }
-        ++iter;
-        if (iter > 500)
-        {
-            LOG_WARNING(QString("CellRecord::load: too many iters (%1), breaking. recLeft=%2").arg(iter).arg(esm.recLeft()));
-            break;
-        }
     }
     auto* fn = static_cast<tescomponents::TESFullName_Component*>(components.findByName(QStringLiteral("TESFullName")));
     if (fn) cellName = fn->fullName;
-    LOG_DEBUG(QString("CellRecord::load complete, recLeft=%1").arg(esm.recLeft()));
 }
 
 void CellRecord::save(ESMWriter& esm) const

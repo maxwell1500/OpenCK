@@ -153,24 +153,14 @@ void QuestAliasEditor::saveToQuest()
         mAliases.append(alias);
     }
 
-    for (int i = mQuest->rawSubRecords.size() - 1; i >= 0; --i)
+    mQuest->aliasIds.clear();
+    mQuest->aliasFlags.clear();
+    for (int i = 0; i < mAliases.size(); ++i)
     {
-        if (mQuest->rawSubRecords[i].name == 'ALIA')
-            mQuest->rawSubRecords.removeAt(i);
+        mQuest->aliasIds.append(mAliases[i].refId != 0 ? mAliases[i].refId : static_cast<quint32>(i));
+        quint32 flag = mAliases[i].optional ? 1 : 0;
+        mQuest->aliasFlags.append(flag);
     }
-
-    QByteArray data;
-    QDataStream stream(&data, QIODevice::WriteOnly);
-    stream.setByteOrder(QDataStream::LittleEndian);
-    stream << (quint32)mAliases.size();
-    for (const auto& alias : mAliases)
-    {
-        stream << alias.name;
-        stream << (qint32)alias.type;
-        stream << alias.refId;
-        stream << (quint8)(alias.optional ? 1 : 0);
-    }
-    mQuest->rawSubRecords.append({'ALIA', data});
 }
 
 void QuestAliasEditor::addAlias()

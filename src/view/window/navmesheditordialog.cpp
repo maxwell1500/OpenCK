@@ -8,6 +8,7 @@
 #include <QGroupBox>
 #include <QHeaderView>
 #include <QMessageBox>
+#include <QDialogButtonBox>
 #include <QQueue>
 #include <cmath>
 #include <limits>
@@ -85,6 +86,11 @@ void NavmeshEditorDialog::setupUI()
     splitter->setStretchFactor(0, 1);
     splitter->setStretchFactor(1, 2);
     mainLayout->addWidget(splitter, 1);
+
+    auto* buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    connect(buttonBox, &QDialogButtonBox::accepted, this, &QDialog::accept);
+    connect(buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    mainLayout->addWidget(buttonBox);
 }
 
 void NavmeshEditorDialog::setupInfoPanel(QSplitter* splitter)
@@ -130,6 +136,10 @@ void NavmeshEditorDialog::setupInfoPanel(QSplitter* splitter)
     buttonLayout->addWidget(mCheckButton);
     buttonLayout->addWidget(mCleanButton);
     buttonLayout->addWidget(mWeldButton);
+    auto* coverButton = new QPushButton("Generate Cover");
+    auto* reachabilityButton = new QPushButton("Check Reachability");
+    buttonLayout->addWidget(coverButton);
+    buttonLayout->addWidget(reachabilityButton);
     maintenanceLayout->addLayout(buttonLayout);
     mCheckResultList = new QListWidget();
     maintenanceLayout->addWidget(mCheckResultList);
@@ -140,6 +150,8 @@ void NavmeshEditorDialog::setupInfoPanel(QSplitter* splitter)
     connect(mCheckButton, &QPushButton::clicked, this, &NavmeshEditorDialog::onCheckMesh);
     connect(mCleanButton, &QPushButton::clicked, this, &NavmeshEditorDialog::onCleanMesh);
     connect(mWeldButton, &QPushButton::clicked, this, &NavmeshEditorDialog::onWeldVertices);
+    connect(coverButton, &QPushButton::clicked, this, &NavmeshEditorDialog::onGenerateCover);
+    connect(reachabilityButton, &QPushButton::clicked, this, &NavmeshEditorDialog::onCheckReachability);
 }
 
 void NavmeshEditorDialog::setupEditingTools(QSplitter* splitter)
@@ -217,6 +229,15 @@ void NavmeshEditorDialog::setupEditingTools(QSplitter* splitter)
     mRemoveEdgeButton = new QPushButton("Remove Edge");
     mRemoveEdgeButton->setEnabled(false);
     edgeButtonLayout->addWidget(mRemoveEdgeButton);
+    auto* extrudeEdgeButton = new QPushButton("Extrude Edge");
+    auto* splitEdgeButton = new QPushButton("Split Edge");
+    auto* flipEdgeButton = new QPushButton("Flip Edge");
+    extrudeEdgeButton->setEnabled(false);
+    splitEdgeButton->setEnabled(false);
+    flipEdgeButton->setEnabled(false);
+    edgeButtonLayout->addWidget(extrudeEdgeButton);
+    edgeButtonLayout->addWidget(splitEdgeButton);
+    edgeButtonLayout->addWidget(flipEdgeButton);
     edgeButtonLayout->addStretch();
     edgeTabLayout->addLayout(edgeButtonLayout);
 
@@ -310,14 +331,30 @@ void NavmeshEditorDialog::setupEditingTools(QSplitter* splitter)
     connect(mRemoveVertexButton, &QPushButton::clicked, this, &NavmeshEditorDialog::onRemoveVertex);
     connect(mVerticesTable, &QTableWidget::cellChanged, this, &NavmeshEditorDialog::onVertexCellChanged);
 
+    connect(mVerticesTable, &QTableWidget::itemSelectionChanged, this, [this]() {
+        mRemoveVertexButton->setEnabled(mVerticesTable->currentRow() >= 0);
+    });
     connect(mAddEdgeButton, &QPushButton::clicked, this, &NavmeshEditorDialog::onAddEdge);
     connect(mRemoveEdgeButton, &QPushButton::clicked, this, &NavmeshEditorDialog::onRemoveEdge);
     connect(mEdgesTable, &QTableWidget::cellChanged, this, &NavmeshEditorDialog::onEdgeCellChanged);
 
+    connect(extrudeEdgeButton, &QPushButton::clicked, this, &NavmeshEditorDialog::onExtrudeEdge);
+    connect(splitEdgeButton, &QPushButton::clicked, this, &NavmeshEditorDialog::onSplitEdge);
+    connect(flipEdgeButton, &QPushButton::clicked, this, &NavmeshEditorDialog::onFlipEdge);
+    connect(mEdgesTable, &QTableWidget::itemSelectionChanged, this, [this, extrudeEdgeButton, splitEdgeButton, flipEdgeButton]() {
+        bool hasSel = mEdgesTable->currentRow() >= 0;
+        mRemoveEdgeButton->setEnabled(hasSel);
+        extrudeEdgeButton->setEnabled(hasSel);
+        splitEdgeButton->setEnabled(hasSel);
+        flipEdgeButton->setEnabled(hasSel);
+    });
     connect(mAddPortalButton, &QPushButton::clicked, this, &NavmeshEditorDialog::onAddPortal);
     connect(mRemovePortalButton, &QPushButton::clicked, this, &NavmeshEditorDialog::onRemovePortal);
     connect(mPortalsTable, &QTableWidget::cellChanged, this, &NavmeshEditorDialog::onPortalCellChanged);
 
+    connect(mPortalsTable, &QTableWidget::itemSelectionChanged, this, [this]() {
+        mRemovePortalButton->setEnabled(mPortalsTable->currentRow() >= 0);
+    });
     connect(mFindPathButton, &QPushButton::clicked, this, &NavmeshEditorDialog::onFindPath);
     connect(mHighlightPathCheck, &QCheckBox::toggled, this, &NavmeshEditorDialog::onHighlightPathToggled);
 }

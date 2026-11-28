@@ -1,6 +1,8 @@
 #include "creaturerecord.hpp"
 #include "esmreader.hpp"
 #include "esmwriter.hpp"
+#include "subrecordreplay.hpp"
+#include "../../components/tier1_components.hpp"
 #include "../../components/tier3_components.hpp"
 
 void CreatureRecord::load(ESMReader& esm, bool)
@@ -11,11 +13,15 @@ void CreatureRecord::load(ESMReader& esm, bool)
         components.add<tescomponents::TESFullName_Component>();
     if (!components.findByName(QStringLiteral("TESAIForm")))
         components.add<tescomponents::TESAIForm_Component>();
+    if (!components.findByName(QStringLiteral("TESModel")))
+        components.add<tescomponents::TESModel_Component>();
 
+    loadOrder.clear();
     while (esm.isRecLeft())
     {
         NAME sub = esm.readNSubHeader();
         if (sub == 0) break;
+        loadOrder.append(sub);
 
         bool handled = false;
         switch (sub)
@@ -98,13 +104,26 @@ void CreatureRecord::load(ESMReader& esm, bool)
     {
         fullName = n->fullName;
     }
+    if (auto* m = static_cast<tescomponents::TESModel_Component*>(
+            components.findByName(QStringLiteral("TESModel"))))
+    {
+        modelPath = m->modelPath;
+    }
 }
 
 void CreatureRecord::save(ESMWriter& esm) const
 {
-    esm.writeSubZString('EDID', editorId);
+    if (auto* m = static_cast<tescomponents::TESModel_Component*>(
+            const_cast<CreatureRecord*>(this)->components.findByName(
+                QStringLiteral("TESModel"))))
+    {
+        m->modelPath = modelPath;
+    }
 
-    if (hasData)
+    SubrecordReplay replay;
+    replay.init(rawSubRecords);
+
+    const auto writeData = [&]()
     {
         esm.startSubRecord('DATA');
         esm.writeType<quint32>(creaData.type);
@@ -143,14 +162,39 @@ void CreatureRecord::save(ESMWriter& esm) const
         esm.writeType<quint16>(creaData.luck);
         esm.writeType<quint16>(creaData.xp);
         esm.endSubRecord();
-    }
+    };
 
-    components.saveAll(esm);
-
-    for (const auto& raw : rawSubRecords)
+    bool wroteEdid = false, wroteData = false;
+    for (NAME sub : loadOrder)
     {
-        esm.writeRawSubRecord(raw);
+        switch (sub)
+        {
+            case 'EDID':
+                if (!wroteEdid) { esm.writeSubZString('EDID', editorId); wroteEdid = true; }
+                break;
+            case 'DATA':
+                if (!wroteData)
+                {
+                    if (hasData)
+                        writeData();
+                    else
+                        replay.write(sub, esm);
+                    wroteData = true;
+                }
+                break;
+            default:
+                if (!components.writeSubrecord(sub, esm))
+                    replay.write(sub, esm);
+                break;
+        }
     }
+
+    if (!wroteEdid && !editorId.isEmpty())
+        esm.writeSubZString('EDID', editorId);
+    if (!wroteData && hasData)
+        writeData();
+
+    replay.writeLeftover(esm);
 }
 
 void CreatureRecord::blank()
@@ -159,6 +203,8 @@ void CreatureRecord::blank()
     std::memset(&creaData, 0, sizeof(CreaData));
     hasData = false;
     fullName = "";
+    modelPath.clear();
     rawSubRecords.clear();
+    loadOrder.clear();
     components.clear();
 }

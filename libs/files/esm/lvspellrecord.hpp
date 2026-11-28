@@ -18,6 +18,9 @@ struct LvspRecord {
     quint32 levelFlagsSize = 1;
     QVector<LvloEntry> entries;
     QVector<RawSubRecord> rawSubRecords;
+    QVector<NAME> loadOrder;
+    bool hasLvld = false;
+    bool hasLvlf = false;
 
     openck::FormComponents components;
 

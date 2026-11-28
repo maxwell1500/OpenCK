@@ -58,11 +58,16 @@ public:
     QString getRecordModelPath(int categoryId, int recordIndex) const;
     int getCategoryCount() const { return mCategories.size(); }
     int getRecordCountForCategory(int categoryId) const;
+    /// Materialized + still-pending rows for a category (deferred masters included).
+    int getTotalRecordCountForCategory(int categoryId) const { return mCategories[categoryId].totalRecords; }
     int getRecordActualIndex(int categoryId, int visibleIndex) const;
     const QString& getVisibleRecordEditorId(int categoryId, int visibleIndex) const;
     const QString& getVisibleRecordFormId(int categoryId, int visibleIndex) const;
     QString getVisibleRecordModelPath(int categoryId, int visibleIndex) const;
     QString getCategoryName(int categoryId) const;
+    /// CkId::Type stored in a category; lets tests see that master-only types
+    /// kept their category instead of being dropped when the collection is null.
+    int getCategoryIdType(int categoryId) const { return mCategories[categoryId].typeId; }
     /// Lowercase '/'-separated directory of a MODL path, without the
     /// Data\Meshes prefix; empty when the path has no directory.
     static QString modelFolder(const QString& modelPath);

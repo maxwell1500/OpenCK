@@ -4,7 +4,9 @@
 #include "../../libs/components/formcomponents.hpp"
 #include "../../libs/components/component.hpp"
 
+#include <QHBoxLayout>
 #include <QLabel>
+#include <QPushButton>
 #include <QScrollArea>
 #include <QVBoxLayout>
 #include <QTableWidget>
@@ -19,17 +21,38 @@ InspectorWidget::InspectorWidget(QWidget* parent)
     , m_currentComponents(nullptr)
 {
     auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(4, 4, 4, 4);
-    layout->setSpacing(4);
+    layout->setContentsMargins(6, 6, 6, 6);
+    layout->setSpacing(6);
 
+    auto* headerRow = new QHBoxLayout();
+    headerRow->setContentsMargins(0, 0, 0, 0);
     m_titleLabel = new QLabel(tr("No record selected"), this);
-    m_titleLabel->setStyleSheet("font-weight: bold; padding: 4px;");
-    layout->addWidget(m_titleLabel);
+    m_titleLabel->setProperty("role", "sectionHeader");
+    headerRow->addWidget(m_titleLabel, 1);
+
+    m_applyButton = new QPushButton(tr("Apply"), this);
+    m_applyButton->setProperty("role", "primary");
+    m_applyButton->setEnabled(false);
+    m_applyButton->setToolTip(tr("Apply edited property values to the selected record"));
+    connect(m_applyButton, &QPushButton::clicked, this, [this]() {
+        if (m_grid)
+            m_grid->apply();
+    });
+    headerRow->addWidget(m_applyButton);
+    layout->addLayout(headerRow);
+
+    m_emptyHintLabel = new QLabel(
+        tr("Select a record in the Object Window or a reference in the Render Window to inspect its properties."),
+        this);
+    m_emptyHintLabel->setProperty("role", "muted");
+    m_emptyHintLabel->setWordWrap(true);
+    layout->addWidget(m_emptyHintLabel);
 
     m_scrollArea = new QScrollArea(this);
     m_scrollArea->setWidgetResizable(true);
     m_grid = new openck::EditorPropertyGrid(m_scrollArea);
     m_scrollArea->setWidget(m_grid);
+    m_scrollArea->setVisible(false);
     layout->addWidget(m_scrollArea, 1);
 
     m_subRecordsTable = new QTableWidget(this);
@@ -60,6 +83,9 @@ void InspectorWidget::clear()
     m_currentFormIdKey.clear();
     m_titleLabel->setText(tr("No record selected"));
     m_grid->setComponents({});
+    if (m_emptyHintLabel) m_emptyHintLabel->setVisible(true);
+    if (m_scrollArea) m_scrollArea->setVisible(false);
+    if (m_applyButton) m_applyButton->setEnabled(false);
     m_subRecordsTable->setVisible(false);
 }
 
@@ -78,10 +104,16 @@ void InspectorWidget::showComponents(openck::FormComponents* components, const Q
             componentPtrs.push_back(c.get());
         }
         m_grid->setComponents(componentPtrs);
+        if (m_emptyHintLabel) m_emptyHintLabel->setVisible(false);
+        if (m_scrollArea) m_scrollArea->setVisible(true);
+        if (m_applyButton) m_applyButton->setEnabled(true);
     }
     else
     {
         m_grid->setComponents({});
+        if (m_emptyHintLabel) m_emptyHintLabel->setVisible(true);
+        if (m_scrollArea) m_scrollArea->setVisible(false);
+        if (m_applyButton) m_applyButton->setEnabled(false);
     }
 
     m_subRecordsTable->setVisible(false);

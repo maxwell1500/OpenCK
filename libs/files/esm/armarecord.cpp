@@ -11,6 +11,7 @@ void ArmaRecord::initComponents()
 void ArmaRecord::load(ESMReader& esm, bool)
 {
     esm.readHeader(); formId = esm.currentFormId();
+    modelPath.clear();
     initComponents();
     while (esm.isRecLeft())
     {
@@ -35,6 +36,10 @@ void ArmaRecord::load(ESMReader& esm, bool)
                 RawSubRecord raw;
                 raw.name = sub;
                 esm.readRawSubData(raw.data);
+                if (sub == 'MOD2' || (sub == 'MOD3' && modelPath.isEmpty()) || (sub == 'MODL' && modelPath.isEmpty())) {
+                    const int nul = raw.data.indexOf('\0');
+                    modelPath = QString::fromUtf8(raw.data.constData(), nul >= 0 ? nul : raw.data.size());
+                }
                 rawSubRecords.push_back(raw);
                 break;
             }
@@ -56,6 +61,21 @@ void ArmaRecord::blank()
 {
     editorId.clear();
     formId = 0;
+    modelPath.clear();
     rawSubRecords.clear();
     initComponents();
+}
+
+void ArmaRecord::setModelPath(const QString& path)
+{
+    modelPath = path;
+    QByteArray bytes = path.toUtf8();
+    bytes.append('\0');
+    for (auto& raw : rawSubRecords) {
+        if (raw.name == 'MOD2' || raw.name == 'MODL') {
+            raw.data = bytes;
+            return;
+        }
+    }
+    rawSubRecords.push_back(RawSubRecord{ 'MOD2', bytes });
 }

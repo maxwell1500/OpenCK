@@ -67,6 +67,7 @@ public:
     void duplicateViewportSelection();
     void deleteViewportSelection();
     void loadCellIntoViewport(quint32 cellFormId);
+    quint32 loadedCellFormId() const { return mLoadedCellFormId; }
     void editReferenceByDataIndex(int dataIndex);
     void onObjectDroppedIntoCell(quint32 baseFormId, const QString& baseEditorId, const QVector3D& worldPos);
 signals:
@@ -175,6 +176,10 @@ private slots:
 
 private:
     void setupCanonicalMenus();
+    void setupOptionCChrome();
+    void setupWelcomeWidget();
+    void updateWarningsBadge(int count);
+    void openCommandPalette();
     void ensureViewport();
     void bindViewportActions();
     void populateDocksMenu();
@@ -232,7 +237,15 @@ private:
     QLabel* mStatusPluginInfo;
     QLabel* mStatusCellCoords;
     QLabel* mStatusSelectedObject;
+    class QPushButton* mStatusWarningsBtn = nullptr;
     QProgressBar* mStatusProgressBar;
+    QAction* mTbSelectAction = nullptr;
+    QAction* mTbMoveAction = nullptr;
+    QAction* mTbRotateAction = nullptr;
+    QAction* mTbScaleAction = nullptr;
+    QAction* mTbSnapGridAction = nullptr;
+    QAction* mTbSnapAngleAction = nullptr;
+    ads::CDockWidget* mWelcomeDock = nullptr;
     QString mBnetToken;
     bool mViewportRefsConnected = false;
     bool mCellViewConnected = false;

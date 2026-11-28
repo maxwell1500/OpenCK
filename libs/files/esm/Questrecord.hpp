@@ -58,6 +58,7 @@ struct QuestRecord {
     quint32 verbatimFlags = 0;
     std::shared_ptr<QuestRecord> verbatimSnapshot;
     VmadData vmad;
+    QByteArray rawVmad;   // verbatim payload when the structured unpack cannot handle it
     bool hasVmad = false;
     void load(ESMReader& esm, bool base);
     void save(ESMWriter& esm) const;
@@ -96,7 +97,8 @@ inline bool operator==(const QuestRecord& l, const QuestRecord& r)
         && l.aliasFlags == r.aliasFlags
         && l.stageExtra == r.stageExtra && l.objectiveExtra == r.objectiveExtra
         && l.aliasExtra == r.aliasExtra && l.rawSubRecords == r.rawSubRecords
-        && l.hasVmad == r.hasVmad && (!l.hasVmad || l.vmad == r.vmad);
+        && l.hasVmad == r.hasVmad && l.rawVmad == r.rawVmad
+        && (!l.hasVmad || l.vmad == r.vmad);
 }
 inline bool operator!=(const QuestRecord& l, const QuestRecord& r)
 {

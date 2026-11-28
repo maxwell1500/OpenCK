@@ -7,11 +7,11 @@
 #include <QDir>
 #include <cstdio>
 #include <QBuffer>
-#include <QDebug>
 #include <cmath>
 #include <QMap>
 #include <QStack>
 #include <QRegularExpression>
+#include <QtCore/qfloat16.h>
 #include <functional>
 
 #include "logger.hpp"
@@ -528,7 +528,6 @@ static void extractGeometry(const QMap<quint32, NifObject*>& blocks, NifNode* ni
         auto avObj = stack.top().first;
         auto parentNode = stack.top().second;
         stack.pop();
-
         // Check if this is a NiTriShape
         auto triShape = dynamic_cast<NifTriShape*>(avObj);
         if (triShape) {
@@ -549,6 +548,16 @@ static void extractGeometry(const QMap<quint32, NifObject*>& blocks, NifNode* ni
                         blocks.value(triShape->refShader));
                     if (mat)
                         shape.materialPath = mat->materialPath;
+                }
+
+                // Slot 0 of the shader's texture set is the diffuse map.
+                // Shipped paths use backslashes; the texture resolver and the
+                // asset resolver both test for a "textures/" prefix, so they
+                // have to arrive with forward slashes.
+                if (!triShape->texturePaths.isEmpty()) {
+                    QString tex = triShape->texturePaths.first();
+                    tex.replace(QLatin1Char('\\'), QLatin1Char('/'));
+                    shape.texture = tex;
                 }
 
                 // Extract vertices, UVs, normals, vertex colors
@@ -574,7 +583,8 @@ static void extractGeometry(const QMap<quint32, NifObject*>& blocks, NifNode* ni
                 }
 
                 // Try to find material/texture from controllers and extra data
-                for (auto ref : avObj->controllers) {
+                const QList<quint32> materialRefs = avObj->controllers + avObj->properties;
+                for (auto ref : materialRefs) {
                     auto ctrl = blocks.value(ref);
                     if (!ctrl) continue;
 
@@ -669,7 +679,6 @@ static void extractGeometry(const QMap<quint32, NifObject*>& blocks, NifNode* ni
         for (auto childRef : avObj->children) {
             auto childObj = blocks.value(childRef);
             if (!childObj) continue;
-
             // Check for NifParticleSystem blocks (they don't inherit from NifAVObject)
             auto psBlock = dynamic_cast<NifParticleSystem*>(childObj);
             if (psBlock) {
@@ -1023,6 +1032,10 @@ struct Header {
     QStringList strings;
     QVector<qint64> offsets;
     quint32 numGroups = 0;
+    /// How many export strings the accepted header variant carried (3 for
+    /// Skyrim SE, 4 for Fallout 4 and Starfield). Diagnostics only: the
+    /// variant is already resolved by the time parsing succeeds.
+    quint32 stringCount = 0;
     /// True when the container carries no per-block size table, so the block
     /// payload is one opaque run and `offsets` is empty. Callers that need
     /// individual blocks must check this; NifBlockFile is the reader that can
@@ -1103,22 +1116,25 @@ static bool isAsciiName(const QString& s)
     return true;
 }
 
-static bool parseHeaderVariant(QFile& file, Header& h, bool hasUnknownInt);
+static bool parseHeaderVariant(QFile& file, Header& h, bool hasUnknownInt, quint32 stringCount);
 
 bool parseHeader(QFile& file, Header& h)
 {
-    // The Starfield-era header carries an extra u32 after the author string
-    // that Skyrim 1.5 (bsVersion 100) does not have. Reading the wrong
-    // variant desynchronises every later field, so both are tried and the one
-    // that yields a self-consistent block table wins.
-    for (int variant = 0; variant < 2; ++variant) {
+    // The export-string count and the extra u32 after the author string both
+    // differ between generations: Skyrim SE writes 3 strings and no extra int,
+    // Fallout 4 writes 4 and no extra int, Starfield writes 4 plus the int.
+    // Reading the wrong variant desynchronises every later field, so all four
+    // are tried and the one that yields a self-consistent block table wins.
+    struct Variant { quint32 strings; bool unknownInt; };
+    static const Variant kVariants[] = { { 3, false }, { 4, false }, { 4, true }, { 3, true } };
+    for (const Variant& v : kVariants) {
         if (!file.seek(0)) return false;
-        if (parseHeaderVariant(file, h, variant == 1)) return true;
+        if (parseHeaderVariant(file, h, v.unknownInt, v.strings)) return true;
     }
     return false;
 }
 
-static bool parseHeaderVariant(QFile& file, Header& h, bool hasUnknownInt)
+static bool parseHeaderVariant(QFile& file, Header& h, bool hasUnknownInt, quint32 stringCount)
 {
     QDataStream s(&file);
     s.setByteOrder(QDataStream::LittleEndian);
@@ -1166,9 +1182,10 @@ static bool parseHeaderVariant(QFile& file, Header& h, bool hasUnknownInt)
 
     r.exportString();                          // Author
     if (hasUnknownInt) r.u32();                // Unknown Int (Starfield era)
-    r.exportString();                          // Export Script
-    r.exportString();                          // Max Filepath
+    for (quint32 i = 1; i < stringCount; ++i)  // Process/Export Script, Max Filepath
+        r.exportString();
     if (!r.ok) return false;
+    h.stringCount = stringCount;
 
     const quint16 numTypes = r.u16();
     if (!r.ok || numTypes == 0 || numTypes > 1000) return false;
@@ -1227,32 +1244,48 @@ static bool parseHeaderVariant(QFile& file, Header& h, bool hasUnknownInt)
     return true;
 }
 
-// NiObjectNET + NiAVObject prefix shared by NiNode/BSGeometry at BS172:
-// name index, extra-data list, controller, flags, TRS, collision ref.
-// Advances the reader past the prefix; name/flags out.
-bool parseAvPrefix(Reader& r, const Header& h, QString& nameOut, quint32& flagsOut,
-                   NiPoint3* translationOut = nullptr, float rotRowsOut[3][3] = nullptr,
-                   float* scaleOut = nullptr)
+// NiObjectNET: name, extra-data list, controller. Every property block sits on
+// this base, and NiAVObject adds flags, TRS, its property list and a collision
+// ref on top. Mirrors NifBlockFile::walkNiObjectNET.
+bool parseNetPrefix(Reader& r, const Header& h, QString& nameOut)
 {
-    // A name is a sized string below 20.1.0.1 and a header-string-table index
+    // A name is a sized string below 20.1.0.3 and a header-string-table index
     // from there on. Only the version can tell them apart: in a file that does
     // have a table, reading a length always succeeds and silently yields a
     // wrong name, so the two cannot be probed for.
     if (h.version >= 335609859u) {
         const quint32 nameIdx = r.u32();
-        if (!r.ok || nameIdx >= static_cast<quint32>(h.strings.size())) return false;
-        nameOut = h.strings.at(nameIdx);
+        if (!r.ok) return false;
+        if (nameIdx != 0xFFFFFFFFu && nameIdx >= static_cast<quint32>(h.strings.size())) return false;
+        if (nameIdx != 0xFFFFFFFFu)
+            nameOut = h.strings.at(nameIdx);
+        else
+            nameOut.clear();
     } else {
         nameOut = r.sizedString();
         if (!r.ok) return false;
     }
-    const quint32 numExtra = r.u32();
-    if (!r.ok || numExtra > 10000) return false;
-    for (quint32 i = 0; i < numExtra; ++i) {
-        const qint32 ref = r.i32();
-        if (!r.ok || ref < -1 || ref >= static_cast<qint32>(h.numBlocks)) return false;
+    // One extra-data ref in these generations, not a list; the 4.x containers
+    // that carry the older four-word legacy form are not read by this reader.
+    if (h.version >= 50331648u && h.version <= 67240448u) r.u32();
+    if (h.version >= 167772416u) {
+        const quint32 numExtra = r.u32();
+        if (!r.ok || numExtra > 10000) return false;
+        for (quint32 i = 0; i < numExtra; ++i) {
+            const qint32 ref = r.i32();
+            if (!r.ok || ref < -1 || ref >= static_cast<qint32>(h.numBlocks)) return false;
+        }
     }
-    r.i32();                       // controller
+    if (h.version >= 50331648u) r.i32();   // controller
+    return r.ok;
+}
+
+// Advances the reader past the prefix; name/flags out.
+bool parseAvPrefix(Reader& r, const Header& h, QString& nameOut, quint32& flagsOut,
+                   NiPoint3* translationOut = nullptr, float rotRowsOut[3][3] = nullptr,
+                   float* scaleOut = nullptr, QList<quint32>* propertiesOut = nullptr)
+{
+    if (!parseNetPrefix(r, h, nameOut)) return false;
     // The AV body after the controller is version-gated in three places, and
     // getting any of them wrong shifts every later field, so the gates mirror
     // NifBlockFile's walkNiAVObject, which splits these containers byte-exactly:
@@ -1289,7 +1322,22 @@ bool parseAvPrefix(Reader& r, const Header& h, QString& nameOut, quint32& flagsO
     if (h.bsVersion <= 34) {                         // properties
         const quint32 n = r.u32();
         if (!r.ok || n > 100000u) return false;
-        for (quint32 i = 0; i < n; ++i) r.i32();
+        for (quint32 i = 0; i < n; ++i) {
+            const qint32 ref = r.i32();
+            if (propertiesOut && ref >= 0 && ref < static_cast<qint32>(h.numBlocks))
+                propertiesOut->append(static_cast<quint32>(ref));
+        }
+    }
+    // The 4.x generations carry a bounded volume between the property list and
+    // the collision ref, and the collision ref only appears once it is gone.
+    if (h.version >= 50331648u && h.version <= 67240448u) {
+        // A whole u32, not the single byte the declaration suggests: a shipped
+        // NiNode carries it between the property list and the child count.
+        if (r.u32()) {
+            const quint32 type = r.u32();
+            if (type != 0) return false;   // only the sphere form is measured
+            r.skip(16);                    // centre, radius
+        }
     }
     if (h.version >= 167772416u) r.i32();            // collision object
     return r.ok;
@@ -1541,6 +1589,596 @@ NifBSSkinBoneData* parseSkinBoneData(QFile& file, const Header& h, quint32 index
     if (!r.ok) { delete bd; return nullptr; }
     consumed = file.pos() - start;
     return bd;
+}
+
+// Skyrim SE / Fallout 4 shape: a NiAVObject prefix, bounds, the three property
+// refs, a packed vertex descriptor, then the vertex and index arrays inline
+// (there is no separate NiTriShapeData block in this generation). The vertex
+// stride and every attribute offset are encoded in the descriptor, so nothing
+// about the attribute layout is assumed beyond the descriptor's own rules.
+// Validated against shipped Skyrim SE (bsVersion 100) and Fallout 4 (130)
+// shapes: every block consumes exactly its declared size.
+NifTriShape* parseTriShapeInline(QFile& file, const Header& h, quint32 index,
+                                 NifTriShapeData*& dataOut, qint64& consumed)
+{
+    QDataStream s(&file);
+    s.setByteOrder(QDataStream::LittleEndian);
+    Reader r{ s, file.size() };
+    if (!file.seek(h.offsets[index])) return nullptr;
+    const qint64 start = file.pos();
+    const qint64 blockEnd = start + h.blockSize[index];
+
+    QString name;
+    quint32 flags = 0;
+    NiPoint3 translation{0.0f, 0.0f, 0.0f};
+    float rotRows[3][3] = {{1,0,0},{0,1,0},{0,0,1}};
+    float nodeScale = 1.0f;
+    if (!parseAvPrefix(r, h, name, flags, &translation, rotRows, &nodeScale))
+        return nullptr;
+    r.skip(16);                    // bounding sphere
+    const qint32 refs[3] = { r.i32(), r.i32(), r.i32() };   // skin, shader, alpha
+    if (!r.ok) return nullptr;
+    for (qint32 ref : refs)
+        if (ref < -1 || ref >= static_cast<qint32>(h.numBlocks)) return nullptr;
+
+    const quint64 desc = r.u64();
+    // The triangle count widened to u32 in the Fallout 4 generation.
+    const quint32 numTriangles = h.bsVersion >= 130 ? r.u32() : r.u16();
+    const quint32 numVertices = r.u16();
+    r.u32();                       // Data Size: redundant with the two counts
+    if (!r.ok) return nullptr;
+    // Four bytes sit between Data Size and the vertex array on Skyrim SE only.
+    // Without the skip every Skyrim SE block misplaces its whole vertex array.
+    if (h.bsVersion < 130) r.skip(4);
+
+    const quint32 stride = static_cast<quint32>(desc & 0xF) * 4;
+    const quint32 attrs = static_cast<quint32>((desc >> 44) & 0xFFF);
+    const bool posFloat = h.bsVersion < 130 || (attrs & 0x401) == 0x401;
+    if (!r.ok || stride == 0 || numVertices > 200000 || numTriangles > 200000)
+        return nullptr;
+    if (stride < static_cast<quint32>(posFloat ? 12 : 6)) return nullptr;
+
+    const qint64 vertexStart = file.pos();
+    if (vertexStart + qint64(numVertices) * stride + qint64(numTriangles) * 6 > blockEnd)
+        return nullptr;
+    const QByteArray verts = r.rawBytes(qint64(numVertices) * stride,
+                                        blockEnd - vertexStart);
+    if (!r.ok) return nullptr;
+
+    // A half float is read by its raw bits: QDataStream has no operator for it
+    // and qfloat16 exposes no from-bits constructor.
+    auto halfAt = [](const char* p) {
+        quint16 bits = 0;
+        memcpy(&bits, p, 2);
+        qfloat16 f;
+        memcpy(&f, &bits, 2);
+        return static_cast<float>(f);
+    };
+    const quint32 uvOff = static_cast<quint32>((desc >> 8) & 0xF) * 4;
+    const quint32 normOff = static_cast<quint32>((desc >> 16) & 0xF) * 4;
+    const quint32 colorOff = static_cast<quint32>((desc >> 24) & 0xF) * 4;
+    // Offset 0 is always the position, so a zero offset means "absent".
+    const bool hasUv = uvOff > 0 && uvOff + 4 <= stride;
+    const bool hasNormal = normOff > 0 && normOff + 3 <= stride;
+    const bool hasColor = (attrs & 0x20) && colorOff > 0 && colorOff + 4 <= stride;
+
+    auto* data = new NifTriShapeData();
+    data->className = QStringLiteral("NiTriShapeData");
+    for (quint32 v = 0; v < numVertices; ++v) {
+        const char* p = verts.constData() + qint64(v) * stride;
+        if (posFloat) {
+            float xyz[3];
+            memcpy(xyz, p, 12);
+            data->vertices.append(NiPoint3{xyz[0], xyz[1], xyz[2]});
+        } else {
+            data->vertices.append(NiPoint3{halfAt(p), halfAt(p + 2), halfAt(p + 4)});
+        }
+        if (hasUv) {
+            NiPoint2 uv;
+            uv.u = halfAt(p + uvOff);
+            uv.v = halfAt(p + uvOff + 2);
+            data->uvs.append(uv);
+        }
+        if (hasNormal) {
+            NiPoint3 n;
+            n.x = static_cast<qint8>(p[normOff]) / 127.0f;
+            n.y = static_cast<qint8>(p[normOff + 1]) / 127.0f;
+            n.z = static_cast<qint8>(p[normOff + 2]) / 127.0f;
+            data->normals.append(n);
+        }
+        if (hasColor) {
+            NiColorRGBA c;
+            c.r = static_cast<quint8>(p[colorOff]) / 255.0f;
+            c.g = static_cast<quint8>(p[colorOff + 1]) / 255.0f;
+            c.b = static_cast<quint8>(p[colorOff + 2]) / 255.0f;
+            c.a = static_cast<quint8>(p[colorOff + 3]) / 255.0f;
+            data->vertexColors.append(c);
+        }
+    }
+
+    const QByteArray idxBytes = r.rawBytes(qint64(numTriangles) * 6, blockEnd - vertexStart);
+    if (!r.ok) { delete data; return nullptr; }
+    for (quint32 t = 0; t < numTriangles * 3; ++t) {
+        quint16 idx = 0;
+        memcpy(&idx, idxBytes.constData() + qint64(t) * 2, 2);
+        if (idx >= numVertices) { delete data; return nullptr; }
+        data->indices.append(idx);
+    }
+
+    auto refOf = [](qint32 v) { return v < 0 ? 0xFFFFFFFFu : static_cast<quint32>(v); };
+    auto* shape = new NifTriShape();
+    shape->dataRef = index;
+    shape->name = name;
+    shape->refSkin = refOf(refs[0]);
+    shape->refShader = refOf(refs[1]);
+    shape->refAlpha = refOf(refs[2]);
+    shape->localTranslation = translation;
+    shape->localScale = nodeScale;
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 3; ++col)
+            shape->rotationMatrix[row][col] = rotRows[row][col];
+
+    dataOut = data;
+    consumed = file.pos() - start;
+    return shape;
+}
+
+// Skyrim SE / Fallout 4 BSLightingShaderProperty / BSEffectShaderProperty:
+// the header string index of the block's name, the material path index, the
+// UV scale, then the BSShaderTextureSet ref. The shader flags and colour tail
+// after that differs between generations and is not needed to draw, so only
+// this prefix is read and the caller accepts a shorter consumption.
+// Offsets measured on 21 shipped Skyrim SE blocks (100 B) and shipped Fallout 4
+// blocks (140 B): both end exactly at their block size.
+NifMaterialRef* parseBsShaderProperty(QFile& file, const Header& h, quint32 index,
+                                      qint64& consumed)
+{
+    QDataStream s(&file);
+    s.setByteOrder(QDataStream::LittleEndian);
+    Reader r{ s, file.size() };
+    if (!file.seek(h.offsets[index])) return nullptr;
+    const qint64 start = file.pos();
+
+    r.u32();                       // Name: string index, never read
+    const quint32 materialIdx = r.u32();
+    r.skip(24);                    // shader type, flags, colour, texture clamp
+    r.skip(8);                     // UV scale u/v
+    const qint32 refTextureSet = r.i32();
+    if (!r.ok) return nullptr;
+
+    auto* mat = new NifMaterialRef();
+    mat->dataRef = index;
+    // 0xFFFFFFFF is the null-string convention; a real index that lands past
+    // the table means the layout is not what this reader assumes.
+    if (materialIdx != 0xFFFFFFFFu && materialIdx < static_cast<quint32>(h.strings.size()))
+        mat->materialPath = h.strings.at(materialIdx);
+    if (refTextureSet >= 0 && refTextureSet < static_cast<qint32>(h.numBlocks))
+        mat->refTextureSet = static_cast<quint32>(refTextureSet);
+    consumed = file.pos() - start;
+    return mat;
+}
+
+// BSShaderTextureSet: a slot count then that many sized strings. Slot order is
+// fixed by the shader type, so the list is kept whole and the caller picks.
+NifTextureSet* parseTextureSet(QFile& file, const Header& h, quint32 index, qint64& consumed)
+{
+    QDataStream s(&file);
+    s.setByteOrder(QDataStream::LittleEndian);
+    Reader r{ s, file.size() };
+    if (!file.seek(h.offsets[index])) return nullptr;
+    const qint64 start = file.pos();
+
+    const quint32 count = r.u32();
+    if (!r.ok || count > 64) return nullptr;
+    auto* set = new NifTextureSet();
+    set->dataRef = index;
+    for (quint32 i = 0; i < count; ++i) {
+        const QString path = r.sizedString(512);
+        if (!r.ok) { delete set; return nullptr; }
+        set->texturePaths.append(path);
+    }
+    consumed = file.pos() - start;
+    return set;
+}
+
+// Declared block types that carry geometry. Lets the reader tell "this file
+// has no meshes by design" (Starfield shells point at external .mesh streams)
+// from "the reader did not understand this file's meshes".
+const QStringList kShapeTypes = {
+    QStringLiteral("NiTriShape"), QStringLiteral("NiTriStrips"),
+    QStringLiteral("BSTriShape"), QStringLiteral("BSSubIndexTriShape"),
+    QStringLiteral("BSMeshLODTriShape"), QStringLiteral("BSGeometry") };
+
+bool isShapeType(const QString& type) { return kShapeTypes.contains(type); }
+
+// Node-family block types. Every one of them starts with the NiNode body, which
+// carries the children and TRS that rendering needs; the tails some of them
+// append (bone arrays on BSTreeNode, bounds on BSMultiBoundNode, switch state on
+// NiSwitchNode) are ignored, so these blocks are accepted when the parsed
+// prefix fits inside the declared block size.
+const QStringList kNodeTypes = {
+    QStringLiteral("NiNode"), QStringLiteral("BSFadeNode"),
+    QStringLiteral("BSTreeNode"), QStringLiteral("BSLeafAnimNode"),
+    QStringLiteral("BSMultiBoundNode"), QStringLiteral("NiSwitchNode"),
+    QStringLiteral("NiBillboardNode"), QStringLiteral("BSOrderedNode"),
+    QStringLiteral("BSValueNode"), QStringLiteral("BSDamageStage"),
+    QStringLiteral("BSBlastNode"), QStringLiteral("BSDebrisNode"),
+    QStringLiteral("BSLODNode"), QStringLiteral("NiLODNode"),
+    QStringLiteral("BSWeakReferenceNode"), QStringLiteral("NiParticleSystem"),
+    QStringLiteral("BSMasterParticleSystem"),
+    // 4.x-only NiNode subclass; the 4.x walker registers it as a plain node and
+    // two shipped Morrowind meshes have it as block 0. Not in blockWalkers.
+    QStringLiteral("NiBSAnimationNode") };
+
+// --- Oblivion / Skyrim LE (20.0.0.x) blocks -------------------------------
+//
+// These containers record no per-block sizes, so the boundaries come from
+// NifBlockFile's walkers. Field orders below mirror those walkers one-to-one,
+// which is what lets both agree on where a block ends.
+
+// A String field: inline u32-length text below 20.2.0.5, a header string index
+// from there on. NifBlockFile::skipString gates at the same place.
+void skipNifString(Reader& r, const Header& h)
+{
+    if (h.version >= 0x14020005u) r.u32();
+    else r.sizedString();
+}
+
+// NiTriShape / NiTriStrips: the AVObject prefix, the data ref, the skin ref and
+// a MaterialData flag. The bounding sphere a NiGeometry would carry is not in
+// the payload of these generations.
+NifTriShape* parseTriBasedGeom(QFile& file, const Header& h, quint32 index, qint64& consumed)
+{
+    QDataStream s(&file);
+    s.setByteOrder(QDataStream::LittleEndian);
+    Reader r{ s, file.size() };
+    if (!file.seek(h.offsets[index])) return nullptr;
+    const qint64 start = file.pos();
+
+    QString name;
+    quint32 flags = 0;
+    NiPoint3 translation{0.0f, 0.0f, 0.0f};
+    float rotRows[3][3] = {{1,0,0},{0,1,0},{0,0,1}};
+    float nodeScale = 1.0f;
+    QList<quint32> properties;
+    if (!parseAvPrefix(r, h, name, flags, &translation, rotRows, &nodeScale, &properties))
+        return nullptr;
+    const qint32 refData = r.i32();
+    const qint32 refSkin = r.i32();
+    if (!r.ok) return nullptr;
+    if (h.version >= 167772416u && h.version <= 335609859u) {
+        if (r.u8()) {                  // has_shader
+            skipNifString(r, h);
+            r.u32();                   // shader_extra_data
+        }
+    }
+    if (!r.ok) return nullptr;
+
+    auto* shape = new NifTriShape();
+    shape->dataRef = index;
+    shape->name = name;
+    shape->refGeometryData = refData < 0 ? 0xFFFFFFFFu : static_cast<quint32>(refData);
+    shape->refSkin = refSkin < 0 ? 0xFFFFFFFFu : static_cast<quint32>(refSkin);
+    shape->properties = properties;
+    shape->localTranslation = translation;
+    shape->localScale = nodeScale;
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 3; ++col)
+            shape->rotationMatrix[row][col] = rotRows[row][col];
+    consumed = file.pos() - start;
+    return shape;
+}
+
+// NiGeometryData: the channels both triangle data blocks share - group id,
+// vertex/normal/colour/UV arrays and the trailing consistency fields.
+bool parseGeometryDataChannels(Reader& r, const Header& h, NifTriShapeData& data,
+                               quint16& numVerticesOut)
+{
+    if (h.version >= 167837810u) r.u32();            // group_id
+    const quint16 numVertices = r.u16();
+    if (!r.ok || numVertices > 1000000u) return false;
+    numVerticesOut = numVertices;
+    if (h.version >= 167837696u) { r.u8(); r.u8(); } // keep/compress flags
+    // The pre-10.x containers write every presence flag as a whole u32; from
+    // there on it is a single byte.
+    const bool wideFlags = h.version <= 67240448u;
+    // The wide form is a plain boolean word: its value is whatever the writer
+    // stored, so only zero/non-zero is meaningful. The byte form is an enum.
+    const quint32 hasVertices = wideFlags ? r.u32() : r.u8();
+    if (!r.ok || (!wideFlags && hasVertices > 1)) return false;
+    if (hasVertices) {
+        for (quint16 v = 0; v < numVertices; ++v) {
+            NiPoint3 p;
+            p.x = r.f32(); p.y = r.f32(); p.z = r.f32();
+            data.vertices.append(p);
+        }
+    }
+    quint16 dataFlags = 0;
+    if (h.version >= 167772416u) dataFlags = r.u16();
+    if (h.bsVersion >= 83u) r.u32(); // Skyrim/FO4 BSVertexDesc / extra field on NiGeometryData
+    const quint32 hasNormals = wideFlags ? r.u32() : r.u8();
+    if (!r.ok || (!wideFlags && hasNormals > 1)) return false;
+    if (hasNormals) {
+        for (quint16 v = 0; v < numVertices; ++v) {
+            NiPoint3 n;
+            n.x = r.f32(); n.y = r.f32(); n.z = r.f32();
+            data.normals.append(n);
+        }
+    }
+    if (h.version >= 167837696u && hasNormals && (dataFlags & 4096u) != 0)
+        r.skip(qint64(numVertices) * 24);            // tangents, bitangents
+    r.skip(16);                                      // bounding sphere
+    const quint32 hasVertexColors = wideFlags ? r.u32() : r.u8();
+    if (!r.ok || (!wideFlags && hasVertexColors > 1)) return false;
+    if (hasVertexColors) {
+        for (quint16 v = 0; v < numVertices; ++v) {
+            NiColorRGBA c;
+            c.r = r.f32(); c.g = r.f32(); c.b = r.f32(); c.a = r.f32();
+            data.vertexColors.append(c);
+        }
+    }
+    // The old generations moved the flags and the has_uv byte behind the
+    // colours, and there a uv set only exists when the vertices do.
+    bool hasUvField = true;
+    if (h.version <= 67240448u) dataFlags = r.u16();
+    if (h.version <= 67108866u) hasUvField = r.u32() != 0;
+    const quint32 uvSets = hasUvField ? (dataFlags & 63u) : 0u;
+    if (uvSets > 0 && (h.version > 67240448u || hasVertices)) {
+        for (quint16 v = 0; v < numVertices; ++v) {
+            NiPoint2 uv;
+            uv.u = r.f32(); uv.v = r.f32();
+            data.uvs.append(uv);
+        }
+        if (uvSets > 1) r.skip(qint64(numVertices) * 8 * (uvSets - 1));
+    }
+    if (h.version >= 167772416u) r.u16();            // consistency flags
+    if (h.version >= 335544324u) r.u32();            // additional data ref
+    return r.ok;
+}
+
+// NiTriShapeData: NiGeometryData, then the triangle header and index array.
+// The two triangle counts are u16 with two unnamed bytes after them; the
+// has-triangles flag only exists from 10.1.0.0 on.
+NifTriShapeData* parseTriShapeData(QFile& file, const Header& h, quint32 index, qint64& consumed)
+{
+    QDataStream s(&file);
+    s.setByteOrder(QDataStream::LittleEndian);
+    Reader r{ s, file.size() };
+    if (!file.seek(h.offsets[index])) return nullptr;
+    const qint64 start = file.pos();
+
+    auto* data = new NifTriShapeData();
+    data->className = QStringLiteral("NiTriShapeData");
+    data->dataRef = index;
+    quint16 numVertices = 0;
+    if (!parseGeometryDataChannels(r, h, *data, numVertices)) { delete data; return nullptr; }
+
+    const quint32 numTriangles = r.u16();
+    if (h.version >= 167772416u) {
+        r.u16();                                     // num_triangle_points
+        r.skip(2);                                   // unnamed
+    } else {
+        r.u32();                                     // num_triangle_points (u32 here)
+    }
+    if (!r.ok || numTriangles > 10000000u) { delete data; return nullptr; }
+    // Before 10.0.0.3 the index array is unconditional and there is no flag.
+    bool hasTriangles = h.version <= 167772418u;
+    if (h.version >= 167837696u) hasTriangles = r.u8() != 0;
+    if (!r.ok) { delete data; return nullptr; }
+    if (hasTriangles) {
+        for (quint32 t = 0; t < numTriangles * 3; ++t) {
+            const quint16 idx = r.u16();
+            if (!r.ok || idx >= numVertices) { delete data; return nullptr; }
+            data->indices.append(idx);
+        }
+    }
+    if (h.version >= 50397184u) {
+        const quint32 numMatchGroups = r.u16();
+        if (!r.ok || numMatchGroups > 10000000u) { delete data; return nullptr; }
+        for (quint32 g = 0; g < numMatchGroups; ++g) {
+            const quint32 n = r.u16();
+            if (!r.ok || n > 10000u) { delete data; return nullptr; }
+            r.skip(qint64(n) * 2);
+        }
+    }
+    if (!r.ok) { delete data; return nullptr; }
+    consumed = file.pos() - start;
+    return data;
+}
+
+// NiTriStripsData: NiGeometryData, then the strip table. No index array
+// follows - the triangles are implicit in each strip's point run (n points give
+// n-2 triangles with alternating winding), which is why the strip point counts
+// are all the block holds.
+NifTriShapeData* parseTriStripsData(QFile& file, const Header& h, quint32 index, qint64& consumed)
+{
+    QDataStream s(&file);
+    s.setByteOrder(QDataStream::LittleEndian);
+    Reader r{ s, file.size() };
+    if (!file.seek(h.offsets[index])) return nullptr;
+    const qint64 start = file.pos();
+
+    auto* data = new NifTriShapeData();
+    data->className = QStringLiteral("NiTriShapeData");
+    data->dataRef = index;
+    quint16 numVertices = 0;
+    if (!parseGeometryDataChannels(r, h, *data, numVertices)) { delete data; return nullptr; }
+
+    const quint32 numTriangles = r.u16();
+    const quint16 numStrips = r.u16();
+    // A single imperial-city mesh has 5,732 strips, so the bound has to be
+    // generous; the point runs are what actually bound the block.
+    if (!r.ok || numTriangles > 10000000u || numStrips > 100000u) { delete data; return nullptr; }
+    QVector<quint16> stripLengths;
+    stripLengths.reserve(numStrips);
+    for (quint16 i = 0; i < numStrips; ++i)
+        stripLengths.append(r.u16());
+    if (!r.ok) { delete data; return nullptr; }
+    bool hasPoints = true;
+    if (h.version >= 167772419u) hasPoints = r.u8() != 0;
+    if (!r.ok) { delete data; return nullptr; }
+
+    for (quint16 strip = 0; strip < numStrips && hasPoints; ++strip) {
+        const quint16 count = stripLengths.at(strip);
+        QVector<quint16> points;
+        points.reserve(count);
+        for (quint16 i = 0; i < count; ++i) {
+            const quint16 p = r.u16();
+            if (!r.ok || p >= numVertices) { delete data; return nullptr; }
+            points.append(p);
+        }
+        for (int i = 0; i + 2 < points.size(); ++i) {
+            const quint16 a = points.at(i);
+            const quint16 b = points.at(i + 1);
+            const quint16 c = points.at(i + 2);
+            const bool odd = (i % 2) != 0;
+            data->indices.append(a);
+            data->indices.append(odd ? c : b);
+            data->indices.append(odd ? b : c);
+        }
+    }
+    consumed = file.pos() - start;
+    return data;
+}
+
+// NiTexturingProperty: an apply-mode/count pair, then per-slot flags each
+// guarding a TexDesc. Only the base slot's texture ref is kept - that is the
+// diffuse map. The bump slot also carries three extra fields.
+NifTexturingProperty* parseTexturingProperty(QFile& file, const Header& h, quint32 index,
+                                             qint64& consumed)
+{
+    QDataStream s(&file);
+    s.setByteOrder(QDataStream::LittleEndian);
+    Reader r{ s, file.size() };
+    if (!file.seek(h.offsets[index])) return nullptr;
+    const qint64 start = file.pos();
+
+    QString name;
+    if (!parseNetPrefix(r, h, name)) return nullptr;
+    if (h.version <= 167772418u) r.u16();
+    else if (h.version >= 335609859u) r.u32();
+    quint32 count = 0;
+    if (h.version >= 50528269u && h.version <= 335609857u) {
+        r.u32();                          // apply_mode
+        count = r.u32();
+    } else {
+        count = r.u32();
+    }
+    if (!r.ok || count > 32u) return nullptr;
+
+    auto* prop = new NifTexturingProperty();
+    prop->dataRef = index;
+    for (quint32 i = 0; i < count; ++i) {
+        // The pre-10.x containers write the per-slot flag as a whole u32.
+        const bool present = h.version <= 67240448u ? r.u32() != 0 : r.u8() != 0;
+        if (!present) continue;
+        const qint32 ref = r.i32();        // source texture
+        if (!r.ok) { delete prop; return nullptr; }
+        if (h.version > 50397184u) {
+            if (h.version <= 335544325u) { r.u32(); r.u32(); }   // clamp, filter
+            if (h.version >= 335609859u) r.u32();                // flags
+            if (h.version >= 335872004u) r.u32();                // max_anisotropy
+            if (h.version <= 335544325u) r.u32();                // uv_set
+            if (h.version <= 168034305u) { r.u16(); r.u16(); }   // ps2 pair
+            if (h.version <= 67174412u) r.u16();                 // unknown_short_1
+            if (h.version >= 167837696u) {
+                if (r.u8()) r.skip(8 + 8 + 4 + 4 + 8);           // texture transform
+            }
+        }
+        if (i == 5) r.skip(8 + 16);        // bump luma scale/offset + matrix
+        else if (h.version >= 335675397u && i == 7) r.f32();
+        if (i == 0 && ref >= 0 && ref < static_cast<qint32>(h.numBlocks))
+            prop->refBaseTexture = static_cast<quint32>(ref);
+        if (!r.ok) { delete prop; return nullptr; }
+    }
+    if (h.version >= 167772416u) {
+        const quint32 numShaderTextures = r.u32();
+        if (!r.ok || numShaderTextures > 1000u) { delete prop; return nullptr; }
+        r.skip(qint64(numShaderTextures) * 4);
+    }
+    if (!r.ok) { delete prop; return nullptr; }
+    consumed = file.pos() - start;
+    return prop;
+}
+
+// NiSourceTexture: external flag, file name, pixel data ref, format
+// preferences, is-static and the render flags. The file name is what the
+// renderer needs; the pixel data stays in the game's archive.
+NifTexture* parseSourceTexture(QFile& file, const Header& h, quint32 index, qint64& consumed)
+{
+    QDataStream s(&file);
+    s.setByteOrder(QDataStream::LittleEndian);
+    Reader r{ s, file.size() };
+    if (!file.seek(h.offsets[index])) return nullptr;
+    const qint64 start = file.pos();
+
+    QString name;
+    if (!parseNetPrefix(r, h, name)) return nullptr;
+    const quint8 useExternal = r.u8();
+    if (h.version <= 167772419u && useExternal == 0) r.u8();   // use_internal
+    QString fileName;
+    if (h.version >= 0x14020005u) {
+        const quint32 idx = r.u32();
+        if (r.ok && idx < static_cast<quint32>(h.strings.size()))
+            fileName = h.strings.at(idx);
+    } else {
+        fileName = r.sizedString();
+    }
+    if (!r.ok) return nullptr;
+    if (h.version >= 167772420u) r.u32();                      // pixel_data
+    r.skip(12);                                                // format prefs
+    r.u8();                                                    // is_static
+    if (h.version >= 167837799u) r.u8();                       // direct_render
+    if (h.version >= 335675396u) r.u8();                       // persist_render
+    if (!r.ok) return nullptr;
+
+    auto* tex = new NifTexture();
+    tex->dataRef = index;
+    tex->className = QStringLiteral("NiSourceTexture");
+    tex->textureFile = fileName;
+    consumed = file.pos() - start;
+    return tex;
+}
+
+// NiMaterialProperty: colours, glossiness and alpha. The ambient/diffuse pair
+// only exists while bsVersion is below 26.
+NifMaterial* parseMaterialProperty(QFile& file, const Header& h, quint32 index, qint64& consumed)
+{
+    QDataStream s(&file);
+    s.setByteOrder(QDataStream::LittleEndian);
+    Reader r{ s, file.size() };
+    if (!file.seek(h.offsets[index])) return nullptr;
+    const qint64 start = file.pos();
+
+    QString name;
+    if (!parseNetPrefix(r, h, name)) return nullptr;
+    if (h.version >= 50331648u && h.version <= 167772418u) r.u16();   // flags
+
+    auto* mat = new NifMaterial();
+    mat->dataRef = index;
+    mat->className = QStringLiteral("NiMaterialProperty");
+    // Without a diffuse field in the block the shape is unmodulated, which is
+    // white, not black.
+    mat->diffuseColor = NiColorRGBA{1.0f, 1.0f, 1.0f, 1.0f};
+    auto readColor = [&r](NiColorRGBA& c) {
+        c.r = r.f32(); c.g = r.f32(); c.b = r.f32();
+    };
+    // Ambient and diffuse were folded into the specular block before bsVersion
+    // 26; older streams carry all three.
+    if (h.bsVersion < 26) {
+        readColor(mat->ambientColor);
+        readColor(mat->diffuseColor);
+    }
+    readColor(mat->specularColor);
+    NiColorRGBA emissive;
+    readColor(emissive);
+    mat->specularExponent = r.f32();     // glossiness
+    mat->opacity = r.f32();
+    if (h.bsVersion > 21) r.f32();       // emissive_mult
+    if (!r.ok) { delete mat; return nullptr; }
+    mat->emission = emissive.r;
+    consumed = file.pos() - start;
+    return mat;
 }
 
 } // namespace Gamebryo
@@ -1994,6 +2632,76 @@ static bool loadRealNif(NifParser& parser, const QString& fileName)
 // NifParser
 // ---------------------------------------------------------------------------
 
+// Texture paths live two hops from the shape: shell -> shader property ->
+// BSShaderTextureSet, or (older streams) shell -> NiTexturingProperty ->
+// NiSourceTexture. Resolving them here keeps extractGeometry's walk over nodes
+// unchanged and lets every generation share one link-up.
+static void applyShaderProperties(const QMap<quint32, NifObject*>& blocks)
+{
+    for (auto it = blocks.constBegin(); it != blocks.constEnd(); ++it) {
+        auto* shape = dynamic_cast<NifTriShape*>(it.value());
+        if (!shape) continue;
+        if (shape->refShader != 0xFFFFFFFFu) {
+            auto* mat = dynamic_cast<NifMaterialRef*>(blocks.value(shape->refShader));
+            if (mat && mat->refTextureSet != 0xFFFFFFFFu) {
+                auto* set = dynamic_cast<NifTextureSet*>(blocks.value(mat->refTextureSet));
+                if (set) shape->texturePaths = set->texturePaths;
+            }
+        }
+        if (!shape->texturePaths.isEmpty()) continue;
+        for (quint32 ref : shape->properties) {
+            auto* texProp = dynamic_cast<NifTexturingProperty*>(blocks.value(ref));
+            if (!texProp || texProp->refBaseTexture == 0xFFFFFFFFu) continue;
+            auto* tex = dynamic_cast<NifTexture*>(blocks.value(texProp->refBaseTexture));
+            if (!tex || tex->textureFile.isEmpty()) continue;
+            shape->texturePaths = QStringList{ tex->textureFile };
+            break;
+        }
+    }
+}
+
+namespace Gamebryo {
+
+// A NetImmerse 4.x container has none of the Gamebryo header: no type table, no
+// block sizes, and each block carries its type inline. NifBlockFile already
+// parses that header and can recover the block boundaries by walking the
+// payloads, so the Header is built from its result rather than re-read here.
+bool parseNetImmerseHeader(const QString& fileName, Header& h, QString& error)
+{
+    NifBlockFile probe;
+    if (!probe.load(fileName)) {
+        error = QStringLiteral("not a NIF container");
+        return false;
+    }
+    if (!probe.isNetImmerse()) {
+        error = QStringLiteral("Gamebryo header not understood");
+        return false;
+    }
+    if (!probe.hasIndividualBlocks() || probe.count() == 0) {
+        error = QStringLiteral("no block split (unsupported container version): %1")
+                    .arg(probe.lastWalkError());
+        return false;
+    }
+
+    h = Header();
+    h.version = probe.version();
+    h.versionText = probe.headerVersion();
+    h.bsVersion = probe.bsVersion();
+    h.numBlocks = static_cast<quint32>(probe.count());
+    h.offsets.reserve(probe.count());
+    h.blockSize.reserve(probe.count());
+    for (int i = 0; i < probe.count(); ++i) {
+        const NifBlockFile::Block& block = probe.block(i);
+        h.blockTypes.append(block.type);
+        h.typeIndex.append(static_cast<quint16>(i));
+        h.offsets.append(probe.walkedBlockOffset(i));
+        h.blockSize.append(static_cast<quint32>(block.data.size()));
+    }
+    return true;
+}
+
+} // namespace Gamebryo
+
 static bool loadRealNifGamebryo(NifParser& parser, const QString& fileName)
 {
     QFile file(fileName);
@@ -2004,8 +2712,13 @@ static bool loadRealNifGamebryo(NifParser& parser, const QString& fileName)
 
     Gamebryo::Header header;
     if (!Gamebryo::parseHeader(file, header)) {
-        LOG_ERROR(QString("Not a supported Gamebryo NIF: %1").arg(fileName));
-        return false;
+        // NetImmerse 4.x containers (Morrowind) predate the Gamebryo header.
+        QString reason;
+        if (!Gamebryo::parseNetImmerseHeader(fileName, header, reason)) {
+            LOG_ERROR(QString("Not a supported NIF: %1 (%2)").arg(fileName, reason));
+            parser.setLoadError(reason);
+            return false;
+        }
     }
 
     // Index-based dispatch: every block is seekable by its declared size, so
@@ -2023,6 +2736,8 @@ static bool loadRealNifGamebryo(NifParser& parser, const QString& fileName)
         NifBlockFile probe;
         if (!probe.load(fileName) || !probe.hasIndividualBlocks()) {
             LOG_INFO(QString("no usable block split for %1").arg(fileName));
+            parser.setLoadError(
+                QStringLiteral("no block split (unsupported container version)"));
             return false;
         }
         header.offsets.reserve(header.numBlocks);
@@ -2040,6 +2755,8 @@ static bool loadRealNifGamebryo(NifParser& parser, const QString& fileName)
         if (header.offsets.size() != header.numBlocks) {
             LOG_INFO(QString("block split covers %1 of %2 blocks in %3")
                          .arg(header.offsets.size()).arg(header.numBlocks).arg(fileName));
+            parser.setLoadError(
+                QStringLiteral("no block split (unsupported container version)"));
             return false;
         }
         // walkedBlockOffset is measured from the start of the region, which is
@@ -2053,28 +2770,58 @@ static bool loadRealNifGamebryo(NifParser& parser, const QString& fileName)
         qDeleteAll(blocks);
         return false;
     };
+    // Declared type of block 0, for messages: className is what the reader
+    // recognised, the header table is what the file says.
+    const QString rootType = header.blockTypes.at(header.typeIndex.at(0));
+    bool hasShapeBlocks = false;
     for (quint32 i = 0; i < header.numBlocks; ++i) {
         const QString& type = header.blockTypes.at(header.typeIndex.at(i));
+        if (Gamebryo::isShapeType(type))
+            hasShapeBlocks = true;
         NifObject* obj = nullptr;
-        if (type == QLatin1String("NiNode")) {
-            qint64 consumed = 0;
-            obj = Gamebryo::parseNode(file, header, i, consumed);
-            if (!obj || consumed != static_cast<qint64>(header.blockSize[i]))
-                { delete obj; obj = new NifObject(); }
-            else
-                obj->className = QStringLiteral("NiNode");
-        } else if (type == QLatin1String("BSFaceGenNiNode")) {
+        if (type == QLatin1String("BSFaceGenNiNode")) {
             qint64 consumed = 0;
             obj = Gamebryo::parseFaceGenNode(file, header, i, consumed);
             if (!obj || consumed != static_cast<qint64>(header.blockSize[i]))
                 { delete obj; obj = new NifObject(); }
             // className already "BSFaceGenNiNode" on success.
+        } else if (Gamebryo::kNodeTypes.contains(type)) {
+            // Node subclasses append their own tails after the NiNode body, so
+            // the prefix is accepted when it fits: children and TRS - the only
+            // fields rendering reads - all sit in the shared prefix.
+            qint64 consumed = 0;
+            obj = Gamebryo::parseNode(file, header, i, consumed);
+            if (!obj || consumed <= 0 || consumed > static_cast<qint64>(header.blockSize[i]))
+                { delete obj; obj = new NifObject(); }
+            else
+                obj->className = type;
         } else if (type == QLatin1String("BSGeometry")) {
             qint64 consumed = 0;
             obj = Gamebryo::parseGeometry(file, header, i, externalMeshes, consumed);
             if (!obj || consumed != static_cast<qint64>(header.blockSize[i]))
                 { delete obj; obj = new NifObject(); }
             // className already "BSGeometry" on success.
+        } else if (type == QLatin1String("BSTriShape")
+                   || type == QLatin1String("BSSubIndexTriShape")
+                   || type == QLatin1String("BSMeshLODTriShape")) {
+            // The sub-index and LOD variants append their own arrays after the
+            // BSTriShape payload, which is why the consumed prefix is allowed
+            // to be shorter than the block.
+            qint64 consumed = 0;
+            NifTriShapeData* data = nullptr;
+            obj = Gamebryo::parseTriShapeInline(file, header, i, data, consumed);
+            if (!obj || consumed <= 0 || consumed > static_cast<qint64>(header.blockSize[i])) {
+                delete obj;
+                delete data;
+                obj = new NifObject();
+            } else {
+                // Synthetic data key, the same pattern the external .mesh
+                // blocks use: there is no NiTriShapeData block to point at.
+                const quint32 key = 0x40000000u | i;
+                blocks.insert(key, data);
+                static_cast<NifTriShape*>(obj)->refGeometryData = key;
+                obj->className = type;
+            }
         } else if (type == QLatin1String("BSSkin::Instance")) {
             qint64 consumed = 0;
             obj = Gamebryo::parseSkinInstance(file, header, i, consumed);
@@ -2090,10 +2837,63 @@ static bool loadRealNifGamebryo(NifParser& parser, const QString& fileName)
             obj = Gamebryo::parseSkinAttach(file, header, i, consumed);
             if (!obj || consumed != static_cast<qint64>(header.blockSize[i]))
                 { delete obj; obj = new NifObject(); }
-        } else if (type == QLatin1String("BSLightingShaderProperty")) {
+        } else if (type == QLatin1String("NiTriShape") || type == QLatin1String("NiTriStrips")) {
+            // A MaterialData tail varies with the stream version, so the prefix
+            // is accepted when it fits inside the declared size.
             qint64 consumed = 0;
-            obj = Gamebryo::parseLightingShader(file, header, i, consumed);
+            obj = Gamebryo::parseTriBasedGeom(file, header, i, consumed);
+            if (!obj || consumed <= 0 || consumed > static_cast<qint64>(header.blockSize[i])) {
+                LOG_WARNING(QString("block %1 (%2): read %3 of %4 byte(s); ignored")
+                                .arg(i).arg(type).arg(consumed).arg(header.blockSize.at(i)));
+                delete obj;
+                obj = new NifObject();
+            } else {
+                obj->className = type;
+            }
+        } else if (type == QLatin1String("NiTriShapeData")) {
+            qint64 consumed = 0;
+            obj = Gamebryo::parseTriShapeData(file, header, i, consumed);
+            if (!obj || consumed != static_cast<qint64>(header.blockSize[i])) {
+                LOG_WARNING(QString("block %1 (%2): read %3 of %4 byte(s); ignored")
+                                .arg(i).arg(type).arg(consumed).arg(header.blockSize.at(i)));
+                delete obj;
+                obj = new NifObject();
+            }
+        } else if (type == QLatin1String("NiTriStripsData")) {
+            qint64 consumed = 0;
+            obj = Gamebryo::parseTriStripsData(file, header, i, consumed);
             if (!obj || consumed != static_cast<qint64>(header.blockSize[i]))
+                { delete obj; obj = new NifObject(); }
+        } else if (type == QLatin1String("NiTexturingProperty")) {
+            qint64 consumed = 0;
+            obj = Gamebryo::parseTexturingProperty(file, header, i, consumed);
+            if (!obj || consumed != static_cast<qint64>(header.blockSize[i]))
+                { delete obj; obj = new NifObject(); }
+        } else if (type == QLatin1String("NiSourceTexture")) {
+            qint64 consumed = 0;
+            obj = Gamebryo::parseSourceTexture(file, header, i, consumed);
+            if (!obj || consumed != static_cast<qint64>(header.blockSize[i]))
+                { delete obj; obj = new NifObject(); }
+        } else if (type == QLatin1String("NiMaterialProperty")) {
+            qint64 consumed = 0;
+            obj = Gamebryo::parseMaterialProperty(file, header, i, consumed);
+            if (!obj || consumed != static_cast<qint64>(header.blockSize[i]))
+                { delete obj; obj = new NifObject(); }
+        } else if (type == QLatin1String("BSShaderTextureSet")) {
+            qint64 consumed = 0;
+            obj = Gamebryo::parseTextureSet(file, header, i, consumed);
+            if (!obj || consumed != static_cast<qint64>(header.blockSize[i]))
+                { delete obj; obj = new NifObject(); }
+        } else if (type == QLatin1String("BSLightingShaderProperty")
+                   || type == QLatin1String("BSEffectShaderProperty")) {
+            qint64 consumed = 0;
+            // Starfield (bsVersion 173) keeps the 12-byte .mat shell; every
+            // older generation carries the full shader property layout.
+            if (header.bsVersion >= 155)
+                obj = Gamebryo::parseLightingShader(file, header, i, consumed);
+            else
+                obj = Gamebryo::parseBsShaderProperty(file, header, i, consumed);
+            if (!obj || consumed <= 0 || consumed > static_cast<qint64>(header.blockSize[i]))
                 { delete obj; obj = new NifObject(); }
         } else {
             obj = new NifObject();
@@ -2107,6 +2907,8 @@ static bool loadRealNifGamebryo(NifParser& parser, const QString& fileName)
 
     LOG_INFO(QString("Parsed %1 Gamebryo blocks (%2 external meshes)")
                  .arg(blocks.size()).arg(externalMeshes.size()));
+
+    applyShaderProperties(blocks);
 
     // Resolve external meshes: decode each shell's first resolvable slot
     // into a synthetic data block so extractGeometry picks up real
@@ -2164,9 +2966,24 @@ static bool loadRealNifGamebryo(NifParser& parser, const QString& fileName)
         }
     }
 
-    auto* rootNode = dynamic_cast<NifNode*>(blocks.value(0));
+    // Block 0 is the root only by convention: 16 shipped Morrowind meshes (armor
+    // and body parts, lava, sotha gears) have no NiNode at all and open straight
+    // on their NiTriShape or NiBSAnimationNode. Wrapping the block in an empty
+    // node lets the same walk below apply, and the shape keeps its own transform
+    // because extractGeometry treats it as a child.
+    NifNode* rootNode = dynamic_cast<NifNode*>(blocks.value(0));
+    bool syntheticRoot = false;
+    if (!rootNode && dynamic_cast<NifAVObject*>(blocks.value(0)) != nullptr) {
+        rootNode = new NifNode();
+        rootNode->className = QStringLiteral("NiNode");
+        rootNode->dataRef = 0;
+        rootNode->children.append(0);
+        syntheticRoot = true;   // not in blocks, so the teardown below must free it
+    }
     if (!rootNode) {
         LOG_ERROR("No NiNode root block in Gamebryo NIF");
+        parser.setLoadError(QStringLiteral("root block is %1, not a node")
+                                .arg(header.blockTypes.at(header.typeIndex.at(0))));
         return fail();
     }
 
@@ -2178,6 +2995,19 @@ static bool loadRealNifGamebryo(NifParser& parser, const QString& fileName)
 
     QMap<quint32, Node*> refToNode;
     extractGeometry(blocks, rootNode, ourRoot, &refToNode);
+
+    // A container that names shape blocks but produced no geometry cannot be
+    // drawn, so it is a failed load and not an empty success. Starfield
+    // BSWeakReferenceNode shells are exempt: their geometry lives in external
+    // .mesh streams, so zero local shapes is the shipped shape of that file.
+    if (parser.shapeCount() == 0 && externalMeshes.isEmpty() && hasShapeBlocks) {
+        parser.setLoadError(QStringLiteral("no geometry in %1 blocks (root %2)")
+                                .arg(header.numBlocks).arg(rootType));
+        parser.setRoot(nullptr);
+        delete ourRoot;
+        if (syntheticRoot) delete rootNode;
+        return fail();
+    }
 
     // Attach keyframe data to the nodes that reference it. The block-level
     // container is used rather than decoding controller blocks here, because
@@ -2307,15 +3137,20 @@ bool NifParser::attachSkeleton(const QString& skeletonPath)
 bool NifParser::loadFile(const QString& fileName)
 {
     LOG_INFO(QString("Loading NIF file: %1").arg(fileName));
+    m_lastError.clear();
 
     // Route by magic: real Gamebryo binaries go to the index-based reader,
     // everything else keeps the dialect path.
+    bool containerMagic = false;
     {
         QFile probe(fileName);
         if (probe.open(QIODevice::ReadOnly)) {
             const QByteArray head = probe.read(8);
             probe.close();
-            if (head == "Gamebryo") {
+            containerMagic = head == "Gamebryo" || head == "NetImmer";
+            // NetImmerse containers take the same reader: the only difference is
+            // which header parser fills the block table.
+            if (head == "Gamebryo" || head == "NetImmer") {
                 m_externalMeshes.clear();
                 if (loadRealNifGamebryo(*this, fileName)) {
                     LOG_INFO("NIF file loaded successfully (Gamebryo 20.2.0.7)");
@@ -2335,7 +3170,23 @@ bool NifParser::loadFile(const QString& fileName)
         return true;
     }
 
-    // Fall back to simplified internal format
+    if (loadDialectFile(fileName)) {
+        LOG_INFO("NIF file loaded successfully (simplified format)");
+        return true;
+    }
+
+    // Every reader refused the file. Keep the most specific reason the
+    // Gamebryo reader recorded; it names the block that stopped it.
+    if (m_lastError.isEmpty()) {
+        m_lastError = containerMagic
+            ? QStringLiteral("not a Gamebryo or NetImmerse container")
+            : QStringLiteral("not a NIF container");
+    }
+    return false;
+}
+
+bool NifParser::loadDialectFile(const QString& fileName)
+{
     root = nullptr;
 
     QFile file(fileName);
@@ -2393,7 +3244,6 @@ bool NifParser::loadFile(const QString& fileName)
     LOG_INFO(QString("Loaded %1 shapes, %2 vertices")
                  .arg(root->shapes.size())
                  .arg(totalVertexCount()));
-    LOG_INFO("NIF file loaded successfully (simplified format)");
     return true;
 }
 

@@ -3,6 +3,8 @@
 #include "esmwriter.hpp"
 #include "subrecordreplay.hpp"
 
+#include <cstring>
+
 void LighRecord::load(ESMReader& esm, bool)
 {
     esm.readHeader(); formId = esm.currentFormId();
@@ -38,18 +40,23 @@ void LighRecord::load(ESMReader& esm, bool)
                 handled = true;
                 break;
             case 'DATA':
+            {
                 hasData = true;
-                if (esm.subLeft() >= 4) time = esm.readType<qint32>();
-                if (esm.subLeft() >= 4) radius = esm.readType<quint32>();
-                if (esm.subLeft() >= 4) color = esm.readType<quint32>();
-                if (esm.subLeft() >= 4) lightFlags = esm.readType<quint32>();
-                if (esm.subLeft() >= 4) falloff = esm.readType<float>();
-                if (esm.subLeft() >= 4) fov = esm.readType<float>();
-                if (esm.subLeft() >= 4) value = esm.readType<quint32>();
-                if (esm.subLeft() >= 4) weight = esm.readType<float>();
-                if (esm.subLeft() > 0) esm.skip(static_cast<int>(esm.subLeft()));
+                QByteArray data;
+                esm.readRawSubData(data);
+                dataWidth = static_cast<quint8>(qMin<qsizetype>(32, data.size()));
+                if (data.size() >= 4) std::memcpy(&time, data.constData() + 0, 4);
+                if (data.size() >= 8) std::memcpy(&radius, data.constData() + 4, 4);
+                if (data.size() >= 12) std::memcpy(&color, data.constData() + 8, 4);
+                if (data.size() >= 16) std::memcpy(&lightFlags, data.constData() + 12, 4);
+                if (data.size() >= 20) std::memcpy(&falloff, data.constData() + 16, 4);
+                if (data.size() >= 24) std::memcpy(&fov, data.constData() + 20, 4);
+                if (data.size() >= 28) std::memcpy(&value, data.constData() + 24, 4);
+                if (data.size() >= 32) std::memcpy(&weight, data.constData() + 28, 4);
+                dataExtra = data.mid(32);
                 handled = true;
                 break;
+            }
             default: break;
         }
         if (handled) continue;
@@ -103,15 +110,18 @@ void LighRecord::save(ESMWriter& esm) const
     };
     const auto writeData = [&]()
     {
+        const quint8 w = dataWidth == 0 ? 32 : dataWidth;
         esm.startSubRecord('DATA');
         esm.writeType<qint32>(time);
-        esm.writeType<quint32>(radius);
-        esm.writeType<quint32>(color);
-        esm.writeType<quint32>(lightFlags);
-        esm.writeType<float>(falloff);
-        esm.writeType<float>(fov);
-        esm.writeType<quint32>(value);
-        esm.writeType<float>(weight);
+        if (w >= 8) esm.writeType<quint32>(radius);
+        if (w >= 12) esm.writeType<quint32>(color);
+        if (w >= 16) esm.writeType<quint32>(lightFlags);
+        if (w >= 20) esm.writeType<float>(falloff);
+        if (w >= 24) esm.writeType<float>(fov);
+        if (w >= 28) esm.writeType<quint32>(value);
+        if (w >= 32) esm.writeType<float>(weight);
+        if (!dataExtra.isEmpty())
+            esm.writeRawData(dataExtra.constData(), dataExtra.size());
         esm.endSubRecord();
     };
 
@@ -176,6 +186,8 @@ void LighRecord::blank()
     fade = 0.0f;
     value = 0;
     weight = 0.0f;
+    dataExtra.clear();
+    dataWidth = 32;
     rawSubRecords.clear();
     loadOrder.clear();
     hasFlags = false;

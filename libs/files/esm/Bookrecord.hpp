@@ -23,6 +23,7 @@ struct BookRecord {
     quint8 flagsWidth = 4;
     quint32 dataValue = 0;
     float dataWeight = 0.0f;
+    QByteArray dataExtra;
     bool hasData = false;
     void load(ESMReader& esm, bool base);
     void save(ESMWriter& esm) const;
@@ -35,6 +36,7 @@ inline bool operator==(const BookRecord& l, const BookRecord& r)
     return l.editorId == r.editorId && l.formId == r.formId && l.flags == r.flags
         && l.pageCount == r.pageCount && l.pages == r.pages
         && l.iconPath == r.iconPath && l.modelPath == r.modelPath
+        && l.dataExtra == r.dataExtra
         && l.rawSubRecords == r.rawSubRecords;
 }
 

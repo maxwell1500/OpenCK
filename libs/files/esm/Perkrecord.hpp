@@ -15,10 +15,12 @@ struct PerkRecord {
     QString description;
     QString requirements;
     QString iconPath;
+    QString fnamPath;
     QVector<quint32> conditions;
     QVector<RawSubRecord> rawSubRecords;
     QVector<NAME> loadOrder;
     bool hasFlags = false;
+    bool hasFnam = false;
     NAME flagsSpelling = NAME('FNAM');
     quint8 flagsWidth = 4;
     QVector<QByteArray> descRaws;
@@ -32,7 +34,7 @@ inline bool operator==(const PerkRecord& l, const PerkRecord& r)
 {
     return l.editorId == r.editorId && l.formId == r.formId && l.flags == r.flags
         && l.description == r.description && l.requirements == r.requirements
-        && l.iconPath == r.iconPath && l.conditions == r.conditions
+        && l.iconPath == r.iconPath && l.fnamPath == r.fnamPath && l.conditions == r.conditions
         && l.rawSubRecords == r.rawSubRecords && l.components == r.components;
 }
 

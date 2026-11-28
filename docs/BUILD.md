@@ -8,7 +8,7 @@
    - Or use the Qt Online Installer (select *Qt 6.5.3 → MSVC 2019 64-bit*).
    - The editor needs the Qt3D modules too (`qt3d` in the installer, or
      `modules: qt3d` in aqt/CI).
-   - Format support spans Qt 5.15–6.5, but 6.5.3 is what CI uses.
+   - Format support requires Qt 6.5 or newer; 6.5.3 is what CI uses.
 
 ## Build
 
@@ -37,7 +37,7 @@ Get-ChildItem build\bin\Debug\test_*.exe | ForEach-Object {
 ```
 
 CTest (registered suite — some tests only register when a real game data
-install is present, see `docs/REMAINING_WORK_PLAN.md` Phase A/A6):
+install is present, see `../REMAINING.md`):
 
 ```powershell
 ctest --test-dir build -C Debug --output-on-failure
@@ -50,7 +50,7 @@ Tests write their log files to `build/test-logs/` (`OPENCK_LOG_DIR`) so
 
 Same commands with `--config Release`. The full Release gate (build + 100%
 CTest + installer) runs automatically on GitHub Actions — a clean CI run is
-the release-parity signal (see Phase B/B5 in `docs/REMAINING_WORK_PLAN.md`).
+the release-parity signal (see the release checklist in `../REMAINING.md`).
 
 ## CI
 

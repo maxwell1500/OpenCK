@@ -157,6 +157,7 @@ void TestTes3RoundTrip::testPerTypeCounts()
             QFAIL("continueLoading did not converge");
     }
 
+
     struct Expect { NAME code; CkId::Type type; int count; };
     const Expect expect[] = {
         { NAME('GMST'), CkId::Type_Gmst, 1449 },

@@ -81,9 +81,9 @@ const QKeySequence WeatherLight = QKeySequence("Shift+F11");
 const QKeySequence Navmesh = QKeySequence("F12");
 const QKeySequence WaterEditor = QKeySequence("Ctrl+F11");
 const QKeySequence CellTransitions = QKeySequence("Ctrl+F12");
-const QKeySequence MaterialEditor = QKeySequence("F13");
-const QKeySequence PapyrusDebugger = QKeySequence("F14");
-const QKeySequence FormIdEditor = QKeySequence("F15");
+const QKeySequence MaterialEditor = QKeySequence("Ctrl+Alt+M");
+const QKeySequence PapyrusDebugger = QKeySequence("Ctrl+Alt+D");
+const QKeySequence FormIdEditor = QKeySequence("Ctrl+Alt+F");
 const QKeySequence Refresh = QKeySequence("F5");           // Refresh viewport/data
 
 // ============================================================================
@@ -114,10 +114,10 @@ const QKeySequence About = QKeySequence("");
 // ============================================================================
 // NAVIGATION (Object Window / Cell View)
 // ============================================================================
-const QKeySequence NextRecord = QKeySequence("Down");
-const QKeySequence PreviousRecord = QKeySequence("Up");
-const QKeySequence FirstRecord = QKeySequence("Home");
-const QKeySequence LastRecord = QKeySequence("End");
+const QKeySequence NextRecord = QKeySequence("Alt+Down");
+const QKeySequence PreviousRecord = QKeySequence("Alt+Up");
+const QKeySequence FirstRecord = QKeySequence("Alt+Home");
+const QKeySequence LastRecord = QKeySequence("Alt+End");
 const QKeySequence ExpandAll = QKeySequence("Ctrl+Plus");
 const QKeySequence CollapseAll = QKeySequence("Ctrl+Minus");
 
@@ -130,6 +130,7 @@ const QKeySequence Duplicate = QKeySequence("Ctrl+D");
 const QKeySequence SearchAndReplace = QKeySequence("Ctrl+H");
 const QKeySequence ToggleGrid = QKeySequence("Ctrl+G");
 const QKeySequence ToggleBoundingBoxes = QKeySequence("Ctrl+B");
+const QKeySequence CommandPalette = QKeySequence("Ctrl+K");
 
 } // namespace CKShortcuts
 

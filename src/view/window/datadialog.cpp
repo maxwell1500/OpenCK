@@ -62,6 +62,7 @@ void DataDialog::setUp(const QString& path)
 void DataDialog::populateGameSelector()
 {
     QComboBox* combo = gameSelector();
+    combo->blockSignals(true);
     combo->clear();
 
     auto detected = FilePaths::detectGames();
@@ -69,7 +70,9 @@ void DataDialog::populateGameSelector()
 
     for (const auto& game : detected)
     {
-        QString label = QString("%1 - %2").arg(FilePaths::gameName(game.gameId), game.dataPath);
+        QString label = !game.displayName.isEmpty()
+            ? QString("%1 - %2").arg(game.displayName, game.dataPath)
+            : QString("%1 - %2").arg(FilePaths::gameName(game.gameId), game.dataPath);
         combo->addItem(label, QVariant::fromValue(game.dataPath));
         combo->setItemData(combo->count() - 1, QVariant::fromValue(static_cast<int>(game.gameId)), Qt::UserRole + 1);
 
@@ -101,8 +104,8 @@ void DataDialog::populateGameSelector()
     combo->addItem("Open another directory...", QVariant());
     combo->setItemData(combo->count() - 1,
         QVariant::fromValue(static_cast<int>(Game_None)), Qt::UserRole + 1);
+    combo->blockSignals(false);
 }
-
 void DataDialog::newSelection(const QModelIndex& current, const QModelIndex& previous)
 {
     FileInfo info = dataTable->getInfoAtSelected(current);
@@ -259,7 +262,7 @@ void DataDialog::accept()
 
     this->close();
     
-    emit addDocument(fileNames, savePath, isNew);
+    emit addDocument(fileNames, savePath, isNew, currentGame, dataPath, FilePaths::programDirFor(currentGame, dataPath));
 }
 
 void DataDialog::on_activeButton_clicked()
@@ -280,11 +283,13 @@ void DataDialog::on_activeButton_clicked()
 
 void DataDialog::on_gameSelector_currentIndexChanged(int index)
 {
-    if (index <= 0)
+    if (index < 0)
         return;
 
     QComboBox* combo = gameSelector();
-    QString path = combo->currentData().toString();
+    QString path = combo->itemData(index).toString();
+    if (path.isEmpty())
+        path = combo->currentData().toString();
 
     if (path.isEmpty())
     {
@@ -301,7 +306,7 @@ void DataDialog::on_gameSelector_currentIndexChanged(int index)
     int gameIdInt = combo->itemData(index, Qt::UserRole + 1).toInt();
     GameId gameId = static_cast<GameId>(gameIdInt);
 
-    if (QDir(path).exists())
+    if (QDir(path).exists() && (path != dataPath || gameId != currentGame))
     {
         dataPath = path;
         currentGame = gameId;

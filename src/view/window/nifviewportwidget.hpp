@@ -67,24 +67,63 @@ struct OverlayVBO {
     int vertexCount = 0;
     bool dirty = true;
     unsigned int primitiveMode = 0x0004; // GL_TRIANGLES
+    QVector<OverlayVertex> pending;      // CPU verts staged by handlers, built in paintGL
 
     ~OverlayVBO() { clear(); }
+    void stage(const QVector<OverlayVertex>& vertices, unsigned int mode);   // CPU only, marks dirty
     void build(const QVector<OverlayVertex>& vertices, unsigned int mode = 0x0004);
     void draw(QOpenGLShaderProgram* shader, const QMatrix4x4& mvp);
     void clear();
 };
+struct TerrainVertex {
+    QVector3D position;
+    QVector3D normal;
+    QVector2D texCoord;
+    QVector3D color;
+};
+
+struct TerrainMeshVBO {
+    QOpenGLBuffer buffer{QOpenGLBuffer::VertexBuffer};
+    int vertexCount = 0;
+    bool dirty = true;
+    QVector<TerrainVertex> pending;
+
+    ~TerrainMeshVBO() { clear(); }
+    void stage(const QVector<TerrainVertex>& vertices);
+    void build(const QVector<TerrainVertex>& vertices);
+    void draw(QOpenGLShaderProgram* shader, const QMatrix4x4& mvp,
+              const QVector3D& lightDir, const QVector3D& lightColor, float ambient,
+              QOpenGLTexture* tex);
+    void clear();
+};
 struct CellModel;
+
+// Defined in the .cpp: the QOpenGLWidget child that owns initializeGL/resizeGL/
+// paintGL for this viewport.
+class ViewportGL;
 
 class NifViewportWidget : public QWidget
 
 {
     Q_OBJECT
+    friend class ViewportGL;
 
 public:
     explicit NifViewportWidget(QWidget* parent = nullptr);
     ~NifViewportWidget();
 
-    void loadNif(const QString& fileName);
+    // False when the file exists but no reader understood it; lastLoadError()
+    // then says why. A false return leaves the previous mesh untouched.
+    bool loadNif(const QString& fileName);
+    QString lastLoadError() const { return mLastLoadError; }
+    QString lastRenderError() const { return m_lastRenderError; }
+    QOpenGLWidget* viewportChild() const { return glWidget; }
+    // Integration-test view of the per-viewport cell-model cache (see test_viewport_render):
+    // GL buffers belong to one widget only, so two widgets must map one asset to
+    // distinct objects.
+    int cellModelsLoaded() const { return m_cellModelCache.size(); }
+    int cellModelsOnGpu() const;
+    quint64 cellModelHandleFor(const QString& modelPath);
     void clear();
 
     bool saveNif(const QString& fileName);
@@ -124,7 +163,7 @@ public:
     void focusOnReference(const QVector3D& gameUnitsPos);
     void clearSelection();
 protected:
-    void paintEvent(QPaintEvent* event) override;
+    void paintGlScene();
     void resizeEvent(QResizeEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
@@ -168,11 +207,24 @@ public:
     int selectedNavmeshVertex() const { return mSelectedNavmeshVertex; }
     int selectedNavmeshTriangle() const { return mHighlightedTriangle; }
     void setCellReferences(const QVector<ViewportCellRef>& refs);
+    int cellReferenceCount() const { return cellReferences.size(); }
+    const QVector<ViewportCellRef>& cellReferencesList() const { return cellReferences; }
     void setDataDir(const QString& dir);
     QString dataDir() const { return mDataDir; }
+    struct TerrainTileInput {
+        qint32 cellX = 0;
+        qint32 cellY = 0;
+        float baseHeight = 0.0f;
+        const qint8 (*heightData)[33] = nullptr;
+        bool isDecoded = false;
+        float decodedHeights[33][33] = {};
+    };
+    void setTerrainRing(qint32 centerCellX, qint32 centerCellY, const QVector<TerrainTileInput>& ring, float cellUnits = 4096.0f);
     void setTerrainHeightData(qint32 cellX, qint32 cellY, float baseHeight, const qint8 heightData[33][33]);
     void clearTerrain();
-    void setWaterPlane(bool enabled, float waterHeight, qint32 cellX = 0, qint32 cellY = 0);
+    void setWaterPlane(bool enabled, float waterHeight, qint32 cellX = 0, qint32 cellY = 0, float cellUnits = 4096.0f);
+    void setTerrainTexture(const QString& texturePath);
+    QString terrainTexturePath() const { return m_terrainTexturePath; }
     float terrainHeightAt(float worldX, float worldY, float defaultZ = 0.0f) const;
     bool hasTerrain() const { return m_terrain.hasTerrain; }
     // Renders a standalone preview primitive (cube/cylinder/plane/sphere)
@@ -189,6 +241,19 @@ public:
     // for shapes that exceed the uniform budget. Toggling forces a rebuild.
     void setGpuSkinningEnabled(bool on);
     bool gpuSkinningEnabled() const { return gpuSkinning; }
+
+    enum class ViewportMode { SceneEditor, AssetPreview };
+    void setViewportMode(ViewportMode mode);
+    ViewportMode viewportMode() const { return m_viewportMode; }
+
+    enum class EditMode { Select, Move, Rotate, Scale };
+    void setEditMode(EditMode mode);
+    EditMode editMode() const { return mEditMode; }
+
+    void setSnapToGrid(bool enabled);
+    bool isSnapToGrid() const { return mSnapToGrid; }
+    void setSnapToAngle(bool enabled);
+    bool isSnapToAngle() const { return mSnapToAngle; }
 
     void setWireframeMode(bool enabled);
     bool isWireframeMode() const { return wireframeMode; }
@@ -214,6 +279,7 @@ public:
     TimeOfDay timeOfDay() const { return mTimeOfDay; }
     void setDefaultLightingEnabled(bool enabled);
     bool isDefaultLightingEnabled() const { return mDefaultLighting; }
+    void setCellLighting(const QVector3D& ambientColor, const QVector3D& dirColor, const QVector3D& dir);
     void resetViewToObject();
     // Re-frames whatever is currently shown (loaded NIF or preview primitive)
     // so it fills the viewport. The preview camera sizes its ortho window to the
@@ -248,10 +314,20 @@ private:
     void drawNodeAxis(const QMatrix4x4& mvp);
 
     QOpenGLWidget* glWidget;
+
+    // Per-viewport cell-model cache: GL handles must never be shared between two
+    // QOpenGLWidget contexts (the old process-global cache did), and a failed
+    // upload keeps gpuReady false so the next paint retries it.
+    QHash<QString, CellModel*> m_cellModelCache;
+    bool m_flushCellModels = false;
+    void flushCellModelCache();
+    bool m_filterDirty = false;   // textures rebuilt in renderMesh, on next paint
     std::unique_ptr<Nif::NifParser> nifParser;
 
     QString currentNifFile;
     QString nifFileDir;
+    QString mLastLoadError;
+    QString m_lastRenderError;
 
     QOpenGLShaderProgram* shaderProgram;
     QOpenGLShaderProgram* m_overlayShader = nullptr;
@@ -354,6 +430,10 @@ private:
     OverlayVBO m_cellRefSolidVBO;
     OverlayVBO m_nodeAxisVBO_R, m_nodeAxisVBO_G, m_nodeAxisVBO_B;
     OverlayVBO m_terrainSolidVBO;
+    TerrainMeshVBO m_terrainMeshVBO;
+    QOpenGLShaderProgram* m_terrainShader = nullptr;
+    QOpenGLTexture* m_terrainTexture = nullptr;
+    QString m_terrainTexturePath;
     OverlayVBO m_terrainWireVBO;
     OverlayVBO m_waterSolidVBO;
     OverlayVBO m_primitiveVBO;
@@ -361,14 +441,25 @@ private:
 
     struct ViewportTerrain {
         bool hasTerrain = false;
+        qint32 centerCellX = 0;
+        qint32 centerCellY = 0;
         qint32 cellX = 0;
         qint32 cellY = 0;
         float baseHeight = 0.0f;
         float heightGrid[33][33] = {};
+        struct Tile {
+            bool active = false;
+            qint32 cellX = 0;
+            qint32 cellY = 0;
+            float baseHeight = 0.0f;
+            float heights[33][33] = {};
+        };
+        Tile tiles[3][3] = {};
         bool hasWater = false;
         float waterHeight = 0.0f;
         qint32 waterCellX = 0;
         qint32 waterCellY = 0;
+        float cellUnits = 4096.0f;
     };
     ViewportTerrain m_terrain;
 
@@ -448,7 +539,10 @@ private:
     QPushButton* m_particleStopBtn = nullptr;
     QWidget* m_particleToolbar = nullptr;
 
-    enum class EditMode { Select, Move, Rotate, Scale };
+    ViewportMode m_viewportMode = ViewportMode::SceneEditor;
+    QWidget* m_viewportBar = nullptr;
+    QAction* m_snapMenuAction = nullptr;
+    QAction* m_meshMenuAction = nullptr;
     EditMode mEditMode = EditMode::Select;
     QActionGroup* mEditModeGroup = nullptr;
     QAction* mActionSelect = nullptr;
@@ -485,7 +579,6 @@ private:
     OverlayVBO m_rotateGizmoVBO;
     OverlayVBO m_scaleGizmoVBO;
 
-    void setEditMode(EditMode mode);
     void buildTranslateGizmo(float len, const QVector3D& origin, int highlightAxis);
     void buildRotateGizmo(float len, const QVector3D& origin, int highlightAxis);
     void buildScaleGizmo(float len, const QVector3D& origin, int highlightAxis);
@@ -495,8 +588,8 @@ private:
     // the reference: marker radius when no base mesh is known, otherwise the
     // base mesh bounds transformed by rotation and scale.
     static QMatrix4x4 refRotationMatrix(const ViewportCellRef& ref);
-    static QPair<QVector3D, QVector3D> refObb(const ViewportCellRef& ref);
-    void uploadCellModelGpu(CellModel& model, const QString& nifDir);
+    QPair<QVector3D, QVector3D> refObb(const ViewportCellRef& ref) const;   // reads the per-viewport cache, so not static
+    bool uploadCellModelGpu(CellModel& model, const QString& nifDir);
     CellModel* getOrLoadCellModel(const QString& modelPath);
     int pickRefMarker(const QPoint& pos, const gizmo::ViewTransform& t);
     void applyGizmoDrag(const QPoint& currentPos);

@@ -20,6 +20,9 @@ constexpr quint32 MAGIC_TES3 = 0x00000100;         // '\0\1\0\0'
 constexpr quint32 FLAG_PATHNAMES = 0x0001;
 constexpr quint32 FLAG_FILENAMES = 0x0002;
 constexpr quint32 FLAG_COMPRESS = 0x0004;
+// Each file's data is prefixed with its own name (u8 length + bytes). The
+// shipped Texture archives set this; the Mesh archives do not.
+constexpr quint32 FLAG_EMBED_NAMES = 0x0100;
 constexpr quint32 FILE_SIZE_COMPRESS = 0x40000000;
 
 // LZ4 block decompression (the format Skyrim SE uses for compressed BSA
@@ -1001,20 +1004,29 @@ bool BsaArchive::readCompressed(quint32 index, QByteArray& out) const
         LOG_ERROR(QString("BsaArchive: compressed data out of range for %1").arg(entry.fullPath));
         return false;
     }
-    if (!mFile->seek(entry.offset)) {
-        LOG_ERROR(QString("BsaArchive: seek failed for %1").arg(entry.fullPath));
+    const bool seekOk = mFile->seek(entry.offset);
+    if (!seekOk)
         return false;
-    }
     QByteArray packed(packedSize, '\0');
-    if (mFile->read(packed.data(), packedSize) != packedSize)
+    const qint64 got = mFile->read(packed.data(), packedSize);
+    if (got != packedSize)
         return false;
+    int head = 0;
+    // Only Skyrim SE's v105 layout embeds the file name in each compressed
+    // entry. Oblivion sets the 0x0100 flag bit for an unrelated reason; its
+    // entries start with the 4-byte uncompressed size and zlib magic.
+    if (mVersion == 0x69 && (mFlags & FLAG_EMBED_NAMES)) {
+        const quint8 nameLength = static_cast<quint8>(packed[0]);
+        if (nameLength > 0 && 1 + nameLength + 4 < static_cast<int>(packedSize))
+            head = 1 + nameLength;
+    }
 
-    // First 4 bytes are the uncompressed size (LE).
+    // Then the uncompressed size (LE).
     const quint32 uncompressedSize = static_cast<quint32>(
-        static_cast<quint8>(packed[0]) |
-        (static_cast<quint8>(packed[1]) << 8) |
-        (static_cast<quint8>(packed[2]) << 16) |
-        (static_cast<quint8>(packed[3]) << 24));
+        static_cast<quint8>(packed[head]) |
+        (static_cast<quint8>(packed[head + 1]) << 8) |
+        (static_cast<quint8>(packed[head + 2]) << 16) |
+        (static_cast<quint8>(packed[head + 3]) << 24));
     if (uncompressedSize > 0x7FFFFFFF) {
         LOG_ERROR(QString("BsaArchive: implausible uncompressed size %1 for %2")
             .arg(uncompressedSize).arg(entry.fullPath));
@@ -1025,7 +1037,7 @@ bool BsaArchive::readCompressed(quint32 index, QByteArray& out) const
     int written = -1;
     if (mVersion == 0x69) // SSE: LZ4 frame compression
     {
-        const QByteArray frame = packed.mid(4);
+        const QByteArray frame = packed.mid(head + 4);
         written = lz4DecompressFrame(frame, decompressed.data(), decompressed.size());
     }
     else
@@ -1033,8 +1045,8 @@ bool BsaArchive::readCompressed(quint32 index, QByteArray& out) const
         uLongf destLen = uncompressedSize;
         const int ret = uncompress(
             reinterpret_cast<Bytef*>(decompressed.data()), &destLen,
-            reinterpret_cast<const Bytef*>(packed.constData() + 4),
-            static_cast<uLong>(packedSize - 4));
+            reinterpret_cast<const Bytef*>(packed.constData() + head + 4),
+            static_cast<uLong>(packedSize - head - 4));
         if (ret != Z_OK) {
             LOG_ERROR(QString("BsaArchive: decompression failed for %1: %2")
                 .arg(entry.fullPath).arg(ret));

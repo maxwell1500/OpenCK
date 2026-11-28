@@ -21,6 +21,16 @@ struct RecordIndexEntry
     NAME type;
     quint32 formId;
     qint64 offset;
+    quint32 parentCellId = 0;
+    quint32 parentWorldspaceId = 0;
+};
+
+struct TopLevelGrup
+{
+    NAME label = 0;
+    qint64 grupStart = 0;
+    qint64 bodyStart = 0;
+    qint64 grupEnd = 0;
 };
 
 class ESMReader
@@ -32,6 +42,19 @@ public:
 
     void open();
     void startStream();
+
+    /// Initializes this reader as a lightweight zero-copy slice over an existing
+    /// memory-mapped plugin buffer (used by parallel top-level GRUP workers).
+    void openMemorySlice(const uchar* mapped, qint64 startOff, qint64 endOff,
+                         bool isTes3, quint32 recHeaderExtra, bool isLocalised);
+
+    /// Scans top-level GRUP headers from the current cursor to EOF in <1 ms
+    /// without touching record bodies. Returns false if non-GRUP top-level
+    /// records are encountered (e.g. TES3 or flat plugins).
+    bool scanTopLevelGrups(QVector<TopLevelGrup>& out) const;
+
+    const uchar* mappedData() const { return m_mapped; }
+    qint64 mappedSize() const { return m_mappedSize; }
 
     // Scans the file from the current position, reading only record/GRUP
     // headers (no record bodies are touched, nothing is decompressed), and
@@ -70,11 +93,17 @@ public:
     // byte-identically without trusting the structured parse.
     QByteArray lastRecordBody() const;
     qint64 lastRecordSize() const { return mLastRecordBodySize; }    // TES3 records carry no form id in the header; the caller assigns a
+    void endCurrentRecord();
     // synthetic one after load so pluginOrder and save can key on it.
     void setCurrentFormId(quint32 id) { mCurrentFormId = id; }
     quint32 currentHeaderFlags() const { return mCurrentHeaderFlags; }
     // True when the opened file is a TES3 (Morrowind) plugin: 16-byte
     // record headers and 4-byte subrecord sizes, no compression.
+    // Bytes beyond the 20-byte name/size/flags/formid/unknown record header that
+    // this file also carries (version/unknown word). Detected once at open(): some
+    // vanilla TES4-era masters omit it, others carry it; guessing wrong drifts the
+    // cursor by 4 bytes on every later record.
+    quint32 recHeaderExtra() const { return mRecHeaderExtra; }
     bool tes3() const { return m_tes3; }
     void setCurrentRecordName(NAME n) { mCurrentRecordName = n; }
     NAME currentRecordName() const { return mCurrentRecordName; }
@@ -203,17 +232,20 @@ private:
     NAME mCurrentRecordName = 0;
     qint64 mLastRecordBodyOff = -1;
     qint64 mLastRecordBodySize = 0;
+    quint32 mRecHeaderExtra = 4;
     qint64 mGrupEnd = 0;
     quint32 mLastGrupType = 0;
     quint32 mLastGrupLabel = 0;
 
-    uchar* m_mapped = nullptr;
+    const uchar* m_mapped = nullptr;
     qint64 m_mappedSize = 0;
     qint64 m_pos = 0;
 
     QByteArray m_decompData;
+    int m_decompSize = 0;
     qint64 m_decompPos = 0;
     bool m_inDecomp = false;
+    void* m_zstream = nullptr;
 
     Header header;
 };

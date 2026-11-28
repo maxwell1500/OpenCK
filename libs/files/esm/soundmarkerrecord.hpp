@@ -12,6 +12,7 @@ struct SmqnRecord {
     QString editorId;
     quint32 formId = 0;
     quint32 flags = 0;
+    bool hasEdid = false;
     QVector<RawSubRecord> rawSubRecords;
     openck::FormComponents components;
     void load(ESMReader& esm, bool base);

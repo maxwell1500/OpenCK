@@ -11,6 +11,7 @@ struct DobjRecord {
     openck::FormComponents components;
     QString editorId;
     quint32 formId = 0;
+    bool hasEdid = false;
     QVector<RawSubRecord> rawSubRecords;
     void load(ESMReader& esm, bool base);
     void save(ESMWriter& esm) const;

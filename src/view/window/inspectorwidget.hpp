@@ -6,6 +6,7 @@
 class QScrollArea;
 class QTableWidget;
 class QLabel;
+class QPushButton;
 
 namespace openck {
 class EditorPropertyGrid;
@@ -29,6 +30,8 @@ private:
     QScrollArea* m_scrollArea;
     openck::EditorPropertyGrid* m_grid;
     QLabel* m_titleLabel;
+    QLabel* m_emptyHintLabel = nullptr;
+    QPushButton* m_applyButton = nullptr;
     QTableWidget* m_subRecordsTable;
     openck::FormComponents* m_currentComponents;
     QString m_currentFormIdKey;

@@ -18,6 +18,12 @@
 #include "../../src/view/window/mainwindow.hpp"
 #include "../../src/view/window/nifviewportwidget.hpp"
 #include "../../src/view/window/windowlayout.hpp"
+#include "../../src/view/window/cellsdialog.hpp"
+#include "../../src/view/window/worldspacedialog.hpp"
+#include "../../src/model/doc/messages.hpp"
+#include <QFile>
+#include <QSet>
+#include <QTableView>
 
 namespace {
 
@@ -81,6 +87,9 @@ private slots:
     void testWindowRendersLayout();
     void testViewportMultiSelectionAndMarquee();
     void testViewportDropToGroundAndDuplicate();
+    void testMorrowindCellViewDoubleClicksIntoViewport();
+    void testSkyrimExteriorWorldspaceCellViewRendersWorld();
+    void testWorldspacesDialog();
 };
 
 void TestMainWindow::testViewportMultiSelectionAndMarquee()
@@ -507,5 +516,213 @@ void TestMainWindow::testWindowRendersLayout()
                   + QStringLiteral("/QtCreationKitSavedSettings.ini"));
 }
 
+void TestMainWindow::testMorrowindCellViewDoubleClicksIntoViewport()
+{
+    const QString esm = QStringLiteral(
+        "C:/XboxGames/The Elder Scrolls III- Morrowind (PC)/Content/Morrowind GOTY English/Data Files/Morrowind.esm");
+    if (!QFile(esm).exists()) {
+        QSKIP("Morrowind install fixture not present");
+        return;
+    }
+
+    FilePaths paths;
+    paths.dataDir.setPath(QFileInfo(esm).absolutePath());
+    Data data(QStringList(), paths);
+    QVERIFY(data.preload(QStringLiteral("Morrowind.esm"), false) > 0);
+    {
+        Messages messages(Message::Info);
+        int guard = 0;
+        while (!data.continueLoading(messages))
+            if (++guard > 5000000)
+                break;
+    }
+    QCOMPARE(data.currentGame(), GameFormat::Game::Morrowind);
+
+    MainWindow window;
+    window.setData(&data);
+    window.resize(1280, 800);
+    window.show();
+    QTest::qWait(100);
+
+    auto* panel = window.findChild<CellViewPanel*>();
+    QVERIFY(panel != nullptr);
+    auto* viewport = window.findChild<NifViewportWidget*>();
+    QVERIFY(viewport != nullptr);
+
+    CellTableModel* model = panel->cellModel();
+    QVERIFY(model != nullptr);
+    model->setWorldspace(nullptr, false);
+
+    quint32 targetFid = 0;
+    int targetRow = -1;
+    for (int r = 0; r < model->rowCount(); ++r) {
+        const quint32 f = model->rowFormId(r);
+        const int n = f ? data.tes3CellRefs(f).size() : 0;
+        if (n >= 5) {
+            targetFid = f;
+            targetRow = r;
+            break;
+        }
+    }
+    QVERIFY2(targetFid != 0, "No MW cell with >= 5 refs found");
+
+    emit panel->cellTable()->doubleClicked(model->index(targetRow, 0));
+    QTest::qWait(200);
+
+    QCOMPARE(window.loadedCellFormId(), targetFid);
+    QVERIFY2(viewport->cellReferenceCount() > 0, "Viewport never received MW cell references");
+
+    const QPixmap shot = viewport->grab();
+    QVERIFY(!shot.isNull());
+    shot.save(QStringLiteral("viewport_render_mw_app.png"));
+
+    const QImage frame = shot.toImage();
+    const QColor clearColor(42, 46, 54);
+    int nonClear = 0;
+    QSet<quint32> distinct;
+    for (int y = 0; y < frame.height(); y += 3)
+        for (int x = 0; x < frame.width(); x += 3) {
+            const QColor px = frame.pixel(x, y);
+            if (qAbs(px.red() - clearColor.red()) > 8 || qAbs(px.green() - clearColor.green()) > 8
+                || qAbs(px.blue() - clearColor.blue()) > 8)
+                ++nonClear;
+            distinct.insert((px.rgba() >> 8) & 0xFFFFFFu);
+        }
+    QVERIFY2(nonClear >= 120, "Morrowind Cell View frame is empty");
+    QVERIFY2(distinct.size() >= 16, "Morrowind Cell View frame has no mesh/texture variation");
+
+    window.close();
+    QTest::qWait(50);
+}
+
+void TestMainWindow::testSkyrimExteriorWorldspaceCellViewRendersWorld()
+{
+    const QString esm = QStringLiteral(
+        "C:/XboxGames/The Elder Scrolls V- Skyrim Special Edition (PC)/Content/Data/Skyrim.esm");
+    if (!QFile(esm).exists()) {
+        QSKIP("Skyrim SE install fixture not present");
+        return;
+    }
+
+    FilePaths paths;
+    paths.dataDir.setPath(QFileInfo(esm).absolutePath());
+    Data data(QStringList(), paths);
+    QVERIFY(data.preload(QStringLiteral("Skyrim.esm"), false) > 0);
+    {
+        Messages messages(Message::Info);
+        int guard = 0;
+        while (!data.continueLoading(messages))
+            if (++guard > 5000000)
+                break;
+    }
+    QCOMPARE(data.currentGame(), GameFormat::Game::Skyrim);
+
+    MainWindow window;
+    window.setData(&data);
+    window.resize(1280, 800);
+    window.show();
+    QTest::qWait(100);
+
+    auto* panel = window.findChild<CellViewPanel*>();
+    QVERIFY(panel != nullptr);
+    auto* viewport = window.findChild<NifViewportWidget*>();
+    QVERIFY(viewport != nullptr);
+
+    const auto& wsc = data.getWorldspaceCollection();
+    int wsIdx = wsc.searchId(QStringLiteral("Tamriel"));
+    QVERIFY2(wsIdx >= 0, "Tamriel worldspace not found");
+    const WorldspaceRecord* tamriel = &wsc.getRecord(wsIdx).get();
+
+    CellTableModel* model = panel->cellModel();
+    QVERIFY(model != nullptr);
+    model->setWorldspace(tamriel, false);
+    QTest::qWait(100);
+
+    const auto& lands = data.getLandCollection();
+    quint32 targetFid = 0;
+    int targetRow = -1;
+    for (int r = 0; r < model->rowCount(); ++r) {
+        const quint32 f = model->rowFormId(r);
+        const CellRecord* c = data.cellByFormId(f);
+        if (!c || (c->flags & 1) != 0) continue;
+        for (int l = 0; l < lands.size(); ++l) {
+            const auto& land = lands.getRecord(l).get();
+            if (land.cellX == c->cellX && land.cellY == c->cellY && land.hasHeightData) {
+                targetFid = f;
+                targetRow = r;
+                break;
+            }
+        }
+        if (targetFid != 0) break;
+    }
+    QVERIFY2(targetFid != 0, "No Tamriel exterior cell with LAND found");
+
+    emit panel->cellTable()->doubleClicked(model->index(targetRow, 0));
+    QTest::qWait(400);
+
+    QCOMPARE(window.loadedCellFormId(), targetFid);
+    QVERIFY2(viewport->hasTerrain(), "Viewport never loaded terrain for Tamriel cell");
+
+    const QPixmap shot = viewport->grab();
+    QVERIFY(!shot.isNull());
+    shot.save(QStringLiteral("viewport_render_tamriel_app.png"));
+
+    const QImage frame = shot.toImage();
+    const QColor clearColor(42, 46, 54);
+    int nonClear = 0;
+    QSet<quint32> distinct;
+    for (int y = 0; y < frame.height(); y += 3) {
+        for (int x = 0; x < frame.width(); x += 3) {
+            const QColor px = frame.pixel(x, y);
+            if (qAbs(px.red() - clearColor.red()) > 8 || qAbs(px.green() - clearColor.green()) > 8
+                || qAbs(px.blue() - clearColor.blue()) > 8)
+                ++nonClear;
+            distinct.insert((px.rgba() >> 8) & 0xFFFFFFu);
+        }
+    }
+    qInfo() << "Tamriel app render nonClear:" << nonClear << "distinct:" << distinct.size();
+    QVERIFY2(nonClear >= 500, "Tamriel Cell View frame is empty/black!");
+    QVERIFY2(distinct.size() >= 16, "Tamriel Cell View frame has no visual variation!");
+
+    window.close();
+    QTest::qWait(50);
+}
+
+void TestMainWindow::testWorldspacesDialog()
+{
+    // Test 1: Morrowind data creates WorldspacesDialog with "Morrowind" worldspace
+    {
+        FilePaths paths;
+        Data data(QStringList(), paths);
+        data.configureNewFile(GameFormat::Game::Morrowind, {}, QStringLiteral("test"), 0);
+        WorldspacesDialog dlg(&data);
+        auto* tree = dlg.findChild<QTreeView*>();
+        QVERIFY(tree != nullptr);
+        QVERIFY(tree->model() != nullptr);
+        QCOMPARE(tree->model()->rowCount(), 1);
+        QCOMPARE(tree->model()->data(tree->model()->index(0, 1)).toString(), QStringLiteral("Morrowind"));
+        QCOMPARE(tree->model()->data(tree->model()->index(0, 2)).toString(), QStringLiteral("Vvardenfell"));
+    }
+
+    // Test 2: Standard data with WRLD record loads worldspaces
+    {
+        FilePaths paths;
+        Data data(QStringList(), paths);
+        data.configureNewFile(GameFormat::Game::Skyrim, {}, QStringLiteral("test"), 0);
+        WorldspaceRecord ws;
+        ws.formId = 0x0000003C;
+        ws.editorId = QStringLiteral("Tamriel");
+        ws.name = QStringLiteral("Skyrim");
+        data.getWorldspaceCollection().add(ws);
+
+        WorldspacesDialog dlg(&data);
+        auto* tree = dlg.findChild<QTreeView*>();
+        QVERIFY(tree != nullptr);
+        QVERIFY(tree->model() != nullptr);
+        QCOMPARE(tree->model()->rowCount(), 1);
+        QCOMPARE(tree->model()->data(tree->model()->index(0, 1)).toString(), QStringLiteral("Tamriel"));
+        QCOMPARE(tree->model()->data(tree->model()->index(0, 2)).toString(), QStringLiteral("Skyrim"));
+    }
+}
 QTEST_MAIN(TestMainWindow)
 #include "test_mainwindow.moc"

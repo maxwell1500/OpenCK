@@ -5,6 +5,19 @@
 #include "../../../libs/files/log/logger.hpp"
 #include "collection.hpp"
 #include "verbatimrecord.hpp"
+#include "../../../libs/files/esm/Tes3record.hpp"
+
+// TES3 names repeat legitimately (INFO/PGRD/CELL), so the editor id cannot key
+// these collections without dropping records; identity is the synthetic form id.
+template<>
+struct IdAccessor<Tes3Record>
+{
+    void setId(Tes3Record& record, const QString& id) const { record.editorId = id; }
+    QString getId(const Tes3Record& record) const
+    {
+        return QStringLiteral("%1").arg(record.formId, 8, 16, QLatin1Char('0'));
+    }
+};
 
 #include <memory>
 
@@ -79,7 +92,10 @@ int IdCollection<ESXRecord, IdAccessorT>::load(ESMReader& esm, bool base)
     QString id = IdAccessorT().getId(record);
     int index = this->searchId(id);
 
-    return load(record, index, base);
+    const int loaded = load(record, index, base);
+    if (loaded >= 0 && loaded < this->size())
+        this->getRecord(loaded).headerFlags = esm.currentHeaderFlags();
+    return loaded;
 }
 
 #endif // IDCOLLECTION_HPP

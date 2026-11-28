@@ -46,14 +46,14 @@ QPointF CellMapView::screenToWorld(const QPointF& screen) const
     return mCenterWorld + (screen - widgetCenter) / mPxPerUnit;
 }
 
-void CellMapView::fitCell(int gx, int gy, const QSize& widgetSize)
+void CellMapView::fitCell(int gx, int gy, const QSize& widgetSize, double cellUnits)
 {
     if (widgetSize.isEmpty())
         return;
 
-    const double px = std::min(widgetSize.width() * 0.9 / kCellUnits,
-                               widgetSize.height() * 0.9 / kCellUnits);
-    const QPointF cellCenter((gx + 0.5) * kCellUnits, (gy + 0.5) * kCellUnits);
+    const double px = std::min(widgetSize.width() * 0.9 / cellUnits,
+                               widgetSize.height() * 0.9 / cellUnits);
+    const QPointF cellCenter((gx + 0.5) * cellUnits, (gy + 0.5) * cellUnits);
 
     setWidgetSize(widgetSize);
     setCenterWorld(cellCenter);

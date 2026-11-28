@@ -5,10 +5,64 @@
 > Anything not listed here is **done** or **intentionally closed** (see Â§6).
 > Don't re-add work that's already shipped.
 >
-> Baseline on this machine: Release build clean, 134/134 test executables
-> green (excluding the standalone `test_subrecord_diff` CLI), including the
-> real-data gates that load Starfield.esm + Magnus.esm + Vvardenfell.esp;
-> GUI + CLI smoke tests pass.
+> Baseline on this machine: Release build clean, 168/168 CTest targets green,
+> including the real-data gates that load Starfield.esm + Magnus.esm +
+> Vvardenfell.esp; the full-scale untouched round-trip is zero-diff for all
+> five game masters; GUI + CLI smoke tests pass.
+
+### 2026-10-31 — Five-game untouched round-trip is clean
+
+`test_fullscale_roundtrip` now loads, saves, and re-diffs every main master
+without needing the Starfield-only hardcoded base:
+
+| Master | Records | Differing |
+|---|---:|---:|
+| `Morrowind.esm` | 48,295 | 0 (byte-identical) |
+| `Oblivion.esm` | 1,167,016 | 0 |
+| `Skyrim.esm` | 869,687 | 0 |
+| `Fallout4.esm` | 1,549,276 | 0 |
+| `Starfield.esm` | 3,829,246 | 0 |
+
+The fixes were width- and order-preservation bugs, not parser gaps:
+`Record<T>` now stores/re-emits header flags; `SOUN` keeps the full 36-byte
+`SNDD`; `BOOK`/`INGR`/`LIGH`/`APPA` keep their `DATA` width; `STAT` keeps the
+`MNAM` LOD list; `TREE` stops inventing `FNAM`/`DATA`; `LAND` keeps the
+1096-byte `VHGT`, RGB `VCLR`, and 256-byte `VTEX`; `SCOL`/`CREA`/`CLFM`/
+`LVSP`/`SHOU`/`RELA`/`SCPT`/`PERK` replay subrecords at their original
+positions; `TESAIForm_Component` preserves the full `AIDT` payload. Xbox
+auto-detection now finds locale-nested Morrowind/Oblivion installs and the
+Oblivion Remastered data path. `openck --cli info` no longer trips its 10k
+load guard on large masters.
+### 2026-11-01 — Creation Kit Parity Gap Closures Shipped
+
+- **Exterior 3x3 Landscape Grid**: `LandRecord::cellX/cellY` populated from enclosing GRUP; cumulative `VHGT` row delta decoding/encoding; 3x3 exterior ring viewport staging; bilinear height sampling; Drop-to-Ground works across all exterior cells; fast O(1) worldspace cell hashing and immediate viewport reload on worldspace switch.
+- **Universal Form Editor Header & Save Integrity**: Pinned non-scrolling header with Editor ID, Form ID, and flags in `QtFormDialog`; rename index sync in `Collection::renameRecord` with full undo/redo; multi-commit `Apply` lifecycle in `TypedRecordEditSession`; component change detection in `EditRecordCommand::hasChanged()`; `CellDataWidget` registered for `CELL`; `CreatureDataWidget` signal mutation; `TACT` and `GMST` forms editable from Object Window.
+- **Toolchain Parity**: Navmesh adjacency recalculation (`NVCA`) via `NavMeshTools::rebuildAdjacency`; Bethesda-standard CLI format in `PapyrusCompiler`; `.STRINGS` serialization on save for localized plugins; Fallout 4 BA2 archive creation (BTDX v1).
+
+### 2026-10-31 — Full test-sweep fidelity fixes
+
+A full `ctest` run after building every test target surfaced three real
+round-trip failures plus two standalone diagnostics being treated as QTest:
+
+- `ESMReader` compression detection now validates the full zlib CMF/FLG header
+  instead of requiring the compressed payload to be smaller than the
+  uncompressed size. Tiny records legitimately expand (30 bytes -> 38 on disk),
+  so the old size check silently skipped decompression and left `recLeft`
+  wrong.
+- `BsaArchive::readCompressed` now applies embedded-name handling only to
+  Skyrim SE v0x69. Oblivion sets the 0x0100 flag for an unrelated reason; the
+  old heuristic misread two Meshes.bsa entries as embedded names, making
+  `readData` fail.
+- `QuestRecord` preserves the raw VMAD payload when the structured unpack
+  rejects it (Starfield v6 QUSTs). 499 QUST records previously lost VMAD on
+  save; structured fidelity is now 0 mismatches across 3,490,002 records.
+- `openck --cli selftest` skips the standalone diagnostics that require
+  arguments (`test_fullscale_roundtrip`, `test_meshresolve`,
+  `test_subrecord_diff`) instead of reporting them as failures.
+
+Verified: `ctest` 168/168 passed; `openck --cli selftest` 166 passed, 0 failed,
+3 skipped (169 total); `test_structuredfidelity` 4/4; `test_nifroundtriparchive`
+3/3 (7962 Gamebryo + 70 NetImmerse NIFs); `test_compressedrecord` 5/5.
 
 ### Phase 15: AI Package Editor (Patrol, Sandbox, Travel, Combat) ✅
 *The Creation Kit makes you dial package behaviour in raw record fields with no feedback
@@ -1632,14 +1686,13 @@ reads loose `.nif` files from `OPENCK_DATA_DIR`, which is Starfield content
        synthetic widget fields, `T3:` factory key via `openOrFocus`.
      TES3 Phase 2c complete.
 
-     **Status 2026-10-08 (regression found — OPEN):** `test_tes3roundtrip` fails
-     on the real `Morrowind.esm`: only 41,899 of 48,295 records load (6,396
-     dropped) and the save differs from the original at offset 320. Root cause
-     not yet located (the loader no longer walks every top-level record).
-     `test_tes3roundtrip::testLoadAndSaveByteIdentical` and
-     `testPerTypeCounts` are the reproducers; suite otherwise 149/150 green.
-     Everything else in TES3 Phases 2a–2c still passes (component write-back,
-     editors, synthetic round-trips).
+     **Status 2026-10-31 (resolved):** the 2026-10-08 regression is closed.
+     `Data::continueLoading()` restores `reader->setCurrentRecordName(name)`
+     after the master-continuation loop, so `Tes3Record::load` can identify the
+     four-character record code and populate `Tes3Data_Component`. Verified:
+     `test_tes3roundtrip` 6/6 passed (full 48,295-record Morrowind.esm load and
+     byte-identical save), `test_tes3data` 9/9, and the Morrowind Cell View
+     path in `test_mainwindow` 14/14.
 
 ---
 
@@ -3195,10 +3248,18 @@ to reject a file that is perfectly valid:
 - **Below `5.0.0.1` there is no type table at all** â€” each block carries its own
   sized type name inline, so the header ends right after `num_blocks`.
 
-What this deliberately does *not* claim is block addressability. The container
-records no block lengths, no NetImmerse payload walkers exist, and so
-`hasIndividualBlocks()` is false and `count()` is 0 for these files: they are
-read-and-save only, exactly like the pre-20.2.0.5 `Gamebryo` opaque region.
+**Block addressability is now solved for 4.x.** `splitNetImmerseBlockRegion()`
+walks the payloads of every 4.0.0.x block through the `netImmerseWalkers()` table
+and only accepts a walk that lands exactly on the trailing root table, so
+`hasIndividualBlocks()` is true for these files. The table was filled in by
+surveying `Morrowind.bsa` and adding a layout per distinct type the walk refused
+(the survey lives in `test_nifrealgeometry`, which samples the archive and fails
+on any file that does not split). Two things the archive taught that the
+declarations do not say: every presence flag in 4.x is a whole u32 rather than a
+byte, and a key's width follows from its interpolation *and* its value size.
+
+Files whose payload types are not in that table still leave the region opaque
+(`count()` 0) and report the offending type in `lastWalkError()`. For those,
 `NifAnimationWriter` says so in the log and declines rather than falling through
 to a generic "no controller blocks" complaint that would read as a parse failure.
 

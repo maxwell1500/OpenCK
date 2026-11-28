@@ -1,6 +1,7 @@
 #include "shourecord.hpp"
 #include "esmreader.hpp"
 #include "esmwriter.hpp"
+#include "subrecordreplay.hpp"
 #include "../../components/tier1_components.hpp"
 
 void ShouRecord::initComponents()
@@ -12,9 +13,12 @@ void ShouRecord::load(ESMReader& esm, bool)
 {
     esm.readHeader(); formId = esm.currentFormId();
     initComponents();
+    loadOrder.clear();
     while (esm.isRecLeft())
     {
         NAME sub = esm.readNSubHeader();
+        if (sub == 0) break;
+        loadOrder.append(sub);
         bool handled = false;
         for (auto& c : components.all())
         {
@@ -30,11 +34,22 @@ void ShouRecord::load(ESMReader& esm, bool)
         switch (sub)
         {
             case 'EDID': editorId = esm.readZString(); break;
-            case 'FULL': fullName = esm.readZString(); break;
+            case 'FULL':
+            {
+                hasFull = true;
+                esm.readRawSubData(fullRaw);
+                int len = fullRaw.indexOf('\0');
+                if (len < 0) len = fullRaw.size();
+                bool printable = true;
+                for (int i = 0; i < len; ++i)
+                    if (static_cast<quint8>(fullRaw.at(i)) < 0x20)
+                        printable = false;
+                if (printable)
+                    fullName = QString::fromLatin1(fullRaw.constData(), len);
+                break;
+            }
             case 'SNAM':
             {
-                // Skyrim writes one SNAM per shout word (12 bytes each).
-                // Append per subrecord; cleared in blank().
                 const quint32 n = static_cast<quint32>(esm.subLeft()) / 12;
                 for (quint32 i = 0; i < n; ++i)
                 {
@@ -60,11 +75,70 @@ void ShouRecord::load(ESMReader& esm, bool)
 
 void ShouRecord::save(ESMWriter& esm) const
 {
-    esm.writeSubZString('EDID', editorId);
-    if (!fullName.isEmpty())
-        esm.writeSubZString('FULL', fullName);
-    for (const ShoutWord& w : words)
+    SubrecordReplay replay;
+    replay.init(rawSubRecords);
+
+    bool wroteEdid = false, wroteFull = false;
+    int nextWord = 0;
+    for (NAME sub : loadOrder)
     {
+        switch (sub)
+        {
+            case 'EDID':
+                if (!wroteEdid) { esm.writeSubZString('EDID', editorId); wroteEdid = true; }
+                break;
+            case 'FULL':
+                if (!wroteFull)
+                {
+                    if (hasFull)
+                    {
+                        esm.startSubRecord('FULL');
+                        esm.writeRawData(fullRaw.constData(), fullRaw.size());
+                        esm.endSubRecord();
+                    }
+                    else if (!fullName.isEmpty())
+                    {
+                        esm.writeSubZString('FULL', fullName);
+                    }
+                    wroteFull = true;
+                }
+                break;
+            case 'SNAM':
+                if (nextWord < words.size())
+                {
+                    const ShoutWord& w = words.at(nextWord++);
+                    esm.startSubRecord('SNAM');
+                    esm.writeType<quint32>(w.wordFormId);
+                    esm.writeType<quint32>(w.spellFormId);
+                    esm.writeType<float>(w.recoveryTime);
+                    esm.endSubRecord();
+                }
+                break;
+            default:
+                if (!components.writeSubrecord(sub, esm))
+                    replay.write(sub, esm);
+                break;
+        }
+    }
+
+    if (!wroteEdid && !editorId.isEmpty())
+        esm.writeSubZString('EDID', editorId);
+    if (!wroteFull)
+    {
+        if (hasFull)
+        {
+            esm.startSubRecord('FULL');
+            esm.writeRawData(fullRaw.constData(), fullRaw.size());
+            esm.endSubRecord();
+        }
+        else if (!fullName.isEmpty())
+        {
+            esm.writeSubZString('FULL', fullName);
+        }
+    }
+    while (nextWord < words.size())
+    {
+        const ShoutWord& w = words.at(nextWord++);
         esm.startSubRecord('SNAM');
         esm.writeType<quint32>(w.wordFormId);
         esm.writeType<quint32>(w.spellFormId);
@@ -72,10 +146,7 @@ void ShouRecord::save(ESMWriter& esm) const
         esm.endSubRecord();
     }
 
-    for (const auto& raw : rawSubRecords)
-    {
-        esm.writeRawSubRecord(raw);
-    }
+    replay.writeLeftover(esm);
 }
 
 void ShouRecord::blank()
@@ -83,7 +154,10 @@ void ShouRecord::blank()
     editorId.clear();
     formId = 0;
     fullName.clear();
+    fullRaw.clear();
+    hasFull = false;
     words.clear();
     rawSubRecords.clear();
+    loadOrder.clear();
     initComponents();
 }

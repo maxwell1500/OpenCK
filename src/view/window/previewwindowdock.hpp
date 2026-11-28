@@ -74,6 +74,9 @@ private:
     QString mCurrentResolvedPath;
     CkId::Type mCurrentType = CkId::Type_None;
     QString mDataDir;
+    // Why the last preview load produced no mesh. Empty when the file loaded or
+    // when no file was found to load at all.
+    QString mLoadError;
 };
 
 #endif // PREVIEWWINDOWDOCK_HPP

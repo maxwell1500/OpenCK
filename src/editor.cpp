@@ -13,7 +13,7 @@ Editor::Editor(int argc, char *argv[])
     docMed.reset(new DocumentMediator());
     connect(this, &Editor::clearFilesSignal, docMed.get(), &DocumentMediator::clearFiles);
     connect(this, &Editor::addDocumentSignal, docMed.get(),
-        QOverload<const QStringList&, const QString&, bool>::of(&DocumentMediator::addDocument));
+        QOverload<const QStringList&, const QString&, bool, GameId, const QString&, const QString&>::of(&DocumentMediator::addDocument));
     connect(this, &Editor::saveDocumentSignal, docMed.get(), &DocumentMediator::saveFile);
 
     viewMed.reset(new ViewMediator(*docMed.get()));
@@ -76,10 +76,11 @@ QString Editor::getDataPath(const QString& applicationName)
     return dataPath;
 }
 
-void Editor::addDocument(const QStringList& files, const QString& savePath, bool isNew)
+void Editor::addDocument(const QStringList& files, const QString& savePath, bool isNew,
+                         GameId gameId, const QString& dataDir, const QString& programDir)
 {
     emit clearFilesSignal();
-    emit addDocumentSignal(files, savePath, isNew);
+    emit addDocumentSignal(files, savePath, isNew, gameId, dataDir, programDir);
 }
 
 void Editor::saveDocument(const QString& path)

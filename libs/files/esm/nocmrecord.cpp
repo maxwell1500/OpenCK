@@ -44,7 +44,8 @@ void NocmRecord::load(ESMReader& esm, bool)
 
 void NocmRecord::save(ESMWriter& esm) const
 {
-    esm.writeSubZString('EDID', editorId);
+    if (!editorId.isEmpty())
+        esm.writeSubZString('EDID', editorId);
 
     for (const auto& raw : rawSubRecords)
     {

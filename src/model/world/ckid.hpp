@@ -232,6 +232,7 @@ public:
     Type_Repa_,
     Type_Sndg_,
     Type_Skil_,
+    Type_Tact_,
 
     NumTypes
 };

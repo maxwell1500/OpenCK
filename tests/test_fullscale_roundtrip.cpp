@@ -57,12 +57,14 @@ int main(int argc, char** argv)
             loadError = error;
         });
 
-    // The edited plugin loads on top of its masters. When the target IS the
-    // master itself (Starfield.esm), it must appear exactly once — loading
-    // it twice corrupts the collection and fast-fails.
-    QStringList files{ QStringLiteral("Starfield.esm") };
-    if (plugin.compare(QStringLiteral("Starfield.esm"), Qt::CaseInsensitive) != 0)
+    // The edited plugin loads on top of its masters. A main master (the
+    // target is an .esm) is loaded exactly once; a patch keeps the existing
+    // Starfield master convention used by the nightly job.
+    QStringList files;
+    if (plugin.endsWith(QStringLiteral(".esm"), Qt::CaseInsensitive))
         files << plugin;
+    else
+        files << QStringLiteral("Starfield.esm") << plugin;
 
     Document* doc = mediator.makeDocument(files, dataDir + '/' + plugin, false);
     const_cast<FilePaths&>(doc->getData().getPaths()).dataDir.setPath(dataDir);

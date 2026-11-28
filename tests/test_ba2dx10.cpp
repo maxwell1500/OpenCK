@@ -22,6 +22,7 @@ private slots:
     void testParseSfV3Textures();
     void testExtractSfV2Texture();
     void testExtractSfV3Texture();
+    void testParseFallout4Textures();
     void testCreateRoundTrip();
 };
 
@@ -80,6 +81,40 @@ QString writeTempDds(const QString& name, const QByteArray& bytes)
     f.close();
     return path;
 }
+}
+
+void TestBa2Dx10::testParseFallout4Textures()
+{
+    const QString path = QStringLiteral(
+        "G:/New folder/Fallout 4/Content/Data/Fallout4 - Textures1.ba2");
+    if (!QFileInfo::exists(path))
+        QSKIP("Fallout 4 Textures1 BA2 not present on this machine");
+
+    Ba2Archive a;
+    QVERIFY2(a.open(path), qPrintable(path));
+    QVERIFY(a.isTexture());
+    const auto& entries = a.textureEntries();
+    QVERIFY2(entries.size() > 100, qPrintable(QString::number(entries.size())));
+    QCOMPARE(a.fileCount(), static_cast<quint32>(entries.size()));
+
+    int seenDds = 0;
+    for (const auto& e : entries)
+    {
+        QVERIFY(e.width > 0 && e.height > 0);
+        QVERIFY(e.numMips >= 1);
+        QVERIFY(!e.chunks.isEmpty());
+        if (e.relativePath.endsWith(".dds", Qt::CaseInsensitive))
+            ++seenDds;
+    }
+    QCOMPARE(seenDds, entries.size());
+
+    const QString out = QStringLiteral(
+        "C:/Users/max/AppData/Local/Temp/opencode/ba2dx10/fo4_texture.dds");
+    QDir().mkpath(QFileInfo(out).absolutePath());
+    QVERIFY2(a.extract(0, out), "Fallout 4 texture extraction failed");
+    QFile f(out);
+    QVERIFY(f.open(QIODevice::ReadOnly));
+    QVERIFY(isDds(f.readAll()));
 }
 
 void TestBa2Dx10::testCreateRoundTrip()

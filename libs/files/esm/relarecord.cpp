@@ -36,6 +36,13 @@ void RelaRecord::load(ESMReader& esm, bool)
                 childFormId = esm.readType<quint32>();
                 rank = esm.readType<quint16>();
                 flags = esm.readType<quint16>();
+                if (esm.isSubLeft())
+                {
+                    extra = esm.readType<quint32>();
+                    hasExtra = true;
+                }
+                if (esm.isSubLeft())
+                    esm.skip(static_cast<int>(esm.subLeft()));
                 break;
             }
             default:
@@ -58,6 +65,8 @@ void RelaRecord::save(ESMWriter& esm) const
     esm.writeRawData(reinterpret_cast<const char*>(&childFormId), 4);
     esm.writeRawData(reinterpret_cast<const char*>(&rank), 2);
     esm.writeRawData(reinterpret_cast<const char*>(&flags), 2);
+    if (hasExtra || extra != 0)
+        esm.writeRawData(reinterpret_cast<const char*>(&extra), 4);
     esm.endSubRecord();
 
     for (const auto& raw : rawSubRecords)
@@ -74,6 +83,8 @@ void RelaRecord::blank()
     childFormId = 0;
     rank = 0;
     flags = 0;
+    extra = 0;
+    hasExtra = false;
     rawSubRecords.clear();
     initComponents();
 }

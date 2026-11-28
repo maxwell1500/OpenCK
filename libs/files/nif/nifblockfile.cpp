@@ -1334,6 +1334,9 @@ bool skipTexDesc(Cursor& c, quint32 version)
         c.u16();                              // ps_2_l
         c.u16();                              // ps_2_k
     }
+    // The pre-10.1 tex desc ends with a third unnamed short that the newer
+    // layouts dropped; without it the next block lands two bytes early.
+    if (version <= 67174412u) c.u16();          // unknown_short_1
     if (version >= kTexDescTransformVersion) {
         if (c.u8()) {                          // has_texture_transform
             c.raw(8);      // translation
@@ -2662,6 +2665,625 @@ bool walkBhkPackedNiTriStripsShape(Cursor& c, quint32 version, quint32)
     return skipRefs(c, 1);    // data
 }
 
+// --- NetImmerse 4.x payloads -------------------------------------------------
+//
+// A 4.0.0.2 container (Morrowind) writes its block type inline in front of each
+// payload and records no payload length, so walking the fields is the only way
+// to find the boundaries. The field orders below are the vendored nifgen
+// definitions filtered to that version. They differ from the 20.x walkers in
+// three places that matter: the shared prefix gains a bounding volume, extra
+// data is a single ref rather than a list, and the triangle tail carries a u32
+// point count with no has-triangles byte.
+
+constexpr quint32 kNmSurface = 0x04020000u;        // newest version walked here
+constexpr quint32 kNmHasUv = 0x04000002u;          // has_uv byte ends here
+constexpr quint32 kNmClassicTriangles = 0x0A000002u;
+constexpr quint32 kNmTriangleFlag = 0x0A010000u;
+constexpr quint32 kNmMatchGroups = 0x03010040u;
+constexpr quint32 kNmHasPointsFlag = 0x0A000003u;
+constexpr quint32 kNmExtraDataRef = 0x04020200u;
+
+// A BoundingVolume is a type tag plus one variant. Only the sphere form has a
+// shipped instance in the archive, and an unmeasured variant cannot be skipped,
+// so anything else fails the walk rather than desynchronising it.
+bool skipNmBoundingVolume(Cursor& c)
+{
+    const quint32 type = c.u32();
+    if (!c.ok()) return false;
+    switch (type) {
+    case 0: c.raw(16); break;                      // sphere: centre, radius
+    case 1: c.raw(60); break;                      // box: centre, 3 axes, extent
+    case 2: c.raw(32); break;                      // capsule: centre, origin, extent, radius
+    case 3: c.raw(28); break;                      // half space: plane, centre
+    default: return false;                         // union: not measured
+    }
+    return c.ok();
+}
+
+bool walkNimAVObject(Cursor& c, quint32 version, quint32 bsVersion)
+{
+    if (!walkNiObjectNET(c, version)) return false;
+    if (bsVersion > 26) c.u32();
+    else if (version >= 50331648u) c.u16();
+    else return false;
+    c.raw(12);                                     // translation
+    c.raw(36);                                     // rotation
+    c.f32();                                       // scale
+    if (version <= kNmSurface) c.raw(12);          // velocity
+    if (bsVersion <= 34) {                         // properties
+        const quint32 n = c.u32();
+        if (!c.ok() || n > 100000u) return false;
+        if (!skipRefs(c, n)) return false;
+    }
+    // The bounded-volume flag is a whole u32 in these containers, not the single
+    // byte the declaration suggests: a shipped NiNode carries it between the
+    // property list and the child count.
+    if (version >= 50331648u && version <= kNmSurface) {
+        if (!c.ok()) return false;
+        if (c.u32()) return skipNmBoundingVolume(c);
+    }
+    if (version >= 167772416u) c.u32();            // collision object
+    return c.ok();
+}
+
+bool walkNimNode(Cursor& c, quint32 version, quint32 bsVersion)
+{
+    if (!walkNimAVObject(c, version, bsVersion)) return false;
+    const quint32 children = c.u32();
+    if (!c.ok() || children > 100000u) return false;
+    if (!skipRefs(c, children)) return false;
+    if (bsVersion < 130) {
+        const quint32 effects = c.u32();
+        if (!c.ok() || effects > 100000u) return false;
+        if (!skipRefs(c, effects)) return false;
+    }
+    return c.ok();
+}
+
+bool walkNimTriBasedGeom(Cursor& c, quint32 version, quint32 bsVersion)
+{
+    if (!walkNimAVObject(c, version, bsVersion)) return false;
+    return skipRefs(c, 2);                         // data, skin instance
+}
+
+// NiGeometryData at 4.x: the vertex channels, then the data flags and the uv
+// sets, which sit after the colours here rather than before the normals.
+bool walkNimGeometryData(Cursor& c, quint32 version, quint16& numVerticesOut)
+{
+    const quint16 numVertices = c.u16();
+    if (!c.ok() || numVertices > 1000000u) return false;
+    numVerticesOut = numVertices;
+    bool hasVertices = false;
+    // Every presence flag in these containers is a whole u32, not a byte: a
+    // shipped block closes on its declared size only with that width.
+    if (c.u32()) {
+        hasVertices = true;
+        c.raw(numVertices * 12);                   // vertices
+    }
+    if (!c.ok()) return false;
+    if (c.u32()) c.raw(numVertices * 12);          // normals
+    c.raw(16);                                     // bounding sphere
+    if (c.u32()) c.raw(numVertices * 16);          // vertex colours
+    if (!c.ok()) return false;
+    quint16 dataFlags = 0;
+    if (version <= kNmSurface) dataFlags = c.u16();
+    if (version <= kNmHasUv) c.u32();              // has_uv
+    const quint32 sets = dataFlags & 63u;
+    if (hasVertices && sets > 0)
+        c.raw(static_cast<int>(numVertices) * 8 * static_cast<int>(sets));
+    if (version >= 167772416u) c.u16();            // consistency flags
+    if (version >= 335544324u) c.u32();            // additional data
+    return c.ok();
+}
+
+bool walkNimTriShapeData(Cursor& c, quint32 version, quint32 bsVersion)
+{
+    Q_UNUSED(bsVersion)
+    quint16 numVertices = 0;
+    if (!walkNimGeometryData(c, version, numVertices)) return false;
+    const quint16 numTriangles = c.u16();
+    if (!c.ok()) return false;
+    if (version >= kNmTriangleFlag) {
+        c.u16();                                   // num_triangle_points
+        c.raw(2);                                  // unnamed
+    } else {
+        c.u32();                                   // num_triangle_points
+    }
+    bool hasTriangles = version <= kNmClassicTriangles;
+    if (version >= kNmTriangleFlag) hasTriangles = c.u8() != 0;
+    if (!c.ok()) return false;
+    if (hasTriangles) c.raw(numTriangles * 6);
+    if (!c.ok()) return false;
+    if (version >= kNmMatchGroups) {
+        const quint32 groups = c.u16();
+        if (!c.ok() || groups > 10000000u) return false;
+        for (quint32 g = 0; g < groups; ++g) {
+            const quint32 n = c.u16();
+            if (!c.ok() || n > 10000u) return false;
+            c.raw(static_cast<int>(n * 2u));
+        }
+    }
+    return c.ok();
+}
+
+bool walkNimTriStripsData(Cursor& c, quint32 version, quint32 bsVersion)
+{
+    Q_UNUSED(bsVersion)
+    quint16 numVertices = 0;
+    if (!walkNimGeometryData(c, version, numVertices)) return false;
+    c.u16();                                       // num_triangles
+    const quint16 numStrips = c.u16();
+    if (!c.ok() || numStrips > 100000u) return false;
+    QVector<quint16> lengths;
+    lengths.reserve(numStrips);
+    for (quint16 i = 0; i < numStrips; ++i) lengths.append(c.u16());
+    if (!c.ok()) return false;
+    quint8 hasPoints = 1;
+    if (version >= kNmHasPointsFlag) hasPoints = c.u8();
+    if (!c.ok() || hasPoints > 1) return false;
+    if (hasPoints)
+        for (quint16 i = 0; i < numStrips; ++i) c.raw(lengths.at(i) * 2);
+    return c.ok();
+}
+
+// NiStringExtraData at 4.x descends from NiExtraData, which already carries the
+// next-extra-data ref and a byte count in front of the text.
+bool walkNimStringExtraData(Cursor& c, quint32 version, quint32)
+{
+    if (version <= kNmExtraDataRef) c.u32();       // next_extra_data
+    const quint32 len = c.u32();                   // num_bytes
+    if (!c.ok() || len > 4096u) return false;
+    c.raw(static_cast<int>(len));
+    return c.ok();
+}
+
+// NiTexturingProperty at 4.x: the per-slot flags are u32 rather than the bytes
+// the newer containers use, so this cannot share the 20.x walker.
+bool walkNimTexturingProperty(Cursor& c, quint32 version, quint32)
+{
+    if (!walkNiObjectNET(c, version)) return false;
+    if (version <= 167772418u) c.u16();             // flags
+    else if (version >= 335609859u) c.u32();
+    quint32 count = 0;
+    if (version >= 50528269u && version <= 335609857u) {
+        c.u32();                                    // apply_mode
+        count = c.u32();
+    } else {
+        count = c.u32();
+    }
+    if (!c.ok() || count > 32u) return false;
+    for (quint32 i = 0; i < count; ++i) {
+        if (!c.u32()) continue;                     // flag clear: no TexDesc
+        if (!skipTexDesc(c, version)) return false;
+        if (i == 5 && version >= 50528269u) {
+            c.f32();                                // bump_map_luma_scale
+            c.f32();                                // bump_map_luma_offset
+            c.raw(16);                              // bump_map_matrix
+        } else if (i == 7 && version >= 335675397u) {
+            c.f32();                                // parallax_offset
+        }
+    }
+    if (version >= 167772416u) {
+        const quint32 numShaderTextures = c.u32();
+        if (!c.ok() || numShaderTextures > 1000u) return false;
+        if (!skipRefs(c, numShaderTextures)) return false;
+    }
+    return c.ok();
+}
+
+// NiSkinInstance at 4.x is a data ref, the skeleton root and the bone blocks.
+// The instances the archive uses are never skinned, but the layout is read so
+// the walk does not lose the blocks behind one.
+bool walkNimSkinInstance(Cursor& c, quint32 version, quint32)
+{
+    if (!skipRefs(c, 2)) return false;             // data, skeleton root
+    const quint32 bones = c.u32();
+    if (!c.ok() || bones > 100000u) return false;
+    return skipRefs(c, bones);
+}
+
+// NiTextKeyExtraData: the NiExtraData prefix, a byte count, then per key a time
+// and a string.
+bool walkNimTextKeyExtraData(Cursor& c, quint32 version, quint32)
+{
+    if (version <= kNmExtraDataRef) c.u32();       // next_extra_data
+    c.u32();                                       // num_bytes
+    const quint32 keys = c.u32();
+    if (!c.ok() || keys > 100000u) return false;
+    for (quint32 i = 0; i < keys; ++i) {
+        c.f32();                                   // time
+        if (!skipString(c, version)) return false;
+    }
+    return c.ok();
+}
+
+// Some data blocks are a bare key list with no interpolation word: the key is a
+// time and the channel's value, always linear.
+bool skipNmPlainKeys(Cursor& c, int valueSize)
+{
+    const quint32 keys = c.u32();
+    if (!c.ok() || keys > 1000000u) return false;
+    c.raw(static_cast<int>(keys) * (4 + valueSize));
+    return c.ok();
+}
+
+// A key group: a count, and when the count is nonzero its interpolation and the
+// keys. A key is a time and a value, plus tangents that depend on both the
+// interpolation and the value's width: a quadratic key carries forward and
+// backward values, a TBC key carries tension, bias and continuity as three
+// floats whatever the value is.
+bool skipNmKeyGroup(Cursor& c, int valueSize)
+{
+    const quint32 keys = c.u32();
+    if (!c.ok() || keys > 1000000u) return false;
+    if (keys == 0) return true;
+    const quint32 interpolation = c.u32();
+    if (!c.ok()) return false;
+    int width = 0;
+    switch (interpolation) {
+    case 1: width = 4 + valueSize; break;
+    case 2: width = 4 + valueSize * 3; break;
+    case 3: width = 4 + valueSize + 12; break;
+    default: return false;
+    }
+    c.raw(static_cast<int>(keys) * width);
+    return c.ok();
+}
+
+// NiTimeController, the base of every 4.x controller block.
+bool walkNimTimeController(Cursor& c)
+{
+    c.u32();                                       // next_controller
+    c.u16();                                       // flags
+    c.f32();                                       // frequency
+    c.f32();                                       // phase
+    c.f32();                                       // start_time
+    c.f32();                                       // stop_time
+    c.u32();                                       // target
+    return c.ok();
+}
+
+// NiKeyframeController: the NiTimeController body plus the data ref.
+bool walkNimKeyframeController(Cursor& c, quint32 version, quint32)
+{
+    Q_UNUSED(version)
+    if (!walkNimTimeController(c)) return false;
+    c.u32();                                       // data
+    return c.ok();
+}
+
+// The single-channel controllers (alpha, visibility) are a time controller and
+// one data ref: 30 bytes, which is what a shipped block measures.
+// NiKeyframeData: a rotation channel, then translation and scale channels, then
+// a trailing int array. A rotation type of 4 stores three separate axis groups
+// instead of one quaternion channel, and each group only carries an
+// interpolation word when it has keys.
+bool walkNimKeyframeData(Cursor& c, quint32 version, quint32)
+{
+    const quint32 rotationKeys = c.u32();
+    if (!c.ok() || rotationKeys > 1000000u) return false;
+    if (rotationKeys > 0) {
+        const quint32 rotationType = c.u32();
+        if (!c.ok()) return false;
+        if (rotationType == 4u) {
+            for (int axis = 0; axis < 3; ++axis)
+                if (!skipNmKeyGroup(c, 4)) return false;
+        } else {
+            // Time plus a quaternion, then a tangent whose width and meaning
+            // depend on the rotation type: a full quaternion pair for a
+            // quadratic channel, three scalar TBC parameters otherwise.
+            int width = 0;
+            switch (rotationType) {
+            case 1: width = 20; break;   // linear
+            case 2: width = 52; break;   // quadratic: forward and backward quaternions
+            case 3: width = 32; break;   // TBC: tension, bias, continuity
+            default: return false;
+            }
+            c.raw(static_cast<int>(rotationKeys) * width);
+        }
+    }
+    Q_UNUSED(version)
+    // Translation and scale are ordinary key groups here, so an empty one is
+    // four bytes and a populated one carries its own interpolation word.
+    if (!skipNmKeyGroup(c, 12)) return false;      // translations
+    if (!skipNmKeyGroup(c, 4)) return false;       // scales
+    return c.ok();
+}
+
+// NiSkinData: the skin transform, then per bone a transform and a sparse list of
+// affected vertices with their weights.
+bool walkNimSkinData(Cursor& c, quint32, quint32)
+{
+    c.raw(52);                                     // skin transform
+    const quint32 bones = c.u32();
+    if (!c.ok() || bones > 100000u) return false;
+    c.u32();                                       // skin partition ref
+    for (quint32 b = 0; b < bones; ++b) {
+        c.raw(52);                                 // bone transform
+        c.raw(16);                                 // bone bounding sphere
+        const quint16 affected = c.u16();
+        if (!c.ok()) return false;
+        for (quint16 v = 0; v < affected; ++v) {
+            c.u16();                               // vertex index
+            c.f32();                               // weight
+        }
+        if (!c.ok()) return false;
+    }
+    return c.ok();
+}
+
+// NiGeomMorpherController: a time controller, the morph data ref, an update flag
+// and one interpolator per morph target.
+bool walkNimGeomMorpherController(Cursor& c, quint32 version, quint32)
+{
+    if (!walkNimTimeController(c)) return false;
+    c.u32();                                       // data (NiMorphData)
+    c.u8();                                        // always_update
+    Q_UNUSED(version)
+    return c.ok();
+}
+
+// NiUVData: one key group per UV channel (u, v, and two unused channels).
+bool walkNimUVData(Cursor& c, quint32 version, quint32)
+{
+    // Always four channels and no count in front of them: a shipped block of
+    // two populated channels and two empty ones is exactly 136 bytes.
+    Q_UNUSED(version)
+    for (int channel = 0; channel < 4; ++channel)
+        if (!skipNmKeyGroup(c, 4)) return false;
+    return c.ok();
+}
+
+// NiMorphData: the target count and vertex count, then per target a key group
+// and one position vector per vertex.
+bool walkNimMorphData(Cursor& c, quint32 version, quint32)
+{
+    const quint32 morphs = c.u32();
+    const quint32 numVertices = c.u32();
+    c.u8();                                        // relative_targets
+    if (!c.ok() || morphs > 10000u || numVertices > 1000000u) return false;
+    Q_UNUSED(version)
+    for (quint32 m = 0; m < morphs; ++m) {
+        // A morph spells its key group out rather than sharing the compact form,
+        // so the interpolation word is there even when it has no keys - and a
+        // keyless group stores 0 there, which is not a key type.
+        const quint32 keys = c.u32();
+        const quint32 interpolation = c.u32();
+        if (!c.ok() || keys > 1000000u) return false;
+        if (keys) {
+            int width = 0;
+            switch (interpolation) {
+            case 1: width = 8; break;
+            case 2: width = 16; break;
+            case 3: width = 20; break;
+            default: return false;
+            }
+            c.raw(static_cast<int>(keys) * width);
+        }
+        c.raw(static_cast<int>(numVertices) * 12);  // vectors
+        if (!c.ok()) return false;
+    }
+    return c.ok();
+}
+
+// NiUVController: a time controller, the data ref and the texture set it drives.
+bool walkNimUVController(Cursor& c, quint32 version, quint32)
+{
+    if (!walkNimTimeController(c)) return false;
+    c.u32();                                       // data (NiUVData)
+    c.u16();                                       // texture_set
+    Q_UNUSED(version)
+    return c.ok();
+}
+
+// NiCamera: the AVObject prefix, then the frustum planes, the viewport, the LOD
+// adjust and the scene it renders.
+bool walkNimCamera(Cursor& c, quint32 version, quint32 bsVersion)
+{
+    if (!walkNimAVObject(c, version, bsVersion)) return false;
+    c.raw(44);                                     // frustum, viewport, lod_adjust
+    c.u32();                                       // scene ref
+    c.u32();                                       // num_screen_polygons
+    return c.ok();
+}
+
+// NiTextureEffect: the AVObject prefix, then the projection and texture setup it
+// applies to the nodes it affects.
+bool walkNimTextureEffect(Cursor& c, quint32 version, quint32 bsVersion)
+{
+    if (!walkNimAVObject(c, version, bsVersion)) return false;
+    const quint32 affected = c.u32();
+    if (!c.ok() || affected > 100000u) return false;
+    if (!skipRefs(c, affected)) return false;
+    c.raw(36);                                     // model projection matrix
+    c.raw(12);                                     // model projection translation
+    c.raw(16);                                     // filtering, clamping, type, coord gen
+    c.u32();                                       // source texture ref
+    c.u8();                                        // enable plane
+    c.raw(16);                                     // plane
+    c.u16();                                       // ps_2_l
+    c.u16();                                       // ps_2_k
+    c.u16();                                       // unknown_short
+    return c.ok();
+}
+
+// NiParticleSystemController: the particle spawn parameters, then a live particle
+// array and the modifier refs. The particle record is 40 bytes here - derived,
+// not guessed: a shipped block of 1,034 bytes holds 22 of them between the
+// fields before and after, which only closes on 40.
+bool walkNimParticleSystemController(Cursor& c, quint32 version, quint32)
+{
+    if (!walkNimTimeController(c)) return false;
+    c.raw(24);                                     // speed, declination, angles + variation
+    c.raw(12);                                     // initial normal
+    c.raw(16);                                     // initial colour
+    c.raw(12);                                     // initial size, emit start/stop
+    c.u8();                                        // reset_particle_system
+    c.raw(12);                                     // birth rate, lifetime, lifetime variation
+    c.raw(2);                                      // use_birth_rate, spawn_on_death
+    c.raw(12);                                     // emitter dimensions
+    c.u32();                                       // emitter ref
+    c.raw(16);                                     // spawn generations, percentage, multiplier, chaos
+    const quint16 numParticles = c.u16();
+    c.u16();                                       // num_valid
+    if (!c.ok()) return false;
+    c.raw(static_cast<int>(numParticles) * 40);    // live particles
+    c.raw(13);                                     // modifier refs and the bound flag
+    Q_UNUSED(version)
+    return c.ok();
+}
+
+// NiParticlesData and its subclasses: the geometry channels, then the particle
+// counts and the optional per-particle size and rotation arrays.
+bool walkNimParticlesData(Cursor& c, quint32 version, quint32 bsVersion, bool rotations)
+{
+    quint16 numVertices = 0;
+    if (!walkNimGeometryData(c, version, numVertices)) return false;
+    const quint16 numParticles = c.u16();
+    c.f32();                                       // particle radius
+    c.u16();                                       // num active
+    if (!c.ok()) return false;
+    if (c.u32()) c.raw(static_cast<int>(numParticles) * 4);    // sizes
+    if (!c.ok()) return false;
+    if (rotations) {
+        if (c.u32()) c.raw(static_cast<int>(numParticles) * 16); // rotations
+        if (!c.ok()) return false;
+    }
+    Q_UNUSED(bsVersion)
+    return true;
+}
+
+// Particle modifiers all start with the same two refs; the tails are small and
+// fixed. Only the shapes the archive actually holds are registered.
+bool walkNimParticleModifier(Cursor& c, int tailBytes)
+{
+    c.u32();                                       // next_modifier
+    c.u32();                                       // controller
+    c.raw(tailBytes);
+    return c.ok();
+}
+
+const QHash<QString, BlockWalker>& netImmerseWalkers()
+{
+    static const QHash<QString, BlockWalker> kWalkers = [] {
+        QHash<QString, BlockWalker> table;
+        const auto add = [&table](const char* name, BlockWalker walker) {
+            table.insert(QString::fromLatin1(name), walker);
+        };
+        add("NiNode", walkNimNode);
+        // Both are plain NiNode subclasses in this generation.
+        add("RootCollisionNode", walkNimNode);
+        add("NiBSAnimationNode", walkNimNode);
+        add("NiBSParticleNode", walkNimNode);
+        add("NiBillboardNode", walkNimNode);
+        add("AvoidNode", walkNimNode);
+        add("NiCamera", walkNimCamera);
+        add("NiParticleSystemController", walkNimParticleSystemController);
+        add("NiWireframeProperty", walkNiWireframeProperty);
+        add("NiParticleModifier", [](Cursor& c, quint32 v, quint32) {
+            Q_UNUSED(v)
+            return walkNimParticleModifier(c, 0);
+        });
+        add("NiEmitterModifier", [](Cursor& c, quint32 v, quint32) {
+            Q_UNUSED(v)
+            return walkNimParticleModifier(c, 0);
+        });
+        add("NiParticleColorModifier", [](Cursor& c, quint32 v, quint32) {
+            Q_UNUSED(v)
+            return walkNimParticleModifier(c, 4);      // colour data ref
+        });
+        add("NiParticleGrowFade", [](Cursor& c, quint32 v, quint32) {
+            Q_UNUSED(v)
+            return walkNimParticleModifier(c, 8);      // grow, fade
+        });
+        add("NiParticleBomb", [](Cursor& c, quint32 v, quint32) {
+            Q_UNUSED(v)
+            return walkNimParticleModifier(c, 44);     // decay .. direction
+        });
+        add("NiParticleRotation", [](Cursor& c, quint32 v, quint32) {
+            Q_UNUSED(v)
+            return walkNimParticleModifier(c, 17);     // axis flag, axis, speed
+        });
+        add("NiParticleCollider", [](Cursor& c, quint32 v, quint32) {
+            Q_UNUSED(v)
+            return walkNimParticleModifier(c, 4);      // bounce
+        });
+        add("NiSphericalCollider", [](Cursor& c, quint32 v, quint32) {
+            Q_UNUSED(v)
+            return walkNimParticleModifier(c, 20);     // bounce, radius, position
+        });
+        add("NiPlanarCollider", [](Cursor& c, quint32 v, quint32) {
+            Q_UNUSED(v)
+            return walkNimParticleModifier(c, 64);     // size, axes, plane
+        });
+        add("NiGravity", [](Cursor& c, quint32 v, quint32) {
+            Q_UNUSED(v)
+            return walkNimParticleModifier(c, 36);     // decay .. direction
+        });
+        add("NiParticlesData", [](Cursor& c, quint32 v, quint32 b) {
+            return walkNimParticlesData(c, v, b, false);
+        });
+        add("NiAutoNormalParticlesData", [](Cursor& c, quint32 v, quint32 b) {
+            return walkNimParticlesData(c, v, b, false);
+        });
+        add("NiRotatingParticlesData", [](Cursor& c, quint32 v, quint32 b) {
+            return walkNimParticlesData(c, v, b, true);
+        });
+        add("NiTextureEffect", walkNimTextureEffect);
+        add("NiTriShape", walkNimTriBasedGeom);
+        add("NiTriStrips", walkNimTriBasedGeom);
+        add("NiTriShapeData", walkNimTriShapeData);
+        add("NiTriStripsData", walkNimTriStripsData);
+        // The property blocks kept their field order across the generations, so
+        // the 20.x walkers already read these byte-exactly.
+        add("NiTexturingProperty", walkNimTexturingProperty);
+        add("NiSourceTexture", walkNiSourceTexture);
+        add("NiMaterialProperty", walkNiMaterialProperty);
+        add("NiAlphaProperty", walkNiAlphaProperty);
+        add("NiVertexColorProperty", walkNiVertexColorProperty);
+        add("NiZBufferProperty", walkNiZBufferProperty);
+        add("NiSpecularProperty", walkNiSpecularProperty);
+        add("NiStringExtraData", walkNimStringExtraData);
+        add("NiTextKeyExtraData", walkNimTextKeyExtraData);
+        add("NiSkinInstance", walkNimSkinInstance);
+        add("NiKeyframeController", walkNimKeyframeController);
+        add("NiKeyframeData", walkNimKeyframeData);
+        add("NiSkinData", walkNimSkinData);
+        add("NiGeomMorpherController", walkNimGeomMorpherController);
+        add("NiUVController", walkNimUVController);
+        add("NiUVData", walkNimUVData);
+        add("NiMorphData", walkNimMorphData);
+        add("NiAlphaController", walkNimKeyframeController);
+        add("NiVisController", walkNimKeyframeController);
+        // These data blocks are a single key group whose value is the channel's.
+        add("NiFloatData", [](Cursor& c, quint32 v, quint32) {
+            Q_UNUSED(v)
+            return skipNmKeyGroup(c, 4);
+        });
+        add("NiBoolData", [](Cursor& c, quint32 v, quint32) {
+            Q_UNUSED(v)
+            return skipNmPlainKeys(c, 1);
+        });
+        add("NiPosData", [](Cursor& c, quint32 v, quint32) {
+            Q_UNUSED(v)
+            return skipNmKeyGroup(c, 12);
+        });
+        add("NiColorData", [](Cursor& c, quint32 v, quint32) {
+            Q_UNUSED(v)
+            return skipNmKeyGroup(c, 16);
+        });
+        add("NiVisData", [](Cursor& c, quint32 v, quint32) {
+            Q_UNUSED(v)
+            return skipNmPlainKeys(c, 1);
+        });
+        // Particle shapes carry the geometry data and skin refs like any other.
+        add("NiRotatingParticles", walkNimTriBasedGeom);
+        add("NiAutoNormalParticles", walkNimTriBasedGeom);
+        return table;
+    }();
+    return kWalkers;
+}
+
 const QHash<QString, BlockWalker>& blockWalkers()
 {
     // Built imperatively rather than from an initializer list: the values are
@@ -2894,6 +3516,7 @@ void NifBlockFile::reset()
     mHeaderLine.clear();
     mBlockTypes.clear();
     mTypeIndex.clear();
+    mDeclaredBlocks = 0;
     mBlockSize.clear();
     mStrings.clear();
     mGroupIds.clear();
@@ -3342,6 +3965,7 @@ bool NifBlockFile::parseNetImmerse(const QByteArray& raw, QString& error)
     mBsVersion = chosen.bsVersion;
     mBlockTypes = chosen.blockTypes;
     mTypeIndex = chosen.typeIndex;
+    if (inlineTypes) mDeclaredBlocks = numBlocks;
     // The whole header, verbatim. The blocks are not walked and the header is not
     // rebuilt from the pieces above: this container carries no block lengths, so
     // there is nothing to address a block by, and re-emitting the parsed fields
@@ -3359,6 +3983,124 @@ bool NifBlockFile::parseNetImmerse(const QByteArray& raw, QString& error)
                      "bsVersion %4, %5 bytes kept whole")
                  .arg(mHeaderVersion).arg(numBlocks).arg(mBlockTypes.size())
                  .arg(mBsVersion).arg(mBlockRegion.size()));
+
+    // 4.x payloads are walkable, so the boundaries can be recovered the same way
+    // the Gamebryo side does. A walk that does not land exactly on the end of the
+    // region is discarded and the region stays whole.
+    if (mVersion <= kNmSurface) {
+        const int regionStart = chosen.landing;
+        QString walkError;
+        if (splitNetImmerseBlockRegion(raw, regionStart, walkError)) {
+            LOG_INFO(QString("NifBlockFile: walked %1 NetImmerse 4.x block(s)")
+                         .arg(mBlocks.size()));
+        } else {
+            mWalkError = walkError;
+            mBlocks.clear();
+            mBlockSize.clear();
+            mWalkedOffsets.clear();
+            mWalkedTypes.clear();
+            mBlockTypes = chosen.blockTypes;
+            mTypeIndex = chosen.typeIndex;
+            mBlockRegion = raw.mid(regionStart);
+            LOG_INFO(QString("NifBlockFile: NetImmerse region kept opaque (%1)")
+                         .arg(walkError));
+        }
+    }
+    return true;
+}
+
+bool NifBlockFile::splitNetImmerseBlockRegion(const QByteArray& raw, int startPos, QString& error)
+{
+    error.clear();
+    const int declared = static_cast<int>(mDeclaredBlocks);
+    if (declared <= 0) {
+        error = QStringLiteral("the header declares no blocks");
+        return false;
+    }
+    Cursor c(raw, startPos);
+    const QHash<QString, BlockWalker>& walkers = netImmerseWalkers();
+
+    QVector<Block> blocks;
+    QVector<quint32> sizes;
+    QVector<int> offsets;
+    QStringList types;
+    blocks.reserve(declared);
+    sizes.reserve(declared);
+    offsets.reserve(declared);
+    types.reserve(declared);
+
+    for (int i = 0; i < declared; ++i) {
+        const quint32 len = c.u32();
+        if (!c.ok() || len == 0 || len > 128u) {
+            error = QStringLiteral("block %1 has no readable type name").arg(i);
+            return false;
+        }
+        const QString type = QString::fromLatin1(c.raw(static_cast<int>(len)));
+        if (!c.ok()) {
+            error = QStringLiteral("block %1 has a truncated type name").arg(i);
+            return false;
+        }
+        // The name is part of the container, not of the payload: the offset and
+        // the slice both start after it.
+        const int payloadStart = c.pos();
+        c.note.clear();
+        const auto walker = walkers.constFind(type);
+        if (walker == walkers.constEnd()) {
+            error = QStringLiteral("no 4.x payload layout for block type %1").arg(type);
+            return false;
+        }
+        if (!(*walker)(c, mVersion, mBsVersion) || !c.ok()) {
+            error = QStringLiteral("block %1 (%2) could not be walked: read %3 byte(s) "
+                                   "from offset %4 %5")
+                        .arg(i).arg(type).arg(c.pos() - payloadStart)
+                        .arg(payloadStart).arg(c.note);
+            return false;
+        }
+        Block block;
+        block.type = type;
+        block.data = raw.mid(payloadStart, c.pos() - payloadStart);
+        blocks.append(block);
+        sizes.append(static_cast<quint32>(block.data.size()));
+        offsets.append(payloadStart);
+        types.append(type);
+    }
+    // The region ends with the root table: a count and that many block refs.
+    const int footerStart = c.pos();
+    const quint32 numRoots = c.u32();
+    if (!c.ok() || numRoots > static_cast<quint32>(declared)) {
+        error = QStringLiteral("implausible root count %1 after the last block")
+                    .arg(numRoots);
+        return false;
+    }
+    for (quint32 r = 0; r < numRoots; ++r) {
+        const quint32 root = c.u32();
+        if (!c.ok() || (root != 0xFFFFFFFFu && root >= static_cast<quint32>(declared))) {
+            error = QStringLiteral("root table entry %1 is out of range").arg(r);
+            return false;
+        }
+    }
+    // Same rule as the Gamebryo walk: landing anywhere but the end of the region
+    // means a payload length is wrong, and a wrong split is worse than none.
+    if (c.pos() != raw.size()) {
+        error = QStringLiteral("walk ended at %1 of %2 byte(s)")
+                    .arg(c.pos()).arg(raw.size());
+        return false;
+    }
+
+    mBlocks = blocks;
+    mBlockSize = sizes;
+    mWalkedOffsets = offsets;
+    mWalkedTypes = types;
+    // Resolving the inline names into the type table is what makes count(),
+    // block(i) and declaredBlockCount() agree for these containers.
+    mBlockTypes = types;
+    mTypeIndex.clear();
+    mTypeIndex.reserve(declared);
+    for (int i = 0; i < declared; ++i)
+        mTypeIndex.append(static_cast<quint16>(i));
+    mBlockRegion.clear();
+    mTrailing = raw.mid(footerStart);
+    mHasFooter = false;
     return true;
 }
 
@@ -3496,8 +4238,22 @@ QByteArray NifBlockFile::serialize() const
     // emission below applies to it. The header and the block region are both
     // kept as bytes and the file is reassembled from exactly those, which is
     // what makes an unedited save byte-identical.
-    if (mIsNetImmerse)
-        return mContainerHeader + mBlockRegion;
+    if (mIsNetImmerse) {
+        // When the region was split, the inline type names have to be written
+        // back in front of their payloads; when it was not, the region is the
+        // file's own bytes and is emitted whole.
+        if (mBlocks.isEmpty() || !mBlockRegion.isEmpty())
+            return mContainerHeader + mBlockRegion;
+        QByteArray out = mContainerHeader;
+        for (const Block& b : mBlocks) {
+            const QByteArray name = b.type.toLatin1();
+            appendU32(out, static_cast<quint32>(name.size()));
+            out.append(name);
+            out.append(b.data);
+        }
+        out.append(mTrailing);
+        return out;
+    }
 
     QByteArray out;
     out.append(mHeaderLine);

@@ -14,9 +14,11 @@ struct LvloEntry {
     qint16 level = 0;
     quint32 formId = 0;
     qint16 count = 0;
+    QByteArray extra;
 
     inline bool operator==(const LvloEntry& o) const {
-        return level == o.level && formId == o.formId && count == o.count;
+        return level == o.level && formId == o.formId && count == o.count
+            && extra == o.extra;
     }
     inline bool operator!=(const LvloEntry& o) const { return !(*this == o); }
 };

@@ -1,7 +1,10 @@
 #include "slgmrecord.hpp"
 #include "esmreader.hpp"
 #include "esmwriter.hpp"
+#include "subrecordreplay.hpp"
 #include "../../components/tier2_components.hpp"
+
+#include <cstring>
 
 void SlgmRecord::load(ESMReader& esm, bool)
 {
@@ -16,25 +19,59 @@ void SlgmRecord::load(ESMReader& esm, bool)
     if (!components.findByName(QStringLiteral("BGSPickupPutdownSounds")))
         components.add<tescomponents::BGSPickupPutdownSounds_Component>();
 
+    loadOrder.clear();
     while (esm.isRecLeft())
     {
         NAME sub = esm.readNSubHeader();
         if (sub == 0) break;
+        loadOrder.append(sub);
 
         bool handled = false;
         switch (sub)
         {
             case 'EDID': editorId = esm.readZString(); handled = true; break;
-            case 'FNAM': case 'FLAG': flags = esm.readType<quint32>(); handled = true; break;
+            case 'FNAM': case 'FLAG':
+                flags = esm.readSubU32(&flagsWidth);
+                hasFlags = true;
+                flagsSpelling = sub;
+                handled = true;
+                break;
             case 'DATA':
             {
-                weight = esm.readType<float>();
-                value = esm.readType<quint32>();
+                hasData = true;
+                QByteArray data;
+                esm.readRawSubData(data);
+                dataWidth = static_cast<quint8>(qMin<qsizetype>(8, data.size()));
+                if (data.size() >= 4) std::memcpy(&weight, data.constData(), 4);
+                if (data.size() >= 8) std::memcpy(&value, data.constData() + 4, 4);
+                dataExtra = data.mid(8);
                 handled = true;
                 break;
             }
-            case 'SOUL': soul = esm.readType<quint32>(); handled = true; break;
-            case 'SLCP': capacity = esm.readType<quint32>(); handled = true; break;
+            case 'SOUL':
+            {
+                hasSoul = true;
+                QByteArray data;
+                esm.readRawSubData(data);
+                soulWidth = static_cast<quint8>(qMin<qsizetype>(4, data.size()));
+                soul = 0;
+                for (int i = 0; i < data.size() && i < 4; ++i)
+                    soul |= static_cast<quint32>(static_cast<quint8>(data.at(i))) << (8 * i);
+                handled = true;
+                break;
+            }
+            case 'SLCP':
+            {
+                hasCapacity = true;
+                QByteArray data;
+                esm.readRawSubData(data);
+                capacityWidth = static_cast<quint8>(qMin<qsizetype>(4, data.size()));
+                capacity = 0;
+                for (int i = 0; i < data.size() && i < 4; ++i)
+                    capacity |= static_cast<quint32>(static_cast<quint8>(data.at(i))) << (8 * i);
+                handled = true;
+                break;
+            }
             default: break;
         }
         if (handled) continue;
@@ -75,23 +112,71 @@ void SlgmRecord::load(ESMReader& esm, bool)
 
 void SlgmRecord::save(ESMWriter& esm) const
 {
-    esm.writeSubZString('EDID', editorId);
-    esm.writeSubData<quint32>('FNAM', flags);
-    esm.startSubRecord('DATA');
-    esm.writeType<float>(weight);
-    esm.writeType<quint32>(value);
-    esm.endSubRecord();
-    if (soul != 0)
-        esm.writeSubData<quint32>('SOUL', soul);
-    if (capacity != 0)
-        esm.writeSubData<quint32>('SLCP', capacity);
+    SubrecordReplay replay;
+    replay.init(rawSubRecords);
 
-    components.saveAll(esm);
-
-    for (const auto& raw : rawSubRecords)
+    const auto writeWidth = [&](NAME name, quint32 value, quint8 width)
     {
-        esm.writeRawSubRecord(raw);
+        const quint8 w = width == 0 ? 1 : width;
+        esm.startSubRecord(name);
+        for (quint8 i = 0; i < w; ++i)
+            esm.writeType<quint8>(static_cast<quint8>((value >> (8 * i)) & 0xFF));
+        esm.endSubRecord();
+    };
+    const auto writeData = [&]()
+    {
+        esm.startSubRecord('DATA');
+        esm.writeType<float>(weight);
+        esm.writeType<quint32>(value);
+        if (!dataExtra.isEmpty())
+            esm.writeRawData(dataExtra.constData(), dataExtra.size());
+        esm.endSubRecord();
+    };
+
+    bool wroteEdid = false, wroteFlags = false, wroteData = false,
+        wroteSoul = false, wroteCapacity = false;
+    for (NAME sub : loadOrder)
+    {
+        switch (sub)
+        {
+            case 'EDID':
+                if (!wroteEdid) { esm.writeSubZString('EDID', editorId); wroteEdid = true; }
+                break;
+            case 'FNAM': case 'FLAG':
+                if (!wroteFlags && (hasFlags || flags != 0))
+                {
+                    writeWidth(flagsSpelling, flags, flagsWidth);
+                    wroteFlags = true;
+                }
+                break;
+            case 'DATA':
+                if (!wroteData && hasData) { writeData(); wroteData = true; }
+                break;
+            case 'SOUL':
+                if (!wroteSoul && hasSoul) { writeWidth('SOUL', soul, soulWidth); wroteSoul = true; }
+                break;
+            case 'SLCP':
+                if (!wroteCapacity && hasCapacity) { writeWidth('SLCP', capacity, capacityWidth); wroteCapacity = true; }
+                break;
+            default:
+                if (!components.writeSubrecord(sub, esm))
+                    replay.write(sub, esm);
+                break;
+        }
     }
+
+    if (!wroteEdid && !editorId.isEmpty())
+        esm.writeSubZString('EDID', editorId);
+    if (!wroteFlags && (hasFlags || flags != 0))
+        writeWidth(flagsSpelling, flags, flagsWidth);
+    if (!wroteData && hasData)
+        writeData();
+    if (!wroteSoul && hasSoul)
+        writeWidth('SOUL', soul, soulWidth);
+    if (!wroteCapacity && hasCapacity)
+        writeWidth('SLCP', capacity, capacityWidth);
+
+    replay.writeLeftover(esm);
 }
 
 void SlgmRecord::blank()
@@ -107,5 +192,16 @@ void SlgmRecord::blank()
     capacity = 0;
     soul = 0;
     rawSubRecords.clear();
+    loadOrder.clear();
+    hasFlags = false;
+    flagsSpelling = NAME('FNAM');
+    flagsWidth = 4;
+    hasData = false;
+    dataWidth = 8;
+    dataExtra.clear();
+    hasSoul = false;
+    hasCapacity = false;
+    soulWidth = 4;
+    capacityWidth = 4;
     components.clear();
 }

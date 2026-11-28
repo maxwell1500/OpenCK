@@ -1,6 +1,7 @@
 #include "clfmrecord.hpp"
 #include "esmreader.hpp"
 #include "esmwriter.hpp"
+#include "subrecordreplay.hpp"
 #include "../../components/tier1_components.hpp"
 
 void ClfmRecord::initComponents()
@@ -12,9 +13,12 @@ void ClfmRecord::load(ESMReader& esm, bool)
 {
     esm.readHeader(); formId = esm.currentFormId();
     initComponents();
+    loadOrder.clear();
     while (esm.isRecLeft())
     {
         NAME sub = esm.readNSubHeader();
+        if (sub == 0) break;
+        loadOrder.append(sub);
         bool handled = false;
         for (auto& c : components.all())
         {
@@ -46,14 +50,38 @@ void ClfmRecord::load(ESMReader& esm, bool)
 
 void ClfmRecord::save(ESMWriter& esm) const
 {
-    esm.writeSubZString('EDID', editorId);
-    esm.writeSubData<quint32>('CNAM', colorRgba);
-    esm.writeSubData<quint32>('FNAM', flags);
+    SubrecordReplay replay;
+    replay.init(rawSubRecords);
 
-    for (const auto& raw : rawSubRecords)
+    bool wroteEdid = false, wroteCnam = false, wroteFnam = false;
+    for (NAME sub : loadOrder)
     {
-        esm.writeRawSubRecord(raw);
+        switch (sub)
+        {
+            case 'EDID':
+                if (!wroteEdid) { esm.writeSubZString('EDID', editorId); wroteEdid = true; }
+                break;
+            case 'CNAM':
+                if (!wroteCnam) { esm.writeSubData<quint32>('CNAM', colorRgba); wroteCnam = true; }
+                break;
+            case 'FNAM':
+                if (!wroteFnam) { esm.writeSubData<quint32>('FNAM', flags); wroteFnam = true; }
+                break;
+            default:
+                if (!components.writeSubrecord(sub, esm))
+                    replay.write(sub, esm);
+                break;
+        }
     }
+
+    if (!wroteEdid && !editorId.isEmpty())
+        esm.writeSubZString('EDID', editorId);
+    if (!wroteCnam)
+        esm.writeSubData<quint32>('CNAM', colorRgba);
+    if (!wroteFnam)
+        esm.writeSubData<quint32>('FNAM', flags);
+
+    replay.writeLeftover(esm);
 }
 
 void ClfmRecord::blank()
@@ -63,5 +91,6 @@ void ClfmRecord::blank()
     colorRgba = 0;
     flags = 0;
     rawSubRecords.clear();
+    loadOrder.clear();
     initComponents();
 }

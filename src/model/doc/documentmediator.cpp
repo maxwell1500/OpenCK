@@ -57,12 +57,12 @@ void DocumentMediator::clearFiles()
     documents.clear();
 }
 
-void DocumentMediator::addDocument(const QStringList& files, const QString& savePath, bool isNew)
+void DocumentMediator::addDocument(const QStringList& files, const QString& savePath, bool isNew,
+                                   GameId gameId, const QString& dataDir, const QString& programDir)
 {
-    LOG_INFO(QString("Adding document: %1 files, isNew=%2").arg(files.size()).arg(isNew ? "true" : "false"));
-    Document* document = makeDocument(files, savePath, isNew);
-    
-    insertDocument(document);
+    LOG_INFO(QString("Adding document for %1: %2 files, isNew=%3")
+        .arg(FilePaths::gameName(gameId)).arg(files.size()).arg(isNew ? "true" : "false"));
+    insertDocument(makeDocument(files, savePath, isNew, NewPluginOptions(), pathsFor(gameId, dataDir, programDir)));
 }
 
 void DocumentMediator::addDocument(const QStringList& files, const QString& savePath, bool isNew,
@@ -74,10 +74,10 @@ void DocumentMediator::addDocument(const QStringList& files, const QString& save
 }
 
 Document* DocumentMediator::makeDocument(const QStringList& files, const QString& savePath, bool isNew,
-                                         const NewPluginOptions& options)
+                                         const NewPluginOptions& options, const FilePaths& paths)
 {
     LOG_DEBUG(QString("Creating document with %1 files").arg(files.size()));
-    Document* doc = new Document(files, savePath, isNew, options);
+    Document* doc = new Document(files, savePath, isNew, options, paths);
 
     return doc;
 }

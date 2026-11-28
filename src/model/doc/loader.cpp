@@ -47,17 +47,35 @@ void Loader::load()
         {
             if (it->second.recordsLeft)
             {
-                LOG_DEBUG(QString("Loading batch for %1, recordsLoaded=%2")
-                    .arg(document->getSavePath()).arg(it->second.recordsLoaded));
                 Messages messages(Message::Error);
+
+                // Fast path: eagerly parse large TES4/Skyrim/FO4/Starfield files in
+                // parallel across CPU cores using zero-copy memory-mapped GRUP slices.
+                if (it->second.recordsLoaded == 0)
+                {
+                    int parallelLoaded = 0;
+                    if (document->getData().loadAllParallel(messages, &parallelLoaded))
+                    {
+                        it->second.recordsLoaded = parallelLoaded;
+                        it->second.recordsLeft = false;
+                        for (Messages::Iterator messageIt = messages.begin(); messageIt != messages.end(); ++messageIt)
+                        {
+                            document->getReport()->add(*messageIt);
+                            emit loadMessage(document, messageIt->message);
+                        }
+                        emit nextRecord(document, it->second.recordsLoaded);
+                        continue;
+                    }
+                }
+
                 int batch = 0;
 
                 while (true)
                 {
                     if (document->getData().continueLoading(messages))
                     {
-                        LOG_DEBUG(QString("Batch loading complete for %1")
-                            .arg(document->getSavePath()));
+                        LOG_INFO(QString("Batch loading complete for %1 (%2 records)")
+                            .arg(document->getSavePath()).arg(it->second.recordsLoaded));
                         it->second.recordsLeft = false;
                         break;
                     }
@@ -66,7 +84,7 @@ void Loader::load()
                     // Yield once the time budget is spent so the UI gets its
                     // progress signals; the remaining records continue on the
                     // next event-loop pass.
-                    if (batch >= 64 && budget.elapsed() > 15)
+                    if ((batch & 511) == 0 && budget.elapsed() > 30)
                     {
                         break;
                     }

@@ -80,6 +80,62 @@ void WindowLayout::applyDefaultLayout(QMainWindow* window)
                        ads::BottomDockWidgetArea, false);
 }
 
+void WindowLayout::applyWorkspace(QMainWindow* window, Workspace workspace)
+{
+    auto* manager = window->findChild<ads::CDockManager*>();
+    if (!manager) return;
+
+    auto setVisible = [manager](const QString& name, bool visible, bool raiseTab = false) {
+        if (ads::CDockWidget* dock = manager->findDockWidget(name))
+        {
+            dock->toggleView(visible);
+            if (visible && raiseTab)
+                dock->setAsCurrentTab();
+        }
+    };
+
+    applyDefaultLayout(window);
+
+    switch (workspace)
+    {
+    case Workspace::LevelDesign:
+        setVisible(QStringLiteral("Object Window"), true, true);
+        setVisible(QStringLiteral("Cell View"), true);
+        setVisible(QStringLiteral("Inspector"), true, true);
+        setVisible(QStringLiteral("Preview"), false);
+        setVisible(QStringLiteral("Landscape Editor"), false);
+        setVisible(QStringLiteral("Object Palette"), false);
+        break;
+    case Workspace::Terrain:
+        setVisible(QStringLiteral("Object Window"), false);
+        setVisible(QStringLiteral("Cell View"), true, true);
+        setVisible(QStringLiteral("Inspector"), false);
+        setVisible(QStringLiteral("Landscape Editor"), true, true);
+        setVisible(QStringLiteral("Object Palette"), true);
+        break;
+    case Workspace::Quests:
+        setVisible(QStringLiteral("Object Window"), true, true);
+        setVisible(QStringLiteral("Inspector"), true, true);
+        setVisible(QStringLiteral("Warnings"), true, true);
+        setVisible(QStringLiteral("Cell View"), false);
+        setVisible(QStringLiteral("Landscape Editor"), false);
+        break;
+    case Workspace::Scripting:
+        setVisible(QStringLiteral("Object Window"), true);
+        setVisible(QStringLiteral("Script Editor"), true, true);
+        setVisible(QStringLiteral("Warnings"), true, true);
+        setVisible(QStringLiteral("Cell View"), false);
+        setVisible(QStringLiteral("Landscape Editor"), false);
+        break;
+    case Workspace::ClassicCK:
+        setVisible(QStringLiteral("Object Window"), true, true);
+        setVisible(QStringLiteral("Cell View"), true, true);
+        setVisible(QStringLiteral("Inspector"), true);
+        setVisible(QStringLiteral("Preview"), true);
+        break;
+    }
+}
+
 void WindowLayout::saveLayout(QMainWindow* window, QSettings& settings)
 {
     auto* manager = window->findChild<ads::CDockManager*>();

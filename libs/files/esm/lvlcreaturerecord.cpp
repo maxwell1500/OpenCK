@@ -2,6 +2,8 @@
 #include "esmreader.hpp"
 #include "esmwriter.hpp"
 
+#include <cstring>
+
 void LvlcRecord::load(ESMReader& esm, bool)
 {
     esm.readHeader(); formId = esm.currentFormId();
@@ -15,9 +17,10 @@ void LvlcRecord::load(ESMReader& esm, bool)
         switch (sub)
         {
             case 'EDID': editorId = esm.readZString(); handled = true; break;
-            case 'LVLD': chanceNone = esm.readType<quint8>(); handled = true; break;
+            case 'LVLD': chanceNone = esm.readType<quint8>(); hasLvld = true; handled = true; break;
             case 'LVLF':
             {
+                hasLvlf = true;
                 if (esm.subLeft() >= 4)
                 {
                     levelFlags = static_cast<quint8>(esm.readType<quint32>());
@@ -38,15 +41,16 @@ void LvlcRecord::load(ESMReader& esm, bool)
             }
             case 'LVLO':
             {
-                if (esm.subLeft() >= 8)
+                QByteArray data;
+                esm.readRawSubData(data);
+                if (data.size() >= 8)
                 {
                     LvloEntry entry;
-                    entry.level = esm.readType<qint16>();
-                    entry.formId = esm.readType<quint32>();
-                    entry.count = esm.readType<qint16>();
+                    std::memcpy(&entry.level, data.constData(), 2);
+                    std::memcpy(&entry.formId, data.constData() + 2, 4);
+                    std::memcpy(&entry.count, data.constData() + 6, 2);
+                    entry.extra = data.mid(8);
                     entries.append(entry);
-                    if (esm.subLeft() > 0)
-                        esm.skip(static_cast<int>(esm.subLeft()));
                     handled = true;
                 }
                 break;
@@ -76,11 +80,15 @@ void LvlcRecord::load(ESMReader& esm, bool)
 void LvlcRecord::save(ESMWriter& esm) const
 {
     esm.writeSubZString('EDID', editorId);
-    esm.writeSubData<quint8>('LVLD', chanceNone);
-    if (levelFlagsSize >= 4)
-        esm.writeSubData<quint32>('LVLF', levelFlags);
-    else
-        esm.writeSubData<quint8>('LVLF', levelFlags);
+    if (hasLvld || chanceNone != 0)
+        esm.writeSubData<quint8>('LVLD', chanceNone);
+    if (hasLvlf || levelFlags != 0)
+    {
+        if (levelFlagsSize >= 4)
+            esm.writeSubData<quint32>('LVLF', levelFlags);
+        else
+            esm.writeSubData<quint8>('LVLF', levelFlags);
+    }
 
     for (const auto& entry : entries)
     {
@@ -88,6 +96,8 @@ void LvlcRecord::save(ESMWriter& esm) const
         esm.writeType<qint16>(entry.level);
         esm.writeType<quint32>(entry.formId);
         esm.writeType<qint16>(entry.count);
+        if (!entry.extra.isEmpty())
+            esm.writeRawData(entry.extra.constData(), entry.extra.size());
         esm.endSubRecord();
     }
 
@@ -107,6 +117,8 @@ void LvlcRecord::blank()
     chanceNone = 0;
     levelFlags = 0;
     levelFlagsSize = 1;
+    hasLvld = false;
+    hasLvlf = false;
     entries.clear();
     rawSubRecords.clear();
     components.clear();

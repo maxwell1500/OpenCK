@@ -72,7 +72,7 @@ void ToolbarCustomizationDialog::populateList()
         item->setData(Qt::UserRole, name);
         item->setData(Qt::UserRole + 1, visible);
         item->setData(Qt::UserRole + 2, text);
-        item->setForeground(visible ? Qt::black : Qt::gray);
+        item->setForeground(visible ? QBrush() : QBrush(palette().color(QPalette::Disabled, QPalette::Text)));
         mListWidget->addItem(item);
     }
 }
@@ -110,7 +110,7 @@ void ToolbarCustomizationDialog::toggleVisibility()
     QString displayName = item->data(Qt::UserRole + 2).toString();
     QString prefix = visible ? "[+] " : "[-] ";
     item->setText(prefix + displayName);
-    item->setForeground(visible ? Qt::black : Qt::gray);
+    item->setForeground(visible ? QBrush() : QBrush(palette().color(QPalette::Disabled, QPalette::Text)));
 }
 
 void ToolbarCustomizationDialog::saveAndClose()

@@ -17,6 +17,8 @@ struct LvlcRecord {
     quint8 chanceNone = 0;
     quint8 levelFlags = 0;
     quint32 levelFlagsSize = 1;
+    bool hasLvld = false;
+    bool hasLvlf = false;
     QVector<LvloEntry> entries;
     QVector<RawSubRecord> rawSubRecords;
 
@@ -32,6 +34,7 @@ inline bool operator==(const LvlcRecord& l, const LvlcRecord& r)
     return l.editorId == r.editorId && l.formId == r.formId && l.flags == r.flags
         && l.chanceNone == r.chanceNone && l.levelFlags == r.levelFlags
         && l.levelFlagsSize == r.levelFlagsSize
+        && l.hasLvld == r.hasLvld && l.hasLvlf == r.hasLvlf
         && l.entries == r.entries
         && l.rawSubRecords == r.rawSubRecords && l.components == r.components;
 }

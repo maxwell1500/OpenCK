@@ -97,6 +97,22 @@ CreatureDataWidget::CreatureDataWidget(void* recordPtr,
         enduranceSpin->setValue(rec->creaData.endurance);
         personalitySpin->setValue(rec->creaData.personality);
         luckSpin->setValue(rec->creaData.luck);
+
+        connect(editorIdEdit, &QLineEdit::textChanged, this, [rec](const QString& v) { rec->editorId = v; });
+        connect(fullNameEdit, &QLineEdit::textChanged, this, [rec](const QString& v) { rec->fullName = v; });
+        connect(typeSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [rec](int v) { rec->creaData.type = static_cast<quint32>(v); });
+        connect(healthSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [rec](int v) { rec->creaData.health = static_cast<quint32>(v); });
+        connect(magickaSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [rec](int v) { rec->creaData.magicka = static_cast<quint32>(v); });
+        connect(fatigueSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [rec](int v) { rec->creaData.fatigue = static_cast<quint32>(v); });
+        connect(damageSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [rec](int v) { rec->creaData.damage = static_cast<quint32>(v); });
+        connect(strengthSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [rec](int v) { rec->creaData.strength = static_cast<quint32>(v); });
+        connect(intelligenceSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [rec](int v) { rec->creaData.intelligence = static_cast<quint32>(v); });
+        connect(willpowerSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [rec](int v) { rec->creaData.willpower = static_cast<quint32>(v); });
+        connect(agilitySpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [rec](int v) { rec->creaData.agility = static_cast<quint32>(v); });
+        connect(speedSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [rec](int v) { rec->creaData.speed = static_cast<quint32>(v); });
+        connect(enduranceSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [rec](int v) { rec->creaData.endurance = static_cast<quint32>(v); });
+        connect(personalitySpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [rec](int v) { rec->creaData.personality = static_cast<quint32>(v); });
+        connect(luckSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [rec](int v) { rec->creaData.luck = static_cast<quint32>(v); });
     }
 }
 

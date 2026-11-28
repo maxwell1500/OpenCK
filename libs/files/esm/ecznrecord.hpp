@@ -15,6 +15,9 @@ struct EcznRecord {
     quint32 locationFormId = 0;
     quint32 unusedFormId = 0;
     quint8 flags = 0;
+    quint8 dataWidth = 12;
+    QByteArray dataExtra;
+    bool hasData = false;
     QVector<RawSubRecord> rawSubRecords;
     void load(ESMReader& esm, bool base);
     void save(ESMWriter& esm) const;

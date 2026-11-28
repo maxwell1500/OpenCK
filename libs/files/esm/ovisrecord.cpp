@@ -44,7 +44,8 @@ void OvisRecord::load(ESMReader& esm, bool)
 
 void OvisRecord::save(ESMWriter& esm) const
 {
-    esm.writeSubZString('EDID', editorId);
+    if (!editorId.isEmpty())
+        esm.writeSubZString('EDID', editorId);
 
     for (const auto& raw : rawSubRecords)
     {

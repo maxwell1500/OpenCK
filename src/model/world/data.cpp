@@ -1,4 +1,5 @@
 #include "data.hpp"
+#include "../../../libs/components/tier1_components.hpp"
 #include "collection_impl.hpp"
 
 #include "../tools/undostack.hpp"
@@ -15,10 +16,14 @@
 #include <QAbstractItemModel>
 #include <QElapsedTimer>
 #include <QFileInfo>
+
 #include <QMessageBox>
-
+#include <atomic>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
+#include <cstring>
 #include <algorithm>
 
 #ifdef _WIN32
@@ -175,6 +180,11 @@ Data::Data(const QStringList& files, const FilePaths& paths)
     actiCollection.addColumn(new StringIdColumn<ActiRecord>());
     actiCollection.addColumn(new RecordStateColumn<ActiRecord>());
     addModel(new IdTable(&actiCollection), CkId::Type_Acti_);
+
+    // TACT - Talking Activators
+    tactCollection.addColumn(new StringIdColumn<TactRecord>());
+    tactCollection.addColumn(new RecordStateColumn<TactRecord>());
+    addModel(new IdTable(&tactCollection), CkId::Type_Tact_);
 
     // STAT - Static Objects
     statCollection.addColumn(new StringIdColumn<StatRecord>());
@@ -1406,6 +1416,111 @@ void Data::saveTes3Records(ESMWriter& writer)
     }
 }
 
+// CELL nests its placed references as FRMR groups (measured in
+// test_tes3data::testNestedRefLayout): base-object editor id from the first
+// NAME after FRMR, optional XSCL scale, and the FIRST 24-byte DATA carrying
+// world-space position + radian rotation. rawSubRecords drops only the
+// record-level editor NAME (nameIndex), so loadOrder drives the replay.
+QVector<Tes3CellRef> Data::tes3CellRefs(quint32 cellFormId) const
+{
+    QVector<Tes3CellRef> refs;
+    const auto* cells = m_tes3Collections.value(NAME('CELL'), nullptr);
+    if (!cells)
+        return refs;
+
+    const Tes3Record* cell = nullptr;
+    for (int i = 0; i < cells->size(); ++i) {
+        if (cells->getFormId(i) != cellFormId)
+            continue;
+        cell = &cells->getRecord(i).get();
+        break;
+    }
+    if (!cell)
+        return refs;
+
+    int rawAt = 0;
+    bool inGroup = false;
+    int data24 = 0;
+    Tes3CellRef cur;
+    for (int o = 0; o < cell->loadOrder.size() && rawAt < cell->rawSubRecords.size(); ++o) {
+        if (o == cell->nameIndex)
+            continue;
+        const NAME tag = cell->loadOrder[o];
+        const QByteArray& payload = cell->rawSubRecords[rawAt++].data;
+        if (tag == NAME('FRMR')) {
+            if (inGroup)
+                refs.append(cur);
+            cur = Tes3CellRef{};
+            data24 = 0;
+            inGroup = true;
+            continue;
+        }
+        if (!inGroup)
+            continue;
+        if (tag == NAME('NAME') && cur.baseEditorId.isEmpty()) {
+            QByteArray trimmed = payload;
+            while (trimmed.endsWith('\0'))
+                trimmed.chop(1);
+            cur.baseEditorId = QString::fromLatin1(trimmed);
+        } else if (tag == NAME('XSCL') && payload.size() >= 4) {
+            memcpy(&cur.scale, payload.constData(), 4);
+        } else if (tag == NAME('DATA') && payload.size() == 24 && data24++ == 0) {
+            const float* f = reinterpret_cast<const float*>(payload.constData());
+            cur.posX = f[0]; cur.posY = f[1]; cur.posZ = f[2];
+            cur.rotX = f[3]; cur.rotY = f[4]; cur.rotZ = f[5];
+        }
+    }
+    if (inGroup)
+        refs.append(cur);
+    return refs;
+}
+
+QString Data::tes3ModelPathForName(const QString& editorId) const
+{
+    if (editorId.isEmpty())
+        return {};
+
+    int total = 0;
+    for (auto it = m_tes3Collections.begin(); it != m_tes3Collections.end(); ++it)
+        total += it.value()->size();
+
+    if (m_tes3NameIndexCount != total) {
+        m_tes3NameIndex.clear();
+        QHash<quint64, bool> hadModel;
+        for (auto it = m_tes3Collections.begin(); it != m_tes3Collections.end(); ++it) {
+            const NAME code = it.key();
+            IdCollection<Tes3Record>* coll = it.value();
+            for (int i = 0; i < coll->size(); ++i) {
+                const Tes3Record& rec = coll->getRecord(i).get();
+                if (rec.editorId.isEmpty())
+                    continue;
+                const bool hasModel = rec.components.findByName(QStringLiteral("TESModel")) != nullptr;
+                const quint64 packed = (static_cast<quint64>(code) << 32) | static_cast<quint32>(i);
+                const quint64 prev = m_tes3NameIndex.value(rec.editorId, 0xFFFFFFFFull);
+                if (prev == 0xFFFFFFFFull || !hadModel.value(prev, true)) {
+                    hadModel.insert(packed, hasModel);
+                    m_tes3NameIndex.insert(rec.editorId, packed);
+                }
+            }
+        }
+        m_tes3NameIndexCount = total;
+    }
+
+    const auto it = m_tes3NameIndex.find(editorId);
+    if (it == m_tes3NameIndex.end())
+        return {};
+    const NAME code = static_cast<NAME>(static_cast<quint32>(it.value() >> 32));
+    const int index = static_cast<int>(it.value() & 0xFFFFFFFFull);
+    IdCollection<Tes3Record>* coll = m_tes3Collections.value(code, nullptr);
+    if (!coll || index < 0 || index >= coll->size())
+        return {};
+    const Tes3Record& rec = coll->getRecord(index).get();
+    const Component* model = rec.components.findByName(QStringLiteral("TESModel"));
+    if (!model)
+        return {};
+    return static_cast<const tescomponents::TESModel_Component*>(model)->modelPath;
+}
+
 bool Data::inCellChildrenGroup(qint64 pos) const
 {
     for (const GrupFrame& f : m_grupStack)
@@ -1514,6 +1629,93 @@ QVector<MasterData> Data::getMasters() const
 {
     return reader ? reader->getHeader().masters : m_fallbackHeader.masters;
 }
+QString Data::resolveOmodTemplateModel(const QVector<RawSubRecord>& rawSubRecords) const
+{
+    auto extractModl = [](const OmodRecord& rec) -> QString {
+        for (const RawSubRecord& sub : rec.rawSubRecords)
+        {
+            if (sub.name == NAME('MODL') && !sub.data.isEmpty())
+            {
+                QByteArray bytes = sub.data;
+                int nul = bytes.indexOf('\0');
+                if (nul >= 0) bytes.truncate(nul);
+                QString p = QString::fromUtf8(bytes).trimmed();
+                if (!p.isEmpty() && !p.contains(QLatin1String("Dummy"), Qt::CaseInsensitive))
+                    return p;
+            }
+        }
+        return QString();
+    };
+
+    auto findOmodRecord = [this](quint32 omodFormId) -> const OmodRecord* {
+        if (omodFormId == 0)
+            return nullptr;
+        for (int i = 0; i < omodCollection.size(); ++i)
+        {
+            const auto& rec = omodCollection.getRecord(i).get();
+            if (rec.formId == omodFormId)
+                return &rec;
+        }
+        auto it = m_masterIndexByFormId.constFind(omodFormId);
+        if (it != m_masterIndexByFormId.constEnd())
+        {
+            const int idx = it.value();
+            if (idx >= 0 && idx < m_masterIndex.size())
+            {
+                const MasterIndexEntry entry = m_masterIndex[idx];
+                if (entry.type == NAME('OMOD') &&
+                    entry.fileIndex >= 0 && entry.fileIndex < m_deferredMasterFiles.size())
+                {
+                    ESMReader r(m_deferredMasterFiles[entry.fileIndex], paths);
+                    r.open();
+                    r.seekTo(entry.offset);
+                    const_cast<Data*>(this)->omodCollection.load(r, true);
+                    for (int i = omodCollection.size() - 1; i >= 0; --i)
+                    {
+                        const auto& rec = omodCollection.getRecord(i).get();
+                        if (rec.formId == omodFormId)
+                            return &rec;
+                    }
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    QString fallback;
+    for (const RawSubRecord& raw : rawSubRecords)
+    {
+        if (raw.name != NAME('OBTS') || raw.data.size() < 18)
+            continue;
+        const uchar* ptr = reinterpret_cast<const uchar*>(raw.data.constData());
+        quint32 includeCount = 0;
+        std::memcpy(&includeCount, ptr, 4);
+        const quint8 keywordCount = ptr[15];
+        int offset = 16 + static_cast<int>(keywordCount) * 4 + 2;
+        for (quint32 idx = 0; idx < includeCount && offset + 7 <= raw.data.size(); ++idx)
+        {
+            quint32 omodFormId = 0;
+            std::memcpy(&omodFormId, ptr + offset, 4);
+            offset += 7;
+            const OmodRecord* rec = findOmodRecord(omodFormId);
+            if (!rec)
+                continue;
+            const QString modl = extractModl(*rec);
+            if (modl.isEmpty())
+                continue;
+            // Prefer the receiver / primary body OMOD over barrel/sight/muzzle
+            // attachments so weapons with a dummy base NIF resolve to their
+            // main weapon mesh rather than a standalone barrel or scope.
+            if (rec->editorId.contains(QLatin1String("Receiver"), Qt::CaseInsensitive) ||
+                rec->editorId.contains(QLatin1String("Body"), Qt::CaseInsensitive))
+                return modl;
+            if (fallback.isEmpty())
+                fallback = modl;
+        }
+    }
+    return fallback;
+}
+
 QString Data::getModelPathForFormId(quint32 formId) const
 {
     if (formId == 0)
@@ -1527,6 +1729,19 @@ QString Data::getModelPathForFormId(quint32 formId) const
     auto memo = m_modelPathCache.constFind(formId);
     if (memo != m_modelPathCache.constEnd())
         return memo.value();
+
+    auto findTemplatedModel = [formId, this](const auto& coll) -> QString {
+        for (int i = 0; i < coll.size(); ++i) {
+            const auto& rec = coll.getRecord(i).get();
+            if (rec.formId == formId) {
+                if (!rec.modelPath.isEmpty() && !rec.modelPath.contains(QLatin1String("Dummy"), Qt::CaseInsensitive))
+                    return rec.modelPath;
+                QString omod = resolveOmodTemplateModel(rec.rawSubRecords);
+                return !omod.isEmpty() ? omod : rec.modelPath;
+            }
+        }
+        return QString();
+    };
 
     auto findModel = [formId](const auto& coll) -> QString {
         for (int i = 0; i < coll.size(); ++i) {
@@ -1542,6 +1757,7 @@ QString Data::getModelPathForFormId(quint32 formId) const
     if (!(path = findModel(doorCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
     if (!(path = findModel(furnCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
     if (!(path = findModel(actiCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+    if (!(path = findModel(tactCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
     if (!(path = findModel(contCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
     if (!(path = findModel(treeCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
     if (!(path = findModel(florCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
@@ -1551,8 +1767,20 @@ QString Data::getModelPathForFormId(quint32 formId) const
     if (!(path = findModel(alchCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
     if (!(path = findModel(ingrCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
     if (!(path = findModel(bookCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
-    if (!(path = findModel(weaponCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
-    if (!(path = findModel(armorCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+    if (!(path = findTemplatedModel(weaponCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+    if (!(path = findTemplatedModel(armorCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+    if (!(path = findModel(keymCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+    if (!(path = findModel(slgmCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+    if (!(path = findModel(ammoCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+    if (!(path = findModel(creatureCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+    if (!(path = findModel(scolCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+    if (!(path = findModel(projCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+    if (!(path = findModel(explCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+    if (!(path = findModel(grassCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+    if (!(path = findModel(hdptCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+    if (!(path = findModel(appaCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+    if (!(path = findModel(armaCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+    if (!(path = findModel(hairCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
     if (m_masterIndexByFormId.contains(formId))
     {
         const int idx = m_masterIndexByFormId.value(formId);
@@ -1571,6 +1799,7 @@ QString Data::getModelPathForFormId(quint32 formId) const
                         case 'DOOR': self->doorCollection.load(r, true); break;
                         case 'FURN': self->furnCollection.load(r, true); break;
                         case 'ACTI': self->actiCollection.load(r, true); break;
+                        case 'TACT': self->tactCollection.load(r, true); break;
                         case 'CONT': self->contCollection.load(r, true); break;
                         case 'TREE': self->treeCollection.load(r, true); break;
                         case 'FLOR': self->florCollection.load(r, true); break;
@@ -1582,6 +1811,18 @@ QString Data::getModelPathForFormId(quint32 formId) const
                         case 'BOOK': self->bookCollection.load(r, true); break;
                         case 'WEAP': self->weaponCollection.load(r, true); break;
                         case 'ARMO': self->armorCollection.load(r, true); break;
+                        case 'KEYM': self->keymCollection.load(r, true); break;
+                        case 'SLGM': self->slgmCollection.load(r, true); break;
+                        case 'AMMO': self->ammoCollection.load(r, true); break;
+                        case 'CREA': self->creatureCollection.load(r, true); break;
+                        case 'SCOL': self->scolCollection.load(r, true); break;
+                        case 'PROJ': self->projCollection.load(r, true); break;
+                        case 'EXPL': self->explCollection.load(r, true); break;
+                        case 'GRAS': self->grassCollection.load(r, true); break;
+                        case 'HDPT': self->hdptCollection.load(r, true); break;
+                        case 'APPA': self->appaCollection.load(r, true); break;
+                        case 'ARMA': self->armaCollection.load(r, true); break;
+                        case 'HAIR': self->hairCollection.load(r, true); break;
                         default: break;
                     }
                 }
@@ -1590,6 +1831,7 @@ QString Data::getModelPathForFormId(quint32 formId) const
         if (!(path = findModel(doorCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
         if (!(path = findModel(furnCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
         if (!(path = findModel(actiCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+        if (!(path = findModel(tactCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
         if (!(path = findModel(contCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
         if (!(path = findModel(treeCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
         if (!(path = findModel(florCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
@@ -1599,8 +1841,20 @@ QString Data::getModelPathForFormId(quint32 formId) const
         if (!(path = findModel(alchCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
         if (!(path = findModel(ingrCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
         if (!(path = findModel(bookCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
-        if (!(path = findModel(weaponCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
-        if (!(path = findModel(armorCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+        if (!(path = findTemplatedModel(weaponCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+        if (!(path = findTemplatedModel(armorCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+        if (!(path = findModel(keymCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+        if (!(path = findModel(slgmCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+        if (!(path = findModel(ammoCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+        if (!(path = findModel(creatureCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+        if (!(path = findModel(scolCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+        if (!(path = findModel(projCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+        if (!(path = findModel(explCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+        if (!(path = findModel(grassCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+        if (!(path = findModel(hdptCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+        if (!(path = findModel(appaCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+        if (!(path = findModel(armaCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+        if (!(path = findModel(hairCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
     }
     // Misses are deliberately not memoized: records arrive through several
     // paths (add*, paste, undo) and a cached miss would outlive the record.
@@ -1633,17 +1887,28 @@ int Data::preload(const QString& filename, bool base_)
     LOG_INFO(QString("Data::preload: fullPath hex=[%1]").arg(hexPath));
     reader.reset(new ESMReader(fullPath, paths));
     reader->open();
+#ifdef _WIN32
+    _set_se_translator(seh_translator);
+#endif
+    if (reader && reader->localised())
+        m_strings = reader->getStrings();
     base = base_;
     m_lastPreloadPath = fullPath;
     m_grupStack.clear();
     m_opaqueRecords.clear();
-    m_recordParentCell.clear();
-    m_cellChildren.clear();
+    if (m_deferredMasterFiles.isEmpty() && m_lastPreloadPath.isEmpty())
+    {
+        m_recordParentCell.clear();
+        m_cellChildren.clear();
+        m_worldspaceCells.clear();
+        m_materializedTypes.clear();
+    }
     m_infoParentDial.clear();
     m_dialInfoChildren.clear();
     m_lastDialFormId = 0;
     m_childIndexDirty = true;
     m_lastCellFormId = 0;
+    m_cellIndexByFormId.clear();
 
     {
         QStringList masterNames;
@@ -1683,6 +1948,23 @@ int Data::preload(const QString& filename, bool base_)
         {
             m_masterIndex.push_back({ entry.type, entry.formId, entry.offset, masterFileIdx });
             m_masterIndexByFormId.insert(entry.formId, m_masterIndex.size() - 1);
+            if (entry.type == NAME('CELL') && entry.parentWorldspaceId != 0 && entry.formId != 0)
+            {
+                m_cellParentWorldspace[entry.formId] = entry.parentWorldspaceId;
+                QVector<quint32>& wsCells = m_worldspaceCells[entry.parentWorldspaceId];
+                if (!wsCells.contains(entry.formId))
+                    wsCells.append(entry.formId);
+            }
+            else if ((entry.type == NAME('REFR') || entry.type == NAME('ACHR') || entry.type == NAME('LAND')) &&
+                     entry.parentCellId != 0 && entry.formId != 0)
+            {
+                m_recordParentCell[entry.formId] = entry.parentCellId;
+                if (entry.type == NAME('REFR'))
+                {
+                    m_masterRefsByCell[entry.parentCellId].append(
+                        { entry.type, entry.formId, entry.offset, masterFileIdx });
+                }
+            }
         }
         LOG_INFO(QString("Data::preload: indexed master %1: %2 records in %3 ms")
             .arg(filename)
@@ -1695,8 +1977,7 @@ int Data::preload(const QString& filename, bool base_)
 
 bool Data::continueLoading(Messages& messages)
 {
-    if (!reader->isLeft())
-    {
+    if (!reader->isLeft()) {
         return true;
     }
     else
@@ -1704,17 +1985,12 @@ bool Data::continueLoading(Messages& messages)
         NAME name = 0;
         qint64 pos = reader->filePos();
 
-#ifdef _WIN32
-        _set_se_translator(seh_translator);
-#endif
         try
         {
             // Peek the next 4 bytes to detect compression before reading
             quint32 firstBytes = reader->peekType<quint32>();
             name = reader->readName();
             reader->setCurrentRecordName(name);
-
-            // Retire GRUP frames the cursor has moved past, so
             // inCellChildrenGroup() reflects only groups still open here.
             while (!m_grupStack.isEmpty() && m_grupStack.last().end <= pos)
                 m_grupStack.removeLast();
@@ -1805,6 +2081,7 @@ bool Data::continueLoading(Messages& messages)
             case 'BOOK': bookCollection.load(*reader, base);   break;
             case 'MISC': miscCollection.load(*reader, base);   break;
             case 'ACTI': actiCollection.load(*reader, base);   break;
+            case 'TACT': tactCollection.load(*reader, base);   break;
             case 'STAT': statCollection.load(*reader, base);   break;
             case 'RACE': raceCollection.load(*reader, base);   break;
             case 'CLAS': classCollection.load(*reader, base); break;
@@ -1816,6 +2093,8 @@ bool Data::continueLoading(Messages& messages)
                     const quint32 cfid = cellCollection.getRecord(cellCollection.size() - 1).get().formId;
                     m_lastCellFormId = cfid;
                     m_cellParentWorldspace[cfid] = m_lastWorldspaceFormId;
+                    m_worldspaceCells[m_lastWorldspaceFormId].append(cfid);
+                    m_cellIndexByFormId[cfid] = cellCollection.size() - 1;
                 }
                 break;
             case 'WRLD': worldspaceCollection.load(*reader, base);
@@ -1839,7 +2118,36 @@ bool Data::continueLoading(Messages& messages)
                 break;
             }
             case 'MATL': materialCollection.load(*reader, base); break;
-            case 'LAND': landCollection.load(*reader, base); break;
+            case 'LAND': {
+                const int prevSize = landCollection.size();
+                landCollection.load(*reader, base);
+                if (landCollection.size() > prevSize)
+                {
+                    auto& land = landCollection.getRecord(landCollection.size() - 1).get();
+                    quint32 parentCellFid = 0;
+                    for (int i = m_grupStack.size() - 1; i >= 0; --i)
+                    {
+                        if (m_grupStack[i].cellFormId != 0)
+                        {
+                            parentCellFid = m_grupStack[i].cellFormId;
+                            break;
+                        }
+                    }
+                    if (parentCellFid == 0)
+                        parentCellFid = m_lastCellFormId;
+                    if (parentCellFid != 0)
+                    {
+                        m_recordParentCell[land.formId] = parentCellFid;
+                        const CellRecord* cell = cellByFormId(parentCellFid);
+                        if (cell)
+                        {
+                            land.cellX = static_cast<qint32>(cell->cellX);
+                            land.cellY = static_cast<qint32>(cell->cellY);
+                        }
+                    }
+                }
+                break;
+            }
             case 'SOUN': sounCollection.load(*reader, base); break;
             case 'WTHR': wthrCollection.load(*reader, base); break;
             case 'LTEX': ltexCollection.load(*reader, base); break;
@@ -2068,6 +2376,7 @@ bool Data::continueLoading(Messages& messages)
                     m_recordParentCell[fid] = m_lastCellFormId;
                 else if (m_lastCellFormId != 0 && inCellChildrenGroup(pos))
                     m_recordParentCell[fid] = m_lastCellFormId;
+                reader->endCurrentRecord();
             }
         }
         catch (const std::exception& e)
@@ -2077,6 +2386,7 @@ bool Data::continueLoading(Messages& messages)
             buf[1] = static_cast<char>((name >> 16) & 0xFF);
             buf[2] = static_cast<char>((name >> 8) & 0xFF);
             buf[3] = static_cast<char>(name & 0xFF);
+            // error echo removed
             LOG_ERROR(QString("Error loading record %1: %2")
                 .arg(buf).arg(e.what()));
 
@@ -2088,6 +2398,300 @@ bool Data::continueLoading(Messages& messages)
 
         return false;
     }
+}
+
+#ifdef _MSC_VER
+#define OPENCK_NOINLINE __declspec(noinline)
+#else
+#define OPENCK_NOINLINE __attribute__((noinline))
+#endif
+
+template<typename CollT>
+static OPENCK_NOINLINE bool loadFlatGrupSlice(
+    CollT& coll,
+    const TopLevelGrup& g,
+    const uchar* mapped,
+    quint32 extra,
+    bool localised,
+    bool isBase,
+    QVector<Data::PluginRecordRef>& outOrder,
+    int& outCount)
+{
+    const qint64 span = g.grupEnd - g.bodyStart;
+    const int est = qBound(16, static_cast<int>(span / 256), 500000);
+    coll.reserve(coll.size() + est);
+    outOrder.reserve(est);
+
+    ESMReader slice{QString()};
+    slice.openMemorySlice(mapped, g.bodyStart, g.grupEnd, false, extra, localised);
+    while (slice.isLeft())
+    {
+        const qint64 recPos = slice.filePos();
+        const NAME recName = slice.readName();
+        if (recName == 0)
+            break;
+        if (recName == NAME('GRUP'))
+        {
+            slice.skipGrupHeader();
+            continue;
+        }
+        if (recName != g.label)
+        {
+            slice.seekTo(recPos);
+            slice.skipRecord();
+            continue;
+        }
+        slice.setCurrentRecordName(recName);
+        try
+        {
+            coll.load(slice, isBase);
+            const quint32 fid = slice.currentFormId();
+            if (!isBase)
+                outOrder.append({ recName, fid });
+            slice.endCurrentRecord();
+            ++outCount;
+        }
+        catch (const std::exception&)
+        {
+            slice.seekTo(recPos);
+            slice.skipRecord();
+        }
+    }
+    return true;
+}
+
+bool Data::loadAllParallel(Messages& messages, int* recordsLoadedOut)
+{
+    if (!reader || reader->tes3() || !reader->mappedData() || reader->mappedSize() < 256 * 1024)
+        return false;
+
+    QVector<TopLevelGrup> grups;
+    if (!reader->scanTopLevelGrups(grups) || grups.size() < 2)
+        return false;
+
+    QElapsedTimer timer;
+    timer.start();
+
+    const uchar* mapped = reader->mappedData();
+    const quint32 extra = reader->recHeaderExtra();
+    const bool localised = reader->localised();
+    const bool isBase = base;
+
+    // Flat top-level GRUP dispatcher: each case writes EXCLUSIVELY to its own
+    // IdCollection<T> (disjoint memory, zero lock contention).
+    auto tryLoadFlatGrup = [this, mapped, extra, localised, isBase](
+        const TopLevelGrup& g,
+        QVector<Data::PluginRecordRef>& outOrder,
+        int& outCount) -> bool
+    {
+        auto runFlat = [&](auto& coll) -> bool {
+            return loadFlatGrupSlice(coll, g, mapped, extra, localised, isBase, outOrder, outCount);
+        };
+
+        switch (g.label)
+        {
+        case 'GMST': return runFlat(gameSettings);
+        case 'NPC_': return runFlat(npcCollection);
+        case 'WEAP': return runFlat(weaponCollection);
+        case 'ARMO': return runFlat(armorCollection);
+        case 'SPEL': return runFlat(spellCollection);
+        case 'MGEF': return runFlat(magicCollection);
+        case 'QUST': return runFlat(questCollection);
+        case 'GLOB': return runFlat(globCollection);
+        case 'LCRT': return runFlat(lcrtCollection);
+        case 'PACK': return runFlat(packCollection);
+        case 'TREE': return runFlat(treeCollection);
+        case 'ALCH': return runFlat(alchCollection);
+        case 'INGR': return runFlat(ingrCollection);
+        case 'CONT': return runFlat(contCollection);
+        case 'ENCH': return runFlat(enchCollection);
+        case 'BOOK': return runFlat(bookCollection);
+        case 'MISC': return runFlat(miscCollection);
+        case 'ACTI': return runFlat(actiCollection);
+        case 'TACT': return runFlat(tactCollection);
+        case 'STAT': return runFlat(statCollection);
+        case 'RACE': return runFlat(raceCollection);
+        case 'CLAS': return runFlat(classCollection);
+        case 'FACT': return runFlat(factCollection);
+        case 'PERK': return runFlat(perkCollection);
+        case 'LCTN': return runFlat(locationCollection);
+        case 'PNDT': return runFlat(planetCollection);
+        case 'MATL': return runFlat(materialCollection);
+        case 'SOUN': return runFlat(sounCollection);
+        case 'WTHR': return runFlat(wthrCollection);
+        case 'LTEX': return runFlat(ltexCollection);
+        case 'SCEN': return runFlat(scenCollection);
+        case 'AMMO': return runFlat(ammoCollection);
+        case 'APPA': return runFlat(appaCollection);
+        case 'AVIF': return runFlat(avifCollection);
+        case 'BSGN': return runFlat(bsgnCollection);
+        case 'CLMT': return runFlat(clmtCollection);
+        case 'CLOT': return runFlat(clotCollection);
+        case 'COBJ': return runFlat(cobjCollection);
+        case 'CREA': return runFlat(creatureCollection);
+        case 'CSTY': return runFlat(cstyCollection);
+        case 'DOOR': return runFlat(doorCollection);
+        case 'EFSH': return runFlat(efshCollection);
+        case 'EXPL': return runFlat(explCollection);
+        case 'EYES': return runFlat(eyesCollection);
+        case 'FLOR': return runFlat(florCollection);
+        case 'FLST': return runFlat(flstCollection);
+        case 'FURN': return runFlat(furnCollection);
+        case 'GRAS': return runFlat(grassCollection);
+        case 'HAIR': return runFlat(hairCollection);
+        case 'IDLE': return runFlat(idleCollection);
+        case 'IDLM': return runFlat(idlmCollection);
+        case 'IMGS': return runFlat(imgsCollection);
+        case 'KEYM': return runFlat(keymCollection);
+        case 'KYWD': return runFlat(kywdCollection);
+        case 'LIGH': return runFlat(lighCollection);
+        case 'LSCR': return runFlat(lscrCollection);
+        case 'LVLC': return runFlat(lvlcCollection);
+        case 'LVLI': return runFlat(lvliCollection);
+        case 'LVSP': return runFlat(lvspCollection);
+        case 'MESG': return runFlat(mesgCollection);
+        case 'MSTT': return runFlat(msttCollection);
+        case 'NAVM': return runFlat(navmCollection);
+        case 'NOTE': return runFlat(noteCollection);
+        case 'OTFT': return runFlat(otftCollection);
+        case 'PROJ': return runFlat(projCollection);
+        case 'REGN': return runFlat(regnCollection);
+        case 'ROAD': return runFlat(roadCollection);
+        case 'SCPT': return runFlat(scptCollection);
+        case 'SCRL': return runFlat(scrlCollection);
+        case 'SLGM': return runFlat(slgmCollection);
+        case 'SMQN': return runFlat(smqnCollection);
+        case 'SPGD': return runFlat(spgdCollection);
+        case 'SCOL': return runFlat(scolCollection);
+        case 'TXST': return runFlat(txstCollection);
+        case 'WATR': return runFlat(wateCollection);
+        case 'OMOD': return runFlat(omodCollection);
+        default:     return false;
+        }
+    };
+
+    // Only parallelize flat GRUPs whose label appears once (guarantees 100% disjoint collections).
+    QHash<NAME, int> labelFreq;
+    for (const TopLevelGrup& g : grups)
+        labelFreq[g.label] += 1;
+
+    auto isParallelFlatLabel = [&labelFreq](NAME lbl) -> bool {
+        if (labelFreq.value(lbl, 0) != 1)
+            return false;
+        switch (lbl)
+        {
+        case 'GMST': case 'NPC_': case 'WEAP': case 'ARMO': case 'SPEL':
+        case 'MGEF': case 'QUST': case 'GLOB': case 'LCRT': case 'PACK':
+        case 'TREE': case 'ALCH': case 'INGR': case 'CONT': case 'ENCH':
+        case 'BOOK': case 'MISC': case 'ACTI': case 'TACT': case 'STAT':
+        case 'RACE': case 'CLAS': case 'FACT': case 'PERK': case 'LCTN':
+        case 'PNDT': case 'MATL': case 'SOUN': case 'WTHR': case 'LTEX':
+        case 'SCEN': case 'AMMO': case 'APPA': case 'AVIF': case 'BSGN':
+        case 'CLMT': case 'CLOT': case 'COBJ': case 'CREA': case 'CSTY':
+        case 'DOOR': case 'EFSH': case 'EXPL': case 'EYES': case 'FLOR':
+        case 'FLST': case 'FURN': case 'GRAS': case 'HAIR': case 'IDLE':
+        case 'IDLM': case 'IMGS': case 'KEYM': case 'KYWD': case 'LIGH':
+        case 'LSCR': case 'LVLC': case 'LVLI': case 'LVSP': case 'MESG':
+        case 'MSTT': case 'NAVM': case 'NOTE': case 'OTFT': case 'PROJ':
+        case 'REGN': case 'ROAD': case 'SCPT': case 'SCRL': case 'SLGM':
+        case 'SMQN': case 'SPGD': case 'SCOL': case 'TXST': case 'WATR':
+        case 'OMOD':
+            return true;
+        default:
+            return false;
+        }
+    };
+
+    QVector<int> parallelIndices;
+    QVector<int> sequentialIndices;
+    for (int i = 0; i < grups.size(); ++i)
+    {
+        if (isParallelFlatLabel(grups[i].label))
+            parallelIndices.append(i);
+        else
+            sequentialIndices.append(i);
+    }
+
+    QVector<QVector<Data::PluginRecordRef>> perGrupOrders(grups.size());
+    QVector<int> perGrupCounts(grups.size(), 0);
+
+    // Launch worker threads across all flat GRUPs
+    std::atomic<int> nextTask{0};
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned numWorkers = qBound(1u, hw > 1 ? hw - 1 : 1u,
+                                       static_cast<unsigned>(qMax(1, parallelIndices.size())));
+
+    std::vector<std::thread> workers;
+    workers.reserve(numWorkers);
+    for (unsigned w = 0; w < numWorkers; ++w)
+    {
+        workers.emplace_back([&]() {
+            while (true)
+            {
+                const int taskIdx = nextTask.fetch_add(1, std::memory_order_relaxed);
+                if (taskIdx >= parallelIndices.size())
+                    break;
+                const int gIdx = parallelIndices[taskIdx];
+                tryLoadFlatGrup(grups[gIdx], perGrupOrders[gIdx], perGrupCounts[gIdx]);
+            }
+        });
+    }
+
+    // Concurrently on this thread, parse hierarchical/remaining GRUPs (CELL, WRLD, DIAL, opaque)
+    // using the existing continueLoading() path on each GRUP's exact byte range.
+    int seqCount = 0;
+    for (int gIdx : sequentialIndices)
+    {
+        const TopLevelGrup& g = grups[gIdx];
+        if (g.label == NAME('CELL') || g.label == NAME('WRLD'))
+        {
+            const qint64 span = g.grupEnd - g.bodyStart;
+            const int estRefs = qBound(1024, static_cast<int>(span / 256), 2000000);
+            refrCollection.reserve(refrCollection.size() + estRefs);
+        }
+        const int orderBefore = m_pluginOrder.size();
+        reader->openMemorySlice(mapped, g.grupStart, g.grupEnd, false, extra, localised);
+        while (!continueLoading(messages))
+            ++seqCount;
+        // Move newly appended order entries into perGrupOrders[gIdx] so final order matches file order
+        if (!isBase && m_pluginOrder.size() > orderBefore)
+        {
+            perGrupOrders[gIdx].reserve(m_pluginOrder.size() - orderBefore);
+            for (int k = orderBefore; k < m_pluginOrder.size(); ++k)
+                perGrupOrders[gIdx].append(m_pluginOrder[k]);
+            m_pluginOrder.resize(orderBefore);
+        }
+        perGrupCounts[gIdx] = seqCount;
+        seqCount = 0;
+    }
+
+    for (auto& t : workers)
+        t.join();
+
+    // Restore exact original file order in m_pluginOrder
+    int totalRecords = 0;
+    for (int i = 0; i < grups.size(); ++i)
+    {
+        totalRecords += perGrupCounts[i];
+        if (!isBase && !perGrupOrders[i].isEmpty())
+            m_pluginOrder.append(perGrupOrders[i]);
+    }
+    if (!isBase)
+        m_childIndexDirty = true;
+
+    // Advance main reader to EOF so continueLoading() knows we're done
+    reader->openMemorySlice(mapped, reader->mappedSize(), reader->mappedSize(), false, extra, localised);
+
+    if (recordsLoadedOut)
+        *recordsLoadedOut = totalRecords;
+
+    LOG_INFO(QString("Data::loadAllParallel: loaded %1 records across %2 GRUPs (%3 parallel on %4 threads) in %5 ms")
+                 .arg(totalRecords)
+                 .arg(grups.size())
+                 .arg(parallelIndices.size())
+                 .arg(numWorkers)
+                 .arg(timer.elapsed()));
+    return true;
 }
 
 NAME Data::typeNameFor(int typeId)
@@ -2114,6 +2718,7 @@ NAME Data::typeNameFor(int typeId)
     case CkId::Type_Book_: return NAME('BOOK');
     case CkId::Type_Misc_: return NAME('MISC');
     case CkId::Type_Acti_: return NAME('ACTI');
+    case CkId::Type_Tact_: return NAME('TACT');
     case CkId::Type_Stat_: return NAME('STAT');
     case CkId::Type_Race_: return NAME('RACE');
     case CkId::Type_Class_: return NAME('CLAS');
@@ -2311,7 +2916,7 @@ NAME Data::typeNameFor(int typeId)
 int Data::masterIndexCount(int typeId) const
 {
     const NAME name = typeNameFor(typeId);
-    if (name == 0)
+    if (name == 0 || m_materializedTypes.contains(name))
         return 0;
     int count = 0;
     for (const MasterIndexEntry& entry : m_masterIndex)
@@ -2324,9 +2929,13 @@ int Data::masterIndexCount(int typeId) const
 
 QVector<quint32> Data::cellsInWorldspace(quint32 worldspaceId)
 {
-    QVector<quint32> out;
     if (worldspaceId == 0)
-        return out;
+        return QVector<quint32>();
+    ensureTypeLoaded(static_cast<int>(CkId::Type_Cel_));
+    auto it = m_worldspaceCells.constFind(worldspaceId);
+    if (it != m_worldspaceCells.constEnd() && !it.value().isEmpty())
+        return it.value();
+    QVector<quint32> out;
     const auto& cells = cellCollection;
     for (int i = 0; i < cells.size(); ++i)
     {
@@ -2337,6 +2946,37 @@ QVector<quint32> Data::cellsInWorldspace(quint32 worldspaceId)
             out.append(rec.get().formId);
     }
     return out;
+}
+
+int Data::cellIndexByFormId(quint32 formId) const
+{
+    if (formId == 0) return -1;
+    auto it = m_cellIndexByFormId.constFind(formId);
+    if (it != m_cellIndexByFormId.constEnd() && it.value() >= 0 && it.value() < cellCollection.size())
+        return it.value();
+    for (int i = 0; i < cellCollection.size(); ++i)
+    {
+        if (cellCollection.getRecord(i).get().formId == formId)
+            return i;
+    }
+    return -1;
+}
+
+const CellRecord* Data::cellByFormId(quint32 formId) const
+{
+    int idx = cellIndexByFormId(formId);
+    return (idx >= 0) ? &cellCollection.getRecord(idx).get() : nullptr;
+}
+
+const WorldspaceRecord* Data::worldspaceByFormId(quint32 formId) const
+{
+    if (formId == 0) return nullptr;
+    for (int i = 0; i < worldspaceCollection.size(); ++i)
+    {
+        if (worldspaceCollection.getRecord(i).get().formId == formId)
+            return &worldspaceCollection.getRecord(i).get();
+    }
+    return nullptr;
 }
 
 void Data::appendInfoChild(quint32 dialFormId, quint32 infoFormId, int infoIndex)
@@ -2426,7 +3066,7 @@ int Data::infosWithParentDialCount()
 bool Data::beginTypeMaterialization(int typeId)
 {
     const NAME name = typeNameFor(typeId);
-    if (name == 0 || m_matting)
+    if (name == 0 || m_matting || m_materializedTypes.contains(name))
         return false;
 
     m_pendingMaterialize.clear();
@@ -2505,11 +3145,12 @@ void Data::finishTypeMaterialization()
     }
     base = m_matPrevBase;
 
-    // Consume the materialized entries so repeated calls are no-ops.
-    m_masterIndex.erase(
-        std::remove_if(m_masterIndex.begin(), m_masterIndex.end(),
-            [this](const MasterIndexEntry& e) { return e.type == m_matType; }),
-        m_masterIndex.end());
+    // Mark this type as materialized rather than erasing from m_masterIndex;
+    // keeping m_masterIndex stable preserves every index stored in
+    // m_masterIndexByFormId for on-demand OMOD and base-object lookups.
+    m_materializedTypes.insert(m_matType);
+    if (m_matType == NAME('REFR'))
+        m_masterRefsByCell.clear();
 
     LOG_INFO(QString("Data::ensureTypeLoaded: %1 -> %2 record(s)")
         .arg(CkId(static_cast<CkId::Type>(m_matTypeId)).getTypeName())
@@ -2523,11 +3164,64 @@ int Data::ensureTypeLoaded(int typeId)
 {
     if (!beginTypeMaterialization(typeId))
         return 0;
+    const int total = m_pendingMaterialize.size();
+    const QString typeName = CkId(static_cast<CkId::Type>(typeId)).getTypeName();
+    if (m_materializeProgressCb)
+        m_materializeProgressCb(typeName, 0, total);
     while (m_matting)
     {
-        materializeNextBatch(typeId, 4096);
+        materializeNextBatch(typeId, 512);
+        if (m_materializeProgressCb && m_matting)
+            m_materializeProgressCb(typeName, m_matPos, total);
     }
+    if (m_materializeProgressCb)
+        m_materializeProgressCb(typeName, total, total);
     return m_matLoaded;
+}
+
+int Data::ensureCellRefsLoaded(quint32 cellFormId)
+{
+    if (cellFormId == 0)
+        return 0;
+    QVector<MasterIndexEntry> entries = m_masterRefsByCell.take(cellFormId);
+    if (entries.isEmpty())
+        return 0;
+
+    QElapsedTimer t;
+    t.start();
+    const bool prevBase = base;
+    base = true;
+    int loaded = 0;
+    int openFileIdx = -1;
+    Messages messages(Message::Error);
+
+    for (const MasterIndexEntry& entry : entries)
+    {
+        if (entry.fileIndex < 0 || entry.fileIndex >= m_deferredMasterFiles.size())
+            continue;
+        if (entry.fileIndex != openFileIdx)
+        {
+            openFileIdx = entry.fileIndex;
+            reader.reset(new ESMReader(m_deferredMasterFiles[openFileIdx], paths));
+            reader->open();
+        }
+        reader->seekTo(entry.offset);
+        if (!continueLoading(messages))
+            ++loaded;
+    }
+
+    if (!m_lastPreloadPath.isEmpty())
+    {
+        reader.reset(new ESMReader(m_lastPreloadPath, paths));
+        reader->open();
+    }
+    base = prevBase;
+
+    LOG_INFO(QString("Data::ensureCellRefsLoaded: cell 0x%1 -> %2 refr(s) in %3 ms")
+        .arg(cellFormId, 8, 16, QChar('0'))
+        .arg(loaded)
+        .arg(t.elapsed()));
+    return loaded;
 }
 
 const IdCollection<GameSetting>& Data::getGameSettings() const
@@ -2716,6 +3410,7 @@ const BaseCollection* Data::getCollectionByType(CkId::Type type) const
     case CkId::Type_Book_:    return &bookCollection;
     case CkId::Type_Misc_:    return &miscCollection;
     case CkId::Type_Acti_:    return &actiCollection;
+    case CkId::Type_Tact_:    return &tactCollection;
     case CkId::Type_Stat_:    return &statCollection;
     case CkId::Type_Race_:    return &raceCollection;
     case CkId::Type_Class_:   return &classCollection;
@@ -2932,6 +3627,7 @@ BaseCollection* Data::getCollectionByType(CkId::Type type)
     case CkId::Type_Book_:    return &bookCollection;
     case CkId::Type_Misc_:    return &miscCollection;
     case CkId::Type_Acti_:    return &actiCollection;
+    case CkId::Type_Tact_:    return &tactCollection;
     case CkId::Type_Stat_:    return &statCollection;
     case CkId::Type_Race_:    return &raceCollection;
     case CkId::Type_Class_:   return &classCollection;
@@ -3140,6 +3836,7 @@ IdCollection<EnchRecord>& Data::getEnchCollection() { return enchCollection; }
 IdCollection<BookRecord>& Data::getBookCollection() { return bookCollection; }
 IdCollection<MiscRecord>& Data::getMiscCollection() { return miscCollection; }
 IdCollection<ActiRecord>& Data::getActiCollection() { return actiCollection; }
+IdCollection<TactRecord>& Data::getTactCollection() { return tactCollection; }
 IdCollection<StatRecord>& Data::getStatCollection() { return statCollection; }
 IdCollection<RaceRecord>& Data::getRaceCollection() { return raceCollection; }
 IdCollection<ClassRecord>& Data::getClassCollection() { return classCollection; }
@@ -3345,6 +4042,7 @@ QVector<IRecordCollection*> Data::allCollections()
         &bookCollection,
         &miscCollection,
         &actiCollection,
+        &tactCollection,
         &statCollection,
         &raceCollection,
         &classCollection,
@@ -3557,6 +4255,7 @@ QVector<Data::TypedCollection> Data::allCollectionsWithTypes()
         {&bookCollection,    CkId::Type_Book_},
         {&miscCollection,    CkId::Type_Misc_},
         {&actiCollection,    CkId::Type_Acti_},
+        {&tactCollection,    CkId::Type_Tact_},
         {&statCollection,    CkId::Type_Stat_},
         {&raceCollection,    CkId::Type_Race_},
         {&classCollection,   CkId::Type_Class_},
@@ -3932,6 +4631,14 @@ bool Data::addActi(ActiRecord& record)
     actiCollection.add(record);
     return true;
 }
+bool Data::addTact(const TactRecord& record)
+{
+    if (tactCollection.searchId(record.editorId) >= 0)
+        return false;
+    tactCollection.add(record);
+    return true;
+}
+
 
 bool Data::addMisc(MiscRecord& record)
 {
@@ -4256,6 +4963,11 @@ const IdCollection<MsttRecord>& Data::getMsttCollection() const
 {
     return msttCollection;
 }
+const IdCollection<TactRecord>& Data::getTactCollection() const
+{
+    return tactCollection;
+}
+
 
 const IdCollection<NavmRecord>& Data::getNavmCollection() const
 {

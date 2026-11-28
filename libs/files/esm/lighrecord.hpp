@@ -26,6 +26,8 @@ struct LighRecord {
     float fade = 0.0f;
     quint32 value = 0;
     float weight = 0.0f;
+    QByteArray dataExtra;
+    quint8 dataWidth = 32;
     QVector<RawSubRecord> rawSubRecords;
     QVector<NAME> loadOrder;
     bool hasFlags = false;
@@ -50,6 +52,7 @@ inline bool operator==(const LighRecord& l, const LighRecord& r)
         && l.lightFlags == r.lightFlags && l.falloff == r.falloff
         && l.fov == r.fov && l.fade == r.fade
         && l.value == r.value && l.weight == r.weight
+        && l.dataExtra == r.dataExtra && l.dataWidth == r.dataWidth
         && l.rawSubRecords == r.rawSubRecords && l.components == r.components;
 }
 

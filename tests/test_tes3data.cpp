@@ -94,6 +94,7 @@ private slots:
     void testInfoParentCorrelation();
     void testInfoValueSets();
     void testNestedRefCorrelation();
+    void testNestedRefLayout();
     void testLayoutConformance();
 };
 
@@ -446,6 +447,97 @@ void TestTes3Data::testNestedRefCorrelation()
     qInfo() << "cells:" << cells << "mismatched:" << cellMismatch
             << "pgrds:" << pgrds << "mismatched:" << pgrdMismatch;
     QVERIFY(cells > 0 && pgrds > 0);
+}
+
+// Group each CELL-embedded placed reference (FRMR .. next FRMR) and report the
+// tag sequences plus sample payloads, so the reader can be written against the
+// shipped order instead of an assumed TES4 shape.
+void TestTes3Data::testNestedRefLayout()
+{
+    const QString path = fixture();
+    QMap<int, int> dataCountHist;   // group -> number of 24-byte DATA payloads
+    if (!QFile::exists(path))
+        QSKIP("Morrowind.esm fixture not available (set OPENCK_TEST_MORROWIND_ESM)");
+
+    ESMReader reader(path);
+    reader.open();
+    QVERIFY(reader.tes3());
+
+    QMap<QString, int> seqHist;
+    QVector<QVector<QPair<NAME, QByteArray>>> samples; // first few groups verbatim
+    qint64 groups = 0, groupsWithData = 0;
+    while (reader.isLeft())
+    {
+        NAME name = reader.readName();
+        if (name == 0)
+            break;
+        reader.readHeader();
+        if (name != NAME('CELL'))
+        {
+            reader.skipRemainingRecord();
+            continue;
+        }
+        QVector<QPair<NAME, QByteArray>> group;
+        bool inGroup = false;
+        const auto flush = [&](const QVector<QPair<NAME, QByteArray>>& g)
+        {
+            ++groups;
+            QString seq;
+            int data24 = 0;
+            for (const auto& s : g) {
+                char b[5] = {};
+                memcpy(b, &s.first, 4); // big-endian NAME -> readable order
+                const char ordered[5] = { b[3], b[2], b[1], b[0], 0 };
+                seq += QLatin1String(ordered);
+                if (s.second.size() == 24)
+                    ++data24;
+            }
+            seqHist[seq]++;
+            dataCountHist[data24]++;
+            if (samples.size() < 4)
+                samples.append(g);
+        };
+        while (reader.isRecLeft())
+        {
+            if (reader.recLeft() < 0)
+                break;
+            NAME sub = reader.readNSubHeader();
+            if (sub == 0)
+                break;
+            QByteArray payload;
+            reader.readRawSubData(payload);
+            if (sub == NAME('FRMR')) {
+                if (inGroup)
+                    flush(group);
+                group.clear();
+                inGroup = true;
+            }
+            if (inGroup)
+                group.append({ sub, payload });
+        }
+        if (inGroup)
+            flush(group);
+    }
+    const auto spellTag = [](NAME n) {
+        char b[5] = {};
+        memcpy(b, &n, 4);
+        const char o[5] = { b[3], b[2], b[1], b[0], 0 };
+        return QString::fromLatin1(o);
+    };
+    qInfo() << "nested-ref groups:" << groups;
+    int shown = 0;
+    for (auto it = seqHist.begin(); it != seqHist.end() && shown < 12; ++it, ++shown)
+        qInfo() << "seq x" << it.value() << ":" << it.key();
+    for (const auto& g : samples) {
+        QStringList row;
+        for (const auto& s : g)
+            row << spellTag(s.first) + QStringLiteral("/%1").arg(s.second.size());
+        qInfo() << "sample group:" << row.join(QLatin1Char(' '));
+    }
+    QVERIFY(groups > 0);
+    for (auto it = dataCountHist.begin(); it != dataCountHist.end(); ++it)
+        qInfo() << "groups with" << it.key() << "24B DATA:" << it.value();
+    QVERIFY(dataCountHist.value(0) == 0);
 }
 
 // Every DATA with a proven layout must decode field-by-field and re-encode

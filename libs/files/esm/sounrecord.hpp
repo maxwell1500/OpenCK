@@ -17,6 +17,7 @@ struct SounRecord {
     quint32 flags = 0;
     QString soundFile;
     QVector<RawSubRecord> rawSubRecords;
+    QVector<NAME> loadOrder;
 
     void load(ESMReader& esm, bool base);
     void save(ESMWriter& esm) const;

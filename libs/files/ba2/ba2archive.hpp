@@ -82,7 +82,7 @@ public:
     // archiveType: "GNRL" for general files, "DX10" for textures.
     bool create(const QStringList& filePaths, const QString& outputPath,
                 bool compress = true, const QString& archiveType = "GNRL",
-                const QString& sourceRoot = QString());
+                const QString& sourceRoot = QString(), quint32 version = 2);
 
 private:
     bool openBtdx(const QString& path);
@@ -96,7 +96,7 @@ private:
     static bool decompressChunk(const uchar* data, quint32 packedSize, quint32 unpackedSize,
                                 QByteArray& out, bool lz4);
     bool createDx10(const QStringList& filePaths, const QString& outputPath, bool compress,
-                    const QString& sourceRoot = QString());
+                    const QString& sourceRoot = QString(), quint32 version = 2);
 
     QString mName;
     QVector<Ba2FileEntry> mEntries;

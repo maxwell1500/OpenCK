@@ -8,6 +8,7 @@
 #include "../../../libs/files/ba2/bsaarchive.hpp"
 #include "../../../libs/files/ba2/ba2archive.hpp"
 
+#include <memory>
 AssetResolver::AssetResolver() = default;
 
 AssetResolver::AssetResolver(const QString& dataDir)
@@ -168,10 +169,15 @@ QString AssetResolver::resolveOrExtract(const QString& relativePath, const QStri
     while (norm.startsWith(QLatin1Char('/')))
         norm.remove(0, 1);
 
-    // Records in shipped plugins name their model and texture paths with the
-    // install root on the front ("Data\Meshes\...", "Data\Textures\..."), which
-    // never matches an archive entry or the data dir. Strip it so those paths
-    // resolve like the bare relative ones.
+    // Strip internal studio build prefixes (".../data/textures/...", ".../textures/...", ".../meshes/...", ".../materials/..."):
+    for (const QString& prefix : { QStringLiteral("textures/"), QStringLiteral("meshes/"), QStringLiteral("materials/") }) {
+        int idx = norm.indexOf(prefix, 0, Qt::CaseInsensitive);
+        if (idx > 0) {
+            norm = norm.mid(idx);
+            break;
+        }
+    }
+
     if (norm.startsWith(QLatin1String("data/"), Qt::CaseInsensitive) &&
         norm.size() > 5)
     {
@@ -215,11 +221,15 @@ QString AssetResolver::resolveOrExtract(const QString& relativePath, const QStri
     static QString s_cachedDir;
     static QStringList s_archiveFiles;
     static QSet<QString> s_indexedArchives;
+    static QHash<QString, std::shared_ptr<BsaArchive>> s_openBsa;
+    static QHash<QString, std::shared_ptr<Ba2Archive>> s_openBa2;
 
     if (s_cachedDir != dataDir) {
         s_index.clear();
         s_archiveFiles.clear();
         s_indexedArchives.clear();
+        s_openBsa.clear();
+        s_openBa2.clear();
         s_cachedDir = dataDir;
 
         // Mesh archives first: a NIF never lands in a Textures*.ba2, and those
@@ -270,17 +280,20 @@ QString AssetResolver::resolveOrExtract(const QString& relativePath, const QStri
             s_indexedArchives.insert(fullArch);
             const bool ba2 = fullArch.endsWith(QStringLiteral(".ba2"), Qt::CaseInsensitive);
             if (ba2) {
-                Ba2Archive a;
-                if (!a.open(fullArch))
-                    continue;
-                const auto& entries = a.entries();
+                auto& a = s_openBa2[fullArch];
+                if (!a) {
+                    a = std::make_shared<Ba2Archive>();
+                    if (!a->open(fullArch)) a.reset();
+                }
+                if (!a) continue;
+                const auto& entries = a->entries();
                 for (int i = 0; i < entries.size(); ++i) {
                     const QString c = canonical(entries[i].relativePath);
                     if (!s_index.contains(c))
                         s_index.insert(c, {fullArch, static_cast<quint32>(i), true});
                 }
-                if (a.isTexture()) {
-                    const auto& tx = a.textureEntries();
+                if (a->isTexture()) {
+                    const auto& tx = a->textureEntries();
                     for (int i = 0; i < tx.size(); ++i) {
                         const QString c = canonical(tx[i].relativePath);
                         if (!s_index.contains(c))
@@ -288,10 +301,13 @@ QString AssetResolver::resolveOrExtract(const QString& relativePath, const QStri
                     }
                 }
             } else {
-                BsaArchive a;
-                if (!a.open(fullArch))
-                    continue;
-                const auto& entries = a.entries();
+                auto& a = s_openBsa[fullArch];
+                if (!a) {
+                    a = std::make_shared<BsaArchive>();
+                    if (!a->open(fullArch)) a.reset();
+                }
+                if (!a) continue;
+                const auto& entries = a->entries();
                 for (int i = 0; i < entries.size(); ++i) {
                     const QString c = canonical(entries[i].fullPath);
                     if (!s_index.contains(c))
@@ -309,23 +325,37 @@ QString AssetResolver::resolveOrExtract(const QString& relativePath, const QStri
         QDir().mkpath(QFileInfo(cachePath).absolutePath());
         if (ref.isBa2)
         {
-            Ba2Archive ba2;
-            if (ba2.open(ref.archivePath))
+            auto it = s_openBa2.find(ref.archivePath);
+            if (it == s_openBa2.end() || !*it) {
+                auto a = std::make_shared<Ba2Archive>();
+                if (a->open(ref.archivePath)) {
+                    s_openBa2.insert(ref.archivePath, a);
+                    it = s_openBa2.find(ref.archivePath);
+                }
+            }
+            if (it != s_openBa2.end() && *it)
             {
-                if (ba2.extract(ref.index, cachePath) && QFileInfo::exists(cachePath))
+                if ((*it)->extract(ref.index, cachePath) && QFileInfo::exists(cachePath))
                     return cachePath;
             }
         }
         else
         {
-            BsaArchive bsa;
-            if (bsa.open(ref.archivePath))
+            auto it = s_openBsa.find(ref.archivePath);
+            if (it == s_openBsa.end() || !*it) {
+                auto a = std::make_shared<BsaArchive>();
+                if (a->open(ref.archivePath)) {
+                    s_openBsa.insert(ref.archivePath, a);
+                    it = s_openBsa.find(ref.archivePath);
+                }
+            }
+            if (it != s_openBsa.end() && *it)
             {
-                if (bsa.extract(ref.index, cachePath) && QFileInfo::exists(cachePath))
+                const bool ok = (*it)->extract(ref.index, cachePath);
+                if (ok && QFileInfo::exists(cachePath))
                     return cachePath;
             }
         }
     }
-
     return QString();
 }

@@ -26,6 +26,18 @@ enum class Tes3DataFieldType
     Float,
     String
 };
+// One CELL-embedded placed reference, as measured in Morrowind.esm
+// (test_tes3data::testNestedRefLayout): FRMR opens a group, the first NAME
+// payload is the base-object editor id, an optional XSCL float scales it, and
+// the FIRST 24-byte DATA after FRMR carries world-space position + rotation in
+// radians; later 24-byte DATA groups belong to nested DODT/DNAM blocks.
+struct Tes3CellRef
+{
+    QString baseEditorId;
+    float posX = 0.f, posY = 0.f, posZ = 0.f;
+    float rotX = 0.f, rotY = 0.f, rotZ = 0.f; // radians, as on disk
+    float scale = 1.f;
+};
 
 struct Tes3DataFieldDef
 {

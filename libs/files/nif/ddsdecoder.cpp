@@ -1,4 +1,5 @@
 #include "ddsdecoder.hpp"
+#include "bc7decomp.h"
 
 #include <QFile>
 #include <QtGlobal>
@@ -75,6 +76,7 @@ QImage DdsDecoder::decode(const QByteArray& data)
         else if (dxgi >= 76 && dxgi <= 78) format = 2;          // BC3
         else if (dxgi >= 79 && dxgi <= 81) format = 3;          // BC4
         else if (dxgi >= 82 && dxgi <= 84) format = 4;          // BC5
+        else if (dxgi >= 97 && dxgi <= 99) format = 5;          // BC7
         if (format >= 0)
             return decodeBlockCompressed(data, width, height, format, /*dataOffset=*/148);
         return QImage();
@@ -89,6 +91,7 @@ QImage DdsDecoder::decode(const QByteArray& data)
         else if (cc == "DXT4" || cc == "DXT5") format = 2; // BC3
         else if (cc == "BC4U" || cc == "ATI1") format = 3;
         else if (cc == "BC5U" || cc == "ATI2") format = 4;
+        else if (cc == "BC7\0" || cc == "BC7L" || cc == "BPTC") format = 5;
         if (format < 0)
             return QImage();
         return decodeBlockCompressed(data, width, height, format, /*dataOffset=*/128);
@@ -202,6 +205,23 @@ QImage DdsDecoder::decodeBlockCompressed(const QByteArray& data, quint32 width, 
                     const int gi = static_cast<int>((gbits >> (3 * i)) & 0x7);
                     const quint8 r = ar[ri], g = ag[gi];
                     out[i] = (0xFFu << 24) | (r << 16) | (g << 8) | 0;
+                }
+                break;
+            }
+            case 5: // BC7 (BPTC)
+            {
+                bc7decomp::color_rgba rgba[16];
+                if (bc7decomp::unpack_bc7(block, rgba))
+                {
+                    for (int i = 0; i < 16; ++i)
+                        out[i] = (static_cast<quint32>(rgba[i].a) << 24)
+                               | (static_cast<quint32>(rgba[i].r) << 16)
+                               | (static_cast<quint32>(rgba[i].g) << 8)
+                               | static_cast<quint32>(rgba[i].b);
+                }
+                else
+                {
+                    std::memset(out, 0, sizeof(out));
                 }
                 break;
             }

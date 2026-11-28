@@ -92,7 +92,8 @@ void ShortcutEditorDialog::populateTable()
 
         QString shortcutText = entry.currentKey.isEmpty() ? "(none)" : entry.currentKey.toString();
         auto* shortcutItem = new QTableWidgetItem(shortcutText);
-        shortcutItem->setBackground(entry.currentKey != entry.defaultKey ? QColor(255, 255, 200) : Qt::white);
+        if (entry.currentKey != entry.defaultKey)
+            shortcutItem->setBackground(QColor(0, 120, 212, 55));
         mTable->setItem(row, 2, shortcutItem);
 
         QString defaultText = entry.defaultKey.isEmpty() ? "(none)" : entry.defaultKey.toString();
@@ -137,7 +138,7 @@ void ShortcutEditorDialog::resetSelected()
         {
             mgr.set(name, entry.defaultKey);
             mTable->item(row, 2)->setText(entry.defaultKey.isEmpty() ? "(none)" : entry.defaultKey.toString());
-            mTable->item(row, 2)->setBackground(Qt::white);
+            mTable->item(row, 2)->setBackground(QBrush());
             break;
         }
     }
@@ -174,7 +175,7 @@ bool ShortcutEditorDialog::eventFilter(QObject* obj, QEvent* event)
             QString name = mTable->item(mRecordingRow, 0)->data(Qt::UserRole).toString();
             QKeySequence current = mgr.get(name);
             mTable->item(mRecordingRow, 2)->setText(current.isEmpty() ? "(none)" : current.toString());
-            mTable->item(mRecordingRow, 2)->setBackground(Qt::white);
+            mTable->item(mRecordingRow, 2)->setBackground(QBrush());
             mRecordingRow = -1;
             updateButtonStates();
             return true;
@@ -198,7 +199,7 @@ bool ShortcutEditorDialog::eventFilter(QObject* obj, QEvent* event)
         mgr.set(name, seq);
 
         mTable->item(mRecordingRow, 2)->setText(seq.isEmpty() ? "(none)" : seq.toString());
-        mTable->item(mRecordingRow, 2)->setBackground(QColor(200, 255, 200));
+        mTable->item(mRecordingRow, 2)->setBackground(QColor(0, 120, 212, 65));
         mRecording = false;
         mRecordingRow = -1;
         updateButtonStates();

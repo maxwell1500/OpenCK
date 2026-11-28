@@ -1,5 +1,6 @@
 #include <QtTest>
 #include <QCoreApplication>
+#include <QDir>
 
 #include "../../libs/files/filepaths.hpp"
 
@@ -12,6 +13,7 @@ private slots:
     void testDetectGameFromVersion();
     void testDataDirKey();
     void testDetectGamesAreGroupedByGame();
+    void testDetectsMorrowindXboxLayout();
 };
 
 void TestConfigPaths::testGameName()
@@ -78,6 +80,31 @@ void TestConfigPaths::testDetectGamesAreGroupedByGame()
         }
         previousPath = entry.dataPath;
     }
+}
+
+// Xbox Morrowind keeps its data under a locale folder
+// ("Morrowind GOTY English/Data Files"), not directly under Content.
+void TestConfigPaths::testDetectsMorrowindXboxLayout()
+{
+    const QString expected = QStringLiteral(
+        "C:/XboxGames/The Elder Scrolls III- Morrowind (PC)/Content/"
+        "Morrowind GOTY English/Data Files");
+    if (!QDir(expected).exists())
+        QSKIP("Morrowind Xbox install not present on this machine");
+
+    const auto found = FilePaths::detectGames();
+    bool detected = false;
+    for (const auto& entry : found)
+    {
+        if (entry.gameId == Game_Morrowind
+            && QDir::cleanPath(entry.dataPath).compare(QDir::cleanPath(expected),
+                                                      Qt::CaseInsensitive) == 0)
+        {
+            detected = true;
+            break;
+        }
+    }
+    QVERIFY2(detected, "Morrowind Xbox install was not auto-detected");
 }
 
 #include "test_configpaths.moc"

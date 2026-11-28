@@ -29,11 +29,13 @@ public:
 
 public slots:
     void clearFiles();
-    void addDocument(const QStringList& files, const QString& savePath, bool isNew);
+    void addDocument(const QStringList& files, const QString& savePath, bool isNew,
+                     GameId gameId, const QString& dataDir, const QString& programDir);
     void addDocument(const QStringList& files, const QString& savePath, bool isNew,
                      const NewPluginOptions& options);
     Document* makeDocument(const QStringList& files, const QString& savePath, bool isNew,
-                           const NewPluginOptions& options = NewPluginOptions());
+                           const NewPluginOptions& options = NewPluginOptions(),
+                           const FilePaths& paths = defaultFilePaths());
     void insertDocument(Document* document);
     void saveFile(const QString& path);
     void removeDocument(Document* document);

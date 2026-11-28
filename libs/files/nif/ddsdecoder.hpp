@@ -6,7 +6,7 @@
 
 // DDS texture decoder for UI display. Decodes the common Creation Kit
 // texture formats: uncompressed RGB(A), BC1/DXT1, BC2/DXT3, BC3/DXT5,
-// BC4, and BC5. BC7 (bptc) is not decoded (returns empty image).
+// BC4, BC5, and BC7 (bptc).
 // This is the promoted, reusable version of the viewport's inline loader.
 class DdsDecoder
 {
@@ -25,7 +25,7 @@ public:
 
 private:
     static QImage decodeBlockCompressed(const QByteArray& data, quint32 width, quint32 height,
-                                        int format, int dataOffset); // 0=BC1 1=BC2 2=BC3 3=BC4 4=BC5
+                                        int format, int dataOffset); // 0=BC1 1=BC2 2=BC3 3=BC4 4=BC5 5=BC7
     static QImage decodeUncompressed(const QByteArray& data, quint32 width, quint32 height,
                                      quint32 bitCount, quint32 rMask, quint32 gMask,
                                      quint32 bMask, quint32 aMask);

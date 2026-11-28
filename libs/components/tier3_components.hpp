@@ -7,6 +7,7 @@
 
 #include <QString>
 #include <QVector>
+#include <cstring>
 
 #include <memory>
 #include <vector>
@@ -180,6 +181,8 @@ public:
     quint32 soundFlags = 0;
     quint32 flagsSpelling = NAME('SNDX');
     bool hasFlags = false;
+    bool hasFnam = false;
+    QByteArray flagsData;
 
     QString name() const override { return QStringLiteral("Sound Descriptor"); }
     QString className() const override { return QStringLiteral("BGSSoundDescriptor"); }
@@ -196,23 +199,37 @@ public:
     {
         if (subrecordName == NAME('FNAM'))
         {
+            hasFnam = true;
             soundFile = esm.readZString();
         }
         else if (subrecordName == NAME('SNDD') || subrecordName == NAME('SNDX'))
         {
             flagsSpelling = subrecordName;
             hasFlags = true;
-            soundFlags = esm.readType<quint32>();
+            esm.readRawSubData(flagsData);
+            quint32 value = 0;
+            if (flagsData.size() >= 4)
+                std::memcpy(&value, flagsData.constData(), 4);
+            soundFlags = value;
         }
     }
 
     void save(ESMWriter& esm) const override
     {
-        if (!soundFile.isEmpty())
+        if (hasFnam || !soundFile.isEmpty())
         {
             esm.writeSubZString(NAME('FNAM'), soundFile);
         }
-        if (hasFlags || soundFlags != 0)
+        if (!flagsData.isEmpty())
+        {
+            QByteArray data = flagsData;
+            if (data.size() >= 4)
+                std::memcpy(data.data(), &soundFlags, 4);
+            esm.startSubRecord(flagsSpelling);
+            esm.writeRawData(data.constData(), data.size());
+            esm.endSubRecord();
+        }
+        else if (hasFlags || soundFlags != 0)
         {
             esm.writeSubData<quint32>(flagsSpelling, soundFlags);
         }
@@ -235,6 +252,8 @@ public:
         c->soundFlags = soundFlags;
         c->flagsSpelling = flagsSpelling;
         c->hasFlags = hasFlags;
+        c->hasFnam = hasFnam;
+        c->flagsData = flagsData;
         return c;
     }
 
@@ -246,6 +265,8 @@ public:
         soundFlags = o->soundFlags;
         flagsSpelling = o->flagsSpelling;
         hasFlags = o->hasFlags;
+        hasFnam = o->hasFnam;
+        flagsData = o->flagsData;
     }
 
     bool isEqualTo(const Component* other) const override
@@ -253,7 +274,8 @@ public:
         if (!other || other->className() != className()) return false;
         const auto* o = static_cast<const BGSSoundDescriptor_Component*>(other);
         return soundFile == o->soundFile && soundFlags == o->soundFlags
-            && flagsSpelling == o->flagsSpelling && hasFlags == o->hasFlags;
+            && flagsSpelling == o->flagsSpelling && hasFlags == o->hasFlags
+            && hasFnam == o->hasFnam && flagsData == o->flagsData;
     }
 
     void mergeWith(const Component* other) override { copyFrom(other); }
@@ -1039,6 +1061,7 @@ public:
     quint8 moodSpeed = 0;
     quint8 disposition = 0;
     quint8 aggressionLevel = 0;
+    QByteArray rawData;
 
     QString name() const override { return QStringLiteral("AI Data"); }
     QString className() const override { return QStringLiteral("TESAIForm"); }
@@ -1053,32 +1076,47 @@ public:
     {
         if (subrecordName == NAME('AIDT'))
         {
-            aggression = esm.readType<quint8>();
-            confidence = esm.readType<quint8>();
-            energy = esm.readType<quint8>();
-            morality = esm.readType<quint8>();
-            mood = esm.readType<qint16>();
-            moodSpeed = esm.readType<quint8>();
-            disposition = esm.readType<quint8>();
-            aggressionLevel = esm.readType<quint8>();
-            esm.skip(2); // padding
+            esm.readRawSubData(rawData);
+            if (rawData.size() >= 9)
+            {
+                aggression = static_cast<quint8>(rawData.at(0));
+                confidence = static_cast<quint8>(rawData.at(1));
+                energy = static_cast<quint8>(rawData.at(2));
+                morality = static_cast<quint8>(rawData.at(3));
+                std::memcpy(&mood, rawData.constData() + 4, 2);
+                moodSpeed = static_cast<quint8>(rawData.at(6));
+                disposition = static_cast<quint8>(rawData.at(7));
+                aggressionLevel = static_cast<quint8>(rawData.at(8));
+            }
         }
     }
 
     void save(ESMWriter& esm) const override
     {
+        QByteArray data = rawData;
+        if (data.isEmpty())
+            data.resize(12);
+        while (data.size() < 9)
+            data.append('\0');
+        data[0] = static_cast<char>(aggression);
+        data[1] = static_cast<char>(confidence);
+        data[2] = static_cast<char>(energy);
+        data[3] = static_cast<char>(morality);
+        std::memcpy(data.data() + 4, &mood, 2);
+        data[6] = static_cast<char>(moodSpeed);
+        data[7] = static_cast<char>(disposition);
+        data[8] = static_cast<char>(aggressionLevel);
         esm.startSubRecord(NAME('AIDT'));
-        esm.writeType<quint8>(aggression);
-        esm.writeType<quint8>(confidence);
-        esm.writeType<quint8>(energy);
-        esm.writeType<quint8>(morality);
-        esm.writeType<qint16>(mood);
-        esm.writeType<quint8>(moodSpeed);
-        esm.writeType<quint8>(disposition);
-        esm.writeType<quint8>(aggressionLevel);
-        static const quint8 padding[2] = {0, 0};
-        esm.writeRawData(reinterpret_cast<const char*>(padding), 2);
+        esm.writeRawData(data.constData(), data.size());
         esm.endSubRecord();
+    }
+
+    bool writeSubrecord(NAME subrecordName, ESMWriter& esm) const override
+    {
+        if (subrecordName != NAME('AIDT'))
+            return false;
+        save(esm);
+        return true;
     }
 
     std::vector<std::unique_ptr<EditorProperty>> createEditorProperties() override
@@ -1110,6 +1148,7 @@ public:
         c->energy = energy; c->morality = morality; c->mood = mood;
         c->moodSpeed = moodSpeed; c->disposition = disposition;
         c->aggressionLevel = aggressionLevel;
+        c->rawData = rawData;
         return c;
     }
 
@@ -1121,6 +1160,7 @@ public:
         energy = o->energy; morality = o->morality; mood = o->mood;
         moodSpeed = o->moodSpeed; disposition = o->disposition;
         aggressionLevel = o->aggressionLevel;
+        rawData = o->rawData;
     }
 
     bool isEqualTo(const Component* other) const override
@@ -1130,7 +1170,8 @@ public:
         return aggression == o->aggression && confidence == o->confidence
             && energy == o->energy && morality == o->morality && mood == o->mood
             && moodSpeed == o->moodSpeed && disposition == o->disposition
-            && aggressionLevel == o->aggressionLevel;
+            && aggressionLevel == o->aggressionLevel
+            && rawData == o->rawData;
     }
 
     void mergeWith(const Component* other) override { copyFrom(other); }

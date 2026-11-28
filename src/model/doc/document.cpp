@@ -18,8 +18,8 @@
 #include <cstring>
 
 Document::Document(const QStringList& contentFiles, const QString& savePath, bool isNew,
-                   const NewPluginOptions& options) :
-    paths(FilePaths(QCoreApplication::applicationName())),
+                   const NewPluginOptions& options, const FilePaths& initPaths) :
+    paths(initPaths),
     contentFiles(contentFiles),
     savePath(savePath),
     newFile(isNew),
@@ -608,6 +608,8 @@ void Document::save(const QString& savePath)
         this->newFile = false;
         if (data && data->getUndoStack())
             data->getUndoStack()->setClean();
+        if ((mFileFlags & 0x80) && data)
+            data->getStrings().save(savePath, data->getPaths());
     }
 }
 

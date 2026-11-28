@@ -5,6 +5,7 @@
 #include "../world/idcollection.hpp"
 #include "../tools/objectwindowfilter.hpp"
 
+#include "../../../libs/components/tier1_components.hpp"
 #include <QJsonObject>
 #include <QMimeData>
 #include <QMap>
@@ -48,16 +49,15 @@ void ObjectWindowModel::initCategories(Data* data)
         cat.totalRecords = 0;
         cat.parsedCount = 0;
 
+        // Types present only in masters have no parsed collection yet; their
+        // master-index count keeps the category alive so materialization can
+        // fill it instead of dropping empty Morrowind categories.
+        const int pending = data->masterIndexCount(typeId);
+
         if (const BaseCollection* coll = data->getCollectionByType(typeId))
         {
             cat.totalRecords = coll->size();
             cat.parsedCount = cat.totalRecords;
-            const int pending = data->masterIndexCount(typeId);
-            if (pending > 0)
-            {
-                cat.totalRecords = cat.parsedCount + pending;
-                cat.pendingMaterialize = true;
-            }
 
             for (int i = 0; i < cat.parsedCount; i++)
             {
@@ -70,9 +70,12 @@ void ObjectWindowModel::initCategories(Data* data)
             }
         }
 
-        if (isMorrowind && cat.totalRecords == 0)
+        if (isMorrowind && cat.totalRecords + pending == 0)
             return;
-
+        if (pending > 0) {
+            cat.totalRecords += pending;
+            cat.pendingMaterialize = true;
+        }
         mCategories.append(cat);
     };
 
@@ -91,6 +94,7 @@ void ObjectWindowModel::initCategories(Data* data)
 
     addCategory("Static", CkId::Type_Stat_);
     addCategory("Activator", CkId::Type_Acti_);
+    addCategory("Talking Activator", CkId::Type_Tact_);
     addCategory("Tree", CkId::Type_Tree_);
 
     addCategory("Quest", CkId::Type_Quest_);
@@ -1128,6 +1132,23 @@ QString ObjectWindowModel::getRecordModelPath(int categoryId, int recordIndex) c
         return QString();
 
     CkId::Type type = static_cast<CkId::Type>(mCategories[categoryId].typeId);
+    // TES3 records live in one generic collection per record code; their model
+    // path is the MODL payload held by the parsed TESModel component.
+    if (type != CkId::Type_None && mData->currentGame() == GameFormat::Game::Morrowind) {
+        for (NAME code : mData->tes3MappedCodes()) {
+            if (mData->tes3TypeForName(code) != type)
+                continue;
+            // shortcut: tes3CollectionFor lazily creates an empty collection for
+            // a code that has none; upgrade when Data gains a const lookup.
+            IdCollection<Tes3Record>* coll = mData->tes3CollectionFor(code);
+            if (!coll || recordIndex < 0 || recordIndex >= coll->size())
+                continue;
+            Tes3Record& rec = coll->getRecord(recordIndex).get();
+            if (const Component* model = rec.components.findByName(QStringLiteral("TESModel")))
+                return static_cast<const tescomponents::TESModel_Component*>(model)->modelPath;
+        }
+    }
+
     switch (type)
     {
     case CkId::Type_Weap_:
@@ -1149,6 +1170,10 @@ QString ObjectWindowModel::getRecordModelPath(int categoryId, int recordIndex) c
     case CkId::Type_Acti_:
         if (recordIndex >= 0 && recordIndex < mData->getActiCollection().size())
             return mData->getActiCollection().getRecord(recordIndex).get().modelPath;
+        break;
+    case CkId::Type_Tact_:
+        if (recordIndex >= 0 && recordIndex < mData->getTactCollection().size())
+            return mData->getTactCollection().getRecord(recordIndex).get().modelPath;
         break;
     case CkId::Type_Misc_:
         if (recordIndex >= 0 && recordIndex < mData->getMiscCollection().size())
@@ -1197,6 +1222,70 @@ QString ObjectWindowModel::getRecordModelPath(int categoryId, int recordIndex) c
     case CkId::Type_Keym_:
         if (recordIndex >= 0 && recordIndex < mData->getKeymCollection().size())
             return mData->getKeymCollection().getRecord(recordIndex).get().modelPath;
+        break;
+    case CkId::Type_Magic_:
+        if (recordIndex >= 0 && recordIndex < mData->getMagicCollection().size())
+            return mData->getMagicCollection().getRecord(recordIndex).get().modelPath;
+        break;
+    case CkId::Type_Anio_:
+        if (recordIndex >= 0 && recordIndex < mData->getAnioCollection().size())
+            return mData->getAnioCollection().getRecord(recordIndex).get().modelPath;
+        break;
+    case CkId::Type_Artv_:
+        if (recordIndex >= 0 && recordIndex < mData->getArtvCollection().size())
+            return mData->getArtvCollection().getRecord(recordIndex).get().modelPath;
+        break;
+    case CkId::Type_Hazd_:
+        if (recordIndex >= 0 && recordIndex < mData->getHazdCollection().size())
+            return mData->getHazdCollection().getRecord(recordIndex).get().modelPath;
+        break;
+    case CkId::Type_Ipct_:
+        if (recordIndex >= 0 && recordIndex < mData->getIpctCollection().size())
+            return mData->getIpctCollection().getRecord(recordIndex).get().modelPath;
+        break;
+    case CkId::Type_Material_:
+        if (recordIndex >= 0 && recordIndex < mData->getMaterialCollection().size())
+            return mData->getMaterialCollection().getRecord(recordIndex).get().modelPath;
+        break;
+    case CkId::Type_Slgm_:
+        if (recordIndex >= 0 && recordIndex < mData->getSlgmCollection().size())
+            return mData->getSlgmCollection().getRecord(recordIndex).get().modelPath;
+        break;
+    case CkId::Type_Crea_:
+        if (recordIndex >= 0 && recordIndex < mData->getCreatureCollection().size())
+            return mData->getCreatureCollection().getRecord(recordIndex).get().modelPath;
+        break;
+    case CkId::Type_Scol_:
+        if (recordIndex >= 0 && recordIndex < mData->getScolCollection().size())
+            return mData->getScolCollection().getRecord(recordIndex).get().modelPath;
+        break;
+    case CkId::Type_Proj_:
+        if (recordIndex >= 0 && recordIndex < mData->getProjCollection().size())
+            return mData->getProjCollection().getRecord(recordIndex).get().modelPath;
+        break;
+    case CkId::Type_Expl_:
+        if (recordIndex >= 0 && recordIndex < mData->getExplCollection().size())
+            return mData->getExplCollection().getRecord(recordIndex).get().modelPath;
+        break;
+    case CkId::Type_Grass_:
+        if (recordIndex >= 0 && recordIndex < mData->getGrassCollection().size())
+            return mData->getGrassCollection().getRecord(recordIndex).get().modelPath;
+        break;
+    case CkId::Type_Hdpt_:
+        if (recordIndex >= 0 && recordIndex < mData->getHdptCollection().size())
+            return mData->getHdptCollection().getRecord(recordIndex).get().modelPath;
+        break;
+    case CkId::Type_Appa_:
+        if (recordIndex >= 0 && recordIndex < mData->getAppaCollection().size())
+            return mData->getAppaCollection().getRecord(recordIndex).get().modelPath;
+        break;
+    case CkId::Type_Arma_:
+        if (recordIndex >= 0 && recordIndex < mData->getArmaCollection().size())
+            return mData->getArmaCollection().getRecord(recordIndex).get().modelPath;
+        break;
+    case CkId::Type_Hair_:
+        if (recordIndex >= 0 && recordIndex < mData->getHairCollection().size())
+            return mData->getHairCollection().getRecord(recordIndex).get().modelPath;
         break;
 
     default:

@@ -221,6 +221,7 @@ static const TypeData typesIdArg[] =
     { CkId::Type_Wths_, "WTHS" },
     { CkId::Type_Wwed_, "WWED" },
     { CkId::Type_Zoom_, "ZOOM" },
+    { CkId::Type_Tact_, "Talking Activator" },
     { CkId::Type_None, 0 }
 };
 
@@ -427,6 +428,7 @@ static const TypeData typesNoArg[] =
     { CkId::Type_Wths_, "WTHS" },
     { CkId::Type_Wwed_, "WWED" },
     { CkId::Type_Zoom_, "ZOOM" },
+    { CkId::Type_Tact_, "Talking Activators" },
     { CkId::Type_None, 0 }
 };
 
@@ -710,6 +712,7 @@ CkId::Type CkId::stringToType(const QString& typeName)
             { Type_Slgm_, "SLGM" }, { Type_Smqn_, "SMQN" }, { Type_Spgd_, "SPGD" },
             { Type_Scol_, "SCOL" }, { Type_Scen_, "SCEN" }, { Type_Txst_, "TXST" },
             { Type_Wate_, "WATR" },
+            { Type_Tact_, "TACT" },
             { Type_Anio_, "ANIO" }, { Type_Artv_, "ARTV" }, { Type_Clfm_, "CLFM" },
             { Type_Debr_, "DEBR" }, { Type_Eczn_, "ECZN" }, { Type_Hazd_, "HAZD" },
             { Type_Ipct_, "IPCT" }, { Type_Ipds_, "IPDS" }, { Type_Must_, "MUST" },

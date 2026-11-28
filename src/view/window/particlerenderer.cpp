@@ -30,10 +30,10 @@ void ParticleRenderer::initShader()
     m_shader = new QOpenGLShaderProgram();
 
     const QString vertexShaderSource = R"(
-        #version 330 core
-        layout(location = 0) in vec3 aPosition;
-        layout(location = 1) in vec4 aColor;
-        layout(location = 2) in float aSize;
+        #version 130
+        in vec3 aPosition;
+        in vec4 aColor;
+        in float aSize;
 
         uniform mat4 viewProj;
 
@@ -48,7 +48,7 @@ void ParticleRenderer::initShader()
     )";
 
     const QString fragmentShaderSource = R"(
-        #version 330 core
+        #version 130
         in vec4 vColor;
         out vec4 FragColor;
 
@@ -69,6 +69,10 @@ void ParticleRenderer::initShader()
         LOG_ERROR("Particle fragment shader failed: " + m_shader->log());
         return;
     }
+    // Index bindings replace layout(location=) so the sources stay GLSL 1.30.
+    m_shader->bindAttributeLocation("aPosition", 0);
+    m_shader->bindAttributeLocation("aColor", 1);
+    m_shader->bindAttributeLocation("aSize", 2);
     if (!m_shader->link()) {
         LOG_ERROR("Particle shader link failed: " + m_shader->log());
         return;

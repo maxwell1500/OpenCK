@@ -30,6 +30,7 @@
 #include "masterslistdialog.hpp"
 #include "conflictdialog.hpp"
 #include "../../../libs/files/nif/matfile.hpp"
+#include "../../../libs/files/esm/Tes3record.hpp"
 #include "nifviewportwidget.hpp"
 #include "gamepadnavigator.hpp"
 #include "recordeditsession.hpp"
@@ -97,7 +98,11 @@
 #include "shortcuteditordialog.hpp"
 #include "toolbarcustomizationdialog.hpp"
 #include "thememanager.hpp"
+#include "commandpalettedialog.hpp"
+#include "../widgets/iconhelper.hpp"
 #include "../../../libs/files/ini/ckconfiginspector.hpp"
+
+#include <QButtonGroup>
 
 #include <QInputDialog>
 #include <QActionGroup>
@@ -111,6 +116,7 @@
 #include <QDirIterator>
 
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QMenu>
 #include <QAction>
 #include <QMessageBox>
@@ -178,6 +184,8 @@ MainWindow::MainWindow(QWidget *parent) :
     setupTerrainMenu();
     setupPrimitivePreviewMenu();
     setupTestsMenu();
+    setupOptionCChrome();
+    setupWelcomeWidget();
     setupShortcuts();
     restoreUiState();
 
@@ -195,31 +203,46 @@ MainWindow::MainWindow(QWidget *parent) :
         if (app) ThemeManager::setTheme(*app, ThemeManager::Theme::Dark);
     });
     
-    // Initialize status bar widgets
-    mStatusRecordCount = new QLabel(ui->statusBar);
-    mStatusRecordCount->setText("Records: 0");
-    ui->statusBar->addWidget(mStatusRecordCount);
-
-    mStatusCellCoords = new QLabel(ui->statusBar);
-    mStatusCellCoords->setText("Cell: -, -");
-    ui->statusBar->addWidget(mStatusCellCoords);
-
-    mStatusSelectedObject = new QLabel(ui->statusBar);
-    mStatusSelectedObject->setText("No selection");
-    ui->statusBar->addWidget(mStatusSelectedObject);
-
-    mStatusPluginInfo = new QLabel(ui->statusBar);
-    mStatusPluginInfo->setText("No plugin loaded");
-    ui->statusBar->addWidget(mStatusPluginInfo);
-
+    // Initialize status bar telemetry pills (permanent right-aligned so transient messages never hide them)
     mStatusProgressBar = new QProgressBar(ui->statusBar);
     mStatusProgressBar->setVisible(false);
     mStatusProgressBar->setRange(0, 100);
+    mStatusProgressBar->setMaximumWidth(180);
     ui->statusBar->addPermanentWidget(mStatusProgressBar);
+
+    mStatusPluginInfo = new QLabel(ui->statusBar);
+    mStatusPluginInfo->setText("No plugin loaded");
+    ui->statusBar->addPermanentWidget(mStatusPluginInfo);
+
+    mStatusRecordCount = new QLabel(ui->statusBar);
+    mStatusRecordCount->setText("Records: 0");
+    ui->statusBar->addPermanentWidget(mStatusRecordCount);
+
+    mStatusCellCoords = new QLabel(ui->statusBar);
+    mStatusCellCoords->setText("Cell: -, -");
+    ui->statusBar->addPermanentWidget(mStatusCellCoords);
+
+    mStatusSelectedObject = new QLabel(ui->statusBar);
+    mStatusSelectedObject->setText("No selection");
+    ui->statusBar->addPermanentWidget(mStatusSelectedObject);
+
+    mStatusWarningsBtn = new QPushButton(tr("Warnings: 0"), ui->statusBar);
+    mStatusWarningsBtn->setProperty("role", "warningsBadge");
+    mStatusWarningsBtn->setIcon(openck::IconHelper::icon(QStringLiteral("warning")));
+    mStatusWarningsBtn->setIconSize(QSize(14, 14));
+    mStatusWarningsBtn->setFlat(true);
+    mStatusWarningsBtn->setCursor(Qt::PointingHandCursor);
+    mStatusWarningsBtn->setToolTip(tr("Open Warnings panel"));
+    connect(mStatusWarningsBtn, &QPushButton::clicked, this, [this]() {
+        if (mWarningsDock)
+        {
+            mWarningsDock->toggleView(true);
+            mWarningsDock->setAsCurrentTab();
+        }
+    });
+    ui->statusBar->addPermanentWidget(mStatusWarningsBtn);
     
     // Connect toolbar buttons
-    connect(ui->actionUndoButton, &QAction::triggered, this, &MainWindow::on_actionUndo_triggered);
-    connect(ui->actionRedoButton, &QAction::triggered, this, &MainWindow::on_actionRedo_triggered);
     connect(ui->actionSaveAllButton, &QAction::triggered, this, &MainWindow::on_actionSaveAllButton_triggered);
     connect(ui->actionCheckOut, &QAction::triggered, this, &MainWindow::on_actionCheckOut_triggered);
     connect(ui->actionCheckIn, &QAction::triggered, this, &MainWindow::on_actionCheckIn_triggered);
@@ -241,8 +264,15 @@ MainWindow::MainWindow(QWidget *parent) :
     ui->actionRaceEditor->setEnabled(true);
     ui->actionClassEditor->setEnabled(true);
     ui->actionFactionEditor->setEnabled(true);
-}
 
+    const auto detectedGames = FilePaths::detectGames();
+    if (!detectedGames.isEmpty() && statusBar())
+    {
+        statusBar()->showMessage(
+            tr("Installed games: %1 detected from Windows programs listing")
+                .arg(detectedGames.size()), 6000);
+    }
+}
 MainWindow::~MainWindow()
 {
     // Hide first: closing the window is what releases the Render Window's
@@ -318,6 +348,82 @@ void MainWindow::setData(Data* data)
     if (mData)
     {
         mUndoStack = mData->getUndoStack();
+        // Show a modal progress popup while deferred master record groups
+        // (such as Worldspace or 30k+ Cells from Starfield.esm) are parsed so
+        // the user never stares at a silently frozen window.
+        mData->setMaterializeProgressCallback(
+            [this](const QString& typeName, int done, int total) {
+                static QDialog* sDlg = nullptr;
+                static QLabel* sTitle = nullptr;
+                static QLabel* sCount = nullptr;
+                static QProgressBar* sBar = nullptr;
+                static QElapsedTimer sPumpTimer;
+
+                if (total <= 50 && !sDlg)
+                    return;
+
+                if (done >= total)
+                {
+                    if (sDlg)
+                    {
+                        sDlg->hide();
+                        sDlg->deleteLater();
+                        sDlg = nullptr;
+                        sTitle = nullptr;
+                        sCount = nullptr;
+                        sBar = nullptr;
+                        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                    }
+                    return;
+                }
+
+                if (!sDlg)
+                {
+                    sDlg = new QDialog(this, Qt::Dialog | Qt::CustomizeWindowHint | Qt::WindowTitleHint);
+                    sDlg->setWindowTitle(tr("Loading Records"));
+                    sDlg->setWindowModality(Qt::ApplicationModal);
+                    sDlg->setFixedWidth(440);
+
+                    auto* layout = new QVBoxLayout(sDlg);
+                    layout->setContentsMargins(18, 16, 18, 16);
+                    layout->setSpacing(10);
+
+                    sTitle = new QLabel(tr("<b>Loading %1 records...</b>").arg(typeName), sDlg);
+                    auto* note = new QLabel(
+                        tr("Reading records from master files. Large record groups may take a "
+                           "moment to load and the window may briefly appear unresponsive."),
+                        sDlg);
+                    note->setWordWrap(true);
+                    note->setStyleSheet(QStringLiteral("color: #9aa0a6;"));
+
+                    sBar = new QProgressBar(sDlg);
+                    sBar->setRange(0, total);
+                    sBar->setValue(0);
+
+                    sCount = new QLabel(tr("0 / %1 records").arg(total), sDlg);
+                    sCount->setAlignment(Qt::AlignRight);
+
+                    layout->addWidget(sTitle);
+                    layout->addWidget(note);
+                    layout->addWidget(sBar);
+                    layout->addWidget(sCount);
+
+                    sDlg->show();
+                    sDlg->raise();
+                    sPumpTimer.start();
+                    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                    return;
+                }
+
+                if (sTitle) sTitle->setText(tr("<b>Loading %1 records...</b>").arg(typeName));
+                if (sBar) { sBar->setMaximum(total); sBar->setValue(done); }
+                if (sCount) sCount->setText(tr("%1 / %2 records").arg(done).arg(total));
+                if (sPumpTimer.elapsed() >= 40)
+                {
+                    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+                    sPumpTimer.restart();
+                }
+            });
         // Pre-save validation is opt-in and remembered, so a user who wants a
         // clean save does not re-enable it every session.
         mValidateBeforeSave = QSettings()
@@ -329,26 +435,44 @@ void MainWindow::setData(Data* data)
         if (!nifViewportWidget)
             ensureViewport();
 
-        // Populate the viewport's cell references from the loaded document
+        // Populate the viewport's cell references only for small plugins.
+        // Large masters (e.g., Skyrim.esm, Fallout4.esm, Starfield.esm) contain
+        // hundreds of thousands of REFRs across thousands of cells; loading every
+        // reference and warming every NIF from BA2 archives on the UI thread
+        // freezes the app. For large masters, references load on demand when the
+        // user selects a cell in Cell View (matching real Creation Kit behavior).
         if (nifViewportWidget && mData)
         {
-            QVector<ViewportCellRef> refs;
             const auto& coll = mData->getRefrCollection();
-            for (int i = 0; i < coll.size(); ++i)
+            constexpr int kMaxAutoLoadRefs = 2000;
+            if (coll.size() <= kMaxAutoLoadRefs)
             {
-                const auto& rec = coll.getRecord(i).get();
-                if (coll.getRecord(i).isDeleted()) continue;
-                ViewportCellRef r;
-                r.position = QVector3D(rec.posX, rec.posY, rec.posZ);
-                r.enabled = !rec.initiallyDisabled;
-                r.dataIndex = i;
-                r.rotX = rec.rotX; r.rotY = rec.rotY; r.rotZ = rec.rotZ;
-                r.scale = rec.scale;
-                r.baseFormId = rec.baseId;
-                r.modelPath = mData->getModelPathForFormId(rec.baseId);
-                refs.append(r);
+                QVector<ViewportCellRef> refs;
+                refs.reserve(coll.size());
+                for (int i = 0; i < coll.size(); ++i)
+                {
+                    const auto& rec = coll.getRecord(i).get();
+                    if (coll.getRecord(i).isDeleted()) continue;
+                    ViewportCellRef r;
+                    r.position = QVector3D(rec.posX, rec.posY, rec.posZ);
+                    r.enabled = !rec.initiallyDisabled;
+                    r.dataIndex = i;
+                    r.rotX = rec.rotX; r.rotY = rec.rotY; r.rotZ = rec.rotZ;
+                    r.scale = rec.scale;
+                    r.baseFormId = rec.baseId;
+                    r.modelPath = mData->getModelPathForFormId(rec.baseId);
+                    refs.append(r);
+                }
+                nifViewportWidget->setCellReferences(refs);
             }
-            nifViewportWidget->setCellReferences(refs);
+            else
+            {
+                nifViewportWidget->setCellReferences({});
+                LOG_INFO(QString("Skipping global viewport pre-load for %1 references; select a cell in Cell View to render.")
+                             .arg(coll.size()));
+                updateStatus(tr("Data loaded (%1 references). Select a cell in Cell View to render.")
+                                 .arg(coll.size()));
+            }
         }
 
         if (!mViewportRefsConnected)
@@ -385,20 +509,40 @@ void MainWindow::setData(Data* data)
             // Undoable write-back on drag end
             connect(nifViewportWidget, &NifViewportWidget::refTransformCommitted,
                     this, [this](int dataIndex, const QVector3D& pos, const QVector3D& rot, float scale) {
-                if (dataIndex < 0 || !mData) return;
-                auto& coll = mData->getRefrCollection();
-                if (dataIndex >= coll.size()) return;
-                RefrRecord original = coll.getRecord(dataIndex).get();
-                RefrRecord edited = original;
-                edited.applyTransform(pos.x(), pos.y(), pos.z(),
-                                      rot.x(), rot.y(), rot.z(), scale);
-                auto* cmd = new EditRecordCommand<RefrRecord>(
-                    &coll, dataIndex, original, edited,
-                    QStringLiteral("Transform Reference 0x%1").arg(edited.formId, 8, 16, QChar('0')));
-                if (mUndoStack && cmd->hasChanged())
-                    mUndoStack->push(cmd);
-                else
-                    delete cmd;
+                if (!mData) return;
+                if (dataIndex >= 0)
+                {
+                    auto& coll = mData->getRefrCollection();
+                    if (dataIndex >= coll.size()) return;
+                    RefrRecord original = coll.getRecord(dataIndex).get();
+                    RefrRecord edited = original;
+                    edited.applyTransform(pos.x(), pos.y(), pos.z(),
+                                          rot.x(), rot.y(), rot.z(), scale);
+                    auto* cmd = new EditRecordCommand<RefrRecord>(
+                        &coll, dataIndex, original, edited,
+                        QStringLiteral("Transform Reference 0x%1").arg(edited.formId, 8, 16, QChar('0')));
+                    if (mUndoStack && cmd->hasChanged())
+                        mUndoStack->push(cmd);
+                    else
+                        delete cmd;
+                }
+                else if (dataIndex < -1)
+                {
+                    const int achrIdx = -dataIndex - 2;
+                    auto& coll = mData->getAchrCollection();
+                    if (achrIdx >= coll.size()) return;
+                    AchrRecord original = coll.getRecord(achrIdx).get();
+                    AchrRecord edited = original;
+                    edited.applyTransform(pos.x(), pos.y(), pos.z(),
+                                          rot.x(), rot.y(), rot.z(), scale);
+                    auto* cmd = new EditRecordCommand<AchrRecord>(
+                        &coll, achrIdx, original, edited,
+                        QStringLiteral("Transform Actor Reference 0x%1").arg(edited.formId, 8, 16, QChar('0')));
+                    if (mUndoStack && cmd->hasChanged())
+                        mUndoStack->push(cmd);
+                    else
+                        delete cmd;
+                }
                 if (mStatusSelectedObject)
                     mStatusSelectedObject->setText(QStringLiteral("X %1  Y %2  Z %3")
                         .arg(pos.x(), 0, 'f', 1).arg(pos.y(), 0, 'f', 1).arg(pos.z(), 0, 'f', 1));
@@ -437,7 +581,8 @@ void MainWindow::setData(Data* data)
             mDockManager->addDockWidget(ads::LeftDockWidgetArea, objectDockWidget);
         }
         
-        // Create Cell View on application load (not on-demand)
+        // Create Cell View on application load (not on-demand) and keep it
+        // visible in the Right dock area (matching OG Creation Kit).
         if (!mCellViewPanel)
         {
             mCellViewPanel = new CellViewPanel(mData, this);
@@ -445,7 +590,15 @@ void MainWindow::setData(Data* data)
             mCellViewDock->setWidget(mCellViewPanel);
             mDockManager->addDockWidget(ads::RightDockWidgetArea, mCellViewDock);
         }
-
+        else
+        {
+            mCellViewPanel->setData(mData);
+        }
+        if (mCellViewDock)
+        {
+            mCellViewDock->toggleView(true);
+            mCellViewDock->setAsCurrentTab();
+        }
         if (!mCellViewConnected)
         {
             // Cell View selection -> status bar + Inspector + Render Window focus
@@ -480,8 +633,8 @@ void MainWindow::setData(Data* data)
                 }
             });
 
-            // Selecting or double-clicking a cell loads its references into the viewport
-            connect(mCellViewPanel, &CellViewPanel::cellSelected, this, &MainWindow::loadCellIntoViewport);
+            // Double-clicking a cell loads its references and terrain into the 3D viewport
+            // (matching OG Creation Kit: single-click inspects the cell's object list).
             connect(mCellViewPanel, &CellViewPanel::cellDoubleClicked, this, &MainWindow::loadCellIntoViewport);
 
             // Cell View cursor position -> status bar cell coords
@@ -500,22 +653,27 @@ void MainWindow::setData(Data* data)
         if (!mWarningsDock)
         {
             mWarningsWidget = new WarningsDockWidget(this);
+            connect(mWarningsWidget, &WarningsDockWidget::recordDoubleClicked, this, [this](const QString& recordId) {
+                if (objectWindowDock)
+                    objectWindowDock->selectRecord(recordId);
+            });
             mWarningsDock = new ads::CDockWidget("Warnings");
             mWarningsDock->setWidget(mWarningsWidget);
             mDockManager->addDockWidget(ads::BottomDockWidgetArea, mWarningsDock);
             mWarningsDock->toggleView(false);
         }
 
-        // Create Inspector dock widget tabbed behind Cell View
+        // Create Inspector dock widget tabbed at the bottom so it never
+        // hijacks the Right dock area away from Cell View.
         if (!mInspectorWidget)
         {
             mInspectorWidget = new InspectorWidget(this);
             mInspectorDock = new ads::CDockWidget("Inspector");
             mInspectorDock->setWidget(mInspectorWidget);
-            if (mCellViewDock && mCellViewDock->dockAreaWidget())
-                mDockManager->addDockWidgetTabToArea(mInspectorDock, mCellViewDock->dockAreaWidget());
+            if (mWarningsDock && mWarningsDock->dockAreaWidget())
+                mDockManager->addDockWidgetTabToArea(mInspectorDock, mWarningsDock->dockAreaWidget());
             else
-                mDockManager->addDockWidget(ads::RightDockWidgetArea, mInspectorDock);
+                mDockManager->addDockWidget(ads::BottomDockWidgetArea, mInspectorDock);
             mInspectorDock->toggleView(false);
 
             connect(objectWindowDock, &ObjectWindowDialog::recordSelected,
@@ -526,10 +684,6 @@ void MainWindow::setData(Data* data)
                         .arg(lookup.recordType)
                         .arg(eid);
                     mInspectorWidget->showComponents(lookup.components, title);
-                    if (mInspectorDock) {
-                        mInspectorDock->toggleView(true);
-                        mInspectorDock->setAsCurrentTab();
-                    }
                 } else {
                     mInspectorWidget->clear();
                 }
@@ -562,15 +716,16 @@ void MainWindow::setData(Data* data)
                     bool loaded = false;
                     if (!resolved.isEmpty() && QFileInfo::exists(resolved))
                     {
-                        nifViewportWidget->loadNif(resolved);
-                        loaded = true;
+                        loaded = nifViewportWidget->loadNif(resolved);
+                        if (loaded)
+                            nifViewportWidget->zoomToFit();
                     }
                     if (!loaded)
                     {
                         PrimitiveMeshGenerator::Type prim = PrimitiveMeshGenerator::Type::Cube;
-                        if (type == CkId::Type_Weap_) prim = PrimitiveMeshGenerator::Type::Cylinder;
-                        else if (type == CkId::Type_Spel_ || type == CkId::Type_Ligh_) prim = PrimitiveMeshGenerator::Type::Sphere;
-                        else if (type == CkId::Type_Acti_ || type == CkId::Type_Door_) prim = PrimitiveMeshGenerator::Type::Cylinder;
+                        if (type == CkId::Type_Weap_ || type == CkId::Type_Proj_ || type == CkId::Type_Appa_) prim = PrimitiveMeshGenerator::Type::Cylinder;
+                        else if (type == CkId::Type_Spel_ || type == CkId::Type_Ligh_ || type == CkId::Type_Expl_ || type == CkId::Type_Hdpt_ || type == CkId::Type_Hair_) prim = PrimitiveMeshGenerator::Type::Sphere;
+                        else if (type == CkId::Type_Acti_ || type == CkId::Type_Tact_ || type == CkId::Type_Door_) prim = PrimitiveMeshGenerator::Type::Cylinder;
                         else if (type == CkId::Type_Npc_ || type == CkId::Type_Crea_) prim = PrimitiveMeshGenerator::Type::Cylinder;
                         nifViewportWidget->showPreviewPrimitive(prim, 50.0f);
                     }
@@ -660,6 +815,14 @@ void MainWindow::setData(Data* data)
 void MainWindow::ensureViewport()
 {
     if (nifViewportWidget) return;
+
+    if (mWelcomeDock)
+    {
+        mWelcomeDock->toggleView(false);
+        mDockManager->removeDockWidget(mWelcomeDock);
+        mWelcomeDock->deleteLater();
+        mWelcomeDock = nullptr;
+    }
 
     // The Render Window is the permanently pinned central ADS widget (as in
     // the real CK): it cannot be closed, moved or floated, and every other
@@ -923,32 +1086,26 @@ void MainWindow::setupCanonicalMenus()
     });
 
     connect(ui->actionGameDetection, &QAction::triggered, this, [this]() {
-        const QString ckDir = CkConfigInspector::detectCreationKitDirectory();
-        if (ckDir.isEmpty())
+        auto detected = FilePaths::detectGames();
+        QString report = tr("Installed Games (Windows Programs Listing):\n\n");
+        if (detected.isEmpty())
         {
-            QMessageBox::information(this, tr("Game Detection"),
-                tr("No Creation Kit installation was detected.\n\n"
-                   "Set the OPENCK_DATA_DIR environment variable to a game Data "
-                   "directory or install location and try again."));
-            return;
-        }
-        CkConfigInspector inspector;
-        const bool loaded = inspector.loadFromDirectory(ckDir);
-        QString report = tr("Detected installation:\n%1\n\n").arg(QDir::toNativeSeparators(ckDir));
-        if (!loaded)
-        {
-            report += tr("No Creation Kit configuration files could be read from this location.");
+            report += tr("No installed Bethesda games were found in the Windows programs listing.\n"
+                         "Check that games are installed or set OPENCK_DATA_DIR.\n\n");
         }
         else
         {
-            report += tr("Archives listed: %1\n").arg(inspector.allArchives().size());
-            report += tr("Field of view: %1\n").arg(inspector.fov());
-            report += tr("Camera speed: %1\n").arg(inspector.cameraSpeed());
-            const QString compiler = inspector.papyrusCompiler();
-            report += tr("Papyrus compiler: %1\n")
-                          .arg(compiler.isEmpty() ? tr("(not configured)") : compiler);
-            report += tr("Editor colors: %1")
-                          .arg(inspector.hasColors() ? tr("loaded") : tr("not found"));
+            for (const auto& g : detected)
+            {
+                QString name = !g.displayName.isEmpty() ? g.displayName : FilePaths::gameName(g.gameId);
+                report += QString("- %1 (%2)\n  %3\n\n")
+                              .arg(name, FilePaths::gameName(g.gameId), QDir::toNativeSeparators(g.dataPath));
+            }
+        }
+        const QString ckDir = CkConfigInspector::detectCreationKitDirectory();
+        if (!ckDir.isEmpty())
+        {
+            report += tr("Creation Kit Installation:\n%1\n").arg(QDir::toNativeSeparators(ckDir));
         }
         QMessageBox::information(this, tr("Game Detection"), report);
     });
@@ -1304,10 +1461,274 @@ void MainWindow::setupPrimitivePreviewMenu()
 
 void MainWindow::setupTestsMenu()
 {
-    QMenu* testsMenu = new QMenu(tr("Tests"), this);
-    QAction* runAllTestsAction = testsMenu->addAction(tr("Run All Tests"));
+    ui->menuTools->addSeparator();
+    QAction* runAllTestsAction = ui->menuTools->addAction(tr("Run All Tests..."));
     connect(runAllTestsAction, &QAction::triggered, this, &MainWindow::on_actionRunAllTests_triggered);
-    menuBar()->insertMenu(ui->menuHelp->menuAction(), testsMenu);
+
+    QAction* cmdPaletteAction = new QAction(openck::IconHelper::icon(QStringLiteral("search")),
+                                            tr("Command Palette..."), this);
+    cmdPaletteAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+K")));
+    connect(cmdPaletteAction, &QAction::triggered, this, &MainWindow::openCommandPalette);
+    ui->menuHelp->insertAction(ui->actionDocumentation, cmdPaletteAction);
+    ui->menuHelp->insertSeparator(ui->actionDocumentation);
+}
+
+void MainWindow::openCommandPalette()
+{
+    CommandPaletteDialog dlg(this, this);
+    dlg.exec();
+}
+
+void MainWindow::updateWarningsBadge(int count)
+{
+    if (!mStatusWarningsBtn)
+        return;
+    mStatusWarningsBtn->setText(tr("Warnings: %1").arg(count));
+}
+
+void MainWindow::setupOptionCChrome()
+{
+    using openck::IconHelper;
+
+    // 1. Top-right MenuBar corner widget: Workspace Switcher + Command Palette pill
+    auto* cornerWidget = new QWidget(ui->menuBar);
+    auto* cornerLayout = new QHBoxLayout(cornerWidget);
+    cornerLayout->setContentsMargins(0, 0, 6, 0);
+    cornerLayout->setSpacing(2);
+
+    auto* wsGroup = new QButtonGroup(cornerWidget);
+    wsGroup->setExclusive(true);
+
+    struct WsSpec { const char* label; WindowLayout::Workspace ws; };
+    const WsSpec specs[] = {
+        { "Level Design", WindowLayout::Workspace::LevelDesign },
+        { "Terrain",      WindowLayout::Workspace::Terrain },
+        { "Quests",       WindowLayout::Workspace::Quests },
+        { "Scripting",    WindowLayout::Workspace::Scripting },
+    };
+    for (int i = 0; i < 4; ++i)
+    {
+        auto* btn = new QPushButton(tr(specs[i].label), cornerWidget);
+        btn->setProperty("role", "workspaceTab");
+        btn->setCheckable(true);
+        if (i == 0) btn->setChecked(true);
+        btn->setCursor(Qt::PointingHandCursor);
+        wsGroup->addButton(btn, i);
+        cornerLayout->addWidget(btn);
+        const WindowLayout::Workspace ws = specs[i].ws;
+        connect(btn, &QPushButton::clicked, this, [this, ws]() {
+            if (ws == WindowLayout::Workspace::Scripting && !scriptEditorWidget)
+                on_actionScriptEditor_triggered();
+            WindowLayout::applyWorkspace(this, ws);
+        });
+    }
+
+    auto* cmdBtn = new QPushButton(IconHelper::icon(QStringLiteral("search")),
+                                   tr("Search Commands (Ctrl+K)"), cornerWidget);
+    cmdBtn->setProperty("role", "commandPalette");
+    cmdBtn->setIconSize(QSize(13, 13));
+    cmdBtn->setCursor(Qt::PointingHandCursor);
+    cmdBtn->setToolTip(tr("Open Command Palette (Ctrl+K)"));
+    connect(cmdBtn, &QPushButton::clicked, this, &MainWindow::openCommandPalette);
+    cornerLayout->addSpacing(8);
+    cornerLayout->addWidget(cmdBtn);
+
+    ui->menuBar->setCornerWidget(cornerWidget, Qt::TopRightCorner);
+
+    // 2. Unified Option C Master Icon Toolbar (crisp monochrome icons, icon-only)
+    ui->mainToolBar->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    ui->mainToolBar->setIconSize(QSize(18, 18));
+    ui->mainToolBar->clear();
+
+    // Assign monochrome vector icons to canonical actions
+    ui->actionNewPlugin->setIcon(IconHelper::icon(QStringLiteral("new")));
+    ui->actionData->setIcon(IconHelper::icon(QStringLiteral("open")));
+    ui->actionSave->setIcon(IconHelper::icon(QStringLiteral("save")));
+    ui->actionSaveAllButton->setIcon(IconHelper::icon(QStringLiteral("save-all")));
+    ui->actionPreferences->setIcon(IconHelper::icon(QStringLiteral("preferences")));
+    ui->actionUndo->setIcon(IconHelper::icon(QStringLiteral("undo")));
+    ui->actionRedo->setIcon(IconHelper::icon(QStringLiteral("redo")));
+    ui->actionLandscapeEditing->setIcon(IconHelper::icon(QStringLiteral("landscape")));
+    ui->actionNavmesh->setIcon(IconHelper::icon(QStringLiteral("navmesh")));
+    ui->actionToggleGrid->setIcon(IconHelper::icon(QStringLiteral("grid")));
+    ui->actionToggleWireframe->setIcon(IconHelper::icon(QStringLiteral("wireframe")));
+    ui->actionToggleSky->setIcon(IconHelper::icon(QStringLiteral("sky")));
+    ui->actionToggleBounds->setIcon(IconHelper::icon(QStringLiteral("bounds")));
+    ui->actionToggleCollision->setIcon(IconHelper::icon(QStringLiteral("collision")));
+    ui->actionObjectWindow->setIcon(IconHelper::icon(QStringLiteral("object-window")));
+    ui->actionCells->setIcon(IconHelper::icon(QStringLiteral("cell-view")));
+    ui->actionPreviewWindow->setIcon(IconHelper::icon(QStringLiteral("preview")));
+    ui->actionValidate->setIcon(IconHelper::icon(QStringLiteral("validate")));
+    ui->actionCheckOut->setIcon(IconHelper::icon(QStringLiteral("checkout")));
+    ui->actionCheckIn->setIcon(IconHelper::icon(QStringLiteral("checkin")));
+
+    // Group 1: File & Preferences
+    ui->mainToolBar->addAction(ui->actionNewPlugin);
+    ui->mainToolBar->addAction(ui->actionData);
+    ui->mainToolBar->addAction(ui->actionSave);
+    ui->mainToolBar->addAction(ui->actionSaveAllButton);
+    ui->mainToolBar->addAction(ui->actionPreferences);
+    ui->mainToolBar->addSeparator();
+
+    // Group 2: Undo / Redo
+    ui->mainToolBar->addAction(ui->actionUndo);
+    ui->mainToolBar->addAction(ui->actionRedo);
+    ui->mainToolBar->addSeparator();
+
+    // Group 3: Transform & Snapping (synced with NifViewportWidget)
+    auto* transformGroup = new QActionGroup(this);
+    transformGroup->setExclusive(true);
+
+    mTbSelectAction = transformGroup->addAction(IconHelper::icon(QStringLiteral("select")), tr("Select (Q)"));
+    mTbSelectAction->setObjectName(QStringLiteral("actionTbSelect"));
+    mTbSelectAction->setCheckable(true);
+    mTbSelectAction->setChecked(true);
+    mTbMoveAction = transformGroup->addAction(IconHelper::icon(QStringLiteral("move")), tr("Move (W)"));
+    mTbMoveAction->setObjectName(QStringLiteral("actionTbMove"));
+    mTbMoveAction->setCheckable(true);
+    mTbRotateAction = transformGroup->addAction(IconHelper::icon(QStringLiteral("rotate")), tr("Rotate (E)"));
+    mTbRotateAction->setObjectName(QStringLiteral("actionTbRotate"));
+    mTbRotateAction->setCheckable(true);
+    mTbScaleAction = transformGroup->addAction(IconHelper::icon(QStringLiteral("scale")), tr("Scale (R)"));
+    mTbScaleAction->setObjectName(QStringLiteral("actionTbScale"));
+    mTbScaleAction->setCheckable(true);
+
+    connect(transformGroup, &QActionGroup::triggered, this, [this](QAction* a) {
+        if (!nifViewportWidget) return;
+        if (a == mTbSelectAction) nifViewportWidget->setEditMode(NifViewportWidget::EditMode::Select);
+        else if (a == mTbMoveAction) nifViewportWidget->setEditMode(NifViewportWidget::EditMode::Move);
+        else if (a == mTbRotateAction) nifViewportWidget->setEditMode(NifViewportWidget::EditMode::Rotate);
+        else if (a == mTbScaleAction) nifViewportWidget->setEditMode(NifViewportWidget::EditMode::Scale);
+    });
+
+    mTbSnapGridAction = new QAction(IconHelper::icon(QStringLiteral("snap-grid")), tr("Snap to Grid"), this);
+    mTbSnapGridAction->setObjectName(QStringLiteral("actionTbSnapGrid"));
+    mTbSnapGridAction->setCheckable(true);
+    connect(mTbSnapGridAction, &QAction::toggled, this, [this](bool on) {
+        if (nifViewportWidget) nifViewportWidget->setSnapToGrid(on);
+    });
+
+    mTbSnapAngleAction = new QAction(IconHelper::icon(QStringLiteral("snap-angle")), tr("Snap to Angle"), this);
+    mTbSnapAngleAction->setObjectName(QStringLiteral("actionTbSnapAngle"));
+    mTbSnapAngleAction->setCheckable(true);
+    connect(mTbSnapAngleAction, &QAction::toggled, this, [this](bool on) {
+        if (nifViewportWidget) nifViewportWidget->setSnapToAngle(on);
+    });
+
+    ui->mainToolBar->addAction(mTbSelectAction);
+    ui->mainToolBar->addAction(mTbMoveAction);
+    ui->mainToolBar->addAction(mTbRotateAction);
+    ui->mainToolBar->addAction(mTbScaleAction);
+    ui->mainToolBar->addAction(mTbSnapGridAction);
+    ui->mainToolBar->addAction(mTbSnapAngleAction);
+    ui->mainToolBar->addSeparator();
+
+    // Group 4: World Tools
+    ui->mainToolBar->addAction(ui->actionLandscapeEditing);
+    ui->mainToolBar->addAction(ui->actionNavmesh);
+    ui->mainToolBar->addSeparator();
+
+    // Group 5: Viewport Display Toggles
+    ui->mainToolBar->addAction(ui->actionToggleGrid);
+    ui->mainToolBar->addAction(ui->actionToggleWireframe);
+    ui->mainToolBar->addAction(ui->actionToggleSky);
+    ui->mainToolBar->addAction(ui->actionToggleBounds);
+    ui->mainToolBar->addAction(ui->actionToggleCollision);
+    ui->mainToolBar->addSeparator();
+
+    // Group 6: Core Panels, Validation & Version Control
+    ui->mainToolBar->addAction(ui->actionObjectWindow);
+    ui->mainToolBar->addAction(ui->actionCells);
+    ui->mainToolBar->addAction(ui->actionPreviewWindow);
+    ui->mainToolBar->addSeparator();
+    ui->mainToolBar->addAction(ui->actionValidate);
+    ui->mainToolBar->addAction(ui->actionCheckOut);
+    ui->mainToolBar->addAction(ui->actionCheckIn);
+}
+
+void MainWindow::setupWelcomeWidget()
+{
+    auto* welcome = new QWidget(this);
+    auto* outer = new QVBoxLayout(welcome);
+    outer->addStretch(1);
+
+    auto* center = new QWidget(welcome);
+    center->setMaximumWidth(560);
+    auto* vbox = new QVBoxLayout(center);
+    vbox->setSpacing(14);
+
+    auto* title = new QLabel(tr("OpenCK"), center);
+    QFont tf = title->font();
+    tf.setPointSize(tf.pointSize() + 10);
+    tf.setBold(true);
+    title->setFont(tf);
+    title->setAlignment(Qt::AlignCenter);
+    vbox->addWidget(title);
+
+    auto* subtitle = new QLabel(
+        tr("Open-source Creation Kit for Bethesda ESM/ESP/ESL plugins and NIF assets.\n"
+           "Open a data file or create a new plugin to begin."), center);
+    subtitle->setProperty("role", "muted");
+    subtitle->setAlignment(Qt::AlignCenter);
+    subtitle->setWordWrap(true);
+    vbox->addWidget(subtitle);
+
+    auto* btnRow = new QHBoxLayout();
+    btnRow->setSpacing(10);
+    btnRow->addStretch();
+
+    auto* openBtn = new QPushButton(openck::IconHelper::icon(QStringLiteral("open")),
+                                    tr("Open Data Files (Ctrl+O)"), center);
+    openBtn->setProperty("role", "primary");
+    openBtn->setMinimumHeight(34);
+    connect(openBtn, &QPushButton::clicked, this, &MainWindow::on_actionData_triggered);
+    btnRow->addWidget(openBtn);
+
+    auto* newBtn = new QPushButton(openck::IconHelper::icon(QStringLiteral("new")),
+                                   tr("New Plugin (Ctrl+N)"), center);
+    newBtn->setMinimumHeight(34);
+    connect(newBtn, &QPushButton::clicked, this, &MainWindow::on_actionNewPlugin_triggered);
+    btnRow->addWidget(newBtn);
+
+    auto* prefsBtn = new QPushButton(openck::IconHelper::icon(QStringLiteral("preferences")),
+                                     tr("Preferences"), center);
+    prefsBtn->setMinimumHeight(34);
+    connect(prefsBtn, &QPushButton::clicked, this, &MainWindow::on_actionPreferences_triggered);
+    btnRow->addWidget(prefsBtn);
+    btnRow->addStretch();
+    vbox->addLayout(btnRow);
+
+    const auto detectedGames = FilePaths::detectGames();
+    if (!detectedGames.isEmpty())
+    {
+        QStringList names;
+        for (const auto& g : detectedGames)
+            names.append(!g.displayName.isEmpty() ? g.displayName : FilePaths::gameName(g.gameId));
+        auto* gamesLabel = new QLabel(tr("Detected games: %1").arg(names.join(QStringLiteral("  •  "))), center);
+        gamesLabel->setProperty("role", "muted");
+        gamesLabel->setAlignment(Qt::AlignCenter);
+        gamesLabel->setWordWrap(true);
+        vbox->addWidget(gamesLabel);
+    }
+
+    auto* hintLabel = new QLabel(tr("Tip: Press Ctrl+K anytime to open the Command Palette."), center);
+    hintLabel->setProperty("role", "accent");
+    hintLabel->setAlignment(Qt::AlignCenter);
+    vbox->addWidget(hintLabel);
+
+    auto* hcenter = new QHBoxLayout();
+    hcenter->addStretch(1);
+    hcenter->addWidget(center);
+    hcenter->addStretch(1);
+    outer->addLayout(hcenter);
+    outer->addStretch(2);
+
+    mWelcomeDock = new ads::CDockWidget(QStringLiteral("Welcome"));
+    mWelcomeDock->setWidget(welcome);
+    mWelcomeDock->setFeature(ads::CDockWidget::DockWidgetClosable, false);
+    mWelcomeDock->setFeature(ads::CDockWidget::DockWidgetMovable, false);
+    mWelcomeDock->setFeature(ads::CDockWidget::DockWidgetFloatable, false);
+    mDockManager->setCentralWidget(mWelcomeDock);
 }
 
 void MainWindow::on_actionRunAllTests_triggered()
@@ -1383,13 +1804,9 @@ void MainWindow::applyShortcuts()
     ui->actionFindPrevious->setShortcut(mgr.get("FindPrevious"));
     ui->actionFindPrevious->setToolTip(tr("Find Previous (%1)").arg(mgr.get("FindPrevious").toString()));
     
-    // Find (Ctrl+F) - opens the search dialog
-    auto* findAction = new QAction(tr("Find..."), this);
-    findAction->setShortcut(mgr.get("Find"));
-    findAction->setToolTip(tr("Find (%1)").arg(mgr.get("Find").toString()));
-    connect(findAction, &QAction::triggered, this, &MainWindow::on_actionSearchAndReplace_triggered);
-    ui->menuEdit->addAction(findAction);
-    mDynamicActions.append(findAction);
+    // Find Forms (Ctrl+F) - opens the search dialog
+    ui->actionFindForms->setShortcut(mgr.get("Find"));
+    ui->actionFindForms->setToolTip(tr("Find Forms (%1)").arg(mgr.get("Find").toString()));
     
     // ========================================================================
     // VIEW MENU SHORTCUTS
@@ -1488,26 +1905,21 @@ void MainWindow::applyShortcuts()
     // ========================================================================
     // RENDER WINDOW SHORTCUTS (Ctrl+G, Ctrl+B, Ctrl+Shift+Z)
     // ========================================================================
-    auto findBtn = [this](const char* name) -> QPushButton* {
-        auto* vp = this->findChild<NifViewportWidget*>();
-        return vp ? vp->findChild<QPushButton*>(name) : nullptr;
-    };
-
     auto* gridShortcut = new QShortcut(mgr.get("ToggleGrid"), this);
-    connect(gridShortcut, &QShortcut::activated, this, [findBtn]() {
-        if (auto* btn = findBtn("gridBtn")) btn->toggle();
+    connect(gridShortcut, &QShortcut::activated, this, [this]() {
+        ui->actionToggleGrid->toggle();
     });
     mDynamicShortcuts.append(gridShortcut);
 
     auto* boundsShortcut = new QShortcut(mgr.get("ToggleBoundingBoxes"), this);
-    connect(boundsShortcut, &QShortcut::activated, this, [findBtn]() {
-        if (auto* btn = findBtn("boundsBtn")) btn->toggle();
+    connect(boundsShortcut, &QShortcut::activated, this, [this]() {
+        ui->actionToggleBounds->toggle();
     });
     mDynamicShortcuts.append(boundsShortcut);
 
     auto* wireframeShortcut = new QShortcut(mgr.get("ToggleWireframe"), this);
-    connect(wireframeShortcut, &QShortcut::activated, this, [findBtn]() {
-        if (auto* btn = findBtn("wireframeBtn")) btn->toggle();
+    connect(wireframeShortcut, &QShortcut::activated, this, [this]() {
+        ui->actionToggleWireframe->toggle();
     });
     mDynamicShortcuts.append(wireframeShortcut);
 
@@ -2003,6 +2415,7 @@ void MainWindow::runValidation()
     {
         mWarningsWidget->setMessages(messages);
         mWarningsDock->toggleView(true);
+        updateWarningsBadge(mWarningsWidget->count());
     }
     int count = 0;
     for (auto it = messages.begin(); it != messages.end(); ++it)
@@ -2449,7 +2862,12 @@ void MainWindow::on_actionWorldspaces_triggered()
     }
     else
     {
-        LOG_INFO("Worldspaces: No data loaded");
+        QMessageBox::information(
+            this,
+            tr("Worldspaces"),
+            tr("No document is currently loaded.\n\n"
+               "Open a plugin file first via File > Data, then you can view and edit worldspaces.")
+        );
     }
 }
 
@@ -2900,12 +3318,12 @@ void MainWindow::ensurePreviewWindowDock()
     mPreviewDock->setObjectName(QStringLiteral("Preview Window Dock"));
     mPreviewDock->setFeature(ads::CDockWidget::DockWidgetClosable, true);
 
-    if (mInspectorDock && mInspectorDock->dockAreaWidget())
+    if (mWarningsDock && mWarningsDock->dockAreaWidget())
+        mDockManager->addDockWidgetTabToArea(mPreviewDock, mWarningsDock->dockAreaWidget());
+    else if (mInspectorDock && mInspectorDock->dockAreaWidget())
         mDockManager->addDockWidgetTabToArea(mPreviewDock, mInspectorDock->dockAreaWidget());
-    else if (mCellViewDock && mCellViewDock->dockAreaWidget())
-        mDockManager->addDockWidgetTabToArea(mPreviewDock, mCellViewDock->dockAreaWidget());
     else
-        mDockManager->addDockWidget(ads::RightDockWidgetArea, mPreviewDock);
+        mDockManager->addDockWidget(ads::BottomDockWidgetArea, mPreviewDock);
 
     mPreviewDock->toggleView(false);
 }
@@ -3073,10 +3491,10 @@ void MainWindow::on_actionCreateArchive_triggered()
     const GameFormat::Game game = mData ? mData->currentGame() : GameFormat::Game::Unknown;
     const QVector<BsaArchiveTarget> bsaTargets = BsaArchive::targetsForGame(game);
     const bool canBsa = !bsaTargets.isEmpty();
-    const bool canBa2 = (game == GameFormat::Game::Starfield);
+    const bool canBa2 = (game == GameFormat::Game::Starfield || game == GameFormat::Game::Fallout4);
 
     QStringList formats;
-    if (canBa2) formats << tr("BA2 (Starfield archive)");
+    if (canBa2) formats << (game == GameFormat::Game::Fallout4 ? tr("BA2 (Fallout 4 archive)") : tr("BA2 (Starfield archive)"));
     if (canBsa) {
         if (bsaTargets.size() == 1) {
             formats << tr("BSA (%1)").arg(bsaTargets.first().label);
@@ -3140,7 +3558,8 @@ void MainWindow::on_actionCreateArchive_triggered()
     }
 
     Ba2Archive archive;
-    if (archive.create(fullPaths, outputPath, compress, archiveType, outputDir)) {
+    quint32 ba2Version = (game == GameFormat::Game::Fallout4) ? 1 : 2;
+    if (archive.create(fullPaths, outputPath, compress, archiveType, outputDir, ba2Version)) {
         QMessageBox::information(this, "Create Archive",
             QString("Archive created successfully.\n\nFiles: %1\nPath: %2\nType: %3")
                 .arg(fullPaths.size()).arg(outputPath).arg(archiveType));
@@ -3603,12 +4022,9 @@ void MainWindow::dropViewportSelectionToGround()
                 float ground = land.baseHeight;
                 if (land.hasHeightData)
                 {
-                    // Sample heightData[33][33] at relative cell offset
-                    float relX = (worldX - cellX * 4096.0f) / 4096.0f; // 0..1
-                    float relY = (worldY - cellY * 4096.0f) / 4096.0f; // 0..1
-                    int gx = qBound(0, static_cast<int>(relX * 32.0f), 32);
-                    int gy = qBound(0, static_cast<int>(relY * 32.0f), 32);
-                    ground += static_cast<float>(land.heightData[gy][gx]) * 8.0f;
+                    float relX = (worldX - cellX * 4096.0f) / 4096.0f;
+                    float relY = (worldY - cellY * 4096.0f) / 4096.0f;
+                    return land.sampleHeight(relX, relY);
                 }
                 return ground;
             }
@@ -3786,15 +4202,205 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
     mLoadedCellFormId = cellFormId;
     if (!mData || !nifViewportWidget) return;
     configureViewportData();
+
+    // TES3 cells nest their placed references inside the CELL record, so the
+    // refs come straight from the parsed FRMR groups; rotations stay radians
+    // like every other ViewportCellRef source.
+    if (mData->currentGame() == GameFormat::Game::Morrowind) {
+        auto* cellsColl = dynamic_cast<IdCollection<Tes3Record>*>(mData->getCollectionByType(CkId::Type_Cel_));
+        const Tes3Record* cellRec = nullptr;
+        if (cellsColl) {
+            for (int i = 0; i < cellsColl->size(); ++i) {
+                if (cellsColl->getFormId(i) == cellFormId) {
+                    cellRec = &cellsColl->getRecord(i).get();
+                    break;
+                }
+            }
+        }
+        qint32 gx = 0, gy = 0;
+        bool hasGrid = false;
+        if (cellRec) {
+            for (const RawSubRecord& raw : cellRec->rawSubRecords) {
+                if (raw.name == NAME('DATA') && raw.data.size() >= 12) {
+                    memcpy(&gx, raw.data.constData() + 4, 4);
+                    memcpy(&gy, raw.data.constData() + 8, 4);
+                    hasGrid = true;
+                    break;
+                }
+            }
+        }
+        const bool isInterior = !hasGrid || (gx < 0 && gy < 0);
+
+        if (!isInterior) {
+            nifViewportWidget->setWaterPlane(true, 0.0f, gx, gy, 8192.0f);
+            auto* landColl = dynamic_cast<IdCollection<Tes3Record>*>(mData->getCollectionByType(CkId::Type_Land_));
+            QVector<NifViewportWidget::TerrainTileInput> ring;
+            if (landColl) {
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        qint32 tx = gx + dx;
+                        qint32 ty = gy + dy;
+                        for (int l = 0; l < landColl->size(); ++l) {
+                            const auto& lr = landColl->getRecord(l).get();
+                            qint32 lx = 0, ly = 0;
+                            bool foundIntv = false;
+                            QByteArray vhgtBytes;
+                            for (const auto& raw : lr.rawSubRecords) {
+                                if (raw.name == NAME('INTV') && raw.data.size() >= 8) {
+                                    memcpy(&lx, raw.data.constData(), 4);
+                                    memcpy(&ly, raw.data.constData() + 4, 4);
+                                    foundIntv = true;
+                                } else if (raw.name == NAME('VHGT') && raw.data.size() >= 4229) {
+                                    vhgtBytes = raw.data;
+                                }
+                            }
+                            if (foundIntv && lx == tx && ly == ty && !vhgtBytes.isEmpty()) {
+                                float baseH = 0.0f;
+                                memcpy(&baseH, vhgtBytes.constData(), 4);
+                                const int8_t* d = reinterpret_cast<const int8_t*>(vhgtBytes.constData() + 4);
+                                float h65[65][65] = {};
+                                float rowOffset = baseH;
+                                for (int r = 0; r < 65; ++r) {
+                                    rowOffset += static_cast<float>(d[r * 65]);
+                                    float colOffset = rowOffset;
+                                    for (int c = 0; c < 65; ++c) {
+                                        if (c > 0)
+                                            colOffset += static_cast<float>(d[r * 65 + c]);
+                                        h65[r][c] = colOffset * 8.0f;
+                                    }
+                                }
+                                NifViewportWidget::TerrainTileInput inp;
+                                inp.cellX = tx;
+                                inp.cellY = ty;
+                                inp.baseHeight = baseH * 8.0f;
+                                inp.isDecoded = true;
+                                for (int r = 0; r < 33; ++r)
+                                    for (int c = 0; c < 33; ++c)
+                                        inp.decodedHeights[r][c] = h65[r * 2][c * 2];
+                                ring.append(inp);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!ring.isEmpty()) {
+                nifViewportWidget->setTerrainRing(gx, gy, ring, 8192.0f);
+                quint32 chosenIndex = 0;
+                if (landColl) {
+                    for (int l = 0; l < landColl->size(); ++l) {
+                        const auto& lr = landColl->getRecord(l).get();
+                        qint32 lx = 0, ly = 0;
+                        bool matchIntv = false;
+                        QByteArray vtexBytes;
+                        for (const auto& raw : lr.rawSubRecords) {
+                            if (raw.name == NAME('INTV') && raw.data.size() >= 8) {
+                                memcpy(&lx, raw.data.constData(), 4);
+                                memcpy(&ly, raw.data.constData() + 4, 4);
+                                if (lx == gx && ly == gy) matchIntv = true;
+                            } else if (raw.name == NAME('VTEX') && raw.data.size() >= 2) {
+                                vtexBytes = raw.data;
+                            }
+                        }
+                        if (matchIntv && !vtexBytes.isEmpty()) {
+                            const quint16* pIdx = reinterpret_cast<const quint16*>(vtexBytes.constData());
+                            int count = vtexBytes.size() / 2;
+                            QHash<quint16, int> freq;
+                            for (int k = 0; k < count; ++k) {
+                                freq[pIdx[k]]++;
+                            }
+                            quint16 domRaw = 0;
+                            int maxFreq = 0;
+                            for (auto it = freq.constBegin(); it != freq.constEnd(); ++it) {
+                                if (it.value() > maxFreq) {
+                                    maxFreq = it.value();
+                                    domRaw = it.key();
+                                }
+                            }
+                            chosenIndex = (domRaw == 0) ? 0 : static_cast<quint32>(domRaw - 1);
+                            break;
+                        }
+                    }
+                }
+                QString mwTexFile;
+                auto* ltexColl = dynamic_cast<IdCollection<Tes3Record>*>(mData->getCollectionByType(CkId::Type_Ltex_));
+                if (ltexColl) {
+                    for (int i = 0; i < ltexColl->size(); ++i) {
+                        const auto& rec = ltexColl->getRecord(i).get();
+                        quint32 intvVal = 0;
+                        QString texName;
+                        for (const auto& raw : rec.rawSubRecords) {
+                            if (raw.name == NAME('INTV') && raw.data.size() >= 4) {
+                                memcpy(&intvVal, raw.data.constData(), 4);
+                            } else if (raw.name == NAME('DATA')) {
+                                texName = QString::fromUtf8(raw.data).trimmed();
+                                if (texName.endsWith('\0')) texName.chop(1);
+                            }
+                        }
+                        if (intvVal == chosenIndex && !texName.isEmpty()) {
+                            mwTexFile = texName;
+                            break;
+                        }
+                    }
+                }
+                const QString dataDir = mData->getPaths().dataDir.absolutePath();
+                QString resolvedTex;
+                if (!mwTexFile.isEmpty()) {
+                    QString rel = mwTexFile.startsWith(QStringLiteral("textures/"), Qt::CaseInsensitive)
+                        ? mwTexFile : (QStringLiteral("textures/") + mwTexFile);
+                    resolvedTex = AssetResolver::resolveOrExtract(rel, dataDir);
+                }
+                nifViewportWidget->setTerrainTexture(resolvedTex);
+            }
+            else {
+                nifViewportWidget->clearTerrain();
+                nifViewportWidget->setTerrainTexture(QString());
+            }
+        } else {
+            nifViewportWidget->clearTerrain();
+            nifViewportWidget->setTerrainTexture(QString());
+            nifViewportWidget->setWaterPlane(false, 0.f, 0, 0);
+        }
+
+        QVector<ViewportCellRef> tes3Refs;
+        int unresolved = 0;
+        for (const Tes3CellRef& r : mData->tes3CellRefs(cellFormId)) {
+            ViewportCellRef v;
+            v.position = QVector3D(r.posX, r.posY, r.posZ);
+            v.rotX = r.rotX; v.rotY = r.rotY; v.rotZ = r.rotZ;
+            v.scale = r.scale;
+            v.modelPath = mData->tes3ModelPathForName(r.baseEditorId);
+            if (v.modelPath.isEmpty()) {
+                ++unresolved;
+                continue;
+            }
+            tes3Refs.append(v);
+            if (tes3Refs.size() >= 50) break;
+        }
+        if (unresolved)
+            LOG_WARNING(QString("Morrowind cell %1: %2 placed refs without a model")
+                            .arg(cellFormId).arg(unresolved));
+        nifViewportWidget->setCellReferences(tes3Refs);
+        if (!tes3Refs.isEmpty()) {
+            QVector3D avg(0, 0, 0);
+            for (const ViewportCellRef& v : tes3Refs)
+                avg += v.position;
+            avg /= static_cast<float>(tes3Refs.size());
+            nifViewportWidget->focusOnReference(avg);
+        } else if (!isInterior) {
+            float gZ = nifViewportWidget->terrainHeightAt(gx * 8192.0f + 4096.0f, gy * 8192.0f + 4096.0f);
+            nifViewportWidget->focusOnReference(QVector3D(gx * 8192.0f + 4096.0f, gy * 8192.0f + 4096.0f, gZ));
+        }
+        return;
+    }
+    mData->ensureCellRefsLoaded(cellFormId);
     QVector<ViewportCellRef> cellRefs;
     const auto& coll = mData->getRefrCollection();
     QVector3D avgPos(0, 0, 0);
     int matchCount = 0;
 
     // Find cell record to check interior vs exterior
-    const auto& cells = mData->getCellCollection();
-    int cellIdx = cells.searchId(QStringLiteral("%1").arg(cellFormId, 8, 16, QLatin1Char('0')));
-    const CellRecord* cell = (cellIdx >= 0) ? &cells.getRecord(cellIdx).get() : nullptr;
+    const CellRecord* cell = mData->cellByFormId(cellFormId);
     const bool isInterior = cell ? ((cell->flags & 1) != 0) : false;
     const qint32 cx = cell ? static_cast<qint32>(cell->cellX) : 0;
     const qint32 cy = cell ? static_cast<qint32>(cell->cellY) : 0;
@@ -3804,31 +4410,152 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
     if (!isInterior && cell)
     {
         const auto& lands = mData->getLandCollection();
-        const LandRecord* matchingLand = nullptr;
-        for (int l = 0; l < lands.size(); ++l)
+        QVector<NifViewportWidget::TerrainTileInput> ring;
+        for (int dy = -1; dy <= 1; ++dy)
         {
-            const auto& land = lands.getRecord(l).get();
-            if (land.cellX == cx && land.cellY == cy)
+            for (int dx = -1; dx <= 1; ++dx)
             {
-                matchingLand = &land;
-                break;
+                qint32 targetX = cx + dx;
+                qint32 targetY = cy + dy;
+                for (int l = 0; l < lands.size(); ++l)
+                {
+                    const auto& land = lands.getRecord(l).get();
+                    if (land.cellX == targetX && land.cellY == targetY && land.hasHeightData)
+                    {
+                        ring.append({targetX, targetY, land.baseHeight, land.heightData});
+                        break;
+                    }
+                }
             }
         }
-        if (matchingLand && matchingLand->hasHeightData)
+        if (!ring.isEmpty())
         {
-            nifViewportWidget->setTerrainHeightData(cx, cy, matchingLand->baseHeight, matchingLand->heightData);
+            nifViewportWidget->setTerrainRing(cx, cy, ring);
+
+            // Resolve landscape texture for exterior cell
+            QString landscapeTexPath;
+            const LandRecord* matchingLand = nullptr;
+            for (int l = 0; l < lands.size(); ++l) {
+                const auto& land = lands.getRecord(l).get();
+                if (land.cellX == cx && land.cellY == cy) {
+                    matchingLand = &land;
+                    break;
+                }
+            }
+            if (matchingLand) {
+                QHash<quint32, int> ltexCounts;
+                for (const auto& raw : matchingLand->rawSubRecords) {
+                    if (raw.name == NAME('BTXT') && raw.data.size() >= 4) {
+                        quint32 fid = 0;
+                        std::memcpy(&fid, raw.data.constData(), 4);
+                        if (fid != 0) ltexCounts[fid] += 2;
+                    } else if (raw.name == NAME('ATXT') && raw.data.size() >= 4) {
+                        quint32 fid = 0;
+                        std::memcpy(&fid, raw.data.constData(), 4);
+                        if (fid != 0) ltexCounts[fid] += 1;
+                    }
+                }
+                for (int i = 0; i < 4; ++i) {
+                    if (matchingLand->textureLayers[i].textureFormId != 0)
+                        ltexCounts[matchingLand->textureLayers[i].textureFormId] += 2;
+                }
+
+                quint32 chosenLtexFid = 0;
+                int maxCount = 0;
+                for (auto it = ltexCounts.constBegin(); it != ltexCounts.constEnd(); ++it) {
+                    if (it.value() > maxCount) {
+                        maxCount = it.value();
+                        chosenLtexFid = it.key();
+                    }
+                }
+
+                if (chosenLtexFid != 0) {
+                    mData->ensureTypeLoaded(static_cast<int>(CkId::Type_Ltex_));
+                    const auto& ltexColl = mData->getLtexCollection();
+                    const LtexRecord* ltexRec = nullptr;
+                    for (int i = 0; i < ltexColl.size(); ++i) {
+                        if (ltexColl.getFormId(i) == chosenLtexFid) {
+                            ltexRec = &ltexColl.getRecord(i).get();
+                            break;
+                        }
+                    }
+
+                    if (ltexRec) {
+                        if (!ltexRec->iconPath.isEmpty()) {
+                            landscapeTexPath = ltexRec->iconPath;
+                        }
+                        if (landscapeTexPath.isEmpty()) {
+                            quint32 txstFid = 0;
+                            for (const auto& raw : ltexRec->rawSubRecords) {
+                                if (raw.name == NAME('TNAM') && raw.data.size() >= 4) {
+                                    std::memcpy(&txstFid, raw.data.constData(), 4);
+                                    if (txstFid != 0) break;
+                                }
+                            }
+                            if (txstFid != 0) {
+                                mData->ensureTypeLoaded(static_cast<int>(CkId::Type_Txst_));
+                                const auto& txstColl = mData->getTxstCollection();
+                                for (int i = 0; i < txstColl.size(); ++i) {
+                                    if (txstColl.getFormId(i) == txstFid) {
+                                        const auto& txst = txstColl.getRecord(i).get();
+                                        for (const auto& raw : txst.rawSubRecords) {
+                                            if (raw.name == NAME('TX00')) {
+                                                landscapeTexPath = QString::fromUtf8(raw.data).trimmed();
+                                                if (landscapeTexPath.endsWith('\0')) landscapeTexPath.chop(1);
+                                                break;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            const QString dataDir = mData->getPaths().dataDir.absolutePath();
+            QString resolvedTex;
+            if (!landscapeTexPath.isEmpty()) {
+                resolvedTex = AssetResolver::resolveOrExtract(landscapeTexPath, dataDir);
+                if (resolvedTex.isEmpty() && !landscapeTexPath.startsWith(QStringLiteral("textures/"), Qt::CaseInsensitive)) {
+                    resolvedTex = AssetResolver::resolveOrExtract(QStringLiteral("textures/") + landscapeTexPath, dataDir);
+                }
+            }
+            nifViewportWidget->setTerrainTexture(resolvedTex);
         }
         else
         {
             nifViewportWidget->clearTerrain();
+            nifViewportWidget->setTerrainTexture(QString());
         }
 
         bool hasWater = (cell->hasWaterHeight || cell->hasXclw || (cell->flags & 2));
-        nifViewportWidget->setWaterPlane(hasWater, cell->waterHeight, cx, cy);
+        float waterHeight = cell->waterHeight;
+        if (!hasWater || !cell->hasWaterHeight)
+        {
+            quint32 wsId = mData->parentWorldspaceOfCell(cellFormId);
+            if (wsId != 0)
+            {
+                const WorldspaceRecord* ws = mData->worldspaceByFormId(wsId);
+                if (ws && ws->dnamData.size() >= 8)
+                {
+                    float dnamWater = 0.0f;
+                    std::memcpy(&dnamWater, ws->dnamData.constData() + 4, 4);
+                    if (dnamWater != 0.0f)
+                    {
+                        hasWater = true;
+                        waterHeight = dnamWater;
+                    }
+                }
+            }
+        }
+        nifViewportWidget->setWaterPlane(hasWater, waterHeight, cx, cy);
     }
     else
     {
         nifViewportWidget->clearTerrain();
+        nifViewportWidget->setTerrainTexture(QString());
         bool hasWater = cell ? (cell->hasWaterHeight || cell->hasXclw || (cell->flags & 2)) : false;
         nifViewportWidget->setWaterPlane(hasWater, cell ? cell->waterHeight : 0.0f, cx, cy);
     }
@@ -3858,6 +4585,24 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
         }
     }
     nifViewportWidget->setNavmeshData(navmTriangles);
+    bool foundXcll = false;
+    if (cell) {
+        for (const auto& raw : cell->rawSubRecords) {
+            if (raw.name == 'XCLL' && raw.data.size() >= 8) {
+                const quint8* bytes = reinterpret_cast<const quint8*>(raw.data.constData());
+                QVector3D ambient(bytes[0] / 255.0f, bytes[1] / 255.0f, bytes[2] / 255.0f);
+                QVector3D dir(bytes[4] / 255.0f, bytes[5] / 255.0f, bytes[6] / 255.0f);
+                QVector3D dirVec(0.4f, 1.0f, 0.3f);
+                nifViewportWidget->setCellLighting(ambient, dir, dirVec);
+                foundXcll = true;
+                break;
+            }
+        }
+    }
+    if (!foundXcll) {
+        nifViewportWidget->setDefaultLightingEnabled(true);
+    }
+
 
     for (int i = 0; i < coll.size(); ++i)
     {
@@ -3882,15 +4627,61 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
                 const qint32 gy = static_cast<qint32>(std::floor(rec.posY / kCellUnits));
                 if (gx == cx && gy == cy)
                     match = true;
+                else if (std::abs(gx - cx) <= 1 && std::abs(gy - cy) <= 1 && cellRefs.size() < 200)
+                    match = true;
             }
         }
-
         if (match)
         {
             ViewportCellRef r;
             r.position = QVector3D(rec.posX, rec.posY, rec.posZ);
             r.enabled = !rec.initiallyDisabled;
             r.dataIndex = i;
+            r.rotX = rec.rotX; r.rotY = rec.rotY; r.rotZ = rec.rotZ;
+            r.scale = rec.scale;
+            r.baseFormId = rec.baseId;
+            r.modelPath = mData->getModelPathForFormId(rec.baseId);
+            cellRefs.append(r);
+            avgPos += r.position;
+            ++matchCount;
+            if (cellRefs.size() >= 50)
+                break;
+        }
+    }
+    const auto& achrs = mData->getAchrCollection();
+    for (int i = 0; i < achrs.size(); ++i)
+    {
+        if (achrs.getRecord(i).isDeleted()) continue;
+        const auto& rec = achrs.getRecord(i).get();
+
+        bool match = false;
+        if (cellFormId == 0)
+        {
+            match = true;
+        }
+        else
+        {
+            const quint32 pCell = mData->parentCellOfRefr(rec.formId);
+            if (pCell != 0 && pCell == cellFormId)
+            {
+                match = true;
+            }
+            else if (!isInterior && cell)
+            {
+                const qint32 gx = static_cast<qint32>(std::floor(rec.posX / kCellUnits));
+                const qint32 gy = static_cast<qint32>(std::floor(rec.posY / kCellUnits));
+                if (gx == cx && gy == cy)
+                    match = true;
+                else if (std::abs(gx - cx) <= 1 && std::abs(gy - cy) <= 1 && cellRefs.size() < 250)
+                    match = true;
+            }
+        }
+        if (match)
+        {
+            ViewportCellRef r;
+            r.position = QVector3D(rec.posX, rec.posY, rec.posZ);
+            r.enabled = !rec.initiallyDisabled;
+            r.dataIndex = -2 - i;
             r.rotX = rec.rotX; r.rotY = rec.rotY; r.rotZ = rec.rotZ;
             r.scale = rec.scale;
             r.baseFormId = rec.baseId;
@@ -3907,6 +4698,13 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
         avgPos /= static_cast<float>(matchCount);
         nifViewportWidget->focusOnReference(avgPos);
     }
+    else if (!isInterior && cell)
+    {
+        const float cellCenterX = cx * 4096.0f + 2048.0f;
+        const float cellCenterY = cy * 4096.0f + 2048.0f;
+        const float groundZ = nifViewportWidget->terrainHeightAt(cellCenterX, cellCenterY);
+        nifViewportWidget->focusOnReference(QVector3D(cellCenterX, cellCenterY, groundZ));
+    }
     updateStatus(tr("Cell 0x%1: loaded %2 reference(s)")
         .arg(cellFormId, 8, 16, QChar('0')).arg(cellRefs.size()));
 }
@@ -3920,40 +4718,73 @@ void MainWindow::deleteViewportSelection()
     if (indices.isEmpty()) return;
 
     auto& coll = mData->getRefrCollection();
-    QStringList editorIds;
+    auto& achrs = mData->getAchrCollection();
+    const auto& cellRefs = nifViewportWidget->cellReferencesList();
+    QStringList refrIds;
+    QStringList achrIds;
     for (int idx : indices) {
-        if (idx >= 0 && idx < coll.size()) {
-            editorIds.append(coll.getRecord(idx).get().editorId);
+        if (idx >= 0 && idx < cellRefs.size()) {
+            int dIdx = cellRefs[idx].dataIndex;
+            if (dIdx >= 0 && dIdx < coll.size()) {
+                refrIds.append(coll.getRecord(dIdx).get().editorId);
+            } else if (dIdx < -1) {
+                int aIdx = -dIdx - 2;
+                if (aIdx >= 0 && aIdx < achrs.size()) {
+                    achrIds.append(achrs.getRecord(aIdx).get().editorId);
+                }
+            }
         }
     }
-    if (editorIds.isEmpty()) return;
+    if (refrIds.isEmpty() && achrIds.isEmpty()) return;
 
-    for (const QString& eid : editorIds) {
+    for (const QString& eid : refrIds) {
         coll.removeRecordWithUndo(eid, mUndoStack);
+    }
+    for (const QString& eid : achrIds) {
+        achrs.removeRecordWithUndo(eid, mUndoStack);
     }
 
     nifViewportWidget->clearSelection();
     if (mLoadedCellFormId != 0) {
         loadCellIntoViewport(mLoadedCellFormId);
     }
-    updateStatus(tr("Deleted %1 reference(s)").arg(editorIds.size()));
+    updateStatus(tr("Deleted %1 reference(s)").arg(refrIds.size() + achrIds.size()));
 }
 
 void MainWindow::editReferenceByDataIndex(int dataIndex)
 {
-    if (!mData || dataIndex < 0) return;
-    auto& refrs = mData->getRefrCollection();
-    if (dataIndex >= refrs.size()) return;
-    const auto& ref = refrs.getRecord(dataIndex).get();
+    if (!mData) return;
+    if (dataIndex >= 0)
+    {
+        auto& refrs = mData->getRefrCollection();
+        if (dataIndex >= refrs.size()) return;
+        const auto& ref = refrs.getRecord(dataIndex).get();
 
-    auto session = std::make_unique<openck::TypedRecordEditSession<RefrRecord>>(
-        &refrs, dataIndex, mData->getUndoStack(), QStringLiteral("Edit Placed Reference"));
-    openck::QtFormDialogManager::instance().openOrFocus(
-        QStringLiteral("0x%1").arg(ref.formId, 8, 16, QChar('0')),
-        QStringLiteral("REFR"),
-        std::move(session),
-        this,
-        mData);
+        auto session = std::make_unique<openck::TypedRecordEditSession<RefrRecord>>(
+            &refrs, dataIndex, mData->getUndoStack(), QStringLiteral("Edit Placed Reference"));
+        openck::QtFormDialogManager::instance().openOrFocus(
+            QStringLiteral("0x%1").arg(ref.formId, 8, 16, QChar('0')),
+            QStringLiteral("REFR"),
+            std::move(session),
+            this,
+            mData);
+    }
+    else if (dataIndex < -1)
+    {
+        const int achrIdx = -dataIndex - 2;
+        auto& achrs = mData->getAchrCollection();
+        if (achrIdx >= achrs.size()) return;
+        const auto& ref = achrs.getRecord(achrIdx).get();
+
+        auto session = std::make_unique<openck::TypedRecordEditSession<AchrRecord>>(
+            &achrs, achrIdx, mData->getUndoStack(), QStringLiteral("Edit Actor Reference"));
+        openck::QtFormDialogManager::instance().openOrFocus(
+            QStringLiteral("0x%1").arg(ref.formId, 8, 16, QChar('0')),
+            QStringLiteral("ACHR"),
+            std::move(session),
+            this,
+            mData);
+    }
 }
 
 void MainWindow::onObjectDroppedIntoCell(quint32 baseFormId, const QString& baseEditorId, const QVector3D& worldPos)
@@ -3995,9 +4826,7 @@ void MainWindow::onObjectDroppedIntoCell(quint32 baseFormId, const QString& base
         if (land.cellX == dropCellX && land.cellY == dropCellY && land.hasHeightData) {
             float relX = (worldPos.x() - dropCellX * 4096.0f) / 4096.0f;
             float relY = (worldPos.y() - dropCellY * 4096.0f) / 4096.0f;
-            int gx = qBound(0, static_cast<int>(relX * 32.0f), 32);
-            int gy = qBound(0, static_cast<int>(relY * 32.0f), 32);
-            groundZ = land.baseHeight + static_cast<float>(land.heightData[gy][gx]) * 8.0f;
+            groundZ = land.sampleHeight(relX, relY);
             break;
         }
     }

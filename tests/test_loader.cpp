@@ -1,6 +1,7 @@
 #include <QTest>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QDir>
 #include <QFile>
 #include <cstdio>
 
@@ -223,6 +224,7 @@ private slots:
     void testDialInfoParentWalking();
     void testGrupSizeConsistent();
     void testDiscoverFormIdSubrecordLayouts();
+    void testPerDocumentDataPaths();
 
 private:
     static bool writeTestPlugin(const QString& path)
@@ -1816,5 +1818,66 @@ void TestLoaderSinglePass::testDiscoverFormIdSubrecordLayouts()
     diagFile.close();
 }
 
+// Step 1 handoff: each Document must keep its own selected GameId/Data/program
+// root so a second install cannot move the first document's asset root.
+void TestLoaderSinglePass::testPerDocumentDataPaths()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString rootA = tmp.path() + "/gameA";
+    const QString rootB = tmp.path() + "/gameB";
+    const QString dirA = rootA + "/Data";
+    const QString dirB = rootB + "/Data";
+    QVERIFY(QDir().mkpath(dirA));
+    QVERIFY(QDir().mkpath(dirB));
+
+    // Manual-browse fallback: only an install whose parent carries the Starfield
+    // ContentResources marker gets a programDir.
+    QVERIFY(QDir().mkpath(rootB + "/Tools"));
+    QFile marker(rootB + "/Tools/ContentResources.zip");
+    QVERIFY(marker.open(QIODevice::WriteOnly));
+    marker.write("PK\x05\x06");   // empty-zip EOCD: reader treats missing entries as absent
+    marker.close();
+
+    const QString pluginA = QStringLiteral("doc_a.esm");
+    const QString pluginB = QStringLiteral("doc_b.esm");
+    QVERIFY(writeTestPluginEx(dirA + "/" + pluginA, "DocA NPC", 0x21, "Document A", 1));
+    QVERIFY(writeTestPluginEx(dirB + "/" + pluginB, "DocB NPC", 0x31, "Document B", 2));
+
+    DocumentMediator mediator;
+    QSignalSpy stopped(&mediator, &DocumentMediator::loadingStopped);
+    QVERIFY(stopped.isValid());
+
+    // Detected install (Game_SkyrimSpecialEdition) carries its program root;
+    // the manually browsed dir falls back to Game_None + marker probe.
+    mediator.addDocument(QStringList{ pluginA }, dirA + "/" + pluginA, false,
+                         Game_SkyrimSpecialEdition, dirA, rootA);
+    mediator.addDocument(QStringList{ pluginB }, dirB + "/" + pluginB, false,
+                         Game_None, dirB, FilePaths::programDirFor(Game_None, dirB));
+
+    QTRY_COMPARE_WITH_TIMEOUT(stopped.count(), 2, 30000);
+    QCOMPARE(stopped.at(0).at(1).toBool(), true);
+    QCOMPARE(stopped.at(1).at(1).toBool(), true);
+
+    Document* docA = mediator.getDocument(0);
+    Document* docB = mediator.getDocument(1);
+    QVERIFY(docA != nullptr);
+    QVERIFY(docB != nullptr);
+
+    const FilePaths& pa = docA->getData().getPaths();
+    const FilePaths& pb = docB->getData().getPaths();
+
+    // The second install did not clobber the first document's roots.
+    QCOMPARE(pa.gameId, Game_SkyrimSpecialEdition);
+    QCOMPARE(pa.dataDir.absolutePath(), QDir(dirA).absolutePath());
+    QCOMPARE(pa.programDir.absolutePath(), QDir(rootA).absolutePath());
+    QCOMPARE(pb.gameId, Game_None);
+    QCOMPARE(pb.dataDir.absolutePath(), QDir(dirB).absolutePath());
+    QCOMPARE(pb.programDir.absolutePath(), QDir(rootB).absolutePath());
+
+    // Selection helper: marker-less dir keeps programDir empty.
+    QVERIFY(FilePaths::programDirFor(Game_None, dirA).isEmpty());
+    QCOMPARE(FilePaths::programDirFor(Game_None, dirB), QDir(rootB).absolutePath());
+}
 QTEST_GUILESS_MAIN(TestLoaderSinglePass)
 #include "test_loader.moc"

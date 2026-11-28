@@ -11,6 +11,16 @@
 
 #include <memory>
 
+
+template <typename T, typename = void>
+struct HasFormId : std::false_type {};
+template <typename T>
+struct HasFormId<T, std::void_t<decltype(std::declval<T&>().formId)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasFlags : std::false_type {};
+template <typename T>
+struct HasFlags<T, std::void_t<decltype(std::declval<T&>().flags)>> : std::true_type {};
 namespace openck {
 
 /// One record's edit session.
@@ -44,6 +54,12 @@ public:
     virtual bool commit() = 0;
 
     /// Releases the working copy. Idempotent, and safe to call after commit().
+    virtual QString editorId() const { return QString(); }
+    virtual void setEditorId(const QString&) {}
+    virtual quint32 formId() const { return 0; }
+    virtual quint32 flags() const { return 0; }
+    virtual void setFlags(quint32) {}
+    virtual void finish() { m_finished = true; }
     virtual void discard() { m_finished = true; }
 
     bool isFinished() const { return m_finished; }
@@ -74,15 +90,60 @@ public:
 
     void* workingRecord() override { return &m_working; }
 
-    bool hasChanges() const override { return !(m_working == m_before); }
+    QString editorId() const override
+    {
+        if constexpr (HasEditorId<RecordType>::value)
+            return m_working.editorId;
+        else
+            return QString();
+    }
+
+    void setEditorId(const QString& id) override
+    {
+        if constexpr (HasEditorId<RecordType>::value)
+            m_working.editorId = id;
+    }
+
+    quint32 formId() const override
+    {
+        if constexpr (HasFormId<RecordType>::value)
+            return m_working.formId;
+        else
+            return 0;
+    }
+
+    quint32 flags() const override
+    {
+        if constexpr (HasFlags<RecordType>::value)
+            return m_working.flags;
+        else
+            return 0;
+    }
+
+    void setFlags(quint32 f) override
+    {
+        if constexpr (HasFlags<RecordType>::value)
+            m_working.flags = f;
+    }
+
+    bool hasChanges() const override
+    {
+        if (!(m_working == m_before))
+            return true;
+        if constexpr (HasFormComponents<RecordType>::value)
+        {
+            if (!(m_working.components == m_before.components))
+                return true;
+        }
+        return false;
+    }
 
     bool commit() override
     {
         if (m_finished) return false;
-        m_finished = true;
         if (!mCollection || mIndex < 0 || mIndex >= mCollection->size())
             return false;
-        if (m_working == m_before)
+        if (!hasChanges())
             return false;
         if (mUndoStack)
         {
@@ -97,6 +158,7 @@ public:
         {
             mCollection->getRecord(mIndex).setModified(m_working);
         }
+        m_before = m_working;
         return true;
     }
 

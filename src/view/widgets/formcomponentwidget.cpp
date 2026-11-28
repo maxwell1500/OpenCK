@@ -5,6 +5,7 @@
 #include "../../libs/components/tier3_components.hpp"
 #include "../../model/world/data.hpp"
 #include "../../view/window/formideditorwidget.hpp"
+#include "../../view/window/thememanager.hpp"
 #include "recordfieldparse.hpp"
 
 #include <QCheckBox>
@@ -124,14 +125,23 @@ private:
     static void markInvalid(QTableWidgetItem* item, const QString& reason)
     {
         item->setToolTip(reason);
-        item->setBackground(QColor(QColor::fromString(
-            QStringLiteral("#f8d7da"))));
+        if (ThemeManager::isDarkTheme())
+        {
+            item->setBackground(QColor(0x5a, 0x1d, 0x1d));
+            item->setForeground(QColor(0xf4, 0x87, 0x71));
+        }
+        else
+        {
+            item->setBackground(QColor(0xf8, 0xd7, 0xda));
+            item->setForeground(QColor(0x84, 0x20, 0x29));
+        }
     }
 
     static void clearInvalid(QTableWidgetItem* item)
     {
         item->setToolTip(QString());
         item->setBackground(QBrush());
+        item->setForeground(QBrush());
     }
 
     QVector<quint32>& m_values;

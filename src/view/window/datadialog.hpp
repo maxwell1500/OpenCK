@@ -68,7 +68,7 @@ private slots:
     void accept() override;
 
 signals:
-    void addDocument(const QStringList& files, const QString& savePath, bool isNew);
+    void addDocument(const QStringList& files, const QString& savePath, bool isNew, GameId gameId, const QString& dataDir, const QString& programDir);
 };
 
 #endif // DATADIALOG_H

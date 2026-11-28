@@ -2,8 +2,12 @@
 #define WORLDDATA_H
 
 #include "idcollection.hpp"
+#include <functional>
+#include <QSet>
+#include "../../../libs/files/esm/tes3datalayout.hpp"
 #include "metadata.hpp"
 #include "../../../libs/files/filepaths.hpp"
+#include "../../../libs/files/data/strings.hpp"
 #include "../../../libs/files/esm/esmreader.hpp"
 #include "../../../libs/files/esm/gameformat.hpp"
 #include "../../../libs/files/esm/gmst.hpp"
@@ -28,6 +32,7 @@
 #include "../../../libs/files/esm/bookrecord.hpp"
 #include "../../../libs/files/esm/miscrecord.hpp"
 #include "../../../libs/files/esm/actirecord.hpp"
+#include "../../../libs/files/esm/tactrecord.hpp"
 #include "../../../libs/files/esm/statrecord.hpp"
 #include "../../../libs/files/esm/racerecord.hpp"
 #include "../../../libs/files/esm/classrecord.hpp"
@@ -289,6 +294,7 @@ public:
     bool hasMaster(const QString& name) const;
     QVector<MasterData> getMasters() const;
     QString getModelPathForFormId(quint32 formId) const;
+    QString resolveOmodTemplateModel(const QVector<RawSubRecord>& rawSubRecords) const;
 
     /// \brief True if this record type is a known, game-specific record of
     /// the detected game (recognized even when not yet implemented).
@@ -306,6 +312,12 @@ public:
     /// Call repeatedly until returns true.
     bool continueLoading(Messages& messages);
 
+    /// Eagerly parses all top-level GRUPs of the currently open plugin in
+    /// parallel across CPU cores using zero-copy memory-mapped slices.
+    /// Returns true if the file was fully loaded; returns false to fall back
+    /// to sequential continueLoading() (e.g. TES3 or tiny/non-GRUP plugins).
+    bool loadAllParallel(Messages& messages, int* recordsLoadedOut = nullptr);
+
     /// \brief Number of records of a type known from the deferred-master
     /// index (records not yet parsed into collections). 0 for eagerly
     /// loaded files and unknown types.
@@ -316,6 +328,15 @@ public:
     /// those records into their collections. Returns the number of records
     /// parsed. No-op (0) when the type has no deferred master records.
     int ensureTypeLoaded(int typeId);
+
+    using MaterializeProgressCallback = std::function<void(const QString& typeName, int done, int total)>;
+    void setMaterializeProgressCallback(MaterializeProgressCallback cb) { m_materializeProgressCb = std::move(cb); }
+
+    /// \brief Materializes placed REFR records belonging to a single cell
+    /// from the deferred-master index so selecting a cell in Cell View
+    /// populates its Objects list without loading all ~2M master REFRs.
+    /// Returns the number of records parsed (0 if already loaded or none).
+    int ensureCellRefsLoaded(quint32 cellFormId);
 
     /// \brief Begins a time-sliced materialization of one type from the
     /// deferred-master index. Parsing happens in bounded batches via
@@ -366,6 +387,15 @@ public:
     {
         return m_recordParentCell.value(refrFormId, 0);
     }
+    quint32 parentWorldspaceOfCell(quint32 cellFormId) const
+    {
+        return m_cellParentWorldspace.value(cellFormId, 0);
+    }
+    const CellRecord* cellByFormId(quint32 formId) const;
+    int cellIndexByFormId(quint32 formId) const;
+    const WorldspaceRecord* worldspaceByFormId(quint32 formId) const;
+    Strings& getStrings() { return m_strings; }
+    const Strings& getStrings() const { return m_strings; }
 
     /// \brief Attach a placed reference to its CELL so the save path can
     /// emit the cell-children GRUPs instead of a flat reference list.
@@ -666,6 +696,9 @@ public:
     /// \brief Get MSTT collection
     /// \return Const reference to the MSTT record collection
     const IdCollection<MsttRecord>& getMsttCollection() const;
+    /// \brief Get TACT collection
+    /// \return Const reference to the TACT record collection
+    const IdCollection<TactRecord>& getTactCollection() const;
     /// \brief Get NAVM collection
     /// \return Const reference to the NAVM record collection
     const IdCollection<NavmRecord>& getNavmCollection() const;
@@ -1275,6 +1308,9 @@ public:
     /// \brief Get MSTT collection (mutable)
     /// \return Reference to the MSTT record collection for modification
     IdCollection<MsttRecord>& getMsttCollection();
+    /// \brief Get TACT collection (mutable)
+    /// \return Reference to the TACT record collection for modification
+    IdCollection<TactRecord>& getTactCollection();
     /// \brief Get NAVM collection (mutable)
     /// \return Reference to the NAVM record collection for modification
     IdCollection<NavmRecord>& getNavmCollection();
@@ -1622,7 +1658,7 @@ public:
 
     /// \brief Get (creating on first use) the generic TES3 collection for an
     /// on-disk Morrowind record code (e.g. NAME('GMST')). Morrowind records
-    /// carry no form id, so the collection keys on the editor id.
+    /// carry no form id, so collections key on the synthetic in-memory form id.
     IdCollection<Tes3Record>* tes3CollectionFor(NAME code);
 
     /// \brief Monotonic synthetic form id for TES3 records.
@@ -1647,6 +1683,13 @@ public:
     /// have no GRUPs, so the plugin's load order is replayed flat and any
     /// records added after load are appended.
     void saveTes3Records(ESMWriter& writer);
+
+    /// \brief Placed references embedded in one TES3 CELL record, in file order.
+    QVector<Tes3CellRef> tes3CellRefs(quint32 cellFormId) const;
+
+    /// \brief Model path of the first TES3 base object named \p editorId that
+    /// carries a model subrecord ("" when no such record exists).
+    QString tes3ModelPathForName(const QString& editorId) const;
 
     /// \brief Get all collections as a vector
     /// \return Vector of all record collection pointers
@@ -1790,6 +1833,8 @@ public:
     /// \param record Reference to the race record to add
     /// \return true if record was added successfully
     bool addRace(RaceRecord& record);
+    /// \brief Add talking activator record to collection
+    bool addTact(const TactRecord& record);
     /// \brief Add perk record to collection
     /// \param record Reference to the perk record to add
     /// \return true if record was added successfully
@@ -1895,6 +1940,9 @@ private:
     };
     QVector<MasterIndexEntry> m_masterIndex;
     QHash<quint32, int> m_masterIndexByFormId;
+    QHash<quint32, QVector<MasterIndexEntry>> m_masterRefsByCell;
+    QSet<NAME> m_materializedTypes;
+    MaterializeProgressCallback m_materializeProgressCb;
     // Memo for getModelPathForFormId. Mutable because that lookup is
     // const and a resolved path never changes once the record is loaded.
     mutable QHash<quint32, QString> m_modelPathCache;
@@ -1990,6 +2038,7 @@ private:
     IdCollection<LvspRecord> lvspCollection;
     IdCollection<MesgRecord> mesgCollection;
     IdCollection<MsttRecord> msttCollection;
+    IdCollection<TactRecord> tactCollection;
     IdCollection<NavmRecord> navmCollection;
     IdCollection<NoteRecord> noteCollection;
     IdCollection<OutfitRecord> otftCollection;
@@ -2163,6 +2212,9 @@ private:
     // cellsInWorldspace() and to populate WorldspaceRecord::cellIds.
     quint32 m_lastWorldspaceFormId = 0;
     QHash<quint32, quint32> m_cellParentWorldspace;
+    QHash<quint32, QVector<quint32>> m_worldspaceCells;
+    QHash<quint32, int> m_cellIndexByFormId;
+    Strings m_strings;
 
     // Dialogue-branch tracking: the INFO records physically following a DIAL
     // record belong to that dialogue. Used by infosUnderDial() so the
@@ -2183,6 +2235,12 @@ private:
     // eager load (GRUP headers excluded). Lets the save path replay the
     // source layout so an untouched round-trip is payload-identical.
     QVector<PluginRecordRef> m_pluginOrder;
+
+    // editorId -> (recordCode << 32 | collectionIndex), rebuilt whenever the
+    // total TES3 record count changes. TES3 names repeat, so this keeps only
+    // the first model-bearing match per name.
+    mutable QHash<QString, quint64> m_tes3NameIndex;
+    mutable int m_tes3NameIndexCount = -1;
 
 private slots:
     void dataChanged(const QModelIndex& topLeft, const QModelIndex& bottomRight);

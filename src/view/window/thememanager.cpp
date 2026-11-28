@@ -5,15 +5,44 @@
 #include <QSettings>
 #include <QCoreApplication>
 #include <QApplication>
+#include <QGuiApplication>
+#include <QStyleHints>
 #include <QPalette>
 #include <QFont>
 
+namespace {
+QPalette sInitialPalette;
+}
+
 ThemeManager::Theme ThemeManager::sCurrentTheme = Theme::Dark;
 ThemeManager::Scale ThemeManager::sCurrentScale = Scale::Desktop;
+bool ThemeManager::sDefaultsCaptured = false;
+int ThemeManager::sBasePointSize = 9;
+
+void ThemeManager::captureDefaults(const QApplication& app)
+{
+    if (sDefaultsCaptured)
+        return;
+    sDefaultsCaptured = true;
+    sInitialPalette = app.palette();
+    const int pt = app.font().pointSize();
+    sBasePointSize = (pt > 0) ? pt : 9;
+}
 
 ThemeManager::Theme ThemeManager::currentTheme()
 {
     return sCurrentTheme;
+}
+
+bool ThemeManager::isDarkTheme()
+{
+    if (sCurrentTheme == Theme::Dark)
+        return true;
+    if (sCurrentTheme == Theme::Light)
+        return false;
+    if (auto* hints = QGuiApplication::styleHints())
+        return hints->colorScheme() == Qt::ColorScheme::Dark;
+    return false;
 }
 
 QString ThemeManager::themeName(Theme theme)
@@ -35,14 +64,17 @@ ThemeManager::Theme ThemeManager::themeFromName(const QString& name)
 
 void ThemeManager::applyTheme(QApplication& app, Theme theme)
 {
+    captureDefaults(app);
     sCurrentTheme = theme;
     switch (theme) {
     case Theme::Dark:
         applyDarkTheme(app);
         break;
     case Theme::Light:
-    case Theme::System:
         applyLightTheme(app);
+        break;
+    case Theme::System:
+        applyDefaultTheme(app);
         break;
     }
 }
@@ -64,6 +96,7 @@ void ThemeManager::setTheme(QApplication& app, Theme theme)
 
 void ThemeManager::applyDarkTheme(QApplication& app)
 {
+    captureDefaults(app);
     sCurrentTheme = Theme::Dark;
     LOG_INFO("Applying dark theme");
 
@@ -442,21 +475,144 @@ void ThemeManager::applyDarkTheme(QApplication& app)
         ads--CTitleBarButton:hover {
             background-color: #3e3e42;
         }
+
+        /* Semantic roles & Option C chrome */
+        QLabel[role="muted"] { color: #8c8c8c; background: transparent; }
+        QLabel[role="accent"] { color: #569cd6; background: transparent; font-weight: bold; }
+        QLabel[role="success"] { color: #4ec9b0; background: transparent; font-weight: bold; }
+        QLabel[role="warning"] { color: #dcdcaa; background: transparent; font-weight: bold; }
+        QLabel[role="danger"] { color: #f48771; background: transparent; font-weight: bold; }
+        QLabel[role="monospace"] { font-family: "Consolas", "Cascadia Mono", monospace; font-weight: bold; }
+        QLabel[role="sectionHeader"] { color: #9cdcfe; font-weight: bold; padding: 2px 0; background: transparent; }
+
+        QPushButton[role="primary"] {
+            background-color: #0078d4;
+            color: #ffffff;
+            border: 1px solid #0078d4;
+        }
+        QPushButton[role="primary"]:hover {
+            background-color: #1c86e0;
+            border-color: #1c86e0;
+        }
+        QPushButton[role="danger"] {
+            background-color: #6b2020;
+            color: #ffffff;
+            border: 1px solid #8a2c2c;
+        }
+        QPushButton[role="danger"]:hover {
+            background-color: #8a2c2c;
+        }
+        QPushButton[role="workspaceTab"] {
+            background-color: transparent;
+            color: #9d9d9d;
+            border: none;
+            border-bottom: 2px solid transparent;
+            border-radius: 0px;
+            padding: 3px 10px;
+        }
+        QPushButton[role="workspaceTab"]:hover {
+            color: #ffffff;
+            background-color: #2d2d30;
+        }
+        QPushButton[role="workspaceTab"]:checked {
+            color: #ffffff;
+            border-bottom: 2px solid #0078d4;
+            background-color: #252526;
+        }
+        QPushButton[role="commandPalette"] {
+            background-color: #252526;
+            color: #9d9d9d;
+            border: 1px solid #3e3e42;
+            border-radius: 3px;
+            padding: 2px 10px;
+            text-align: left;
+        }
+        QPushButton[role="commandPalette"]:hover {
+            background-color: #2d2d30;
+            color: #ffffff;
+            border-color: #0078d4;
+        }
+        QStatusBar QPushButton[role="warningsBadge"] {
+            background-color: #252526;
+            color: #d7ba7d;
+            border: 1px solid #3e3e42;
+            border-radius: 3px;
+            padding: 1px 8px;
+            margin: 1px 2px;
+        }
+        QStatusBar QPushButton[role="warningsBadge"]:hover {
+            background-color: #2d2d30;
+            border-color: #d7ba7d;
+        }
     )");
 }
 
 void ThemeManager::applyLightTheme(QApplication& app)
 {
+    captureDefaults(app);
     sCurrentTheme = Theme::Light;
     LOG_INFO("Applying light theme");
-    app.setStyleSheet("");
+    app.setPalette(sInitialPalette);
+    app.setStyleSheet(R"(
+        QLabel[role="muted"] { color: #666666; background: transparent; }
+        QLabel[role="accent"] { color: #005fb8; background: transparent; font-weight: bold; }
+        QLabel[role="success"] { color: #107c10; background: transparent; font-weight: bold; }
+        QLabel[role="warning"] { color: #9d5d00; background: transparent; font-weight: bold; }
+        QLabel[role="danger"] { color: #c42b1c; background: transparent; font-weight: bold; }
+        QLabel[role="monospace"] { font-family: "Consolas", "Cascadia Mono", monospace; font-weight: bold; }
+        QLabel[role="sectionHeader"] { color: #005fb8; font-weight: bold; padding: 2px 0; background: transparent; }
+
+        QPushButton[role="workspaceTab"] {
+            background-color: transparent;
+            color: #555555;
+            border: none;
+            border-bottom: 2px solid transparent;
+            padding: 3px 10px;
+        }
+        QPushButton[role="workspaceTab"]:hover {
+            background-color: #e5e5e5;
+            color: #111111;
+        }
+        QPushButton[role="workspaceTab"]:checked {
+            color: #005fb8;
+            border-bottom: 2px solid #005fb8;
+            font-weight: bold;
+        }
+        QPushButton[role="commandPalette"] {
+            background-color: #f3f3f3;
+            color: #555555;
+            border: 1px solid #cccccc;
+            border-radius: 3px;
+            padding: 2px 10px;
+        }
+        QPushButton[role="commandPalette"]:hover {
+            background-color: #ffffff;
+            border-color: #005fb8;
+        }
+        QStatusBar QPushButton[role="warningsBadge"] {
+            background-color: #fff4ce;
+            color: #9d5d00;
+            border: 1px solid #d9b65c;
+            border-radius: 3px;
+            padding: 1px 8px;
+        }
+    )");
 }
 
 void ThemeManager::applyDefaultTheme(QApplication& app)
 {
+    captureDefaults(app);
+    LOG_INFO("Applying system theme");
+    if (auto* hints = QGuiApplication::styleHints();
+        hints && hints->colorScheme() == Qt::ColorScheme::Dark)
+    {
+        applyDarkTheme(app);
+    }
+    else
+    {
+        applyLightTheme(app);
+    }
     sCurrentTheme = Theme::System;
-    LOG_INFO("Applying default theme");
-    app.setStyleSheet("");
 }
 
 // ─── Density presets ──────────────────────────────────────────────────────
@@ -490,23 +646,23 @@ ThemeManager::Scale ThemeManager::scaleFromName(const QString& name)
 
 void ThemeManager::applyScale(QApplication& app, Scale scale)
 {
+    captureDefaults(app);
     sCurrentScale = scale;
 
     QFont f = app.font();
-    if (f.pointSize() <= 0)
-        f.setPointSize(9);
     switch (scale)
     {
     case Scale::Touch:
         // A 1280x800 Steam Deck screen is ~7" across; a mouse-sized hit
         // target is a miss, so enlarge text and controls together.
-        f.setPointSize(qRound(f.pointSize() * 1.5));
+        f.setPointSize(qRound(sBasePointSize * 1.5));
         break;
     case Scale::Compact:
-        f.setPointSize(qMax(7, qRound(f.pointSize() * 0.9)));
+        f.setPointSize(qMax(7, qRound(sBasePointSize * 0.9)));
         break;
     case Scale::Desktop:
     default:
+        f.setPointSize(sBasePointSize);
         break;
     }
     app.setFont(f);
@@ -536,8 +692,10 @@ void ThemeManager::reapply(QApplication& app)
         applyDarkTheme(app);
         break;
     case Theme::Light:
-    case Theme::System:
         applyLightTheme(app);
+        break;
+    case Theme::System:
+        applyDefaultTheme(app);
         break;
     }
 

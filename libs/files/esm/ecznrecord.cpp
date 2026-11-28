@@ -3,6 +3,8 @@
 #include "esmwriter.hpp"
 #include "../../components/tier1_components.hpp"
 
+#include <cstring>
+
 void EcznRecord::initComponents()
 {
     components.clear();
@@ -32,10 +34,15 @@ void EcznRecord::load(ESMReader& esm, bool)
             case 'EDID': editorId = esm.readZString(); break;
             case 'DATA':
             {
-                zoneFormId = esm.readType<quint32>();
-                locationFormId = esm.readType<quint32>();
-                unusedFormId = esm.readType<quint32>();
-                flags = esm.readType<quint8>();
+                hasData = true;
+                QByteArray data;
+                esm.readRawSubData(data);
+                dataWidth = static_cast<quint8>(qMin<qsizetype>(13, data.size()));
+                if (data.size() >= 4) std::memcpy(&zoneFormId, data.constData(), 4);
+                if (data.size() >= 8) std::memcpy(&locationFormId, data.constData() + 4, 4);
+                if (data.size() >= 12) std::memcpy(&unusedFormId, data.constData() + 8, 4);
+                if (data.size() >= 13) flags = static_cast<quint8>(data.at(12));
+                dataExtra = data.mid(13);
                 break;
             }
             default:
@@ -53,12 +60,24 @@ void EcznRecord::load(ESMReader& esm, bool)
 void EcznRecord::save(ESMWriter& esm) const
 {
     esm.writeSubZString('EDID', editorId);
-    esm.startSubRecord('DATA');
-    esm.writeRawData(reinterpret_cast<const char*>(&zoneFormId), 4);
-    esm.writeRawData(reinterpret_cast<const char*>(&locationFormId), 4);
-    esm.writeRawData(reinterpret_cast<const char*>(&unusedFormId), 4);
-    esm.writeRawData(reinterpret_cast<const char*>(&flags), 1);
-    esm.endSubRecord();
+    const bool emitData = hasData || zoneFormId != 0 || locationFormId != 0
+        || unusedFormId != 0 || flags != 0;
+    if (emitData)
+    {
+        const quint8 width = (flags != 0 && dataWidth < 13) ? 13 : dataWidth;
+        esm.startSubRecord('DATA');
+        if (width >= 4)
+            esm.writeRawData(reinterpret_cast<const char*>(&zoneFormId), 4);
+        if (width >= 8)
+            esm.writeRawData(reinterpret_cast<const char*>(&locationFormId), 4);
+        if (width >= 12)
+            esm.writeRawData(reinterpret_cast<const char*>(&unusedFormId), 4);
+        if (width >= 13)
+            esm.writeRawData(reinterpret_cast<const char*>(&flags), 1);
+        if (!dataExtra.isEmpty())
+            esm.writeRawData(dataExtra.constData(), dataExtra.size());
+        esm.endSubRecord();
+    }
 
     for (const auto& raw : rawSubRecords)
     {
@@ -74,6 +93,9 @@ void EcznRecord::blank()
     locationFormId = 0;
     unusedFormId = 0;
     flags = 0;
+    dataWidth = 12;
+    dataExtra.clear();
+    hasData = false;
     rawSubRecords.clear();
     initComponents();
 }

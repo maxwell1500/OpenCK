@@ -14,6 +14,7 @@ struct ClfmRecord {
     quint32 colorRgba = 0;
     quint32 flags = 0;
     QVector<RawSubRecord> rawSubRecords;
+    QVector<NAME> loadOrder;
     void load(ESMReader& esm, bool base);
     void save(ESMWriter& esm) const;
     void blank();

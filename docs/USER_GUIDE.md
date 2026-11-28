@@ -18,7 +18,7 @@ OpenCK allows you to:
 - **Operating System**: Windows 10/11 (64-bit)
 - **RAM**: 4GB minimum (8GB recommended)
 - **Storage**: 500MB available space
-- **Qt**: 5.15 or newer (included in distribution)
+- **Qt**: 6.5 or newer (included in distribution)
 
 ### Installing from Distribution
 
@@ -34,7 +34,7 @@ Quick start:
 ```bash
 mkdir build
 cd build
-cmake .. -DCMAKE_PREFIX_PATH="C:/Qt/5.15.2/msvc2019_64"
+cmake .. -DCMAKE_PREFIX_PATH="C:/Qt/6.5.3/msvc2019_64"
 cmake --build . --config Release
 ```
 
@@ -368,7 +368,7 @@ The file is not a valid ESM/ESP file or is corrupted. Verify the file integrity.
 
 If you encounter issues not covered here:
 
-1. Check the [GitHub Issues](https://github.com/open-ck/openck/issues) page
+1. Check the [GitHub Issues](https://github.com/maxwell1500/OpenCK/issues) page
 2. Search for similar issues
 3. Create a new issue with:
    - Description of the problem
@@ -492,7 +492,7 @@ Follow existing code style:
 
 ## License
 
-OpenCK is released under the GNU General Public License v3.0. See the [LICENSE](LICENSE) file for details.
+OpenCK is released under the GNU General Public License v3.0. See the [LICENSE](../LICENSE) file for details.
 
 ## Credits
 
@@ -502,10 +502,10 @@ OpenCK is released under the GNU General Public License v3.0. See the [LICENSE](
 
 ## Contact
 
-- **GitHub**: https://github.com/open-ck/openck
-- **Issues**: https://github.com/open-ck/openck/issues
-- **Discussions**: https://github.com/open-ck/openck/discussions
+- **GitHub**: https://github.com/maxwell1500/OpenCK
+- **Issues**: https://github.com/maxwell1500/OpenCK/issues
+- **Discussions**: https://github.com/maxwell1500/OpenCK/discussions
 
 ---
 
-*Last updated: June 2026*
+*Last updated: October 2026*

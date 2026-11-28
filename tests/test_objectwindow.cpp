@@ -2,6 +2,7 @@
 #include <QTemporaryDir>
 #include <QElapsedTimer>
 #include <QDebug>
+#include <QFileInfo>
 
 #include "../../src/model/world/idcollection.hpp"
 #include "../../libs/files/esm/weaprecord.hpp"
@@ -17,12 +18,19 @@
 #include "../../libs/files/esm/refrecord.hpp"
 #include "../../libs/files/esm/doorrecord.hpp"
 #include "../../libs/files/esm/furnrecord.hpp"
+#include "../../libs/files/esm/creaturerecord.hpp"
+#include "../../libs/files/esm/staticcollectionrecord.hpp"
+#include "../../libs/files/esm/tactrecord.hpp"
+#include "../../libs/files/esm/achrrecord.hpp"
 #include "../../src/view/window/objectwindowdialog.hpp"
 #include <QTableView>
 #include <QSplitter>
 #include "../../src/model/world/data.hpp"
 #include "../../src/model/window/objectwindow.hpp"
 #include "../../src/view/window/useinfodialog.hpp"
+#include "../../src/model/doc/messages.hpp"
+#include "../../src/model/tools/assetresolver.hpp"
+#include "../../libs/files/nif/nifparser.hpp"
 class TestObjectWindowModelPath : public QObject
 {
     Q_OBJECT
@@ -49,6 +57,14 @@ private slots:
     void testFolderTreeFiltersTable();
     void test50kFolderBuildPerformance();
     void testTableSorting();
+    void testSevenAddedTypedModelPaths();
+    void testCellBaseLookupsResolveAddedTypes();
+    void testCreatureAndStaticCollectionModelPaths();
+    void testRealCreatureAndScolModelPaths();
+    void testMorrowindMasterOnlyCategoryKept();
+    void testTes3ComponentModelPathLoadsMesh();
+    void testTactAndAchrResolution();
+    void testRealSkyrimTactAndAchr();
 };
 void TestObjectWindowModelPath::testWeaponModelPath()
 {
@@ -602,5 +618,363 @@ void TestObjectWindowModelPath::testTableSorting()
     QCOMPARE(proxyModel->data(proxyModel->index(1, 0)).toString(), QStringLiteral("Stat_A"));
 }
 
+void TestObjectWindowModelPath::testSevenAddedTypedModelPaths()
+{
+    const FilePaths paths;
+    Data data(QStringList(), paths);
+
+    struct Row { const char* editorId; quint32 formId; const char* path; };
+    const Row rows[] = {
+        { "TestMagicEffect", 0x01FF0101, "meshes/magic.nif" },
+        { "TestAnio", 0x01FF0102, "meshes/anio.nif" },
+        { "TestArtv", 0x01FF0103, "meshes/artv.nif" },
+        { "TestHazd", 0x01FF0104, "meshes/hazd.nif" },
+        { "TestIpct", 0x01FF0105, "meshes/ipct.nif" },
+        { "TestMaterial", 0x01FF0106, "meshes/material.nif" },
+        { "TestSealGem", 0x01FF0107, "meshes/slgm.nif" },
+    };
+
+    MagicRecord magic; magic.editorId = rows[0].editorId; magic.formId = rows[0].formId; magic.modelPath = rows[0].path; data.getMagicCollection().add(magic);
+    AnioRecord anio; anio.editorId = rows[1].editorId; anio.formId = rows[1].formId; anio.modelPath = rows[1].path; data.getAnioCollection().add(anio);
+    ArtvRecord artv; artv.editorId = rows[2].editorId; artv.formId = rows[2].formId; artv.modelPath = rows[2].path; data.getArtvCollection().add(artv);
+    HazdRecord hazd; hazd.editorId = rows[3].editorId; hazd.formId = rows[3].formId; hazd.modelPath = rows[3].path; data.getHazdCollection().add(hazd);
+    IpctRecord ipct; ipct.editorId = rows[4].editorId; ipct.formId = rows[4].formId; ipct.modelPath = rows[4].path; data.getIpctCollection().add(ipct);
+    MaterialRecord material; material.editorId = rows[5].editorId; material.formId = rows[5].formId; material.modelPath = rows[5].path; data.getMaterialCollection().add(material);
+    SlgmRecord seal; seal.editorId = rows[6].editorId; seal.formId = rows[6].formId; seal.modelPath = rows[6].path; data.getSlgmCollection().add(seal);
+
+    ObjectWindowModel model;
+    model.setData(&data);
+
+    for (const Row& r : rows) {
+        int catId = -1, recIdx = -1;
+        QModelIndex idx;
+        QVERIFY2(model.findRecord(r.editorId, catId, recIdx, idx), r.editorId);
+        QCOMPARE(model.getRecordModelPath(catId, recIdx), QString(r.path));
+    }
+}
+
+void TestObjectWindowModelPath::testCellBaseLookupsResolveAddedTypes()
+{
+    const FilePaths paths;
+    Data data(QStringList(), paths);
+
+    KeymRecord keym;
+    keym.editorId = "TestKey";
+    keym.formId = 0x01FF0001;
+    keym.modelPath = "meshes\\keym.nif";
+    data.getKeymCollection().add(keym);
+
+    SlgmRecord seal;
+    seal.editorId = "TestSeal";
+    seal.formId = 0x01FF0002;
+    seal.modelPath = "meshes\\seal.nif";
+    data.getSlgmCollection().add(seal);
+
+    AmmoRecord ammo;
+    ammo.editorId = "TestAmmo";
+    ammo.formId = 0x01FF0003;
+    ammo.modelPath = "meshes\\ammo.nif";
+    data.getAmmoCollection().add(ammo);
+
+    QCOMPARE(data.getModelPathForFormId(0x01FF0001), QString("meshes\\keym.nif"));
+    QCOMPARE(data.getModelPathForFormId(0x01FF0002), QString("meshes\\seal.nif"));
+    QCOMPARE(data.getModelPathForFormId(0x01FF0003), QString("meshes\\ammo.nif"));
+}
+
+void TestObjectWindowModelPath::testCreatureAndStaticCollectionModelPaths()
+{
+    const FilePaths paths;
+    Data data(QStringList(), paths);
+
+    CreatureRecord creature;
+    creature.editorId = "TestCreature";
+    creature.formId = 0x01FF0011;
+    creature.modelPath = "meshes\\creatures\\wolf.nif";
+    data.getCreatureCollection().add(creature);
+
+    StaticCollectionRecord scol;
+    scol.editorId = "TestStaticCollection";
+    scol.formId = 0x01FF0012;
+    scol.modelPath = "meshes\\clutter\\scol.nif";
+    data.getScolCollection().add(scol);
+
+    QCOMPARE(data.getModelPathForFormId(0x01FF0011), QString("meshes\\creatures\\wolf.nif"));
+    QCOMPARE(data.getModelPathForFormId(0x01FF0012), QString("meshes\\clutter\\scol.nif"));
+
+    ObjectWindowModel model;
+    model.setData(&data);
+    for (const auto& expected : {
+             qMakePair(QStringLiteral("TestCreature"), QStringLiteral("meshes\\creatures\\wolf.nif")),
+             qMakePair(QStringLiteral("TestStaticCollection"), QStringLiteral("meshes\\clutter\\scol.nif"))})
+    {
+        int catId = -1, recIdx = -1;
+        QModelIndex idx;
+        QVERIFY2(model.findRecord(expected.first, catId, recIdx, idx), qPrintable(expected.first));
+        QCOMPARE(model.getRecordModelPath(catId, recIdx), expected.second);
+    }
+}
+
+void TestObjectWindowModelPath::testRealCreatureAndScolModelPaths()
+{
+    auto load = [](Data& data, const QString& name) {
+        if (data.preload(name, false) <= 0)
+            return false;
+        Messages messages(Message::Info);
+        int guard = 0;
+        while (!data.continueLoading(messages) && ++guard < 5000000)
+            ;
+        return guard < 5000000;
+    };
+
+    const QString oblivion = QStringLiteral(
+        "F:/XboxGames/The Elder Scrolls IV- Oblivion (PC)/Content/"
+        "Oblivion GOTY English/Data/Oblivion.esm");
+    if (QFile::exists(oblivion))
+    {
+        FilePaths paths;
+        paths.dataDir.setPath(QFileInfo(oblivion).absolutePath());
+        Data data(QStringList{ QFileInfo(oblivion).fileName() }, paths);
+        QVERIFY2(load(data, QFileInfo(oblivion).fileName()), "Oblivion.esm failed to load");
+        bool found = false;
+        for (int i = 0; i < data.getCreatureCollection().size() && !found; ++i)
+            found = !data.getCreatureCollection().getRecord(i).get().modelPath.isEmpty();
+        QVERIFY2(found, "no CREA MODL parsed from Oblivion.esm");
+    }
+
+    const QString fo4 = QStringLiteral("G:/New folder/Fallout 4/Content/Data/Fallout4.esm");
+    if (QFile::exists(fo4))
+    {
+        FilePaths paths;
+        paths.dataDir.setPath(QFileInfo(fo4).absolutePath());
+        Data data(QStringList{ QFileInfo(fo4).fileName() }, paths);
+        QVERIFY2(load(data, QFileInfo(fo4).fileName()), "Fallout4.esm failed to load");
+        bool found = false;
+        for (int i = 0; i < data.getScolCollection().size() && !found; ++i)
+            found = !data.getScolCollection().getRecord(i).get().modelPath.isEmpty();
+        QVERIFY2(found, "no SCOL MODL parsed from Fallout4.esm");
+    }
+}
+
+void TestObjectWindowModelPath::testMorrowindMasterOnlyCategoryKept()
+{
+    const QString dataFiles = qEnvironmentVariable("OPENCK_TEST_MORROWIND_DATA", QStringLiteral(
+        "C:/XboxGames/The Elder Scrolls III- Morrowind (PC)/Content/Morrowind GOTY English/Data Files"));
+    if (!QFile::exists(dataFiles + "/Tribunal.esm"))
+        QSKIP("Tribunal.esm fixture not available");
+
+    FilePaths paths;
+    paths.dataDir.setPath(dataFiles);
+    Data data(QStringList(), paths);
+
+    QVERIFY2(data.preload("Tribunal.esm", false) > 0, "preload failed");
+    Messages messages(Message::Info);
+    int guard = 0;
+    while (!data.continueLoading(messages)) {
+        if (++guard > 5000000)
+            QFAIL("continueLoading did not converge");
+    }
+    QCOMPARE(data.currentGame(), GameFormat::Game::Morrowind);
+    QVERIFY2(data.preload("Morrowind.esm", true) >= 0, "master index failed");
+
+    struct Pending { CkId::Type type; int count; };
+    QVector<Pending> pendingTypes;
+    for (NAME code : data.tes3MappedCodes()) {
+        const CkId::Type t = Data::tes3TypeForName(code);
+        const int c = data.masterIndexCount(t);
+        if (c > 0 && !data.getCollectionByType(t))
+            pendingTypes.append({ t, c });
+    }
+    QVERIFY(!pendingTypes.isEmpty());
+    // Types with no Object Window category at all are legitimately absent; compare
+    // against the categories an empty non-Morrowind Data builds (the addCategory list).
+    FilePaths plainPaths;
+    Data plain(QStringList(), plainPaths);
+    ObjectWindowModel baseline;
+    baseline.setData(&plain);
+    QVector<int> homes;
+    for (int c = 0; c < baseline.getCategoryCount(); ++c)
+        homes.append(baseline.getCategoryIdType(c));
+
+    ObjectWindowModel model;
+    model.setData(&data);
+    int kept = 0;
+    for (const Pending& p : pendingTypes) {
+        if (!homes.contains(static_cast<int>(p.type)))
+            continue;
+        bool found = false;
+        for (int cat = 0; cat < model.getCategoryCount(); ++cat) {
+            if (model.getCategoryIdType(cat) == static_cast<int>(p.type)) {
+                found = true;
+                QVERIFY2(model.getTotalRecordCountForCategory(cat) >= p.count, "master-only count lost");
+                break;
+            }
+        }
+        if (!found)
+            qDebug() << "dropped home type:" << QString::number(static_cast<int>(p.type), 16) << "pending" << p.count;
+        QVERIFY2(found, "Morrowind master-only category was dropped");
+        ++kept;
+    }
+    QVERIFY(kept > 0);
+}
+
+void TestObjectWindowModelPath::testTes3ComponentModelPathLoadsMesh()
+{
+    const QString dataFiles = qEnvironmentVariable("OPENCK_TEST_MORROWIND_DATA", QStringLiteral(
+        "C:/XboxGames/The Elder Scrolls III- Morrowind (PC)/Content/Morrowind GOTY English/Data Files"));
+    if (!QFile::exists(dataFiles + "/Morrowind.esm"))
+        QSKIP("Morrowind.esm fixture not available");
+
+    FilePaths paths;
+    paths.dataDir.setPath(dataFiles);
+    Data data(QStringList(), paths);
+    QVERIFY2(data.preload("Morrowind.esm", false) > 0, "preload failed");
+    Messages messages(Message::Info);
+    int guard = 0;
+    while (!data.continueLoading(messages)) {
+        if (++guard > 5000000)
+            QFAIL("continueLoading did not converge");
+    }
+    QCOMPARE(data.currentGame(), GameFormat::Game::Morrowind);
+
+    ObjectWindowModel model;
+    model.setData(&data);
+
+    bool loaded = false;
+    for (int cat = 0; cat < model.getCategoryCount() && !loaded; ++cat) {
+        const int rowCount = qMin(model.getRecordCountForCategory(cat), 8);
+        for (int i = 0; i < rowCount; ++i) {
+            const QString rel = model.getRecordModelPath(cat, i);
+            if (rel.isEmpty())
+                continue;
+            const QString nif = AssetResolver::resolveOrExtract(rel, dataFiles);
+            if (nif.isEmpty())
+                continue;
+            Nif::NifParser parser;
+            QVERIFY2(parser.load(nif), qPrintable(parser.lastError()));
+            QVERIFY2(parser.totalVertexCount() > 0, "resolved MODL parsed to an empty mesh");
+            loaded = true;
+            break;
+        }
+    }
+    QVERIFY2(loaded, "no shipped Morrowind record resolved through the TES3 branch to a loadable NIF");
+}
+
+void TestObjectWindowModelPath::testTactAndAchrResolution()
+{
+    const FilePaths paths;
+    Data data(QStringList(), paths);
+
+    TactRecord tact;
+    tact.editorId = "ShrineOfVile";
+    tact.formId = 0x1234;
+    tact.modelPath = "Clutter/Statues/ClavicusVileShrine01.nif";
+    data.getTactCollection().add(tact);
+
+    QCOMPARE(data.getModelPathForFormId(0x1234), QStringLiteral("Clutter/Statues/ClavicusVileShrine01.nif"));
+
+    ObjectWindowModel model;
+    model.setData(&data);
+
+    int tactCat = -1;
+    for (int i = 0; i < model.getCategoryCount(); ++i) {
+        if (model.getCategoryName(i) == "Talking Activator") {
+            tactCat = i;
+            break;
+        }
+    }
+    QVERIFY2(tactCat >= 0, "Talking Activator category not registered");
+    QCOMPARE(model.getRecordCountForCategory(tactCat), 1);
+    QCOMPARE(model.getRecordModelPath(tactCat, 0), QStringLiteral("Clutter/Statues/ClavicusVileShrine01.nif"));
+
+    AchrRecord achr;
+    achr.editorId = "TestActorRef";
+    achr.formId = 0x5678;
+    achr.baseId = 0x1234;
+    achr.posX = 100.0f;
+    achr.posY = 200.0f;
+    achr.posZ = 300.0f;
+    data.getAchrCollection().add(achr);
+
+    QCOMPARE(data.getAchrCollection().size(), 1);
+    const auto& loadedAchr = data.getAchrCollection().getRecord(0).get();
+    QCOMPARE(loadedAchr.baseId, 0x1234u);
+    QCOMPARE(loadedAchr.posX, 100.0f);
+    QCOMPARE(data.getModelPathForFormId(loadedAchr.baseId), QStringLiteral("Clutter/Statues/ClavicusVileShrine01.nif"));
+
+    AchrRecord transformed = loadedAchr;
+    transformed.applyTransform(500.0f, 600.0f, 700.0f, 1.0f, 2.0f, 3.0f, 1.5f);
+    QCOMPARE(transformed.posX, 500.0f);
+    QCOMPARE(transformed.scale, 1.5f);
+    bool foundData = false;
+    for (const auto& raw : transformed.rawSubRecords) {
+        if (raw.name == 'DATA') {
+            const float* f = reinterpret_cast<const float*>(raw.data.constData());
+            QCOMPARE(f[0], 500.0f);
+            QCOMPARE(f[1], 600.0f);
+            QCOMPARE(f[2], 700.0f);
+            foundData = true;
+        }
+    }
+    QVERIFY(foundData);
+}
+
+void TestObjectWindowModelPath::testRealSkyrimTactAndAchr()
+{
+    const QString dataFiles = QStringLiteral("C:/XboxGames/The Elder Scrolls V- Skyrim Special Edition (PC)/Content/Data");
+    if (!QFile::exists(dataFiles + "/Skyrim.esm"))
+        QSKIP("Skyrim.esm fixture not available");
+
+    FilePaths paths;
+    paths.dataDir.setPath(dataFiles);
+    Data data(QStringList(), paths);
+    QVERIFY2(data.preload("Skyrim.esm", false) > 0, "preload failed");
+    Messages messages(Message::Info);
+    int guard = 0;
+    while (!data.continueLoading(messages)) {
+        if (++guard > 5000000)
+            QFAIL("continueLoading did not converge");
+    }
+
+    QVERIFY2(data.getTactCollection().size() == 25,
+             qPrintable(QString("Expected 25 TACT records, got %1").arg(data.getTactCollection().size())));
+    QVERIFY2(data.getAchrCollection().size() > 1000,
+             qPrintable(QString("Expected >1000 ACHR records, got %1").arg(data.getAchrCollection().size())));
+
+    // FormID 0x1c4e8 is DA03ClavicusVileShrine
+    const QString model = data.getModelPathForFormId(0x1c4e8);
+    QVERIFY2(!model.isEmpty(), "DA03ClavicusVileShrine did not resolve model");
+    QVERIFY2(model.contains("ClavicusVileShrine", Qt::CaseInsensitive),
+             qPrintable(QString("Unexpected model path: %1").arg(model)));
+
+    const QString nif = AssetResolver::resolveOrExtract(model, dataFiles);
+    QVERIFY2(!nif.isEmpty(), qPrintable(QString("Failed to resolve %1").arg(model)));
+    Nif::NifParser parser;
+    QVERIFY2(parser.load(nif), qPrintable(parser.lastError()));
+    QVERIFY2(parser.totalVertexCount() > 0, "parsed to empty mesh");
+
+    // Test PROJ model resolution
+    const QString projModel = data.getModelPathForFormId(0x10fd9e);
+    QVERIFY2(!projModel.isEmpty(), "PROJ 0x10fd9e did not resolve model");
+    QVERIFY2(projModel.contains("VoiceDismayProject03", Qt::CaseInsensitive),
+             qPrintable(QString("Unexpected PROJ model path: %1").arg(projModel)));
+
+    // Test EXPL model resolution
+    const QString explModel = data.getModelPathForFormId(0xe04);
+    QVERIFY2(!explModel.isEmpty(), "EXPL 0xe04 did not resolve model");
+    QVERIFY2(explModel.contains("ShoutAreaExplosion01", Qt::CaseInsensitive),
+             qPrintable(QString("Unexpected EXPL model path: %1").arg(explModel)));
+
+    // Test GRAS model resolution
+    const QString grasModel = data.getModelPathForFormId(0x1098ca);
+    QVERIFY2(!grasModel.isEmpty(), "GRAS 0x1098ca did not resolve model");
+    QVERIFY2(grasModel.contains("FieldGrassFlowers02", Qt::CaseInsensitive),
+             qPrintable(QString("Unexpected GRAS model path: %1").arg(grasModel)));
+
+    // Test HDPT model resolution
+    const QString hdptModel = data.getModelPathForFormId(0x10f79e);
+    QVERIFY2(!hdptModel.isEmpty(), "HDPT 0x10f79e did not resolve model");
+    QVERIFY2(hdptModel.contains("HairShortHumanF", Qt::CaseInsensitive),
+             qPrintable(QString("Unexpected HDPT model path: %1").arg(hdptModel)));
+}
 #include "test_objectwindow.moc"
 QTEST_MAIN(TestObjectWindowModelPath)

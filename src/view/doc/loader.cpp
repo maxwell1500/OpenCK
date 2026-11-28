@@ -2,12 +2,17 @@
 #include "../../model/doc/document.hpp"
 #include "../../../ui/ui_loaderdialog.h"
 
+#include <QApplication>
+#include <QFileInfo>
+
 LoaderDialog::LoaderDialog(QWidget* parent) :
     QDialog(parent),
     ui(new Ui::loaderdialog)
 {
     aborted = false;
     ui->setupUi(this);
+    setWindowModality(Qt::ApplicationModal);
+    setWindowFlags((windowFlags() | Qt::WindowStaysOnTopHint) & ~Qt::WindowContextHelpButtonHint);
 }
 
 LoaderDialog::~LoaderDialog()
@@ -19,7 +24,8 @@ void LoaderDialog::assign(Document* document)
 {
     this->document = document;
 
-    setWindowTitle(tr("Loading %1").arg(document->getSavePath()));
+    const QString displayName = QFileInfo(document->getSavePath()).fileName();
+    setWindowTitle(tr("Loading %1").arg(displayName.isEmpty() ? document->getSavePath() : displayName));
 
     int size = static_cast<int>(document->getContentFiles().size()) + 1;
     if (document->isNewFile())
@@ -28,38 +34,50 @@ void LoaderDialog::assign(Document* document)
     }
 
     ui->fileProgressBar->setMinimum(0);
-    ui->fileProgressBar->setMaximum(size);
-    ui->fileProgressBar->setValue(-1);
+    ui->fileProgressBar->setMaximum(size > 0 ? size : 1);
+    ui->fileProgressBar->setValue(0);
 
-    ui->recordProgressBar->setMinimum(0);
-    ui->recordProgressBar->setValue(0);
+    ui->recordProgressBar->setRange(0, 0);
+    ui->recordLabel->setText(tr("Indexing master files..."));
 
     connect(ui->buttonBox, SIGNAL(rejected()), this, SLOT(cancel()));
 
-    setFixedSize(383, 162);
+    setFixedSize(460, 225);
 
     show();
+    raise();
+    QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
 }
 
 void LoaderDialog::nextStage(const QString& name, int records)
 {
-    ui->fileLabel->setText(name);
+    ui->fileLabel->setText(QFileInfo(name).fileName());
 
     ui->fileProgressBar->setValue(ui->fileProgressBar->value() + 1);
 
-    ui->recordProgressBar->setValue(0);
-    ui->recordProgressBar->setMaximum(records > 0 ? records : 1);
+    if (records > 0)
+    {
+        ui->recordProgressBar->setRange(0, records);
+        ui->recordProgressBar->setValue(0);
+        ui->recordLabel->setText(tr("0 / %1").arg(records));
+    }
+    else
+    {
+        ui->recordProgressBar->setRange(0, 0);
+        ui->recordLabel->setText(tr("Indexing records..."));
+    }
 
     totalRecords = records;
+    QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
 }
 
 void LoaderDialog::nextRecord(int records)
 {
-    if (records <= totalRecords)
+    if (totalRecords > 0 && records <= totalRecords)
     {
         ui->recordProgressBar->setValue(records);
 
-        ui->recordLabel->setText(tr("%1/%2").arg(records).arg(totalRecords));
+        ui->recordLabel->setText(tr("%1 / %2").arg(records).arg(totalRecords));
     }
 }
 

@@ -1,7 +1,10 @@
 #include "Treerecord.hpp"
 #include "esmreader.hpp"
 #include "esmwriter.hpp"
+#include "subrecordreplay.hpp"
 #include "../../components/tier1_components.hpp"
+
+#include <cstring>
 
 void TreeRecord::initComponents()
 {
@@ -14,9 +17,12 @@ void TreeRecord::load(ESMReader& esm, bool)
 {
     esm.readHeader(); formId = esm.currentFormId();
     initComponents();
+    loadOrder.clear();
     while (esm.isRecLeft())
     {
         NAME sub = esm.readNSubHeader();
+        if (sub == 0) break;
+        loadOrder.append(sub);
         bool handled = false;
         for (auto& c : components.all())
         {
@@ -26,11 +32,18 @@ void TreeRecord::load(ESMReader& esm, bool)
         switch (sub)
         {
             case 'EDID': editorId = esm.readZString(); break;
-            case 'FNAM': case 'FLAG': flags = esm.readType<quint32>(); break;
-            case 'DATA': {
-                leafCurvature = esm.readType<float>();
-                leafAmplitude = esm.readType<float>();
-                while (esm.isSubLeft()) { esm.readType<quint8>(); }
+            case 'FNAM': case 'FLAG':
+                flags = esm.readSubU32(&flagsWidth);
+                hasFlags = true;
+                flagsSpelling = sub;
+                break;
+            case 'DATA':
+            {
+                hasData = true;
+                QByteArray data;
+                esm.readRawSubData(data);
+                if (data.size() >= 4) std::memcpy(&leafCurvature, data.constData(), 4);
+                if (data.size() >= 8) std::memcpy(&leafAmplitude, data.constData() + 4, 4);
                 break;
             }
             case 'PFIG': lodFlags = esm.readType<quint32>(); break;
@@ -57,20 +70,64 @@ void TreeRecord::save(ESMWriter& esm) const
     auto* model = static_cast<tescomponents::TESModel_Component*>(const_cast<TreeRecord*>(this)->components.findByName(QStringLiteral("TESModel")));
     if (model) { model->modelPath = modelPath; model->lodModelPath = lodModelPath; }
 
-    esm.writeSubZString('EDID', editorId);
-    esm.writeSubData<quint32>('FNAM', flags);
-    components.saveAll(esm);
-    esm.startSubRecord('DATA');
-    esm.writeType<float>(leafCurvature);
-    esm.writeType<float>(leafAmplitude);
-    esm.endSubRecord();
-    if (lodFlags != 0)
+    SubrecordReplay replay;
+    replay.init(rawSubRecords);
+
+    const auto writeFlags = [&]()
+    {
+        esm.startSubRecord(flagsSpelling);
+        const quint8 w = flagsWidth == 0 ? 1 : flagsWidth;
+        for (quint8 i = 0; i < w; ++i)
+            esm.writeType<quint8>(static_cast<quint8>((flags >> (8 * i)) & 0xFF));
+        esm.endSubRecord();
+    };
+
+    bool wroteEdid = false, wroteFlags = false, wroteData = false, wrotePfig = false;
+    for (NAME sub : loadOrder)
+    {
+        switch (sub)
+        {
+            case 'EDID':
+                if (!wroteEdid) { esm.writeSubZString('EDID', editorId); wroteEdid = true; }
+                break;
+            case 'FNAM': case 'FLAG':
+                if (!wroteFlags && (hasFlags || flags != 0)) { writeFlags(); wroteFlags = true; }
+                break;
+            case 'DATA':
+                if (!wroteData && hasData)
+                {
+                    esm.startSubRecord('DATA');
+                    esm.writeType<float>(leafCurvature);
+                    esm.writeType<float>(leafAmplitude);
+                    esm.endSubRecord();
+                    wroteData = true;
+                }
+                break;
+            case 'PFIG':
+                if (!wrotePfig && lodFlags != 0) { esm.writeSubData<quint32>('PFIG', lodFlags); wrotePfig = true; }
+                break;
+            default:
+                if (!components.writeSubrecord(sub, esm))
+                    replay.write(sub, esm);
+                break;
+        }
+    }
+
+    if (!wroteEdid && !editorId.isEmpty())
+        esm.writeSubZString('EDID', editorId);
+    if (!wroteFlags && (hasFlags || flags != 0))
+        writeFlags();
+    if (!wroteData && hasData)
+    {
+        esm.startSubRecord('DATA');
+        esm.writeType<float>(leafCurvature);
+        esm.writeType<float>(leafAmplitude);
+        esm.endSubRecord();
+    }
+    if (!wrotePfig && lodFlags != 0)
         esm.writeSubData<quint32>('PFIG', lodFlags);
 
-    for (const auto& raw : rawSubRecords)
-    {
-        esm.writeRawSubRecord(raw);
-    }
+    replay.writeLeftover(esm);
 }
 
 void TreeRecord::blank()
@@ -85,5 +142,10 @@ void TreeRecord::blank()
     lodModelPath.clear();
     lodFlags = 0;
     rawSubRecords.clear();
+    loadOrder.clear();
+    hasFlags = false;
+    flagsSpelling = NAME('FNAM');
+    flagsWidth = 4;
+    hasData = false;
     initComponents();
 }

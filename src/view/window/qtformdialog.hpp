@@ -39,6 +39,10 @@ class Data;
 class QPushButton;
 class QTabWidget;
 class QWidget;
+class QCheckBox;
+class QLabel;
+class QLineEdit;
+class QHBoxLayout;
 
 namespace openck {
 
@@ -92,6 +96,11 @@ private:
     QVBoxLayout* m_dataTabLayout = nullptr;
     QWidget* m_customWidget = nullptr;
     FormDataWidget* m_customSession = nullptr;
+    QLineEdit* m_editorIdEdit = nullptr;
+    QLabel* m_formIdLabel = nullptr;
+    QCheckBox* m_initiallyDisabledCheck = nullptr;
+    QCheckBox* m_compressedCheck = nullptr;
+    QCheckBox* m_deletedCheck = nullptr;
 };
 
 } // namespace openck

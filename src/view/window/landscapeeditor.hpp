@@ -171,6 +171,7 @@ private:
     void loadHeightmap();
     void saveHeightmap();
     void renderTerrain();
+    void computeViewMatrices(QMatrix4x4& model, QMatrix4x4& view, QMatrix4x4& proj) const;
 
     void setupTextureLayersTab(QWidget* tab);
     void setupVegetationTab(QWidget* tab);

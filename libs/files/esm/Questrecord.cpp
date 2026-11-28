@@ -27,6 +27,9 @@ void QuestRecord::load(ESMReader& esm, bool)
     questDescRaw.clear();
     dialogueViewRaw.clear();
     hasEdid = false;
+    vmad.clear();
+    rawVmad.clear();
+    hasVmad = false;
     enum Group { Top, Stage, Objective, Alias };
     Group group = Top;
     auto pushAction = [&](NAME n, quint8 action, int index) {
@@ -79,9 +82,15 @@ void QuestRecord::load(ESMReader& esm, bool)
         {
             case 'EDID': editorId = esm.readZString(); hasEdid = true; pushAction(sub, QRA_Edid, -1); break;
             case 'VMAD':
-                hasVmad = vmad.load(esm);
+            {
+                QByteArray data;
+                esm.readRawSubData(data);
+                hasVmad = VmadData::unpack(data, vmad);
+                if (!hasVmad)
+                    rawVmad = data;
                 pushAction(sub, QRA_Vmad, -1);
                 break;
+            }
             case 'DNAM': rawPreserve(sub, &rawSubRecords); pushAction(sub, QRA_TopRaw, -1); break;
             case 'CTDA':
                 if (group == Objective)
@@ -298,8 +307,16 @@ void QuestRecord::save(ESMWriter& esm) const
         if (!dialogueView.isEmpty())
             esm.writeSubZString('NAM1', dialogueView);
 
-        if (hasVmad)
+        if (!rawVmad.isEmpty())
+        {
+            esm.startSubRecord('VMAD');
+            esm.writeRawData(rawVmad.constData(), rawVmad.size());
+            esm.endSubRecord();
+        }
+        else if (hasVmad)
+        {
             vmad.save(esm);
+        }
         for (const auto& raw : rawSubRecords)
         {
             esm.writeRawSubRecord(raw);
@@ -481,8 +498,16 @@ void QuestRecord::save(ESMWriter& esm) const
             }
             break;
         case QRA_Vmad:
-            if (hasVmad)
+            if (!rawVmad.isEmpty())
+            {
+                esm.startSubRecord('VMAD');
+                esm.writeRawData(rawVmad.constData(), rawVmad.size());
+                esm.endSubRecord();
+            }
+            else if (hasVmad)
+            {
                 vmad.save(esm);
+            }
             break;
         default:
             break;
@@ -559,6 +584,7 @@ void QuestRecord::blank()
     hasEdid = false;
     hasVmad = false;
     vmad.clear();
+    rawVmad.clear();
     verbatimBody.clear();
     verbatimFlags = 0;
     verbatimSnapshot.reset();

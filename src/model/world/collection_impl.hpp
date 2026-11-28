@@ -103,6 +103,7 @@ void Collection<ESXRecord, IdAccessorT>::saveModifiedRecords(ESMWriter& writer, 
             RecHeader recHeader;
             if constexpr (HasFormIdField<ESXRecord>::value)
                 recHeader.id = record.get().formId;
+            recHeader.flags.val = record.headerFlags;
             writer.startRecord(static_cast<NAME>(recordType), recHeader);
             record.get().save(writer);
             writer.endRecord();
@@ -180,6 +181,7 @@ bool Collection<ESXRecord, IdAccessorT>::saveRecordAt(ESMWriter& writer, uint32_
         RecHeader recHeader;
         if constexpr (HasFormIdField<ESXRecord>::value)
             recHeader.id = record.get().formId;
+        recHeader.flags.val = record.headerFlags;
         writer.startRecord(static_cast<NAME>(recordType), recHeader);
         record.get().save(writer);
         writer.endRecord();
@@ -234,6 +236,7 @@ void Collection<ESXRecord, IdAccessorT>::saveModifiedRecordsExcept(ESMWriter& wr
             RecHeader recHeader;
             if constexpr (HasFormIdField<ESXRecord>::value)
                 recHeader.id = record.get().formId;
+            recHeader.flags.val = record.headerFlags;
             writer.startRecord(static_cast<NAME>(recordType), recHeader);
             record.get().save(writer);
             writer.endRecord();

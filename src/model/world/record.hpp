@@ -64,6 +64,7 @@ public:
 
     ESXRecord baseRecord;
     ESXRecord modifiedRecord;
+    quint32 headerFlags = 0;
 };
 
 template<typename ESXRecord>

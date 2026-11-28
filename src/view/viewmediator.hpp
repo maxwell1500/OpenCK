@@ -25,7 +25,7 @@ public:
 
 public slots:
     void showDataDialog();
-    void dataDialogAccepted(const QStringList& files, const QString& path, bool isNew);
+    void dataDialogAccepted(const QStringList& files, const QString& path, bool isNew, GameId gameId, const QString& dataDir, const QString& programDir);
     void showSaveDialog();
     void showNewPluginDialog();
     void showSaveAsDialog();
@@ -43,7 +43,7 @@ private:
     QString dataPath;
 
 signals:
-    void addDocument(const QStringList& files, const QString& path, bool isNew);
+    void addDocument(const QStringList& files, const QString& path, bool isNew, GameId gameId, const QString& dataDir, const QString& programDir);
     void saveDocument(const QString& path);
 };
 

@@ -3,7 +3,7 @@
 
 #include <QDialog>
 #include <QTreeView>
-#include <QAbstractItemModel>
+#include <QAbstractTableModel>
 
 class Data;
 

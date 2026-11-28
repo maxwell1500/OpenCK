@@ -174,6 +174,7 @@ libs/files/esm/npcrecord.cpp
     libs/files/esm/soundmarkerrecord.cpp
     libs/files/esm/staticcollectionrecord.cpp
     libs/files/esm/scenrecord.cpp
+    libs/files/esm/tactrecord.cpp
     libs/files/esm/texturesetrecord.cpp
     libs/files/esm/waterecord.cpp
     libs/files/esm/aniorecord.cpp
@@ -398,6 +399,7 @@ set(ESM_HEADERS
     libs/files/esm/staticcollectionrecord.hpp
     libs/files/esm/scenrecord.hpp
     libs/files/esm/texturesetrecord.hpp
+    libs/files/esm/tactrecord.hpp
     libs/files/esm/waterecord.hpp
     libs/files/esm/aniorecord.hpp
     libs/files/esm/artvrecord.hpp
@@ -607,9 +609,11 @@ set(FILES_SOURCES
     libs/files/nif/matdatabase.cpp
     libs/files/nif/matdatabase.hpp
     libs/files/nif/matfile.cpp
+    libs/files/nif/bgsmfile.cpp
     libs/files/nif/nifskinning.cpp
     libs/files/nif/ddsencoder.cpp
     libs/files/nif/ddsdecoder.cpp
+    libs/files/nif/bc7decomp.cpp
     libs/files/nif/tgaencoder.cpp
     libs/files/ba2/ba2archive.cpp
     libs/files/ba2/bsaarchive.cpp
@@ -649,6 +653,7 @@ set(FILES_HEADERS
     libs/files/nif/nifskinning.hpp
     libs/files/nif/ddsencoder.hpp
     libs/files/nif/ddsdecoder.hpp
+    libs/files/nif/bc7decomp.h
     libs/files/nif/tgaencoder.hpp
     libs/files/ba2/ba2archive.hpp
     libs/files/ba2/bsaarchive.hpp
@@ -1103,9 +1108,11 @@ src/view/window/referencebatchdialog.cpp
     src/view/window/particlesystem.cpp
     src/view/window/particlerenderer.cpp
     src/view/widgets/quickfilterbar.cpp
+    src/view/widgets/iconhelper.cpp
     src/view/widgets/editorpropertygrid.cpp
     src/view/widgets/formcomponentwidget.cpp
     src/view/widgets/formpickerwidget.cpp
+    src/view/window/commandpalettedialog.cpp
     src/view/window/qtformdialog.cpp
     src/view/window/qtformdialogmanager.cpp
     src/view/window/windowlayout.cpp
@@ -1231,9 +1238,11 @@ set(VIEW_HEADERS
     src/view/window/particlesystem.hpp
     src/view/window/particlerenderer.hpp
     src/view/widgets/quickfilterbar.hpp
+    src/view/widgets/iconhelper.hpp
     src/view/widgets/editorpropertygrid.hpp
     src/view/widgets/formcomponentwidget.hpp
     src/view/widgets/formpickerwidget.hpp
+    src/view/window/commandpalettedialog.hpp
     src/view/window/qtformdialog.hpp
     src/view/window/qtformdialogmanager.hpp
     src/view/window/windowlayout.hpp
@@ -1492,9 +1501,46 @@ endif()
 # pick them up automatically. Without this, a user installing the build
 # output would get a non-functional binary.
 if(WIN32)
+    # windeployqt writes the Qt DLLs *and* the platform/style/imageformat
+    # plugin trees next to the executable. The NSIS package is built from
+    # these install rules, so every runtime file has to be listed here;
+    # copying only Qt6*.dll produced an installer that could not start
+    # because platforms/qwindows.dll was missing.
     install(DIRECTORY "$<TARGET_FILE_DIR:openck>/"
         DESTINATION bin
-        FILES_MATCHING PATTERN "Qt6*.dll"
+        FILES_MATCHING
+        PATTERN "Qt6*.dll"
+        PATTERN "qtadvanceddocking-qt6.dll"
+        PATTERN "opengl32sw.dll"
+        PATTERN "platforms/*"
+        PATTERN "styles/*"
+        PATTERN "imageformats/*"
+        PATTERN "generic/*"
+        PATTERN "iconengines/*"
+        PATTERN "networkinformation/*"
+        PATTERN "tls/*"
+        PATTERN "*d.dll" EXCLUDE
+        PATTERN "Qt6Test.dll" EXCLUDE
+    )
+    install(FILES LICENSE
+        DESTINATION bin
+    )
+    install(FILES THIRD_PARTY_NOTICES.md
+        DESTINATION bin
+        OPTIONAL
+    )
+    install(FILES
+        external/ads/Qt-Advanced-Docking-System/LICENSE
+        DESTINATION bin/licenses
+        RENAME ADS-LGPL-2.1.txt
+    )
+    install(FILES external/ogg/COPYING
+        DESTINATION bin/licenses
+        RENAME libogg-BSD-3-Clause.txt
+    )
+    install(FILES external/vorbis/COPYING
+        DESTINATION bin/licenses
+        RENAME libvorbis-BSD-3-Clause.txt
     )
 endif()
 

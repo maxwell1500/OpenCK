@@ -1,5 +1,6 @@
 #include <QTest>
 #include <QSignalSpy>
+#include <QTableView>
 
 #include "../../libs/files/filepaths.hpp"
 #include "../../src/model/world/data.hpp"
@@ -9,6 +10,8 @@
 #include "../../libs/files/esm/statrecord.hpp"
 #include "../../libs/files/esm/worldspacerecord.hpp"
 #include "../../libs/files/log/logger.hpp"
+#include "../../src/model/doc/messages.hpp"
+#include <QFile>
 
 class TestCellViewPanel : public QObject
 {
@@ -19,6 +22,7 @@ private slots:
     void testCellTableModelInteriorsAndExteriors();
     void testRefrTableModelColumnsAndResolution();
     void testCellViewPanelSelectionAndDuplication();
+    void testMorrowindCellRowsAndEmbeddedRefs();
 };
 
 void TestCellViewPanel::initTestCase()
@@ -181,4 +185,76 @@ void TestCellViewPanel::testCellViewPanelSelectionAndDuplication()
 }
 
 QTEST_MAIN(TestCellViewPanel)
+
+// Real MW master: panel rows must come from TES3 CELL records and the refr
+// table must expose the cell's embedded FRMR references — without ever
+// synthesizing fake TES4 records (recordAt stays null).
+void TestCellViewPanel::testMorrowindCellRowsAndEmbeddedRefs()
+{
+    const QString esm = QStringLiteral(
+        "C:/XboxGames/The Elder Scrolls III- Morrowind (PC)/Content/Morrowind GOTY English/Data Files/Morrowind.esm");
+    if (!QFile(esm).exists()) {
+        QSKIP("Morrowind install fixture not present");
+        return;
+    }
+
+    FilePaths paths;
+    paths.dataDir.setPath(QFileInfo(esm).absolutePath());
+    Data data(QStringList(), paths);
+    QVERIFY(data.preload(QStringLiteral("Morrowind.esm"), false) > 0);
+    {
+        Messages messages(Message::Info);
+        int guard = 0;
+        while (!data.continueLoading(messages))
+            if (++guard > 5000000)
+                break;
+    }
+    QCOMPARE(data.currentGame(), GameFormat::Game::Morrowind);
+
+    CellViewPanel panel(&data);
+    CellTableModel* model = panel.cellModel();
+    QVERIFY(model != nullptr);
+    model->setWorldspace(nullptr, false);   // MW branch: lists TES3 CELL rows
+    QVERIFY2(model->rowCount() > 100, "MW master produced no cell rows");
+
+    int interiors = 0;
+    int rowsWithRefs = 0;
+    quint32 fid = 0;
+    int refsCount = 0;
+    for (int r = 0; r < model->rowCount(); ++r) {
+        const QString c2 = model->data(model->index(r, 2)).toString();
+        if (c2 == QStringLiteral("Interior"))
+            ++interiors;
+        const quint32 f = model->rowFormId(r);
+        const int n = f ? data.tes3CellRefs(f).size() : -1;
+        if (n > 0)
+            ++rowsWithRefs;
+        if (!fid && c2 == QStringLiteral("Interior") && n > 0) { fid = f; refsCount = n; }
+    }
+    qInfo() << "cell rows:" << model->rowCount() << "interiors:" << interiors
+            << "rows with embedded refs:" << rowsWithRefs;
+    QVERIFY2(fid != 0, "no interior MW cell with embedded references listed");
+    qInfo() << "cell formId" << Qt::hex << fid << "embedded refs:" << refsCount;
+
+    QSignalSpy cellSpy(&panel, &CellViewPanel::cellSelected);
+    panel.selectCellByFormId(fid);
+    QVERIFY2(cellSpy.count() == 1, "MW row selection never emitted cellSelected");
+    QCOMPARE(cellSpy.first().at(0).toUInt(), fid);   // synthetic id round-trips
+
+    QSignalSpy dblSpy(&panel, &CellViewPanel::cellDoubleClicked);
+    for (int r = 0; r < model->rowCount(); ++r) {
+        if (model->rowFormId(r) == fid) {
+            emit panel.cellTable()->doubleClicked(model->index(r, 0));
+            break;
+        }
+    }
+    QVERIFY2(dblSpy.count() == 1, "MW row double-click never emitted cellDoubleClicked");
+    QCOMPARE(dblSpy.first().at(0).toUInt(), fid);
+    RefrTableModel* refr = panel.refrModel();
+    QVERIFY(refr != nullptr);
+    QCOMPARE(refr->count(), refsCount);              // FRMR refs reached the table
+    QCOMPARE(refr->points().size(), refsCount);      // map canvas got positions
+    if (refsCount > 0)
+        QVERIFY2(refr->recordAt(0) == nullptr, "panel synthesized a fake TES4 record");
+}
 #include "test_cellviewpanel.moc"

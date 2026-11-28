@@ -27,10 +27,12 @@ bool loadData(Data& data, const QString& plugin, Messages& messages)
         return false;
     }
     // continueLoading returns true when all record groups are loaded.
+    // continueLoading processes one top-level record per call; Starfield.esm
+    // has 3.8M records, so a 10k guard falsely aborts a healthy load.
     int guard = 0;
     while (!data.continueLoading(messages))
     {
-        if (++guard > 10000)
+        if (++guard > 10000000)
         {
             LOG_ERROR("CLI: continueLoading did not terminate");
             QTextStream(stdout) << "continueLoading did not terminate\n";
@@ -157,12 +159,24 @@ int cmdSelfTest()
     const QString dir = QCoreApplication::applicationDirPath();
     const QFileInfoList tests = QDir(dir).entryInfoList(
         QStringList() << QStringLiteral("test_*.exe"), QDir::Files, QDir::Name);
+    // Diagnostics that are not QtTest suites and require explicit arguments.
+    const QStringList standaloneTests = {
+        QStringLiteral("test_fullscale_roundtrip.exe"),
+        QStringLiteral("test_meshresolve.exe"),
+        QStringLiteral("test_subrecord_diff.exe")
+    };
 
     QTextStream out(stdout);
     int passed = 0;
     int failed = 0;
     for (const QFileInfo& info : tests)
     {
+        if (standaloneTests.contains(info.fileName()))
+        {
+            out << "SKIP " << info.fileName() << " (standalone CLI)\n";
+            out.flush();
+            continue;
+        }
         QProcess process;
         process.setProcessChannelMode(QProcess::MergedChannels);
         process.start(info.absoluteFilePath());

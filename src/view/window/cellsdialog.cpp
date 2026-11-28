@@ -32,16 +32,34 @@
 #include <QLabel>
 #include <QMouseEvent>
 #include <QWheelEvent>
+#include <QPushButton>
 #include <QRect>
 #include <QSet>
 
 #include <algorithm>
 #include <cmath>
 #include <vector>
+#include <cstring>
 
 namespace
 {
 constexpr int kCellUnits = 4096;
+constexpr int kCellUnitsMW = 8192;   // Morrowind exterior cells span 8192 units
+
+// Morrowind CELL header DATA: 12-byte payload (flags + gridX + gridY); a
+// negative axis marks an interior. Mirrors test_tes3cellrefs's measured layout.
+static bool tes3GridOf(const Tes3Record& rec, qint32& gx, qint32& gy)
+{
+    for (const RawSubRecord& raw : rec.rawSubRecords) {
+        if (raw.name != NAME('DATA') || raw.data.size() < 12)
+            continue;
+        memcpy(&gx, raw.data.constData() + 4, 4);
+        memcpy(&gy, raw.data.constData() + 8, 4);
+        return true;
+    }
+    gx = gy = 0;
+    return false;
+}
 }
 
 class CellMapCanvas : public QWidget
@@ -61,18 +79,40 @@ public:
     {
         mPoints = pts;
         clearSelection();
-        update();
+        if (mCellX < 0 && mCellY < 0 && !mPoints.isEmpty())
+            setCellGrid(mCellX, mCellY);
+        else
+            update();
     }
+    int mUnit = kCellUnits;   // on-disk cell edge; Morrowind rows push 8192
+    void setCellUnit(int units) { mUnit = units; update(); }
 
     void setCellGrid(qint32 x, qint32 y)
     {
         mCellX = x;
         mCellY = y;
         mView.setWidgetSize(size());
-        mView.fitCell(x, y, size());
+        if (x < 0 && y < 0 && !mPoints.isEmpty() && width() > 10 && height() > 10)
+        {
+            double minX = mPoints[0].x(), maxX = mPoints[0].x();
+            double minY = mPoints[0].y(), maxY = mPoints[0].y();
+            for (const auto& pt : mPoints) {
+                minX = qMin(minX, pt.x());
+                maxX = qMax(maxX, pt.x());
+                minY = qMin(minY, pt.y());
+                maxY = qMax(maxY, pt.y());
+            }
+            double span = qMax(512.0, qMax(maxX - minX, maxY - minY) * 1.3);
+            double px = qMin(width() * 0.85 / span, height() * 0.85 / span);
+            mView.setCenterWorld(QPointF((minX + maxX) * 0.5, (minY + maxY) * 0.5));
+            mView.setPxPerUnit(px);
+        }
+        else
+        {
+            mView.fitCell(x, y, size(), static_cast<double>(mUnit));
+        }
         update();
     }
-
     QVector<int> selectedRows() const { return mSelectedRows; }
 
     void setSelectedRows(const QVector<int>& rows)
@@ -103,30 +143,52 @@ protected:
     {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing, true);
-        p.fillRect(rect(), Qt::black);
+        p.fillRect(rect(), QColor(24, 26, 32)); // Dark theme slate, never solid black
 
-        const QPointF tl = mView.worldToScreen(QPointF(mCellX * kCellUnits, mCellY * kCellUnits));
+        const bool isInterior = (mCellX < 0 && mCellY < 0);
         const double px = mView.pxPerUnit();
-        const QRectF cellRect(tl.x(), tl.y(), kCellUnits * px, kCellUnits * px);
-        if (cellRect.intersects(QRectF(rect())))
-        {
-            p.setPen(QPen(Qt::white, 1));
-            p.drawRect(cellRect);
 
-            if (kCellUnits * px <= 32768)
+        if (!isInterior)
+        {
+            const QPointF tl = mView.worldToScreen(QPointF(mCellX * mUnit, mCellY * mUnit));
+            const QRectF cellRect(tl.x(), tl.y(), mUnit * px, mUnit * px);
+            if (cellRect.intersects(QRectF(rect())))
             {
-                p.setPen(QPen(QColor(50, 50, 50), 1));
-                for (int u = 512; u < kCellUnits; u += 512)
-                {
-                    const double s = u * px;
-                    if (s < 6)
-                        continue;
-                    p.drawLine(QPointF(tl.x() + s, tl.y()),
-                               QPointF(tl.x() + s, tl.y() + kCellUnits * px));
-                    p.drawLine(QPointF(tl.x(), tl.y() + s),
-                               QPointF(tl.x() + kCellUnits * px, tl.y() + s));
+                p.fillRect(cellRect, QColor(36, 44, 58, 140));
+                p.setPen(QPen(QColor(80, 140, 220), 1.5));
+                p.drawRect(cellRect);
+
+                const int step = qMax(512, mUnit / 8);
+                if (step * px <= 32768) {
+                    p.setPen(QPen(QColor(48, 56, 70), 1));
+                    for (int u = step; u < mUnit; u += step)
+                    {
+                        const double s = u * px;
+                        if (s < 6) continue;
+                        p.drawLine(QPointF(tl.x() + s, tl.y()),
+                                   QPointF(tl.x() + s, tl.y() + mUnit * px));
+                        p.drawLine(QPointF(tl.x(), tl.y() + s),
+                                   QPointF(tl.x() + mUnit * px, tl.y() + s));
+                    }
                 }
             }
+        }
+        else if (!mPoints.isEmpty())
+        {
+            // Draw interior bounding frame
+            double minX = mPoints[0].x(), maxX = mPoints[0].x();
+            double minY = mPoints[0].y(), maxY = mPoints[0].y();
+            for (const auto& pt : mPoints) {
+                minX = qMin(minX, pt.x());
+                maxX = qMax(maxX, pt.x());
+                minY = qMin(minY, pt.y());
+                maxY = qMax(maxY, pt.y());
+            }
+            const QPointF tl = mView.worldToScreen(QPointF(minX - 64.0, minY - 64.0));
+            const QRectF intRect(tl.x(), tl.y(), (maxX - minX + 128.0) * px, (maxY - minY + 128.0) * px);
+            p.fillRect(intRect, QColor(38, 42, 52, 120));
+            p.setPen(QPen(QColor(120, 140, 170, 180), 1, Qt::DashLine));
+            p.drawRect(intRect);
         }
 
         for (int i = 0; i < mPoints.size(); ++i)
@@ -134,19 +196,21 @@ protected:
             const QPointF sp = mView.worldToScreen(mPoints[i]);
             if (mSelectedRows.contains(i))
             {
-                p.fillRect(QRectF(sp.x() - 3.5, sp.y() - 3.5, 7.0, 7.0),
-                           QColor(240, 220, 60));
+                p.setPen(QPen(Qt::white, 1));
+                p.setBrush(QColor(255, 220, 40));
+                p.drawEllipse(sp, 4.0, 4.0);
             }
             else
             {
-                p.fillRect(QRectF(sp.x() - 2.0, sp.y() - 2.0, 4.0, 4.0),
-                           QColor(80, 200, 120));
+                p.setPen(QPen(QColor(30, 80, 50), 0.5));
+                p.setBrush(QColor(70, 200, 120));
+                p.drawRect(QRectF(sp.x() - 2.5, sp.y() - 2.5, 5.0, 5.0));
             }
             if (i == mHoverRow)
             {
-                p.setPen(QPen(Qt::white, 1));
+                p.setPen(QPen(Qt::white, 1.5));
                 p.setBrush(Qt::NoBrush);
-                p.drawEllipse(QPointF(sp.x(), sp.y()), 3.5, 3.5);
+                p.drawEllipse(sp, 5.5, 5.5);
             }
         }
 
@@ -157,9 +221,13 @@ protected:
             p.drawRect(mMarqueeRect);
         }
 
-        p.setPen(QPen(QColor(255, 220, 0), 1));
-        p.drawText(8, 14, QStringLiteral("Cell (%1, %2)  Refs: %3")
-            .arg(mCellX).arg(mCellY).arg(mPoints.size()));
+        // Header banner pill
+        p.fillRect(QRect(0, 0, width(), 22), QColor(16, 18, 24, 220));
+        p.setPen(QPen(QColor(220, 225, 235), 1));
+        if (isInterior)
+            p.drawText(8, 15, QStringLiteral("Interior Cell | %1 References").arg(mPoints.size()));
+        else
+            p.drawText(8, 15, QStringLiteral("Cell (%1, %2) | %3 References").arg(mCellX).arg(mCellY).arg(mPoints.size()));
     }
 
     void mousePressEvent(QMouseEvent* event) override
@@ -263,11 +331,9 @@ protected:
 
     void resizeEvent(QResizeEvent* event) override
     {
-        mView.setWidgetSize(size());
+        setCellGrid(mCellX, mCellY);
         QWidget::resizeEvent(event);
-        update();
     }
-
 private:
     CellMapView mView;
     QVector<QPointF> mPoints;
@@ -324,7 +390,23 @@ QVariant CellTableModel::data(const QModelIndex& index, int role) const
         return {};
     if (index.row() < 0 || index.row() >= static_cast<int>(mRows.size()))
         return {};
-    const auto& rec = mRows[index.row()].get();
+    const CellTableModel::Row& row = mRows[index.row()];
+    if (row.t3) {
+        switch (index.column())
+        {
+        case 0: return row.t3->editorId;
+        case 1: return QStringLiteral("0x%1").arg(row.tes3FormId, 8, 16, QChar('0'));
+        case 2:
+            if (row.interior)
+                return QStringLiteral("Interior");
+            return QString("%1, %2").arg(row.gridX).arg(row.gridY);
+        case 3: return row.t3->editorId;   // MW CELL names live in the NAME subrecord
+        case 4: return {};                 // no owner cells in TES3
+        case 5: return QStringLiteral("No");   // water is a worldspace feature
+        }
+        return {};
+    }
+    const auto& rec = row.tes4();
     switch (index.column())
     {
     case 0: return rec.editorId;
@@ -357,7 +439,7 @@ const CellRecord* CellTableModel::recordAt(int row) const
 {
     if (row < 0 || row >= static_cast<int>(mRows.size()))
         return nullptr;
-    return &mRows[row].get();
+    return mRows[row].rec;   // null for TES3 rows; use rowFormId()/rowGrid() instead
 }
 
 int CellTableModel::collectionRowAt(int row) const
@@ -366,15 +448,73 @@ int CellTableModel::collectionRowAt(int row) const
         return -1;
     return mRows[row].collectionRow;
 }
+quint32 CellTableModel::rowFormId(int row) const
+{
+    if (row < 0 || row >= static_cast<int>(mRows.size()))
+        return 0;
+    if (mRows[row].t3)
+        return mRows[row].tes3FormId;   // synthetic collection key, not record.formId
+    return mRows[row].tes4().formId;
+}
 
-void CellTableModel::setWorldspace(const WorldspaceRecord* ws, bool interiorsOnly)
+void CellTableModel::rowGrid(int row, qint32& x, qint32& y) const
+{
+    if (row < 0 || row >= static_cast<int>(mRows.size())) {
+        x = y = 0;
+        return;
+    }
+    if (mRows[row].t3) {
+        x = mRows[row].gridX;
+        y = mRows[row].gridY;
+        return;
+    }
+    x = mRows[row].tes4().cellX;
+    y = mRows[row].tes4().cellY;
+}
+
+
+void CellTableModel::setWorldspace(const WorldspaceRecord* ws, bool interiorsOnly, bool exteriorsOnly)
 {
     beginResetModel();
     mAllRows.clear();
     mInteriorsOnly = interiorsOnly;
+    mExteriorsOnly = exteriorsOnly;
     mCurrentWs = ws;
     if (!mData) { endResetModel(); return; }
+    // Morrowind: every TES3 CELL record is a row (no worldspaces exist).
+    if (mData->currentGame() == GameFormat::Game::Morrowind) {
+        const auto typed = mData->allCollectionsWithTypes();
+        for (const auto& tc : typed) {
+            auto* cells3 = dynamic_cast<IdCollection<Tes3Record>*>(tc.collection);
+            if (!cells3 || tc.type != CkId::Type_Cel_)
+                continue;
+            for (int i = 0; i < cells3->size(); ++i) {
+                const Tes3Record& rec = cells3->getRecord(i).get();
+                if (rec.code != NAME('CELL'))
+                    continue;
+                qint32 gx = 0, gy = 0;
+                const bool hasGrid = tes3GridOf(rec, gx, gy);
+                const bool interior = !hasGrid || (gx < 0 && gy < 0);
+                if (interiorsOnly && !interior)   // "Interiors" mode hides exteriors
+                    continue;
+                if (exteriorsOnly && interior)    // "Morrowind" worldspace mode hides interiors
+                    continue;
+                Row r;
+                r.t3 = &rec;
+                r.collectionRow = i;
+                r.tes3FormId = cells3->getFormId(i);
+                r.gridX = interior ? -1 : gx;
+                r.gridY = interior ? -1 : gy;
+                r.interior = interior;
+                mAllRows.push_back(r);
+            }
+        }
+        applyFilter();
+        endResetModel();
+        return;
+    }
 
+    mData->ensureTypeLoaded(static_cast<int>(CkId::Type_Cel_));
     const auto& cells = mData->getCellCollection();
     const int n = cells.size();
     if (interiorsOnly)
@@ -384,7 +524,7 @@ void CellTableModel::setWorldspace(const WorldspaceRecord* ws, bool interiorsOnl
             const auto& rec = cells.getRecord(i);
             if (rec.isDeleted()) continue;
             if ((rec.get().flags & 1) != 0)
-                mAllRows.push_back(Row{ &rec.get(), i });
+                mAllRows.push_back(Row{ &rec.get(), nullptr, i });
         }
     }
     else if (!ws)
@@ -393,19 +533,20 @@ void CellTableModel::setWorldspace(const WorldspaceRecord* ws, bool interiorsOnl
         {
             const auto& rec = cells.getRecord(i);
             if (rec.isDeleted()) continue;
-            mAllRows.push_back(Row{ &rec.get(), i });
+            mAllRows.push_back(Row{ &rec.get(), nullptr, i });
         }
     }
     else
     {
         const QVector<quint32> cellIds =
             mData ? mData->cellsInWorldspace(ws->formId) : QVector<quint32>();
+        const QSet<quint32> cellSet(cellIds.begin(), cellIds.end());
         for (int i = 0; i < n; ++i)
         {
             const auto& rec = cells.getRecord(i);
             if (rec.isDeleted()) continue;
-            if (cellIds.contains(rec.get().formId))
-                mAllRows.push_back(Row{ &rec.get(), i });
+            if (cellSet.contains(rec.get().formId))
+                mAllRows.push_back(Row{ &rec.get(), nullptr, i });
         }
     }
     applyFilter();
@@ -430,10 +571,13 @@ void CellTableModel::applyFilter()
             mRows.push_back(r);
             continue;
         }
-        const auto& rec = r.get();
-        const QString formIdStr = QString("0x%1").arg(rec.formId, 8, 16, QChar('0'));
-        if (rec.editorId.contains(mFilterText, Qt::CaseInsensitive)
-            || rec.cellName.contains(mFilterText, Qt::CaseInsensitive)
+        const quint32 fid = r.t3 ? r.t3->formId : r.tes4().formId;
+        const QString edid = r.t3 ? r.t3->editorId : r.tes4().editorId;
+        // MW CELL records carry the cell name in NAME, so editorId doubles as both.
+        const QString name = r.t3 ? r.t3->editorId : r.tes4().cellName;
+        const QString formIdStr = QStringLiteral("0x%1").arg(fid, 8, 16, QChar('0'));
+        if (edid.contains(mFilterText, Qt::CaseInsensitive)
+            || name.contains(mFilterText, Qt::CaseInsensitive)
             || formIdStr.contains(mFilterText, Qt::CaseInsensitive))
         {
             mRows.push_back(r);
@@ -453,7 +597,7 @@ RefrTableModel::RefrTableModel(Data* data, QObject* parent)
 int RefrTableModel::rowCount(const QModelIndex& parent) const
 {
     if (parent.isValid()) return 0;
-    return static_cast<int>(mRows.size());
+    return mTes3Mode ? static_cast<int>(mTes3.size()) : static_cast<int>(mRows.size());
 }
 
 int RefrTableModel::columnCount(const QModelIndex& /*parent*/) const
@@ -484,6 +628,29 @@ QVariant RefrTableModel::data(const QModelIndex& index, int role) const
 {
     if (!index.isValid() || role != Qt::DisplayRole)
         return {};
+    if (mTes3Mode) {
+        // MW rows are embedded FRMR groups: value copies, no stored record.
+        if (index.row() < 0 || index.row() >= static_cast<int>(mTes3.size()))
+            return {};
+        const Tes3CellRef& t = mTes3[index.row()];
+        switch (index.column())
+        {
+        case 0: return QStringLiteral("-");   // TES3 has no form ids
+        case 1: return QString();             // placed refs have no editor id
+        case 2: return t.baseEditorId;
+        case 3: return QStringLiteral("Reference");
+        case 4: return QString("%1, %2, %3").arg(t.posX, 0, 'f', 1).arg(t.posY, 0, 'f', 1).arg(t.posZ, 0, 'f', 1);
+        case 5: {
+            const double deg = 180.0 / 3.14159265358979;   // on-disk radians -> degrees display
+            return QString("%1, %2, %3")
+                       .arg(t.rotX * deg, 0, 'f', 1).arg(t.rotY * deg, 0, 'f', 1).arg(t.rotZ * deg, 0, 'f', 1);
+        }
+        case 6: return QString::number(t.scale, 'f', 2);
+        case 7: return QStringLiteral("No");
+        case 8: return QStringLiteral("No");
+        }
+        return {};
+    }
     if (index.row() < 0 || index.row() >= static_cast<int>(mRows.size()))
         return {};
     const auto* r = mRows[index.row()];
@@ -517,19 +684,31 @@ const RefrRecord* RefrTableModel::recordAt(int row) const
         return nullptr;
     return mRows[row];
 }
+quint32 RefrTableModel::rowFormId(int row) const
+{
+    // MW placed references carry no form id of their own.
+    if (mTes3Mode || row < 0 || row >= static_cast<int>(mRows.size()))
+        return 0;
+    return mRows[row]->formId;
+}
+
 
 int RefrTableModel::count() const
 {
-    return static_cast<int>(mRows.size());
+    return mTes3Mode ? static_cast<int>(mTes3.size()) : static_cast<int>(mRows.size());
 }
 
 
 void RefrTableModel::setCell(const CellRecord* cell)
 {
     beginResetModel();
+    mTes3Mode = false;
+    mAllTes3.clear();
     mAllRows.clear();
     mAllPoints.clear();
     if (!mData || !cell) { endResetModel(); return; }
+
+    mData->ensureCellRefsLoaded(cell->formId);
 
     const auto& refrs = mData->getRefrCollection();
     const int n = refrs.size();
@@ -562,6 +741,14 @@ void RefrTableModel::setCell(const CellRecord* cell)
         mAllRows.push_back(&r);
         mAllPoints.push_back(QPointF(r.posX, r.posY));
     }
+    applyFilter();
+    endResetModel();
+}
+void RefrTableModel::setTes3Cell(quint32 cellFormId)
+{
+    beginResetModel();
+    mAllTes3 = mData ? mData->tes3CellRefs(cellFormId) : QVector<Tes3CellRef>();
+    mTes3Mode = true;
     applyFilter();
     endResetModel();
 }
@@ -622,6 +809,19 @@ void RefrTableModel::applyFilter()
 {
     mRows.clear();
     mPoints.clear();
+    if (mTes3Mode) {
+        // MW rows stay read-only: they live inside the CELL record, so table
+        // edits would have nowhere to write back.
+        for (const Tes3CellRef& t : mAllTes3) {
+            if (!mFilterText.isEmpty()
+                && !t.baseEditorId.contains(mFilterText, Qt::CaseInsensitive))
+                continue;
+            mTes3.push_back(t);
+            mPoints.push_back(QPointF(t.posX, t.posY));
+        }
+        return;
+    }
+    mTes3.clear();
     for (int i = 0; i < static_cast<int>(mAllRows.size()); ++i)
     {
         const auto* r = mAllRows[i];
@@ -654,22 +854,14 @@ CellViewPanel::CellViewPanel(Data* data, QWidget* parent)
     topBar->setContentsMargins(0, 0, 0, 0);
     topBar->addWidget(new QLabel(QStringLiteral("Worldspace:"), this));
     mWorldspaceCombo = new QComboBox(this);
-    mWorldspaceCombo->addItem(QStringLiteral("Interiors"), QStringLiteral("__INTERIORS__"));
-    mWorldspaceCombo->addItem(QStringLiteral("(All cells)"), QStringLiteral("__ALL__"));
-    if (mData)
-    {
-        const auto& ws = mData->getWorldspaceCollection();
-        const int n = ws.size();
-        for (int i = 0; i < n; ++i)
-        {
-            const auto& rec = ws.getRecord(i);
-            if (rec.isDeleted()) continue;
-            const auto& w = rec.get();
-            QString label = w.editorId.isEmpty() ? w.name : w.editorId;
-            mWorldspaceCombo->addItem(label, w.editorId);
-        }
-    }
+    refreshWorldspaces();
     topBar->addWidget(mWorldspaceCombo, 1);
+
+    auto* mapToggleBtn = new QPushButton(QStringLiteral("2D Map"), this);
+    mapToggleBtn->setCheckable(true);
+    mapToggleBtn->setChecked(false);
+    mapToggleBtn->setToolTip(QStringLiteral("Toggle optional 2D top-down cell reference map"));
+    topBar->addWidget(mapToggleBtn);
     root->addLayout(topBar);
 
     auto* splitter = new QSplitter(Qt::Horizontal, this);
@@ -692,10 +884,12 @@ CellViewPanel::CellViewPanel(Data* data, QWidget* parent)
     mCellTable->setSelectionMode(QAbstractItemView::SingleSelection);
     mCellTable->setAlternatingRowColors(true);
     mCellTable->verticalHeader()->setVisible(false);
-    mCellTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    mCellTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    mCellTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    mCellTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
+    mCellTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    mCellTable->horizontalHeader()->setStretchLastSection(true);
+    mCellTable->setColumnWidth(0, 170);
+    mCellTable->setColumnWidth(1, 86);
+    mCellTable->setColumnWidth(2, 80);
+    mCellTable->setToolTip(QStringLiteral("Click a cell to list its objects; double-click to load in Render Window"));
     leftLayout->addWidget(mCellTable, 1);
     splitter->addWidget(leftPane);
 
@@ -703,7 +897,10 @@ CellViewPanel::CellViewPanel(Data* data, QWidget* parent)
     rightSplit->setChildrenCollapsible(false);
 
     mMapCanvas = new CellMapCanvas(rightSplit);
+    mMapCanvas->setVisible(false); // Hidden by default for OG Creation Kit cell+object table workflow
     rightSplit->addWidget(mMapCanvas);
+
+    connect(mapToggleBtn, &QPushButton::toggled, mMapCanvas, &QWidget::setVisible);
 
     auto* rightBottom = new QWidget(rightSplit);
     auto* rbLayout = new QVBoxLayout(rightBottom);
@@ -711,7 +908,7 @@ CellViewPanel::CellViewPanel(Data* data, QWidget* parent)
     rbLayout->setSpacing(2);
 
     mFilterEdit = new QLineEdit(rightBottom);
-    mFilterEdit->setPlaceholderText(QStringLiteral("Filter references by ID/Base..."));
+    mFilterEdit->setPlaceholderText(QStringLiteral("Filter objects in cell by ID/Base..."));
     mFilterEdit->setClearButtonEnabled(true);
     rbLayout->addWidget(mFilterEdit);
 
@@ -723,9 +920,11 @@ CellViewPanel::CellViewPanel(Data* data, QWidget* parent)
     mRefrTable->setAlternatingRowColors(true);
     mRefrTable->setContextMenuPolicy(Qt::CustomContextMenu);
     mRefrTable->verticalHeader()->setVisible(false);
-    mRefrTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    mRefrTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    mRefrTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+    mRefrTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
+    mRefrTable->horizontalHeader()->setStretchLastSection(true);
+    mRefrTable->setColumnWidth(0, 86);
+    mRefrTable->setColumnWidth(1, 140);
+    mRefrTable->setColumnWidth(2, 180);
     rbLayout->addWidget(mRefrTable, 1);
     rightSplit->addWidget(rightBottom);
 
@@ -734,9 +933,11 @@ CellViewPanel::CellViewPanel(Data* data, QWidget* parent)
     splitter->setStretchFactor(1, 3);
     root->addWidget(splitter, 1);
 
-    setMinimumSize(600, 400);
+    setMinimumSize(320, 260);
 
     mCellModel->setWorldspace(nullptr, true); // default to Interiors
+    if (mData && mData->currentGame() == GameFormat::Game::Morrowind)
+        mMapCanvas->setCellUnit(kCellUnitsMW);   // 8192-unit exterior cells
     connect(mWorldspaceCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
         this, &CellViewPanel::onWorldspaceChanged);
     connect(mCellTable->selectionModel(), &QItemSelectionModel::currentChanged,
@@ -794,8 +995,7 @@ void CellViewPanel::selectCellByFormId(quint32 cellFormId)
     if (!mCellModel || !mCellTable) return;
     for (int r = 0; r < mCellModel->rowCount(); ++r)
     {
-        const auto* c = mCellModel->recordAt(r);
-        if (c && c->formId == cellFormId)
+        if (mCellModel->rowFormId(r) == cellFormId)
         {
             QModelIndex idx = mCellModel->index(r, 0);
             mCellTable->setCurrentIndex(idx);
@@ -836,6 +1036,56 @@ bool CellViewPanel::setCurrentWorldspace(const QString& editorId)
 }
 
 
+void CellViewPanel::refreshWorldspaces()
+{
+    if (!mWorldspaceCombo) return;
+    const QString currentSelected = mWorldspaceCombo->currentData().toString();
+    mWorldspaceCombo->blockSignals(true);
+    mWorldspaceCombo->clear();
+    mWorldspaceCombo->addItem(QStringLiteral("Interiors"), QStringLiteral("__INTERIORS__"));
+    if (mData)
+    {
+        if (mData->currentGame() == GameFormat::Game::Morrowind)
+        {
+            mWorldspaceCombo->addItem(QStringLiteral("Morrowind"), QStringLiteral("Morrowind"));
+        }
+        else
+        {
+            mData->ensureTypeLoaded(static_cast<int>(CkId::Type_WRLD_));
+            const auto& ws = mData->getWorldspaceCollection();
+            const int n = ws.size();
+            for (int i = 0; i < n; ++i)
+            {
+                const auto& rec = ws.getRecord(i);
+                if (rec.isDeleted()) continue;
+                const auto& w = rec.get();
+                QString label = w.editorId.isEmpty() ? w.name : w.editorId;
+                mWorldspaceCombo->addItem(label, w.editorId);
+            }
+        }
+    }
+    mWorldspaceCombo->addItem(QStringLiteral("(All cells)"), QStringLiteral("__ALL__"));
+    mWorldspaceCombo->blockSignals(false);
+
+    if (!currentSelected.isEmpty())
+        setCurrentWorldspace(currentSelected);
+    else
+        mWorldspaceCombo->setCurrentIndex(0);
+}
+
+void CellViewPanel::setData(Data* data)
+{
+    mData = data;
+    if (mCellModel)
+        mCellModel->setData(data);
+    if (mRefrModel)
+        mRefrModel->setData(data);
+    if (mData && mData->currentGame() == GameFormat::Game::Morrowind)
+        mMapCanvas->setCellUnit(kCellUnitsMW);
+    refreshWorldspaces();
+    onWorldspaceChanged(mWorldspaceCombo->currentIndex());
+}
+
 void CellViewPanel::onWorldspaceChanged(int index)
 {
     if (!mData || index < 0) return;
@@ -843,18 +1093,28 @@ void CellViewPanel::onWorldspaceChanged(int index)
 
     if (data == QStringLiteral("__INTERIORS__"))
     {
-        mCellModel->setWorldspace(nullptr, true);
+        mCellModel->setWorldspace(nullptr, true, false);
     }
     else if (data == QStringLiteral("__ALL__"))
     {
-        mCellModel->setWorldspace(nullptr, false);
+        mCellModel->setWorldspace(nullptr, false, false);
+    }
+    else if (mData->currentGame() == GameFormat::Game::Morrowind)
+    {
+        mCellModel->setWorldspace(nullptr, false, true);
     }
     else
     {
         const auto& wsc = mData->getWorldspaceCollection();
         int row = wsc.searchId(data);
         const WorldspaceRecord* ws = (row >= 0) ? &wsc.getRecord(row).get() : nullptr;
-        mCellModel->setWorldspace(ws, false);
+        mCellModel->setWorldspace(ws, false, false);
+    }
+    if (mCellModel && mCellModel->rowCount() > 0)
+    {
+        QModelIndex firstIdx = mCellModel->index(0, 0);
+        mCellTable->setCurrentIndex(firstIdx);
+        onCellSelected(firstIdx);
     }
 }
 
@@ -887,10 +1147,20 @@ void CellViewPanel::onCellSelected(const QModelIndex& index)
         mMapCanvas->setCellGrid(0, 0);
         return;
     }
-    const auto* cell = mCellModel->recordAt(index.row());
-    if (!cell)
-    {
-        mRefrModel->setCell(nullptr);
+    const CellRecord* cell = mCellModel ? mCellModel->recordAt(index.row()) : nullptr;
+    if (!cell) {
+        // TES3 rows: references live inside the CELL record, not in REFRs.
+        const quint32 rowFid = mCellModel ? mCellModel->rowFormId(index.row()) : 0;
+        if (rowFid) {
+            emit cellSelected(rowFid);
+            mRefrModel->setTes3Cell(rowFid);
+            mMapCanvas->setReferences(mRefrModel->points());
+            qint32 gx = 0, gy = 0;
+            mCellModel->rowGrid(index.row(), gx, gy);
+            mMapCanvas->setCellGrid(gx, gy);
+        } else {
+            mRefrModel->setCell(nullptr);
+        }
         return;
     }
     emit cellSelected(cell->formId);
@@ -902,10 +1172,10 @@ void CellViewPanel::onCellSelected(const QModelIndex& index)
 void CellViewPanel::onCellDoubleClicked(const QModelIndex& index)
 {
     if (!index.isValid() || !mCellModel) return;
-    const auto* cell = mCellModel->recordAt(index.row());
-    if (cell)
+    const quint32 fid = mCellModel ? mCellModel->rowFormId(index.row()) : 0;
+    if (fid)
     {
-        emit cellDoubleClicked(cell->formId);
+        emit cellDoubleClicked(fid);   // MW rows carry their synthetic form id here
     }
 }
 

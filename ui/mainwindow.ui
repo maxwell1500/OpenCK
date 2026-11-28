@@ -64,6 +64,7 @@
     <addaction name="actionSelectAll"/>
     <addaction name="separator"/>
     <addaction name="actionSearchAndReplace"/>
+    <addaction name="actionFindForms"/>
     <addaction name="actionFindNext"/>
     <addaction name="actionFindPrevious"/>
     <addaction name="separator"/>
@@ -94,11 +95,48 @@
       <addaction name="actionCameraSpeedFast"/>
      </widget>
      <addaction name="menuCameraSpeeds"/>
-     <addaction name="separator"/>
      <addaction name="actionRefreshViewport"/>
      <addaction name="separator"/>
-     <addaction name="actionExpandAll"/>
-     <addaction name="actionCollapseAll"/>
+     <widget class="QMenu" name="menuTheme">
+      <property name="title">
+       <string>Theme</string>
+      </property>
+      <addaction name="actionThemeDark"/>
+      <addaction name="actionThemeLight"/>
+      <addaction name="actionThemeDefault"/>
+     </widget>
+     <addaction name="menuTheme"/>
+    </widget>
+    <widget class="QMenu" name="menuWorld">
+     <property name="title">
+      <string>World</string>
+     </property>
+     <addaction name="actionWorldspaces"/>
+     <addaction name="actionCells"/>
+     <addaction name="actionWeatherLight"/>
+     <addaction name="actionWater"/>
+     <addaction name="actionRegions"/>
+     <addaction name="actionClimate"/>
+     <addaction name="actionCellTransitions"/>
+     <addaction name="separator"/>
+     <addaction name="actionNavmesh"/>
+     <widget class="QMenu" name="menuTerrain">
+      <property name="title">
+       <string>Terrain</string>
+      </property>
+      <addaction name="actionLandscapeEditing"/>
+      <addaction name="actionSaveLandscape"/>
+     </widget>
+     <addaction name="menuTerrain"/>
+     <widget class="QMenu" name="menuGalaxy">
+      <property name="title">
+       <string>Starfield / Galaxy</string>
+      </property>
+      <addaction name="actionPlanetGeneration"/>
+      <addaction name="actionStarMap"/>
+      <addaction name="actionReflectionProbes"/>
+     </widget>
+     <addaction name="menuGalaxy"/>
     </widget>
     <widget class="QMenu" name="menuCharacter">
      <property name="title">
@@ -125,99 +163,17 @@
      <addaction name="actionMagicEffects"/>
      <addaction name="actionPerks"/>
      <addaction name="separator"/>
+     <widget class="QMenu" name="menuAudio">
+      <property name="title">
+       <string>Audio</string>
+      </property>
+      <addaction name="actionSoundEditor"/>
+      <addaction name="actionAcousticSpaces"/>
+      <addaction name="actionMusicTypes"/>
+     </widget>
+     <addaction name="menuAudio"/>
+     <addaction name="separator"/>
      <addaction name="actionSettings"/>
-    </widget>
-    <widget class="QMenu" name="menuWorld">
-     <property name="title">
-      <string>World</string>
-     </property>
-     <addaction name="actionWorldspaces"/>
-     <addaction name="actionCells"/>
-     <addaction name="actionWeatherLight"/>
-     <addaction name="actionWater"/>
-     <addaction name="actionRegions"/>
-     <addaction name="actionClimate"/>
-     <addaction name="actionCellTransitions"/>
-     <addaction name="separator"/>
-     <addaction name="actionLandscapeEditing"/>
-    </widget>
-    <widget class="QMenu" name="menuObjectWindows">
-     <property name="title">
-      <string>ObjectWindows</string>
-     </property>
-     <addaction name="actionObjectWindow"/>
-     <addaction name="actionCells"/>
-     <addaction name="actionObjectPalette"/>
-     <addaction name="actionSceneView"/>
-     <addaction name="actionFindForms"/>
-    </widget>
-    <widget class="QMenu" name="menuRenderWindows">
-     <property name="title">
-      <string>RenderWindows</string>
-     </property>
-     <addaction name="action3DViewport"/>
-     <addaction name="actionPreviewWindow"/>
-     <addaction name="actionLighting"/>
-     <addaction name="actionReflectionProbes"/>
-     <addaction name="separator"/>
-     <addaction name="actionMaterialEditor"/>
-     <addaction name="actionScriptEditor"/>
-    </widget>
-    <widget class="QMenu" name="menuNavmesh">
-     <property name="title">
-      <string>Navmesh</string>
-     </property>
-     <addaction name="actionNavmesh"/>
-    </widget>
-    <widget class="QMenu" name="menuTerrain">
-     <property name="title">
-      <string>Terrain</string>
-     </property>
-     <addaction name="actionSaveLandscape"/>
-     <addaction name="actionLandscapeEditing"/>
-    </widget>
-    <widget class="QMenu" name="menuAudio">
-     <property name="title">
-      <string>Audio</string>
-     </property>
-     <addaction name="actionSoundEditor"/>
-     <addaction name="actionAcousticSpaces"/>
-     <addaction name="actionMusicTypes"/>
-    </widget>
-    <widget class="QMenu" name="menuGalaxy">
-     <property name="title">
-      <string>Galaxy</string>
-     </property>
-     <addaction name="actionPlanetGeneration"/>
-     <addaction name="actionStarMap"/>
-    </widget>
-    <widget class="QMenu" name="menuDocks">
-     <property name="title">
-      <string>Docks</string>
-     </property>
-     <addaction name="actionResetWindowLayout"/>
-     <addaction name="actionLockDocks"/>
-     <addaction name="separator"/>
-     <addaction name="actionSaveLayout"/>
-     <addaction name="actionLoadLayout"/>
-    </widget>
-    <widget class="QMenu" name="menuTheme">
-     <property name="title">
-      <string>Theme</string>
-     </property>
-     <addaction name="actionThemeDark"/>
-     <addaction name="actionThemeLight"/>
-     <addaction name="actionThemeDefault"/>
-    </widget>
-    <widget class="QMenu" name="menuHelp">
-     <property name="title">
-      <string>Help</string>
-     </property>
-     <addaction name="actionDocumentation"/>
-     <addaction name="actionShortcuts"/>
-     <addaction name="actionGameDetection"/>
-     <addaction name="separator"/>
-     <addaction name="actionAbout"/>
     </widget>
     <widget class="QMenu" name="menuPlugins">
      <property name="title">
@@ -236,23 +192,49 @@
      <addaction name="actionBnetLogout"/>
      <addaction name="actionBnetUpload"/>
     </widget>
+    <widget class="QMenu" name="menuWindow">
+     <property name="title">
+      <string>Window</string>
+     </property>
+     <addaction name="actionObjectWindow"/>
+     <addaction name="action3DViewport"/>
+     <addaction name="actionCells"/>
+     <addaction name="actionPreviewWindow"/>
+     <addaction name="actionSceneView"/>
+     <addaction name="actionObjectPalette"/>
+     <addaction name="separator"/>
+     <widget class="QMenu" name="menuDocks">
+      <property name="title">
+       <string>Layouts &amp;&amp; Docks</string>
+      </property>
+      <addaction name="actionResetWindowLayout"/>
+      <addaction name="actionLockDocks"/>
+      <addaction name="separator"/>
+      <addaction name="actionSaveLayout"/>
+      <addaction name="actionLoadLayout"/>
+     </widget>
+     <addaction name="menuDocks"/>
+    </widget>
+    <widget class="QMenu" name="menuHelp">
+     <property name="title">
+      <string>Help</string>
+     </property>
+     <addaction name="actionDocumentation"/>
+     <addaction name="actionShortcuts"/>
+     <addaction name="actionGameDetection"/>
+     <addaction name="separator"/>
+     <addaction name="actionAbout"/>
+    </widget>
     <addaction name="menuFile"/>
     <addaction name="menuEdit"/>
     <addaction name="menuView"/>
+    <addaction name="menuWorld"/>
     <addaction name="menuCharacter"/>
     <addaction name="menuGameplay"/>
-    <addaction name="menuWorld"/>
-    <addaction name="menuObjectWindows"/>
-    <addaction name="menuRenderWindows"/>
-    <addaction name="menuNavmesh"/>
-    <addaction name="menuTerrain"/>
-    <addaction name="menuAudio"/>
-    <addaction name="menuGalaxy"/>
-    <addaction name="menuDocks"/>
-    <addaction name="menuTheme"/>
-    <addaction name="menuHelp"/>
     <addaction name="menuTools"/>
     <addaction name="menuPlugins"/>
+    <addaction name="menuWindow"/>
+    <addaction name="menuHelp"/>
   </widget>
    <widget class="QToolBar" name="mainToolBar">
     <attribute name="toolBarArea">
@@ -262,12 +244,13 @@
      <bool>false</bool>
     </attribute>
     <addaction name="actionNewPlugin"/>
-    <addaction name="actionOpenButton"/>
-    <addaction name="actionSaveButton"/>
+    <addaction name="actionData"/>
+    <addaction name="actionSave"/>
     <addaction name="actionSaveAllButton"/>
+    <addaction name="actionPreferences"/>
     <addaction name="separator"/>
-    <addaction name="actionUndoButton"/>
-    <addaction name="actionRedoButton"/>
+    <addaction name="actionUndo"/>
+    <addaction name="actionRedo"/>
     <addaction name="separator"/>
     <addaction name="actionCheckOut"/>
     <addaction name="actionCheckIn"/>
@@ -340,7 +323,9 @@
        <property name="title">
         <string>Tools</string>
        </property>
+       <addaction name="actionScriptEditor"/>
        <addaction name="actionPapyrusDebugger"/>
+       <addaction name="actionMaterialEditor"/>
        <addaction name="actionFormIdEditor"/>
        <addaction name="separator"/>
        <addaction name="actionParticleEffectsEditor"/>

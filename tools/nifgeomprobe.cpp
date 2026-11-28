@@ -28,6 +28,8 @@ struct Stats {
     bool hasNonAxisAlignedRotation = false;
     int withMaterial = 0;
     QSet<QString> materials;
+    int withTexture = 0;
+    QSet<QString> textures;
 };
 
 void walk(const Nif::Node* node, Stats& s)
@@ -55,6 +57,10 @@ void walk(const Nif::Node* node, Stats& s)
         if (!shape.materialPath.isEmpty()) {
             ++s.withMaterial;
             s.materials.insert(shape.materialPath);
+        }
+        if (!shape.texture.isEmpty()) {
+            ++s.withTexture;
+            s.textures.insert(shape.texture);
         }
     }
     for (const Nif::Node* child : node->children)
@@ -84,7 +90,7 @@ int main(int argc, char** argv)
         const QString path = args.at(i);
         Nif::NifParser parser;
         if (!parser.load(path)) {
-            out << "FAIL   " << path << "\n";
+            out << "FAIL   " << path << "  " << parser.lastError() << "\n";
             continue;
         }
         ++parsed;
@@ -99,11 +105,18 @@ int main(int argc, char** argv)
             << " nonAxisAlignedRot=" << (s.hasNonAxisAlignedRotation ? 1 : 0)
             << " withMaterial=" << s.withMaterial
             << " uniqueMaterials=" << s.materials.size()
+            << " withTexture=" << s.withTexture
+            << " uniqueTextures=" << s.textures.size()
             << "  " << path << "\n";
         if (!s.materials.isEmpty()) {
             QStringList sorted(s.materials.begin(), s.materials.end());
             for (const QString& m : sorted)
                 out << "      mat " << m << "\n";
+        }
+        if (!s.textures.isEmpty()) {
+            QStringList sorted(s.textures.begin(), s.textures.end());
+            for (const QString& t : sorted)
+                out << "      tex " << t << "\n";
         }
     }
 

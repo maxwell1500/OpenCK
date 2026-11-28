@@ -80,6 +80,16 @@ struct FilePaths
         init(applicationName, game);
     }
 
+    // Exact selected install so each Document owns its asset root instead of
+    // sharing detectGames().first().
+    FilePaths(QString applicationName, GameId game, const QString& dataPath, const QString& programPath) : FilePaths(applicationName, game)
+    {
+        if (!dataPath.isEmpty())
+            dataDir.setPath(dataPath);
+        if (!programPath.isEmpty())
+            programDir.setPath(programPath);
+    }
+
     void init(QString applicationName, GameId game)
     {
         gameId = game;
@@ -214,6 +224,10 @@ struct FilePaths
     struct GameDetect {
         QString dataPath;
         GameId gameId;
+        // Install/program root kept beside the Data dir so ContentResources.zip and
+        // per-install archive resolution survive selection.
+        QString programDir;
+        QString displayName;
     };
 
     // Returns the local AppData path for storage
@@ -353,165 +367,447 @@ struct FilePaths
     static QVector<GameDetect> detectGames()
     {
         QVector<GameDetect> found;
-        QStringList searchPaths;
-
-        // Steam library paths from all sources
-        auto addSteamPath = [&](const QString& steamDir) {
-            QString commonPath = QString("%1/steamapps/common").arg(steamDir);
-            if (QDir(commonPath).exists())
-                searchPaths.append(commonPath);
-        };
 
 #ifdef _WIN32
-        // Check Steam registry for install path
-        HKEY hKey;
-        if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\Valve\\Steam", 0, KEY_READ, &hKey) == ERROR_SUCCESS)
-        {
-            char steamPath[MAX_PATH] = {};
-            DWORD size = sizeof(steamPath);
-            if (RegQueryValueExA(hKey, "InstallPath", nullptr, nullptr, (LPBYTE)steamPath, &size) == ERROR_SUCCESS)
-            {
-                QString steamDir = QString::fromUtf8(steamPath);
-                addSteamPath(steamDir);
+        // Prefer scanning Windows Programs Listing (Installed Apps & Programs registry)
+        // rather than guessing and crawling directory trees.
+        auto scanWindowsProgramsListing = [&]() -> QVector<GameDetect> {
+            QVector<GameDetect> detected;
+            QSet<QString> seenPaths;
 
-                // Parse libraryfolders.vdf for alternate libraries
-                QString vdfPath = steamDir + "/steamapps/libraryfolders.vdf";
-                QFile vdf(vdfPath);
-                if (vdf.open(QIODevice::ReadOnly | QIODevice::Text))
+            auto findDataDir = [](const QString& root, const QString& leafName) -> QString {
+                const QString direct = root + "/" + leafName;
+                if (QDir(direct).exists())
+                    return direct;
+                const QDir dir(root);
+                const QFileInfoList children = dir.entryInfoList(
+                    QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+                for (const QFileInfo& child : children)
                 {
-                    while (!vdf.atEnd())
+                    const QString nested = child.absoluteFilePath() + "/" + leafName;
+                    if (QDir(nested).exists())
+                        return nested;
+                    const QDir subDir(child.absoluteFilePath());
+                    const QFileInfoList subChildren = subDir.entryInfoList(
+                        QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+                    for (const QFileInfo& subChild : subChildren)
                     {
-                        QString line = QString::fromUtf8(vdf.readLine()).trimmed();
-                        // Find quoted paths like: "1"    "D:\\SteamLibrary"
-                        if (line.count('"') >= 4)
+                        const QString deep = subChild.absoluteFilePath() + "/" + leafName;
+                        if (QDir(deep).exists())
+                            return deep;
+                    }
+                }
+                return QString();
+            };
+
+            auto tryAddGame = [&](const QString& displayName, const QString& installPath, const QString& subkeyName) {
+                if (installPath.isEmpty() || !QDir(installPath).exists())
+                    return;
+
+                QString nameToTest = displayName.isEmpty() ? subkeyName : displayName;
+                QString nameLower = nameToTest.toLower();
+
+                GameId gameId = Game_None;
+                QString leaf = QStringLiteral("Data");
+
+                if (nameLower.contains("morrowind") || subkeyName.contains("TESMorrowind", Qt::CaseInsensitive))
+                {
+                    gameId = Game_Morrowind;
+                    leaf = QStringLiteral("Data Files");
+                }
+                else if (nameLower.contains("oblivion remastered") || subkeyName.contains("ProjectAltar", Qt::CaseInsensitive))
+                {
+                    gameId = Game_Oblivion;
+                    leaf = QStringLiteral("Data");
+                }
+                else if (nameLower.contains("oblivion") || subkeyName.contains("TESOblivion", Qt::CaseInsensitive))
+                {
+                    gameId = Game_Oblivion;
+                    leaf = QStringLiteral("Data");
+                }
+                else if (nameLower.contains("skyrim special edition") || nameLower.contains("skyrim se") || subkeyName.contains("SkyrimSE", Qt::CaseInsensitive))
+                {
+                    gameId = Game_SkyrimSpecialEdition;
+                    leaf = QStringLiteral("Data");
+                }
+                else if (nameLower.contains("skyrim anniversary edition"))
+                {
+                    gameId = Game_SkyrimAnniversaryEdition;
+                    leaf = QStringLiteral("Data");
+                }
+                else if (nameLower.contains("skyrim"))
+                {
+                    gameId = Game_Skyrim;
+                    leaf = QStringLiteral("Data");
+                }
+                else if (nameLower.contains("fallout 4") || nameLower.contains("fallout4") || subkeyName.contains("Fallout4", Qt::CaseInsensitive))
+                {
+                    gameId = Game_Fallout4;
+                    leaf = QStringLiteral("Data");
+                }
+                else if (nameLower.contains("fallout 3"))
+                {
+                    gameId = Game_Fallout3;
+                    leaf = QStringLiteral("Data");
+                }
+                else if (nameLower.contains("fallout new vegas") || nameLower.contains("fallout: new vegas") || nameLower.contains("falloutnv"))
+                {
+                    gameId = Game_FalloutNewVegas;
+                    leaf = QStringLiteral("Data");
+                }
+                else if (nameLower.contains("starfield") || subkeyName.contains("ProjectGold", Qt::CaseInsensitive))
+                {
+                    gameId = Game_Starfield;
+                    leaf = QStringLiteral("Data");
+                }
+
+                if (gameId == Game_None)
+                    return;
+
+                // If installed under WindowsApps, check if XboxGames has an unlocked/moddable Content folder for this game
+                QString effectiveRoot = installPath;
+                if (installPath.contains("WindowsApps", Qt::CaseInsensitive))
+                {
+                    const QString xboxRoot = QStringLiteral("C:/XboxGames");
+                    if (QDir(xboxRoot).exists())
+                    {
+                        QDirIterator it(xboxRoot, QDir::Dirs | QDir::NoDotAndDotDot);
+                        while (it.hasNext())
                         {
-                            int firstQuote = line.indexOf('"', 1);
-                            if (firstQuote > 0)
+                            it.next();
+                            QString xName = it.fileName().toLower();
+                            bool match = false;
+                            if (gameId == Game_Morrowind && xName.contains("morrowind")) match = true;
+                            else if (gameId == Game_Oblivion && xName.contains("oblivion")) match = true;
+                            else if ((gameId == Game_Skyrim || gameId == Game_SkyrimSpecialEdition) && xName.contains("skyrim")) match = true;
+                            else if (gameId == Game_Fallout4 && (xName.contains("fallout 4") || xName.contains("fallout4"))) match = true;
+                            else if (gameId == Game_Starfield && xName.contains("starfield")) match = true;
+
+                            if (match)
                             {
-                                int secondQuote = line.indexOf('"', firstQuote + 1);
-                                if (secondQuote > firstQuote)
+                                QString cPath = it.filePath() + "/Content";
+                                if (QDir(cPath).exists() && !findDataDir(cPath, leaf).isEmpty())
                                 {
-                                    QString value = line.mid(firstQuote + 1, secondQuote - firstQuote - 1);
-                                    if (value.contains(":") && value.contains("\\") && !value.contains("{"))
-                                    {
-                                        QString cleanPath = value.replace("\\", "/");
-                                        addSteamPath(cleanPath);
-                                    }
+                                    effectiveRoot = cPath;
+                                    break;
                                 }
                             }
                         }
                     }
-                    vdf.close();
                 }
-            }
-            RegCloseKey(hKey);
-        }
 
-        // Also check common Steam paths
-        QString programFiles = getEnvironmentVariable("PROGRAMFILES(X86)");
-        if (programFiles.isEmpty())
-            programFiles = "C:/Program Files (x86)";
-        addSteamPath(programFiles + "/Steam");
-        addSteamPath("C:/Program Files/Steam");
+                QString dataDir = findDataDir(effectiveRoot, leaf);
+                if (dataDir.isEmpty())
+                    dataDir = findDataDir(installPath, leaf);
 
-        // Check Xbox Game Pass (C:\XboxGames)
-        QString xboxGamesPath = "C:/XboxGames";
-        if (QDir(xboxGamesPath).exists())
-        {
-            QDirIterator xboxIt(xboxGamesPath, QDir::Dirs | QDir::NoDotAndDotDot);
-            while (xboxIt.hasNext())
+                if (!dataDir.isEmpty() && QDir(dataDir).exists())
+                {
+                    QString norm = QDir::toNativeSeparators(dataDir).toLower();
+                    if (!seenPaths.contains(norm))
+                    {
+                        seenPaths.insert(norm);
+                        detected.append({dataDir, gameId, effectiveRoot, displayName.isEmpty() ? nameToTest : displayName});
+                    }
+                }
+            };
+
+            auto readRegString = [](HKEY hKey, const wchar_t* valName) -> QString {
+                wchar_t buf[1024] = {};
+                DWORD size = sizeof(buf);
+                DWORD type = 0;
+                if (RegQueryValueExW(hKey, valName, nullptr, &type, reinterpret_cast<LPBYTE>(buf), &size) == ERROR_SUCCESS)
+                {
+                    if (type == REG_SZ || type == REG_EXPAND_SZ)
+                        return QString::fromWCharArray(buf);
+                }
+                return QString();
+            };
+
+            // 1. Uninstall registry keys (64-bit and 32-bit views)
+            struct RegKeyQuery {
+                HKEY root;
+                const wchar_t* subkey;
+                REGSAM samDesired;
+            };
+            const QVector<RegKeyQuery> uninstallKeys = {
+                {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", KEY_READ | KEY_WOW64_64KEY},
+                {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", KEY_READ | KEY_WOW64_32KEY},
+                {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", KEY_READ},
+            };
+
+            for (const auto& uq : uninstallKeys)
             {
-                xboxIt.next();
-                QString dirName = xboxIt.fileName();
-                // Map Xbox folder names to game Data paths
-                QString dataPath;
-                GameId gameId = Game_None;
-
-                // Check for Data subfolder (Xbox games have Content subfolder structure)
-                QString contentPath = xboxIt.filePath() + "/Content";
-                if (!QDir(contentPath).exists())
-                    contentPath = xboxIt.filePath();
-
-                if (dirName.contains("Skyrim Special Edition"))
+                HKEY hKey = nullptr;
+                if (RegOpenKeyExW(uq.root, uq.subkey, 0, uq.samDesired, &hKey) == ERROR_SUCCESS)
                 {
-                    dataPath = contentPath + "/Data";
-                    gameId = Game_SkyrimSpecialEdition;
+                    DWORD numSubKeys = 0;
+                    if (RegQueryInfoKeyW(hKey, nullptr, nullptr, nullptr, &numSubKeys, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS)
+                    {
+                        wchar_t subName[256];
+                        for (DWORD i = 0; i < numSubKeys; ++i)
+                        {
+                            DWORD nameLen = 256;
+                            if (RegEnumKeyExW(hKey, i, subName, &nameLen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS)
+                            {
+                                HKEY hSub = nullptr;
+                                if (RegOpenKeyExW(hKey, subName, 0, uq.samDesired, &hSub) == ERROR_SUCCESS)
+                                {
+                                    QString displayName = readRegString(hSub, L"DisplayName");
+                                    QString installLoc = readRegString(hSub, L"InstallLocation");
+                                    if (installLoc.isEmpty())
+                                        installLoc = readRegString(hSub, L"InstallSource");
+                                    if (installLoc.isEmpty())
+                                    {
+                                        QString icon = readRegString(hSub, L"DisplayIcon");
+                                        if (!icon.isEmpty())
+                                        {
+                                            icon = icon.split(',').first().remove('"');
+                                            if (icon.endsWith(".exe", Qt::CaseInsensitive))
+                                                installLoc = QFileInfo(icon).absolutePath();
+                                        }
+                                    }
+                                    tryAddGame(displayName, installLoc, QString::fromWCharArray(subName));
+                                    RegCloseKey(hSub);
+                                }
+                            }
+                        }
+                    }
+                    RegCloseKey(hKey);
                 }
-                else if (dirName.contains("Morrowind"))
-                {
-                    dataPath = contentPath + "/Data Files";
-                    gameId = Game_Morrowind;
-                }
-                else if (dirName.contains("Oblivion"))
-                {
-                    dataPath = contentPath + "/Data";
-                    gameId = Game_Oblivion;
-                }
-                else if (dirName.contains("Fallout 4"))
-                {
-                    dataPath = contentPath + "/Data";
-                    gameId = Game_Fallout4;
-                }
-                else if (dirName.contains("Fallout 3"))
-                {
-                    dataPath = contentPath + "/Data";
-                    gameId = Game_Fallout3;
-                }
-                else if (dirName.contains("Fallout New Vegas") || dirName.contains("FalloutNV"))
-                {
-                    dataPath = contentPath + "/Data";
-                    gameId = Game_FalloutNewVegas;
-                }
-                else if (dirName == "Starfield")
-                {
-                    dataPath = contentPath + "/Data";
-                    gameId = Game_Starfield;
-                }
-
-                if (gameId != Game_None && QDir(dataPath).exists())
-                    found.append({dataPath, gameId});
             }
-        }
-#else
-        addSteamPath(getEnvironmentVariable("HOME") + "/.local/share/Steam");
+
+            // 2. Windows AppModel Packages (Xbox Game Pass & Windows Store Apps)
+            const QVector<RegKeyQuery> appModelKeys = {
+                {HKEY_CURRENT_USER, L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages", KEY_READ},
+                {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\PackageRepository\\Packages", KEY_READ},
+            };
+            for (const auto& am : appModelKeys)
+            {
+                HKEY hKey = nullptr;
+                if (RegOpenKeyExW(am.root, am.subkey, 0, am.samDesired, &hKey) == ERROR_SUCCESS)
+                {
+                    DWORD numSubKeys = 0;
+                    if (RegQueryInfoKeyW(hKey, nullptr, nullptr, nullptr, &numSubKeys, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS)
+                    {
+                        wchar_t subName[512];
+                        for (DWORD i = 0; i < numSubKeys; ++i)
+                        {
+                            DWORD nameLen = 512;
+                            if (RegEnumKeyExW(hKey, i, subName, &nameLen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS)
+                            {
+                                HKEY hSub = nullptr;
+                                if (RegOpenKeyExW(hKey, subName, 0, am.samDesired, &hSub) == ERROR_SUCCESS)
+                                {
+                                    QString displayName = readRegString(hSub, L"DisplayName");
+                                    QString pkgRoot = readRegString(hSub, L"PackageRootFolder");
+                                    if (pkgRoot.isEmpty())
+                                        pkgRoot = readRegString(hSub, L"Path");
+                                    tryAddGame(displayName, pkgRoot, QString::fromWCharArray(subName));
+                                    RegCloseKey(hSub);
+                                }
+                            }
+                        }
+                    }
+                    RegCloseKey(hKey);
+                }
+            }
+
+            // 3. Bethesda Softworks registry keys
+            for (REGSAM sam : {KEY_READ | KEY_WOW64_64KEY, KEY_READ | KEY_WOW64_32KEY})
+            {
+                HKEY hKey = nullptr;
+                if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Bethesda Softworks", 0, sam, &hKey) == ERROR_SUCCESS)
+                {
+                    DWORD numSubKeys = 0;
+                    if (RegQueryInfoKeyW(hKey, nullptr, nullptr, nullptr, &numSubKeys, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS)
+                    {
+                        wchar_t subName[256];
+                        for (DWORD i = 0; i < numSubKeys; ++i)
+                        {
+                            DWORD nameLen = 256;
+                            if (RegEnumKeyExW(hKey, i, subName, &nameLen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS)
+                            {
+                                HKEY hSub = nullptr;
+                                if (RegOpenKeyExW(hKey, subName, 0, sam, &hSub) == ERROR_SUCCESS)
+                                {
+                                    QString instPath = readRegString(hSub, L"Installed Path");
+                                    tryAddGame(QString::fromWCharArray(subName), instPath, QString::fromWCharArray(subName));
+                                    RegCloseKey(hSub);
+                                }
+                            }
+                        }
+                    }
+                    RegCloseKey(hKey);
+                }
+            }
+
+            // 4. GOG installed games
+            for (REGSAM sam : {KEY_READ | KEY_WOW64_64KEY, KEY_READ | KEY_WOW64_32KEY})
+            {
+                HKEY hKey = nullptr;
+                if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\GOG.com\\Games", 0, sam, &hKey) == ERROR_SUCCESS)
+                {
+                    DWORD numSubKeys = 0;
+                    if (RegQueryInfoKeyW(hKey, nullptr, nullptr, nullptr, &numSubKeys, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS)
+                    {
+                        wchar_t subName[256];
+                        for (DWORD i = 0; i < numSubKeys; ++i)
+                        {
+                            DWORD nameLen = 256;
+                            if (RegEnumKeyExW(hKey, i, subName, &nameLen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS)
+                            {
+                                HKEY hSub = nullptr;
+                                if (RegOpenKeyExW(hKey, subName, 0, sam, &hSub) == ERROR_SUCCESS)
+                                {
+                                    QString gName = readRegString(hSub, L"gameName");
+                                    QString gPath = readRegString(hSub, L"path");
+                                    tryAddGame(gName, gPath, QString::fromWCharArray(subName));
+                                    RegCloseKey(hSub);
+                                }
+                            }
+                        }
+                    }
+                    RegCloseKey(hKey);
+                }
+            }
+
+            return detected;
+        };
+
+        found = scanWindowsProgramsListing();
 #endif
 
-        // Define known game folder names for Steam/common paths
-        struct FolderMap {
-            QString name;
-            GameId gameId;
-            QString dataSub;
-        };
-        QVector<FolderMap> knownFolders = {
-            {"Skyrim", Game_Skyrim, QStringLiteral("Data")},
-            {"Skyrim Special Edition", Game_SkyrimSpecialEdition, QStringLiteral("Data")},
-            {"Skyrim Anniversary Edition", Game_SkyrimAnniversaryEdition, QStringLiteral("Data")},
-            {"Oblivion", Game_Oblivion, QStringLiteral("Data")},
-            {"Fallout 4", Game_Fallout4, QStringLiteral("Data")},
-            {"Fallout 3 GOTY", Game_Fallout3, QStringLiteral("Data")},
-            {"Fallout New Vegas", Game_FalloutNewVegas, QStringLiteral("Data")},
-            {"Starfield", Game_Starfield, QStringLiteral("Data")},
-            // Steam's Morrowind keeps its content in "Data Files", not "Data".
-            {"Morrowind", Game_Morrowind, QStringLiteral("Data Files")},
-        };
-
-        // Search Steam library paths for known game folders
-        for (const auto& basePath : searchPaths)
+        // Fallback: search known folder paths only if registry listing yielded no results
+        if (found.isEmpty())
         {
-            QDir baseDir(basePath);
-            if (!baseDir.exists())
-                continue;
+            QStringList searchPaths;
+            auto addSteamPath = [&](const QString& steamDir) {
+                QString commonPath = QString("%1/steamapps/common").arg(steamDir);
+                if (QDir(commonPath).exists())
+                    searchPaths.append(commonPath);
+            };
 
-            for (const auto& folder : knownFolders)
+#ifdef _WIN32
+            QString programFiles = getEnvironmentVariable("PROGRAMFILES(X86)");
+            if (programFiles.isEmpty())
+                programFiles = "C:/Program Files (x86)";
+            addSteamPath(programFiles + "/Steam");
+            addSteamPath("C:/Program Files/Steam");
+
+            QString xboxGamesPath = "C:/XboxGames";
+            if (QDir(xboxGamesPath).exists())
             {
-                QString gameDir = baseDir.absolutePath() + "/" + folder.name;
-                QString dataDir = gameDir + "/" + folder.dataSub;
-                if (QDir(dataDir).exists())
+                QDirIterator xboxIt(xboxGamesPath, QDir::Dirs | QDir::NoDotAndDotDot);
+                while (xboxIt.hasNext())
                 {
-                    found.append({dataDir, folder.gameId});
+                    xboxIt.next();
+                    QString dirName = xboxIt.fileName();
+                    QString dataPath;
+                    GameId gameId = Game_None;
+                    QString contentPath = xboxIt.filePath() + "/Content";
+                    if (!QDir(contentPath).exists())
+                        contentPath = xboxIt.filePath();
+
+                    auto findDataDir = [](const QString& root, const QString& leaf) -> QString {
+                        const QString direct = root + "/" + leaf;
+                        if (QDir(direct).exists())
+                            return direct;
+                        const QDir dir(root);
+                        const QFileInfoList children = dir.entryInfoList(
+                            QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+                        for (const QFileInfo& child : children)
+                        {
+                            const QString nested = child.absoluteFilePath() + "/" + leaf;
+                            if (QDir(nested).exists())
+                                return nested;
+                        }
+                        return QString();
+                    };
+
+                    if (dirName.contains("Skyrim Special Edition"))
+                    {
+                        dataPath = findDataDir(contentPath, "Data");
+                        gameId = Game_SkyrimSpecialEdition;
+                    }
+                    else if (dirName.contains("Morrowind"))
+                    {
+                        dataPath = findDataDir(contentPath, "Data Files");
+                        gameId = Game_Morrowind;
+                    }
+                    else if (dirName.contains("Oblivion"))
+                    {
+                        dataPath = findDataDir(contentPath, "Data");
+                        if (dataPath.isEmpty())
+                        {
+                            const QString remastered = contentPath
+                                + "/OblivionRemastered/Content/Dev/ObvData/Data";
+                            if (QDir(remastered).exists())
+                                dataPath = remastered;
+                        }
+                        gameId = Game_Oblivion;
+                    }
+                    else if (dirName.contains("Fallout 4"))
+                    {
+                        dataPath = findDataDir(contentPath, "Data");
+                        gameId = Game_Fallout4;
+                    }
+                    else if (dirName.contains("Fallout 3"))
+                    {
+                        dataPath = findDataDir(contentPath, "Data");
+                        gameId = Game_Fallout3;
+                    }
+                    else if (dirName.contains("Fallout New Vegas") || dirName.contains("FalloutNV"))
+                    {
+                        dataPath = findDataDir(contentPath, "Data");
+                        gameId = Game_FalloutNewVegas;
+                    }
+                    else if (dirName == "Starfield")
+                    {
+                        dataPath = findDataDir(contentPath, "Data");
+                        gameId = Game_Starfield;
+                    }
+
+                    if (gameId != Game_None && QDir(dataPath).exists())
+                        found.append({dataPath, gameId, contentPath, dirName});
+                }
+            }
+#else
+            addSteamPath(getEnvironmentVariable("HOME") + "/.local/share/Steam");
+#endif
+
+            struct FolderMap {
+                QString name;
+                GameId gameId;
+                QString dataSub;
+            };
+            QVector<FolderMap> knownFolders = {
+                {"Skyrim", Game_Skyrim, QStringLiteral("Data")},
+                {"Skyrim Special Edition", Game_SkyrimSpecialEdition, QStringLiteral("Data")},
+                {"Skyrim Anniversary Edition", Game_SkyrimAnniversaryEdition, QStringLiteral("Data")},
+                {"Oblivion", Game_Oblivion, QStringLiteral("Data")},
+                {"Fallout 4", Game_Fallout4, QStringLiteral("Data")},
+                {"Fallout 3 GOTY", Game_Fallout3, QStringLiteral("Data")},
+                {"Fallout New Vegas", Game_FalloutNewVegas, QStringLiteral("Data")},
+                {"Starfield", Game_Starfield, QStringLiteral("Data")},
+                {"Morrowind", Game_Morrowind, QStringLiteral("Data Files")},
+            };
+
+            for (const auto& basePath : searchPaths)
+            {
+                QDir baseDir(basePath);
+                if (!baseDir.exists())
+                    continue;
+
+                for (const auto& folder : knownFolders)
+                {
+                    QString gameDir = baseDir.absolutePath() + "/" + folder.name;
+                    QString dataDir = gameDir + "/" + folder.dataSub;
+                    if (QDir(dataDir).exists())
+                        found.append({dataDir, folder.gameId, gameDir, folder.name});
                 }
             }
         }
+
 
         // Morrowind is special - check OpenMW path
         QString homeDir = getEnvironmentVariable("HOME");
@@ -555,6 +851,30 @@ struct FilePaths
 
         return deduped;
     }
+    // Install root for a selected Data dir: detected installs carry it; a manually
+    // browsed dir only counts when its parent holds Tools/ContentResources.zip.
+    static QString programDirFor(GameId game, const QString& dataPath)
+    {
+        for (const auto& g : detectGames())
+            if (g.gameId == game && QDir(g.dataPath) == QDir(dataPath))
+                return g.programDir;
+        QDir parent(QDir(dataPath).absolutePath() + "/..");
+        if (QFile::exists(parent.absolutePath() + "/Tools/ContentResources.zip"))
+            return parent.absolutePath();
+        // shortcut: one level up only; upgrade to walking ancestors if installs nest deeper.
+        return QString();
+    }
 };
+
+// Default paths for callers that predate the per-document handoff (same detection as before).
+inline FilePaths defaultFilePaths()
+{
+    return FilePaths(QCoreApplication::applicationName());
+}
+
+inline FilePaths pathsFor(GameId game, const QString& dataDir, const QString& programDir)
+{
+    return FilePaths(QCoreApplication::applicationName(), game, dataDir, programDir);
+}
 
 #endif // FILEPATH_H

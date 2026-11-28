@@ -5,6 +5,8 @@
 #include "../../components/tier1_components.hpp"
 #include "../../components/tier2_components.hpp"
 
+#include <cstring>
+
 void BookRecord::initComponents()
 {
     components.clear();
@@ -38,17 +40,17 @@ void BookRecord::load(ESMReader& esm, bool)
                 flagsSpelling = sub;
                 break;
             case 'DATA':
+            {
                 hasData = true;
-                if (esm.subLeft() >= 8)
-                {
-                    dataValue = esm.readType<quint32>();
-                    dataWeight = esm.readType<float>();
-                }
-                else if (esm.subLeft() > 0)
-                {
-                    esm.skip(static_cast<int>(esm.subLeft()));
-                }
+                QByteArray data;
+                esm.readRawSubData(data);
+                if (data.size() >= 4)
+                    std::memcpy(&dataValue, data.constData(), 4);
+                if (data.size() >= 8)
+                    std::memcpy(&dataWeight, data.constData() + 4, 4);
+                dataExtra = data.mid(8);
                 break;
+            }
             default:
             {
                 RawSubRecord raw;
@@ -84,6 +86,16 @@ void BookRecord::save(ESMWriter& esm) const
         esm.endSubRecord();
     };
 
+    const auto writeData = [&]()
+    {
+        esm.startSubRecord('DATA');
+        esm.writeType<quint32>(dataValue);
+        esm.writeType<float>(dataWeight);
+        if (!dataExtra.isEmpty())
+            esm.writeRawData(dataExtra.constData(), dataExtra.size());
+        esm.endSubRecord();
+    };
+
     bool wroteEdid = false, wroteFlags = false, wroteData = false;
     for (NAME sub : loadOrder)
     {
@@ -98,10 +110,7 @@ void BookRecord::save(ESMWriter& esm) const
             case 'DATA':
                 if (!wroteData && (hasData || dataValue != 0 || dataWeight != 0.0f))
                 {
-                    esm.startSubRecord('DATA');
-                    esm.writeType<quint32>(dataValue);
-                    esm.writeType<float>(dataWeight);
-                    esm.endSubRecord();
+                    writeData();
                     wroteData = true;
                 }
                 break;
@@ -118,10 +127,7 @@ void BookRecord::save(ESMWriter& esm) const
         writeFlags();
     if (!wroteData && (hasData || dataValue != 0 || dataWeight != 0.0f))
     {
-        esm.startSubRecord('DATA');
-        esm.writeType<quint32>(dataValue);
-        esm.writeType<float>(dataWeight);
-        esm.endSubRecord();
+        writeData();
     }
 
     replay.writeLeftover(esm);
@@ -143,6 +149,7 @@ void BookRecord::blank()
     flagsWidth = 4;
     dataValue = 0;
     dataWeight = 0.0f;
+    dataExtra.clear();
     hasData = false;
     initComponents();
 }

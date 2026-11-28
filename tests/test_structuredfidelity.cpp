@@ -14,6 +14,7 @@
 #include "../../libs/files/esm/worldspacerecord.hpp"
 #include "../../libs/files/esm/Inforecord.hpp"
 #include "../../libs/files/esm/Actirecord.hpp"
+#include "../../libs/files/esm/tactrecord.hpp"
 #include "../../libs/files/esm/Bookrecord.hpp"
 #include "../../libs/files/esm/msttrecord.hpp"
 #include "../../libs/files/esm/furnrecord.hpp"
@@ -184,6 +185,7 @@ private:
         case 'INFO': { InfoRecord r; handleRecord(n, "INFO", r); break; }
         case 'ACTI': { ActiRecord r; handleRecord(n, "ACTI", r); break; }
         case 'BOOK': { BookRecord r; handleRecord(n, "BOOK", r); break; }
+        case 'TACT': { TactRecord r; handleRecord(n, "TACT", r); break; }
         case 'MSTT': { MsttRecord r; handleRecord(n, "MSTT", r); break; }
         case 'FURN': { FurnRecord r; handleRecord(n, "FURN", r); break; }
         case 'ENCH': { EnchRecord r; handleRecord(n, "ENCH", r); break; }

@@ -21,6 +21,7 @@ public:
     Strings();
 
     void load(QString filename, const FilePaths& paths, const QString& language = "English");
+    bool save(QString filename, const FilePaths& paths, const QString& language = "English");
 
     QString get(Type type, unsigned int index) const;
     bool set(Type type, unsigned int index, const QString& entry);

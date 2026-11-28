@@ -30,7 +30,8 @@ void PerkRecord::load(ESMReader& esm, bool)
         switch (sub)
         {
             case 'EDID': editorId = esm.readZString(); break;
-            case 'FNAM': case 'FLAG':
+            case 'FNAM': fnamPath = esm.readZString(); hasFnam = true; break;
+            case 'FLAG':
                 flags = esm.readSubU32(&flagsWidth);
                 hasFlags = true;
                 flagsSpelling = sub;
@@ -80,7 +81,7 @@ void PerkRecord::save(ESMWriter& esm) const
         esm.endSubRecord();
     };
 
-    bool wroteEdid = false, wroteFlags = false;
+    bool wroteEdid = false, wroteFlags = false, wroteFnam = false;
     int descIdx = 0;
     for (NAME sub : loadOrder)
     {
@@ -89,7 +90,12 @@ void PerkRecord::save(ESMWriter& esm) const
             case 'EDID':
                 if (!wroteEdid) { esm.writeSubZString('EDID', editorId); wroteEdid = true; }
                 break;
-            case 'FNAM': case 'FLAG':
+            case 'FNAM':
+                if (!wroteFnam && (hasFnam || !fnamPath.isEmpty()))
+                    esm.writeSubZString('FNAM', fnamPath);
+                wroteFnam = true;
+                break;
+            case 'FLAG':
                 if (!wroteFlags && (hasFlags || flags != 0)) { writeFlags(); wroteFlags = true; }
                 break;
             case 'DESC':
@@ -117,6 +123,8 @@ void PerkRecord::save(ESMWriter& esm) const
     }
     if (descRaws.isEmpty() && !description.isEmpty())
         esm.writeSubZString('DESC', description);
+    if (!wroteFnam && (hasFnam || !fnamPath.isEmpty()))
+        esm.writeSubZString('FNAM', fnamPath);
 
     replay.writeLeftover(esm);
 }
@@ -129,10 +137,12 @@ void PerkRecord::blank()
     description.clear();
     requirements.clear();
     iconPath.clear();
+    fnamPath.clear();
     conditions.clear();
     rawSubRecords.clear();
     loadOrder.clear();
     hasFlags = false;
+    hasFnam = false;
     flagsSpelling = NAME('FNAM');
     flagsWidth = 4;
     descRaws.clear();

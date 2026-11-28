@@ -20,6 +20,7 @@ public:
     static void applyDefaultTheme(QApplication& app);
 
     static Theme currentTheme();
+    static bool isDarkTheme();
     static QString themeName(Theme theme);
     static Theme themeFromName(const QString& name);
 
@@ -34,9 +35,12 @@ public:
     static void applyScale(QApplication& app, Scale scale);
 
 private:
+    static void captureDefaults(const QApplication& app);
     static void reapply(QApplication& app);
     static Theme sCurrentTheme;
     static Scale sCurrentScale;
+    static bool sDefaultsCaptured;
+    static int sBasePointSize;
 };
 
 #endif // THEMEMANAGER_HPP

@@ -74,6 +74,8 @@ void ShortcutManager::init()
     registerShortcut("Validate",         "Utility", CKShortcuts::Validate);
     registerShortcut("ToggleGrid",       "Utility", CKShortcuts::ToggleGrid);
     registerShortcut("ToggleBoundingBoxes", "Utility", CKShortcuts::ToggleBoundingBoxes);
+    registerShortcut("ToggleWireframe",  "Utility", CKShortcuts::ToggleWireframe);
+    registerShortcut("CommandPalette",   "Utility", CKShortcuts::CommandPalette);
 
     // Navigation
     registerShortcut("NextRecord",       "Navigation", CKShortcuts::NextRecord);

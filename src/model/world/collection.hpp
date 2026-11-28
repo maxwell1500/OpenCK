@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <type_traits>
 
-#include <QMap>
+#include <QHash>
 #include <QVector>
 
 template<typename T, typename = void>
@@ -80,7 +80,7 @@ class Collection : public BaseCollection
 {
 private:
     QVector<Record<ESXRecord>> records;
-    QMap<QString, int> indexes;
+    QHash<QString, int> indexes;
     QVector<Column<ESXRecord>*> columns;
     mutable QVector<quint32> mDeletedFormIds;
 
@@ -88,9 +88,10 @@ private:
     Collection& operator=(const Collection&) = delete;
 
 protected:
-    const QMap<QString, int>& getIdMap() const;
+    const QHash<QString, int>& getIdMap() const;
 
 public:
+    void reserve(int count) { records.reserve(count); indexes.reserve(count); }
     const QVector<Record<ESXRecord>>& getRecords() const;
 
     bool reorderRowsImp(int baseIndex, const QVector<int>& newOrder);
@@ -172,7 +173,7 @@ Collection<ESXRecord, IdAccessorT>::Collection()
 }
 
 template<typename ESXRecord, typename IdAccessorT>
-const QMap<QString, int>& Collection<ESXRecord, IdAccessorT>::getIdMap() const
+const QHash<QString, int>& Collection<ESXRecord, IdAccessorT>::getIdMap() const
 {
     return indexes;
 }
@@ -384,17 +385,14 @@ void Collection<ESXRecord, IdAccessorT>::removeRows(int index, int count)
             if (it.value() >= index + count)
             {
                 it.value() -= count;
-                it++;
             }
             else
             {
-                indexes.erase(it++);
+                it = indexes.erase(it);
+                continue;
             }
         }
-        else
-        {
-            ++it;
-        }
+        ++it;
     }
 }
 
@@ -430,7 +428,7 @@ template<typename ESXRecord, typename IdAccessorT>
 int Collection<ESXRecord, IdAccessorT>::searchId(const QString& id) const
 {
     QString lowerId = id.toLower();
-    QMap<QString, int>::const_iterator it = indexes.find(lowerId);
+    auto it = indexes.constFind(lowerId);
 
     if (it == indexes.end())
     {
@@ -447,7 +445,7 @@ QVector<QString> Collection<ESXRecord, IdAccessorT>::getIds(bool listDeleted) co
 {
     QVector<QString> ids;
 
-    for (QMap<QString, int>::const_iterator it = indexes.begin(); it != indexes.end(); ++it)
+    for (auto it = indexes.cbegin(); it != indexes.cend(); ++it)
     {
         if (listDeleted || !records.at(it.value()).isDeleted())
         {
@@ -472,7 +470,7 @@ void Collection<ESXRecord, IdAccessorT>::insertRecord(const BaseRecord& record, 
 
     if (index < static_cast<int>(records.size() - 1))
     {
-        for (QMap<QString, int>::iterator it = indexes.begin(); it != indexes.end(); ++it)
+        for (auto it = indexes.begin(); it != indexes.end(); ++it)
         {
             if (it.value() >= index)
             {

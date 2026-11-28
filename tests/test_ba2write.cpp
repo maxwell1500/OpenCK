@@ -19,6 +19,7 @@ private slots:
     void initTestCase();
     void testWriteReadCompressed();
     void testWriteReadStored();
+    void testWriteReadVersion1Fo4();
 };
 
 void TestBa2Write::initTestCase()
@@ -115,6 +116,40 @@ void TestBa2Write::testWriteReadStored()
             ? QByteArray("RAW").repeated(1000) : QByteArray("DDS").repeated(800);
         QCOMPARE(got, want);
         QVERIFY(!e.compressed);
+    }
+    QFile::remove(archive);
+}
+void TestBa2Write::testWriteReadVersion1Fo4()
+{
+    const QString archive = QStringLiteral("C:/Users/max/AppData/Local/Temp/opencode/ba2write/test_fo4_v1.ba2");
+    QFile::remove(archive);
+
+    QStringList inputs;
+    inputs << writeTempInput("scripts/test_script.pex", QByteArray("PEXDATA").repeated(400))
+           << writeTempInput("interface/hud.swf", QByteArray("SWFDATA").repeated(300));
+
+    Ba2Archive writer;
+    QVERIFY(writer.create(inputs, archive, /*compress=*/true, "GNRL", QString(), /*version=*/1));
+
+    QVERIFY(QFileInfo::exists(archive));
+    Ba2Archive reader;
+    QVERIFY(reader.open(archive));
+    QCOMPARE(reader.fileCount(), static_cast<quint32>(2));
+
+    const QString outDir = QStringLiteral("C:/Users/max/AppData/Local/Temp/opencode/ba2write/out_fo4");
+    QDir().mkpath(outDir);
+    for (quint32 i = 0; i < reader.fileCount(); ++i)
+    {
+        const auto& e = reader.entries().at(static_cast<int>(i));
+        const QString out = outDir + "/" + QFileInfo(e.relativePath).fileName();
+        QVERIFY(reader.extract(i, out));
+        QFile f(out);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QByteArray got = f.readAll();
+        f.close();
+        const QByteArray want = (e.relativePath.endsWith("test_script.pex"))
+            ? QByteArray("PEXDATA").repeated(400) : QByteArray("SWFDATA").repeated(300);
+        QCOMPARE(got, want);
     }
     QFile::remove(archive);
 }

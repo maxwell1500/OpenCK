@@ -23,6 +23,7 @@
 #include <QKeyEvent>
 
 #include "papyruscompiler.hpp"
+#include "thememanager.hpp"
 #include "../../model/tools/papyrusprevalidator.hpp"
 #include "../../model/tools/papyrustypechecker.hpp"
 #include "../../model/tools/papyruslanguageserver.hpp"
@@ -83,21 +84,22 @@ class PapyrusHighlighter : public QSyntaxHighlighter
 public:
     PapyrusHighlighter(QTextDocument* parent = nullptr) : QSyntaxHighlighter(parent)
     {
-        KeywordFormat.setForeground(Qt::blue);
+        const bool dark = ThemeManager::isDarkTheme();
+        KeywordFormat.setForeground(dark ? QColor(0x56, 0x9c, 0xd6) : Qt::blue);
         KeywordFormat.setFontWeight(QFont::Bold);
 
-        ControlFlowFormat.setForeground(QColor(0, 0, 160));
+        ControlFlowFormat.setForeground(dark ? QColor(0xc5, 0x86, 0xc0) : QColor(0, 0, 160));
         ControlFlowFormat.setFontWeight(QFont::Bold);
 
-        TypeFormat.setForeground(Qt::darkCyan);
+        TypeFormat.setForeground(dark ? QColor(0x4e, 0xc9, 0xb0) : Qt::darkCyan);
         TypeFormat.setFontWeight(QFont::Bold);
 
-        StringFormat.setForeground(Qt::darkGreen);
+        StringFormat.setForeground(dark ? QColor(0xce, 0x91, 0x78) : Qt::darkGreen);
 
-        CommentFormat.setForeground(Qt::darkGray);
+        CommentFormat.setForeground(dark ? QColor(0x6a, 0x99, 0x55) : Qt::darkGray);
         CommentFormat.setFontItalic(true);
 
-        NumberFormat.setForeground(Qt::darkYellow);
+        NumberFormat.setForeground(dark ? QColor(0xb5, 0xce, 0xa8) : Qt::darkYellow);
 
         keywordPatterns << "ScriptName" << "EndScript" << "Function" << "EndFunction"
                        << "Event" << "EndEvent" << "Property" << "EndProperty" << "Variable"

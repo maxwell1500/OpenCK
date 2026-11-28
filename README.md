@@ -7,9 +7,9 @@
 - **Build**: See [docs/BUILD.md](docs/BUILD.md)
 - **Usage**: See [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - **Architecture**: See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- **Roadmap**: See [ROADMAP.md](ROADMAP.md)
-- **Implementation Plan**: See [docs/UNIFIED_PLAN.md](docs/UNIFIED_PLAN.md)
-- **Status**: See [STATUS.md](STATUS.md)
+- **Roadmap**: See [parity.md](parity.md)
+- **Status / remaining work**: See [REMAINING.md](REMAINING.md)
+- **Changelog**: See [CHANGELOG.md](CHANGELOG.md)
 
 ## Supported Games
 
@@ -20,6 +20,12 @@
 - Fallout: New Vegas
 - Fallout 4
 - Starfield
+
+End-to-end fixture coverage on the release machine is Skyrim SE, Fallout 4,
+Oblivion Remastered, Morrowind, and Starfield. Fallout 3, Fallout: New Vegas,
+and Skyrim LE share the Gamebryo reader path but were not installed for this
+release's fixture matrix; treat them as format-supported, not
+release-verified.
 
 ## Features
 
@@ -49,7 +55,17 @@
 
 ## Build & Test
 
-102 automated tests cover the record formats, components, archive readers/writers, undo system, and tooling. Run the full suite from `build/bin/Debug/` — every `test_*.exe` should exit 0.
+The registered CTest suite has 168 targets covering record formats,
+components, archive readers/writers, undo, viewport rendering, and tooling.
+Run it from the build directory:
+
+```powershell
+ctest --output-on-failure
+```
+
+`openck --cli selftest` runs every QTest executable and skips the three
+standalone diagnostics that require explicit arguments
+(`test_fullscale_roundtrip`, `test_meshresolve`, `test_subrecord_diff`).
 
 ## License
 

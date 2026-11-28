@@ -40,7 +40,8 @@ class Document : public QObject
 
 public:
     Document(const QStringList& contentFiles, const QString& savePath, bool isNew,
-             const NewPluginOptions& options = NewPluginOptions());
+             const NewPluginOptions& options = NewPluginOptions(),
+             const FilePaths& paths = defaultFilePaths());
     ~Document();
 
     void save(const QString& savePath);

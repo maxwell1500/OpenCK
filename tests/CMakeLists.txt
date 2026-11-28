@@ -267,6 +267,19 @@ target_link_libraries(test_cellviewpanel PRIVATE openck_view openck_model openck
 target_include_directories(test_cellviewpanel PRIVATE ${TEST_INCLUDE_DIRS})
 openck_add_test(test_cellviewpanel)
 
+# Viewport renderer gates: real QOpenGLWidget child on a live context, GLSL 1.30
+# programs, and a grabbed framebuffer that must show mesh pixels.
+add_executable(test_viewport_render test_viewport_render.cpp)
+target_link_libraries(test_viewport_render PRIVATE openck_view openck_model openck_files test_stubs Qt6::Test Qt6::Widgets Qt6::OpenGL OpenGL32)
+target_include_directories(test_viewport_render PRIVATE ${TEST_INCLUDE_DIRS})
+openck_add_test(test_viewport_render)
+
+# Per-family viewport mesh gates (Oblivion / Skyrim SE / Starfield)
+add_executable(test_viewport_families test_viewport_families.cpp)
+target_link_libraries(test_viewport_families PRIVATE openck_view openck_model openck_files test_stubs Qt6::Test Qt6::Widgets Qt6::OpenGL OpenGL32)
+target_include_directories(test_viewport_families PRIVATE ${TEST_INCLUDE_DIRS})
+openck_add_test(test_viewport_families)
+
 # Phase 3: canonical Creation Kit menu bar and ADS dock layout
 add_executable(test_mainwindow test_mainwindow.cpp)
 target_link_libraries(test_mainwindow PRIVATE openck_view openck_model openck_files test_stubs ads::qtadvanceddocking-qt6 Qt6::Test Qt6::Widgets Qt6::OpenGL OpenGL32)
@@ -371,6 +384,13 @@ add_executable(test_assetresolver test_assetresolver.cpp)
 target_link_libraries(test_assetresolver PRIVATE openck_model test_stubs Qt6::Test)
 target_include_directories(test_assetresolver PRIVATE ${TEST_INCLUDE_DIRS})
 openck_add_test(test_assetresolver)
+
+# Shipped-mesh load: real indexed geometry and textures from each generation's
+# NIF reader. Skips per case when the install is absent.
+add_executable(test_nifrealgeometry test_nifrealgeometry.cpp)
+target_link_libraries(test_nifrealgeometry PRIVATE openck_files openck_model test_stubs Qt6::Test)
+target_include_directories(test_nifrealgeometry PRIVATE ${TEST_INCLUDE_DIRS})
+openck_add_heavy_test(test_nifrealgeometry)
 
 # INI reader, resource-archive config, and external-data collection planning.
 # Self-contained: builds its own archives and INI files, so it needs no game
@@ -947,6 +967,13 @@ target_link_libraries(test_tes3data PRIVATE openck_esm Qt6::Test)
 target_include_directories(test_tes3data PRIVATE ${TEST_INCLUDE_DIRS})
 openck_add_test(test_tes3data)
 
+# Placed-reference extraction from real Morrowind.esm CELL records: parsed FRMR
+# group counts + base-object -> model resolution (exterior + interior samples).
+add_executable(test_tes3cellrefs test_tes3cellrefs.cpp)
+target_link_libraries(test_tes3cellrefs PRIVATE openck_model test_stubs Qt6::Test)
+target_include_directories(test_tes3cellrefs PRIVATE ${TEST_INCLUDE_DIRS})
+openck_add_test(test_tes3cellrefs)
+
 # Structured-save fidelity gate (record save() vs source body, verbatim bypassed)
 add_executable(test_structuredfidelity test_structuredfidelity.cpp)
 target_link_libraries(test_structuredfidelity PRIVATE openck_esm Qt6::Test)
@@ -1174,6 +1201,12 @@ set(OPENCK_STANDALONE_TOOLS
     test_fullscale_roundtrip
     test_meshresolve
     test_subrecord_diff)
+
+foreach(_opt_test IN ITEMS test_starfieldesm test_groundtruth test_subrecord_roundtrip test_btdterrain test_hknpphysicssystem)
+    if(TARGET ${_opt_test} AND NOT ${_opt_test} IN_LIST OPENCK_CTEST_TARGETS)
+        list(APPEND OPENCK_STANDALONE_TOOLS ${_opt_test})
+    endif()
+endforeach()
 
 add_custom_target(all_tests DEPENDS copy_ads_dll
     ${OPENCK_CTEST_TARGETS}

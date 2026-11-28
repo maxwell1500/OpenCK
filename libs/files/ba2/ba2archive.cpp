@@ -760,7 +760,8 @@ bool Ba2Archive::extractTextureToBytes(quint32 index, QByteArray& ddsOut) const
 }
 
 bool Ba2Archive::create(const QStringList& filePaths, const QString& outputPath,
-                        bool compress, const QString& archiveType, const QString& sourceRoot)
+                        bool compress, const QString& archiveType, const QString& sourceRoot,
+                        quint32 version)
 {
     if (filePaths.isEmpty()) {
         LOG_ERROR("BA2 create: no files to archive");
@@ -768,7 +769,7 @@ bool Ba2Archive::create(const QStringList& filePaths, const QString& outputPath,
     }
 
     if (archiveType.toUpper() == "DX10")
-        return createDx10(filePaths, outputPath, compress, sourceRoot);
+        return createDx10(filePaths, outputPath, compress, sourceRoot, version);
 
     QFile outFile(outputPath);
     if (!outFile.open(QIODevice::WriteOnly)) {
@@ -823,10 +824,10 @@ bool Ba2Archive::create(const QStringList& filePaths, const QString& outputPath,
     }
 
     const quint32 n = static_cast<quint32>(inputs.size());
-    constexpr quint32 HDR_SIZE = 32;
+    const quint32 hdrSize = (version >= 2) ? 32 : 24;
     constexpr quint32 RECORD_SIZE = 36;
     const quint32 recordsSize = n * RECORD_SIZE;
-    const quint32 nameTableOffset = HDR_SIZE + recordsSize;
+    const quint32 nameTableOffset = hdrSize + recordsSize;
 
     // Name table: u16 length (incl NUL) + bytes, per file.
     QVector<QByteArray> nameBytes;
@@ -898,18 +899,19 @@ bool Ba2Archive::create(const QStringList& filePaths, const QString& outputPath,
         tableEntries.append(entry);
     }
 
-    // --- BTDX v2 header (32 bytes) ---
+    // --- BTDX header (24 bytes for v1, 32 bytes for v2+) ---
     out.writeRawData("BTDX", 4);                 // magic
-    quint32 version = 2;
     out << version;
     QByteArray typeBytes = archiveType.toLatin1().leftJustified(4, ' ', true);
     out.writeRawData(typeBytes.data(), 4);       // GNRL
     out << n;                                    // file count
     out << static_cast<quint64>(nameTableOffset);
-    quint32 one = 1;
-    out << one;
-    quint32 zero = 0;
-    out << zero;
+    if (version >= 2) {
+        quint32 one = 1;
+        out << one;
+        quint32 zero = 0;
+        out << zero;
+    }
 
     // File records.
     for (const auto& entry : tableEntries) {
@@ -947,7 +949,7 @@ bool Ba2Archive::create(const QStringList& filePaths, const QString& outputPath,
 }
 
 bool Ba2Archive::createDx10(const QStringList& filePaths, const QString& outputPath, bool compress,
-                            const QString& sourceRoot)
+                            const QString& sourceRoot, quint32 version)
 {
     struct InputTexture {
         QString relativePath;
@@ -1008,10 +1010,10 @@ bool Ba2Archive::createDx10(const QStringList& filePaths, const QString& outputP
     out.setByteOrder(QDataStream::LittleEndian);
 
     const quint32 n = static_cast<quint32>(inputs.size());
-    constexpr quint32 HDR_SIZE = 32;
+    const quint32 hdrSize = (version >= 2) ? 32 : 24;
     // Each file: one 24-byte DX10 record + one 24-byte chunk (all mips in one chunk).
     const quint32 recordsSize = n * 48;
-    const quint32 nameTableOffset = HDR_SIZE + recordsSize;
+    const quint32 nameTableOffset = hdrSize + recordsSize;
 
     QVector<QByteArray> nameBytes;
     nameBytes.reserve(n);
@@ -1072,14 +1074,16 @@ bool Ba2Archive::createDx10(const QStringList& filePaths, const QString& outputP
         chunks.append(entry);
     }
 
-    // BTDX v2 header (32 bytes).
+    // BTDX header (24 bytes for v1, 32 bytes for v2+).
     out.writeRawData("BTDX", 4);
-    out << static_cast<quint32>(2);              // version 2 (zlib)
+    out << static_cast<quint32>(version);
     out.writeRawData("DX10", 4);
     out << n;
     out << static_cast<quint64>(nameTableOffset);
-    out << static_cast<quint32>(1);
-    out << static_cast<quint32>(0);
+    if (version >= 2) {
+        out << static_cast<quint32>(1);
+        out << static_cast<quint32>(0);
+    }
 
     // DX10 records + chunks.
     for (int i = 0; i < inputs.size(); ++i)

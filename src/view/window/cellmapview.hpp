@@ -32,9 +32,10 @@ public:
     QPointF worldToScreen(const QPointF& world) const;
     QPointF screenToWorld(const QPointF& screen) const;
 
-    // Center cell (gx, gy) and pick pxPerUnit so the 4096-unit cell
-    // square fits with 10% margin. No-op if widgetSize is empty.
-    void fitCell(int gx, int gy, const QSize& widgetSize);
+    // Center cell (gx, gy) and pick pxPerUnit so the cell square fits with a
+    // 10% margin; \p cellUnits is the on-disk cell edge in game units (4096
+    // for TES4, 8192 for Morrowind exterior cells).
+    void fitCell(int gx, int gy, const QSize& widgetSize, double cellUnits = kCellUnits);
 
     // Pan by a screen-space delta in pixels (positive dx pans right).
     void panByPixels(const QPointF& deltaPx);

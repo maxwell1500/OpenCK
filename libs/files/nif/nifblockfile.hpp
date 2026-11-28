@@ -143,7 +143,11 @@ public:
     // with no size table, where count() is 0 because the payloads could not be
     // split: declaredBlockCount() is the number of blocks in the file,
     // count() is how many can be handed out individually.
-    int declaredBlockCount() const { return mTypeIndex.size(); }
+    int declaredBlockCount() const
+    {
+        return mTypeIndex.isEmpty() ? static_cast<int>(mDeclaredBlocks)
+                                    : mTypeIndex.size();
+    }
 
     // Resolved class name of declared block i. Valid whether or not the
     // container could be split, so it still answers "what is in this file".
@@ -279,6 +283,10 @@ void reset();
     // understood and the walk lands exactly on the trailing root table, so a
     // partial or wrong result is never used.
     bool splitBlockRegion(const QByteArray& raw, int startPos, QString& error);
+    // The same for a NetImmerse 4.x container: there the type name is inline in
+    // front of every payload, and the walk has to land exactly on the end of the
+    // region.
+    bool splitNetImmerseBlockRegion(const QByteArray& raw, int startPos, QString& error);
 
     quint32 mVersion = 0x14020007;
     quint32 mUserVersion = 0;
@@ -297,6 +305,10 @@ void reset();
     QByteArray mMaxFilepath;
     QStringList mBlockTypes;
     QVector<quint16> mTypeIndex;
+    /// Block count the header declared. Only nonzero for a container whose
+    /// blocks carry their type inline and so have no type table to size the
+    /// count from.
+    quint32 mDeclaredBlocks = 0;
     QVector<quint32> mBlockSize;
     QStringList mStrings;
     quint32 mMaxStringLen = 0;

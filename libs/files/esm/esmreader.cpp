@@ -18,8 +18,72 @@ ESMReader::ESMReader(const QString& path, const FilePaths& filePaths)
 
 ESMReader::~ESMReader()
 {
+    if (m_zstream)
+    {
+        auto* zs = static_cast<z_stream*>(m_zstream);
+        inflateEnd(zs);
+        delete zs;
+        m_zstream = nullptr;
+    }
     // QFile unmaps its views when closed/destroyed; m_mapped becomes stale
     // by then but is never dereferenced again.
+}
+
+void ESMReader::openMemorySlice(const uchar* mapped, qint64 startOff, qint64 endOff,
+                                bool isTes3, quint32 recHeaderExtra, bool isLocalised)
+{
+    m_mapped = mapped;
+    m_mappedSize = endOff;
+    m_pos = startOff;
+    m_tes3 = isTes3;
+    mRecHeaderExtra = recHeaderExtra;
+    m_inDecomp = false;
+    m_decompSize = 0;
+    m_decompPos = 0;
+    esm.size = endOff;
+    esm.left = qMax<qint64>(0, endOff - startOff);
+    esm.recLeft = 0;
+    esm.subLeft = 0;
+    esm.inCompressedBuffer = false;
+    esm.localised = isLocalised;
+}
+
+bool ESMReader::scanTopLevelGrups(QVector<TopLevelGrup>& out) const
+{
+    out.clear();
+    if (!m_mapped || m_tes3 || m_pos < 0 || m_pos >= m_mappedSize)
+        return false;
+
+    const qint64 headerLen = 20 + static_cast<qint64>(mRecHeaderExtra);
+    qint64 pos = m_pos;
+    while (pos + headerLen <= m_mappedSize)
+    {
+        quint32 rawName = 0;
+        quint32 grupSize = 0;
+        quint32 rawLabel = 0;
+        quint32 grupType = 0;
+        memcpy(&rawName, m_mapped + pos, 4);
+        if (swapName(rawName) != NAME('GRUP'))
+            return false;
+        memcpy(&grupSize, m_mapped + pos + 4, 4);
+        memcpy(&rawLabel, m_mapped + pos + 8, 4);
+        memcpy(&grupType, m_mapped + pos + 12, 4);
+        if (grupSize < static_cast<quint32>(headerLen) || grupType != 0)
+            return false;
+
+        qint64 end = pos + static_cast<qint64>(grupSize);
+        if (end > m_mappedSize)
+            end = m_mappedSize;
+
+        TopLevelGrup g;
+        g.label = swapName(rawLabel);
+        g.grupStart = pos;
+        g.bodyStart = pos + headerLen;
+        g.grupEnd = end;
+        out.append(g);
+        pos = end;
+    }
+    return !out.isEmpty() && pos == m_mappedSize;
 }
 
 void ESMReader::startStream()
@@ -33,7 +97,7 @@ void ESMReader::open()
     m_mappedSize = 0;
     m_pos = 0;
     m_inDecomp = false;
-    m_decompData.clear();
+    m_decompSize = 0;
     m_decompPos = 0;
 
     if (!esm.file.open(QIODevice::ReadOnly))
@@ -60,8 +124,27 @@ void ESMReader::open()
     {
         notifyFailure("not a valid ESM file!");
     }
+    if (!m_tes3 && m_mapped) {
+        quint32 firstRecSize = 0;
+        peekBytesAt(4, &firstRecSize, 4);
+        auto nameLikeAt = [&](qint64 off) -> bool {
+            char nm[5] = {};
+            if (!peekBytesAt(off, nm, 4))
+                return false;
+            for (int k = 0; k < 4; ++k)
+                if (nm[k] < 'A' || nm[k] > 'Z')
+                    return false;
+            quint32 sz = 0;
+            peekBytesAt(off + 4, &sz, 4);
+            return sz != 0 && sz < (1u << 28);
+        };
+        const bool shortOk = nameLikeAt(20 + qint64(firstRecSize));
+        const bool longOk = nameLikeAt(24 + qint64(firstRecSize));
+        mRecHeaderExtra = (shortOk && !longOk) ? 0 : 4;
+    }
 
     header.load(*this);
+    endCurrentRecord();
     esm.recCount = header.numRecords;
 
     if (header.flags.test(FileFlag::Localized))
@@ -69,18 +152,32 @@ void ESMReader::open()
         esm.localised = true;
     }
 
-    qDebug() << "ESMReader::open: posAfterHeader=" << m_pos
-             << "recLeft=" << esm.recLeft
-             << "subLeft=" << esm.subLeft
-             << "fileSize=" << esm.size;
 }
 
+static bool plausibleZlibRecord(const uchar* body, qint64 size)
+{
+    if (!body || size < 6)
+        return false;
+    const quint32 uncomp = quint32(body[0]) | (quint32(body[1]) << 8)
+                         | (quint32(body[2]) << 16) | (quint32(body[3]) << 24);
+    // Bethesda framing: u32 uncompressed size then a zlib stream. Validate the
+    // full CMF/FLG pair rather than assuming compression shrinks the payload:
+    // tiny records legitimately expand (30 bytes -> 38 on disk). Vanilla TES4
+    // masters (Oblivion) set flag bit 0x40000 for unrelated reasons, so the
+    // zlib header check is what distinguishes a real compressed record.
+    const quint8 cmf = body[4];
+    const quint8 flg = body[5];
+    const bool zlibHeader = cmf == 0x78
+        && ((static_cast<unsigned>(cmf) * 256u + flg) % 31u == 0)
+        && (flg & 0x20u) == 0;
+    return uncomp >= 1u && uncomp <= (1u << 27) && zlibHeader;
+}
 void ESMReader::readRaw(char* dest, qint64 len)
 {
     if (m_inDecomp)
     {
-        const qint64 avail = (m_decompPos >= 0 && m_decompPos < m_decompData.size())
-            ? m_decompData.size() - m_decompPos : 0;
+        const qint64 avail = (m_decompPos >= 0 && m_decompPos < m_decompSize)
+            ? m_decompSize - m_decompPos : 0;
         const qint64 n = qMin(len, avail);
         if (n > 0)
             memcpy(dest, m_decompData.constData() + m_decompPos, static_cast<size_t>(n));
@@ -135,9 +232,20 @@ QByteArray ESMReader::lastRecordBody() const
 
 void ESMReader::buildRecordIndex(QVector<RecordIndexEntry>& out)
 {
+    struct GrupFrame
+    {
+        qint64 end;
+        quint32 cellFid;
+        quint32 wsFid;
+    };
+    QVector<GrupFrame> grupStack;
+
     while (true)
     {
         const qint64 pos = m_pos;
+        while (!grupStack.isEmpty() && pos >= grupStack.last().end)
+            grupStack.pop_back();
+
         quint32 rawName = 0;
         if (!peekBytesAt(pos, &rawName, 4))
             break;
@@ -146,10 +254,33 @@ void ESMReader::buildRecordIndex(QVector<RecordIndexEntry>& out)
             break;
         if (name == NAME('GRUP'))
         {
-            // GRUP header is 24 bytes (TES4) or 16 bytes (TES3); the records
-            // inside it are scanned on the next iterations, so the group's
-            // own size is irrelevant.
-            m_pos = pos + (m_tes3 ? 16 : 24);
+            if (m_tes3)
+            {
+                m_pos = pos + 16;
+                continue;
+            }
+            quint32 grupSize = 0;
+            quint32 label = 0;
+            quint32 grupType = 0;
+            if (!peekBytesAt(pos + 4, &grupSize, 4) ||
+                !peekBytesAt(pos + 8, &label, 4) ||
+                !peekBytesAt(pos + 12, &grupType, 4))
+                break;
+
+            quint32 cellFid = grupStack.isEmpty() ? 0 : grupStack.last().cellFid;
+            quint32 wsFid = grupStack.isEmpty() ? 0 : grupStack.last().wsFid;
+            if (grupType == 1)
+            {
+                wsFid = label;
+                cellFid = 0;
+            }
+            else if (grupType == 6 || grupType == 8 || grupType == 9 || grupType == 10)
+            {
+                cellFid = label;
+            }
+            if (grupSize >= 24)
+                grupStack.push_back({ pos + static_cast<qint64>(grupSize), cellFid, wsFid });
+            m_pos = pos + 24;
             continue;
         }
         quint32 size = 0;
@@ -169,7 +300,9 @@ void ESMReader::buildRecordIndex(QVector<RecordIndexEntry>& out)
                 break;
             m_pos = pos + 24 + size;
         }
-        out.push_back({ name, id, pos });
+        const quint32 parentCellId = grupStack.isEmpty() ? 0 : grupStack.last().cellFid;
+        const quint32 parentWorldspaceId = grupStack.isEmpty() ? 0 : grupStack.last().wsFid;
+        out.push_back({ name, id, pos, parentCellId, parentWorldspaceId });
         if (m_pos > m_mappedSize)
             m_pos = m_mappedSize;
     }
@@ -186,7 +319,7 @@ NAME ESMReader::readName()
     // If a decompression buffer is open but fully consumed, the previous
     // record is done — switch back to the file so this read gets the next
     // record, regardless of how the caller drained the buffer.
-    if (m_inDecomp && m_decompPos >= m_decompData.size())
+    if (m_inDecomp && m_decompPos >= m_decompSize)
     {
         restoreStreamFromCompression();
     }
@@ -226,7 +359,8 @@ void ESMReader::skipGrupHeader()
     readType<quint8>(true);        // vc month
     readType<quint8>(true);        // recent user
     readType<quint8>(true);        // current user
-    readType<quint32>(true);    // unknown
+    if (recHeaderExtra())
+        readType<quint32>(true);    // unknown (24-byte header variant only)
 }
 
 RecHeader ESMReader::readHeader()
@@ -272,8 +406,13 @@ RecHeader ESMReader::readHeader()
     header.vcMonth = readType<quint8>(true);
     header.vcLastUser = readType<quint8>(true);
     header.vcCurrUser = readType<quint8>(true);
-    header.version = readType<quint16>(true);
-    header.unknown = readType<quint16>(true);
+    if (mRecHeaderExtra) {
+        header.version = readType<quint16>(true);
+        header.unknown = readType<quint16>(true);
+    } else {
+        header.version = 0;
+        header.unknown = 0;
+    }
 
     // Snapshot the on-disk payload span before any decompression consumes
     // it, so the verbatim path can copy the exact bytes later.
@@ -283,7 +422,9 @@ RecHeader ESMReader::readHeader()
     // Detect compressed records (Starfield/Skyrim/FO4 use zlib).
     // Flag 0x00040000 = record data is zlib-compressed.
     constexpr quint32 FLAG_COMPRESSED = 0x00040000;
-    if (header.flags.val & FLAG_COMPRESSED)
+    if (header.flags.val & FLAG_COMPRESSED
+        && plausibleZlibRecord(m_mapped ? m_mapped + mLastRecordBodyOff : nullptr,
+                               static_cast<qint64>(header.size)))
     {
         decompressCurrentRecord(static_cast<int>(header.size));
     }
@@ -296,76 +437,73 @@ void ESMReader::decompressCurrentRecord(int compressedSize)
     // Compressed record layout (Bethesda):
     //   4 bytes: uncompressed size (LE uint32)
     //   N bytes: zlib-compressed data (0x78 0x9C + deflate + 4-byte adler32)
-    // The `compressedSize` parameter is the size from the record header,
-    // which equals 4 + N.
-
-    if (compressedSize <= 4)
+    // Zero-copy path: feed zlib directly from the memory-mapped file and reuse
+    // a single persistent z_stream + scratch buffer across records.
+    if (compressedSize <= 4 || !m_mapped || m_pos < 0 || m_pos + compressedSize > m_mappedSize)
     {
-        throw std::runtime_error("Compressed record too small");
+        throw std::runtime_error("Compressed record too small or out of bounds");
     }
 
-    // Read the entire compressed payload (4-byte size header + zlib stream).
-    int payloadSize = compressedSize;
-    QByteArray zlibData(payloadSize, '\0');
-    readRaw(zlibData.data(), payloadSize);
+    const uchar* payloadPtr = m_mapped + m_pos;
+    m_pos += compressedSize;
+    esm.left -= compressedSize;
+    esm.recLeft -= compressedSize;
 
-    // Update left/recLeft/subLeft counters to reflect the file bytes consumed.
-    esm.left -= payloadSize;
-    esm.recLeft -= payloadSize;
+    const quint32 uncompressedSize = static_cast<quint32>(payloadPtr[0])
+        | (static_cast<quint32>(payloadPtr[1]) << 8)
+        | (static_cast<quint32>(payloadPtr[2]) << 16)
+        | (static_cast<quint32>(payloadPtr[3]) << 24);
 
-    // Read the 4-byte uncompressed size from the start of the zlib data.
-    quint32 uncompressedSize = static_cast<quint8>(zlibData[0])
-        | (static_cast<quint8>(zlibData[1]) << 8)
-        | (static_cast<quint8>(zlibData[2]) << 16)
-        | (static_cast<quint8>(zlibData[3]) << 24);
+    if (m_decompData.size() < static_cast<int>(uncompressedSize))
+        m_decompData.resize(static_cast<int>(uncompressedSize));
 
-    // Decompress using zlib (skipping the 4-byte LE size header).
-    QByteArray zlibStream = zlibData.mid(4);
-    QByteArray decompressed(static_cast<int>(uncompressedSize), '\0');
-
-    z_stream zs = {};
-    zs.next_in = reinterpret_cast<Bytef*>(zlibStream.data());
-    zs.avail_in = static_cast<uInt>(zlibStream.size());
-    zs.next_out = reinterpret_cast<Bytef*>(decompressed.data());
-    zs.avail_out = static_cast<uInt>(decompressed.size());
-
-    if (inflateInit(&zs) != Z_OK)
+    auto* zs = static_cast<z_stream*>(m_zstream);
+    if (!zs)
     {
-        throw std::runtime_error("Failed to initialize zlib decompression");
+        zs = new z_stream{};
+        if (inflateInit(zs) != Z_OK)
+        {
+            delete zs;
+            throw std::runtime_error("Failed to initialize zlib decompression");
+        }
+        m_zstream = zs;
+    }
+    else
+    {
+        inflateReset(zs);
     }
 
-    // Use Z_NO_FLUSH loop until all input is consumed.
-    int res = Z_OK;
-    while (res == Z_OK && zs.avail_in > 0)
-    {
-        res = inflate(&zs, Z_NO_FLUSH);
-    }
-    inflateEnd(&zs);
+    const uInt streamSize = static_cast<uInt>(compressedSize - 4);
+    zs->next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(payloadPtr + 4));
+    zs->avail_in = streamSize;
+    zs->next_out = reinterpret_cast<Bytef*>(m_decompData.data());
+    zs->avail_out = static_cast<uInt>(uncompressedSize);
 
-    if (res != Z_STREAM_END && zs.total_out != uncompressedSize)
+    int res = inflate(zs, Z_FINISH);
+    if (res != Z_STREAM_END && zs->total_out != uncompressedSize)
+    {
+        while (res == Z_OK && zs->avail_in > 0 && zs->avail_out > 0)
+            res = inflate(zs, Z_NO_FLUSH);
+    }
+
+    if (res != Z_STREAM_END && zs->total_out != uncompressedSize)
     {
         throw std::runtime_error(
             QString("Failed to decompress record (compressed=%1 bytes, expected uncompressed=%2, zlib res=%3, got %4)")
-                .arg(zlibStream.size())
+                .arg(streamSize)
                 .arg(uncompressedSize)
                 .arg(res)
-                .arg(zs.total_out)
+                .arg(zs->total_out)
                 .toStdString());
     }
 
-    m_decompData = decompressed.left(static_cast<int>(zs.total_out));
-
-    // Set recLeft to the actual decompressed size so the load loop drains correctly.
-    esm.recLeft = m_decompData.size();
+    m_decompSize = static_cast<int>(zs->total_out);
+    esm.recLeft = m_decompSize;
     esm.subLeft = 0;
 
-    // Switch reads to the decompressed buffer. While reading it, forward()
-    // must not double-count bytes against esm.left (the compressed payload
-    // was already charged above).
     m_decompPos = 0;
     m_inDecomp = true;
     esm.inCompressedBuffer = true;
-
 }
 
 void ESMReader::restoreStreamFromCompression()
@@ -375,7 +513,7 @@ void ESMReader::restoreStreamFromCompression()
         return;
     }
     m_inDecomp = false;
-    m_decompData.clear();
+    m_decompSize = 0;
     m_decompPos = 0;
     esm.inCompressedBuffer = false;
     // recLeft should be 0 (the entire decompressed buffer was consumed) at
@@ -581,6 +719,16 @@ qint64 ESMReader::filePos() const
     return m_pos;
 }
 
+void ESMReader::endCurrentRecord()
+{
+    if (m_inDecomp)
+        restoreStreamFromCompression();
+    // Resync the cursor from readHeader()'s exact body span instead of trusting
+    // where a structured subrecord walk happened to stop (Header::load overshoots
+    // by trailing fields on vanilla TES4 masters, mis-framing every later record).
+    if (mLastRecordBodyOff >= 0 && mLastRecordBodySize > 0)
+        seekTo(mLastRecordBodyOff + mLastRecordBodySize);
+}
 void ESMReader::seekTo(qint64 pos)
 {
     m_pos = pos;

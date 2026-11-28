@@ -24,6 +24,16 @@ void StatRecord::load(ESMReader& esm, bool)
         NAME sub = esm.readNSubHeader();
         if (sub == 0) break;
         loadOrder.append(sub);
+        if (sub == 'MNAM')
+        {
+            // STAT MNAM is a LOD model list, not a single path; keep the
+            // whole payload instead of letting TESModel read it as a ZString.
+            RawSubRecord raw;
+            raw.name = sub;
+            esm.readRawSubData(raw.data);
+            rawSubRecords.push_back(raw);
+            continue;
+        }
         bool handled = false;
         for (auto& c : components.all())
         {
@@ -89,8 +99,7 @@ void StatRecord::save(ESMWriter& esm) const
     QHash<NAME, int> rawCursor;
 
     bool wroteEdid = false, wroteFlags = false, wroteModel = false,
-        wroteLodModel = false, wroteIcon = false, wroteSmallIcon = false,
-        wroteLodFlags = false;
+        wroteIcon = false, wroteSmallIcon = false, wroteLodFlags = false;
 
     for (NAME sub : loadOrder)
     {
@@ -114,11 +123,6 @@ void StatRecord::save(ESMWriter& esm) const
                 if (!wroteModel && model && !model->modelPath.isEmpty())
                     esm.writeSubZString(NAME('MODL'), model->modelPath);
                 wroteModel = true;
-                break;
-            case 'MNAM':
-                if (!wroteLodModel && model && !model->lodModelPath.isEmpty())
-                    esm.writeSubZString(NAME('MNAM'), model->lodModelPath);
-                wroteLodModel = true;
                 break;
             case 'ICON':
                 if (!wroteIcon && tex && !tex->iconPath.isEmpty())
@@ -156,8 +160,6 @@ void StatRecord::save(ESMWriter& esm) const
         esm.writeSubData<quint32>(flagsSpelling, flags);
     if (!wroteModel && model && !model->modelPath.isEmpty())
         esm.writeSubZString(NAME('MODL'), model->modelPath);
-    if (!wroteLodModel && model && !model->lodModelPath.isEmpty())
-        esm.writeSubZString(NAME('MNAM'), model->lodModelPath);
     if (!wroteIcon && tex && !tex->iconPath.isEmpty())
         esm.writeSubZString(NAME('ICON'), tex->iconPath);
     if (!wroteSmallIcon && tex && !tex->smallIconPath.isEmpty())

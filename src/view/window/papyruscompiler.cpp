@@ -224,32 +224,17 @@ QStringList PapyrusCompiler::getCompilerFlags() const
         case Game_Skyrim:
         case Game_SkyrimSpecialEdition:
         case Game_SkyrimAnniversaryEdition:
-            flags << QStringLiteral("-i=\"Data/Scripts/Source\"")
-                  << QStringLiteral("-o=\"Data/Scripts\"")
-                  << QStringLiteral("-f=\"Papyrus Flags.flg\"");
-            break;
         case Game_Fallout4:
-            flags << QStringLiteral("-i=\"Data/Scripts/Source\"")
-                  << QStringLiteral("-o=\"Data/Scripts\"")
-                  << QStringLiteral("-f=\"Papyrus Flags.flg\"");
-            break;
         case Game_Starfield:
-            flags << QStringLiteral("-i=\"Data/Scripts/Source\"")
-                  << QStringLiteral("-o=\"Data/Scripts\"")
-                  << QStringLiteral("-f=\"Papyrus Flags.flg\"");
-            break;
         case Game_Morrowind:
         case Game_Oblivion:
         case Game_Fallout3:
         case Game_FalloutNewVegas:
         case Game_None:
         default:
-            flags << QStringLiteral("-i=\"Data/Scripts/Source\"")
-                  << QStringLiteral("-o=\"Data/Scripts\"")
-                  << QStringLiteral("-f=\"Papyrus Flags.flg\"");
+            flags << QStringLiteral("-f=\"Papyrus Flags.flg\"");
             break;
     }
-
     return flags;
 }
 
@@ -317,33 +302,24 @@ bool PapyrusCompiler::compile()
     emit compilationStarted();
 
     QStringList arguments;
-
-    // Add script file
     arguments << escapePath(scriptPath);
 
-    // Add output directory
+    if (!includePaths.isEmpty()) {
+        QStringList escaped;
+        for (const auto& p : includePaths)
+            escaped << escapePath(p);
+        arguments << QStringLiteral("-i=%1").arg(escaped.join(";"));
+    } else {
+        arguments << QStringLiteral("-i=\"Data/Scripts/Source\"");
+    }
+
     if (!outputPath.isEmpty()) {
-        arguments << "-output" << escapePath(outputPath);
+        arguments << QStringLiteral("-o=%1").arg(escapePath(outputPath));
+    } else {
+        arguments << QStringLiteral("-o=\"Data/Scripts\"");
     }
 
-    // Add mod file
-    if (!modFile.isEmpty()) {
-        arguments << "-mod" << escapePath(modFile);
-    }
-
-    // Add game-specific compiler flags
     arguments << getCompilerFlags();
-
-    // Add include paths
-    for (const auto& includePath : includePaths) {
-        arguments << "-i" << escapePath(includePath);
-    }
-
-    // Add libraries
-    for (const auto& lib : libraries) {
-        arguments << "-lib" << escapePath(lib);
-    }
-
     LOG_INFO(QString("Compiling %1 with pp64.exe").arg(scriptPath));
     LOG_INFO(QString("Command: %1 %2").arg(compilerPath, arguments.join(" ")));
 
@@ -902,24 +878,22 @@ bool PapyrusCompiler::compileScript(const QString& scriptPath)
     QStringList arguments;
     arguments << escapePath(scriptPath);
 
-    if (!outputPath.isEmpty()) {
-        arguments << "-output" << escapePath(outputPath);
+    if (!includePaths.isEmpty()) {
+        QStringList escaped;
+        for (const auto& p : includePaths)
+            escaped << escapePath(p);
+        arguments << QStringLiteral("-i=%1").arg(escaped.join(";"));
+    } else {
+        arguments << QStringLiteral("-i=\"Data/Scripts/Source\"");
     }
 
-    if (!modFile.isEmpty()) {
-        arguments << "-mod" << escapePath(modFile);
+    if (!outputPath.isEmpty()) {
+        arguments << QStringLiteral("-o=%1").arg(escapePath(outputPath));
+    } else {
+        arguments << QStringLiteral("-o=\"Data/Scripts\"");
     }
 
     arguments << getCompilerFlags();
-
-    for (const auto& includePath : includePaths) {
-        arguments << "-i" << escapePath(includePath);
-    }
-
-    for (const auto& lib : libraries) {
-        arguments << "-lib" << escapePath(lib);
-    }
-
     LOG_INFO(QString("PapyrusCompiler: Compiling %1").arg(scriptPath));
 
     process.start(compilerPath, arguments);
