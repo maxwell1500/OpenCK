@@ -846,7 +846,8 @@ NifViewportWidget::NifViewportWidget(QWidget* parent) :
         return act;
     };
     addOverlayToggle(tr("Wireframe"), false, [this](bool on) { setWireframeMode(on); });
-    addOverlayToggle(tr("Ground Grid"), false, [this](bool on) { setGridEnabled(on); });
+    QAction* gridAct = addOverlayToggle(tr("Ground Grid"), false, [this](bool on) { setGridEnabled(on); });
+    gridAct->setObjectName(QStringLiteral("gridAction"));
     addOverlayToggle(tr("Cell Grid"), false, [this](bool on) { cellGridEnabled = on; if (glWidget) glWidget->update(); });
     addOverlayToggle(tr("Axis"), false, [this](bool on) { axisEnabled = on; if (glWidget) glWidget->update(); });
     addOverlayToggle(tr("Bounds"), false, [this](bool on) { setBoundsEnabled(on); });
@@ -4971,6 +4972,8 @@ void NifViewportWidget::setGridEnabled(bool enabled)
     m_gridVBO.dirty = true;
     auto* btn = findChild<QPushButton*>("gridBtn");
     if (btn && btn->isChecked() != enabled) btn->setChecked(enabled);
+    auto* act = findChild<QAction*>("gridAction");
+    if (act && act->isChecked() != enabled) act->setChecked(enabled);
     if (glWidget) glWidget->update();
     emit displayFlagsChanged();
 }

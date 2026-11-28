@@ -27,22 +27,17 @@
 
 namespace {
 
-// The top-level menus of the real Creation Kit, in menu-bar order.
+// Consolidated top-level menu bar (Option C UI overhaul).
 const QStringList kCanonicalMenus = {
     QStringLiteral("File"),
     QStringLiteral("Edit"),
     QStringLiteral("View"),
+    QStringLiteral("World"),
     QStringLiteral("Character"),
     QStringLiteral("Gameplay"),
-    QStringLiteral("World"),
-    QStringLiteral("ObjectWindows"),
-    QStringLiteral("RenderWindows"),
-    QStringLiteral("Navmesh"),
-    QStringLiteral("Terrain"),
-    QStringLiteral("Audio"),
-    QStringLiteral("Galaxy"),
-    QStringLiteral("Docks"),
-    QStringLiteral("Theme"),
+    QStringLiteral("Tools"),
+    QStringLiteral("Plugins"),
+    QStringLiteral("Window"),
     QStringLiteral("Help"),
 };
 
@@ -256,15 +251,18 @@ void TestMainWindow::testCanonicalMenuBar()
         previous = index;
     }
 
-    // Internal validation sits between Theme and Help, as in the CK.
-    QVERIFY(titles.indexOf(QStringLiteral("Tests")) > titles.indexOf(QStringLiteral("Theme")));
-    QVERIFY(titles.indexOf(QStringLiteral("Tests")) < titles.indexOf(QStringLiteral("Help")));
+    // Internal validation ("Run All Tests...") lives under Tools.
+    QMenu* tools = f.window.findChild<QMenu*>(QStringLiteral("menuTools"));
+    QVERIFY(tools);
+    QStringList toolsEntries;
+    for (QAction* action : tools->actions())
+    {
+        if (!action->isSeparator())
+            toolsEntries << action->text();
+    }
+    QVERIFY(toolsEntries.contains(QStringLiteral("Run All Tests...")));
 
-    // OpenCK-only menus stay behind the CK-native set.
-    QVERIFY(titles.indexOf(QStringLiteral("Plugins")) > titles.indexOf(QStringLiteral("Help")));
-    QVERIFY(titles.indexOf(QStringLiteral("Tools")) > titles.indexOf(QStringLiteral("Help")));
-
-    // Window panels are reached from their own menus, not from View.
+    // Window panels live under Window, not View.
     QMenu* view = f.window.findChild<QMenu*>(QStringLiteral("menuView"));
     QVERIFY(view);
     QStringList viewEntries;
@@ -363,12 +361,12 @@ void TestMainWindow::testViewMenuTogglesDriveViewport()
     collision->setChecked(true);
     QVERIFY(viewport->isCollisionEnabled());
 
-    // The Render Window's own toolbar drives the same state, and the menu
-    // checkmarks follow it back.
-    auto* gridBtn = viewport->findChild<QPushButton*>(QStringLiteral("gridBtn"));
-    QVERIFY(gridBtn);
-    QVERIFY(gridBtn->isChecked());
-    gridBtn->click();
+    // The Render Window's own Overlays menu drives the same state, and the
+    // View menu checkmarks follow it back.
+    auto* gridAct = viewport->findChild<QAction*>(QStringLiteral("gridAction"));
+    QVERIFY(gridAct);
+    QVERIFY(gridAct->isChecked());
+    gridAct->trigger();
     QVERIFY(!viewport->isGridEnabled());
     QVERIFY(!grid->isChecked());
 }

@@ -649,7 +649,10 @@ void MainWindow::setData(Data* data)
             mCellViewConnected = true;
         }
         
-        // Create Warnings dock widget
+        // Create Warnings dock widget (keep open until bottom tabs are attached,
+        // then close all bottom tabs together so ADS never attaches tabs to a
+        // closed dock area).
+        bool closeWarningsAfterBottomTabs = false;
         if (!mWarningsDock)
         {
             mWarningsWidget = new WarningsDockWidget(this);
@@ -660,21 +663,22 @@ void MainWindow::setData(Data* data)
             mWarningsDock = new ads::CDockWidget("Warnings");
             mWarningsDock->setWidget(mWarningsWidget);
             mDockManager->addDockWidget(ads::BottomDockWidgetArea, mWarningsDock);
-            mWarningsDock->toggleView(false);
+            closeWarningsAfterBottomTabs = true;
         }
 
         // Create Inspector dock widget tabbed at the bottom so it never
         // hijacks the Right dock area away from Cell View.
+        bool closeInspectorAfterBottomTabs = false;
         if (!mInspectorWidget)
         {
             mInspectorWidget = new InspectorWidget(this);
             mInspectorDock = new ads::CDockWidget("Inspector");
             mInspectorDock->setWidget(mInspectorWidget);
-            if (mWarningsDock && mWarningsDock->dockAreaWidget())
+            if (mWarningsDock && !mWarningsDock->isClosed() && mWarningsDock->dockAreaWidget())
                 mDockManager->addDockWidgetTabToArea(mInspectorDock, mWarningsDock->dockAreaWidget());
             else
                 mDockManager->addDockWidget(ads::BottomDockWidgetArea, mInspectorDock);
-            mInspectorDock->toggleView(false);
+            closeInspectorAfterBottomTabs = true;
 
             connect(objectWindowDock, &ObjectWindowDialog::recordSelected,
                     this, [this](int cat, int rec, const QString& eid) {
@@ -744,17 +748,18 @@ void MainWindow::setData(Data* data)
         }
 
         // Create Landscape Editor dock widget tabbed at bottom
+        bool closeLandscapeAfterBottomTabs = false;
         if (!landscapeEditor)
         {
             landscapeEditor = new LandscapeEditor(this);
             landscapeEditor->setData(mData);
             landscapeDock = new ads::CDockWidget("Landscape Editor");
             landscapeDock->setWidget(landscapeEditor);
-            if (mWarningsDock && mWarningsDock->dockAreaWidget())
+            if (mWarningsDock && !mWarningsDock->isClosed() && mWarningsDock->dockAreaWidget())
                 mDockManager->addDockWidgetTabToArea(landscapeDock, mWarningsDock->dockAreaWidget());
             else
                 mDockManager->addDockWidget(ads::BottomDockWidgetArea, landscapeDock);
-            landscapeDock->toggleView(false);
+            closeLandscapeAfterBottomTabs = true;
 
             connect(landscapeDock, &ads::CDockWidget::visibilityChanged, this, [this](bool visible) {
                 if (!visible && landscapeEditor)
@@ -765,21 +770,26 @@ void MainWindow::setData(Data* data)
         }
         
         // Create Object Palette dock widget tabbed at bottom
+        ads::CDockWidget* paletteDockWidget = nullptr;
         if (!objectPalette)
         {
             objectPalette = new ObjectPalette(mData, this);
-            auto* paletteDockWidget = new ads::CDockWidget("Object Palette");
+            paletteDockWidget = new ads::CDockWidget("Object Palette");
             paletteDockWidget->setWidget(objectPalette);
-            if (mWarningsDock && mWarningsDock->dockAreaWidget())
+            if (mWarningsDock && !mWarningsDock->isClosed() && mWarningsDock->dockAreaWidget())
                 mDockManager->addDockWidgetTabToArea(paletteDockWidget, mWarningsDock->dockAreaWidget());
             else
                 mDockManager->addDockWidget(ads::BottomDockWidgetArea, paletteDockWidget);
-            paletteDockWidget->toggleView(false);
         }
         else
         {
             objectPalette->populateObjectList();
         }
+
+        if (paletteDockWidget) paletteDockWidget->toggleView(false);
+        if (closeLandscapeAfterBottomTabs && landscapeDock) landscapeDock->toggleView(false);
+        if (closeInspectorAfterBottomTabs && mInspectorDock) mInspectorDock->toggleView(false);
+        if (closeWarningsAfterBottomTabs && mWarningsDock) mWarningsDock->toggleView(false);
 
         objectWindowDock->setVisible(true);
 
@@ -816,25 +826,35 @@ void MainWindow::ensureViewport()
 {
     if (nifViewportWidget) return;
 
-    if (mWelcomeDock)
-    {
-        mWelcomeDock->toggleView(false);
-        mDockManager->removeDockWidget(mWelcomeDock);
-        mWelcomeDock->deleteLater();
-        mWelcomeDock = nullptr;
-    }
-
     // The Render Window is the permanently pinned central ADS widget (as in
     // the real CK): it cannot be closed, moved or floated, and every other
-    // dock attaches around it. QMainWindow::setCentralWidget() must not be
-    // used here - it would schedule the CDockManager itself for deletion.
+    // dock attaches around it. ADS only allows setCentralWidget() once per
+    // CDockManager, so if mWelcomeDock already occupies the central slot,
+    // swap its content widget in place instead of removing it.
     nifViewportWidget = new NifViewportWidget(this);
-    auto* renderDock = new ads::CDockWidget(QStringLiteral("Render Window"));
-    renderDock->setWidget(nifViewportWidget, ads::CDockWidget::ForceNoScrollArea);
-    renderDock->setFeature(ads::CDockWidget::DockWidgetClosable, false);
-    renderDock->setFeature(ads::CDockWidget::DockWidgetMovable, false);
-    renderDock->setFeature(ads::CDockWidget::DockWidgetFloatable, false);
-    mDockManager->setCentralWidget(renderDock);
+    if (mWelcomeDock)
+    {
+        QWidget* oldWelcome = mWelcomeDock->takeWidget();
+        if (oldWelcome)
+            oldWelcome->deleteLater();
+        mWelcomeDock->setWindowTitle(QStringLiteral("Render Window"));
+        mWelcomeDock->setObjectName(QStringLiteral("Render Window"));
+        mWelcomeDock->setWidget(nifViewportWidget, ads::CDockWidget::ForceNoScrollArea);
+        mWelcomeDock->setFeature(ads::CDockWidget::DockWidgetClosable, false);
+        mWelcomeDock->setFeature(ads::CDockWidget::DockWidgetMovable, false);
+        mWelcomeDock->setFeature(ads::CDockWidget::DockWidgetFloatable, false);
+        mWelcomeDock->toggleView(true);
+        mWelcomeDock = nullptr;
+    }
+    else
+    {
+        auto* renderDock = new ads::CDockWidget(QStringLiteral("Render Window"));
+        renderDock->setWidget(nifViewportWidget, ads::CDockWidget::ForceNoScrollArea);
+        renderDock->setFeature(ads::CDockWidget::DockWidgetClosable, false);
+        renderDock->setFeature(ads::CDockWidget::DockWidgetMovable, false);
+        renderDock->setFeature(ads::CDockWidget::DockWidgetFloatable, false);
+        mDockManager->setCentralWidget(renderDock);
+    }
 
     bindViewportActions();
 }
@@ -3318,9 +3338,9 @@ void MainWindow::ensurePreviewWindowDock()
     mPreviewDock->setObjectName(QStringLiteral("Preview Window Dock"));
     mPreviewDock->setFeature(ads::CDockWidget::DockWidgetClosable, true);
 
-    if (mWarningsDock && mWarningsDock->dockAreaWidget())
+    if (mWarningsDock && !mWarningsDock->isClosed() && mWarningsDock->dockAreaWidget())
         mDockManager->addDockWidgetTabToArea(mPreviewDock, mWarningsDock->dockAreaWidget());
-    else if (mInspectorDock && mInspectorDock->dockAreaWidget())
+    else if (mInspectorDock && !mInspectorDock->isClosed() && mInspectorDock->dockAreaWidget())
         mDockManager->addDockWidgetTabToArea(mPreviewDock, mInspectorDock->dockAreaWidget());
     else
         mDockManager->addDockWidget(ads::BottomDockWidgetArea, mPreviewDock);

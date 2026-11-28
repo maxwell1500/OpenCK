@@ -36,7 +36,7 @@ void placeTabIfUnplaced(ads::CDockManager* manager, const QString& name,
     if (!dock->dockAreaWidget())
     {
         ads::CDockWidget* targetDock = manager->findDockWidget(targetDockName);
-        if (targetDock && targetDock->dockAreaWidget())
+        if (targetDock && !targetDock->isClosed() && targetDock->dockAreaWidget())
             manager->addDockWidgetTabToArea(dock, targetDock->dockAreaWidget());
         else
             manager->addDockWidget(fallbackArea, dock);
@@ -60,16 +60,16 @@ void WindowLayout::applyDefaultLayout(QMainWindow* window)
     // Cell View right (primary reference list)
     placeIfUnplaced(manager, QStringLiteral("Cell View"), ads::RightDockWidgetArea, true);
 
-    // Inspector tabbed behind Cell View on the right
-    placeTabIfUnplaced(manager, QStringLiteral("Inspector"), QStringLiteral("Cell View"),
-                       ads::RightDockWidgetArea, false);
-
-    // Preview Window tabbed behind Cell View on the right (Dialog 315, hidden by default)
-    placeTabIfUnplaced(manager, QStringLiteral("Preview"), QStringLiteral("Cell View"),
-                       ads::RightDockWidgetArea, false);
-
     // Warnings bottom (hidden until errors/warnings occur)
     placeIfUnplaced(manager, QStringLiteral("Warnings"), ads::BottomDockWidgetArea, false);
+
+    // Inspector tabbed with Warnings at bottom (hidden by default so Cell View stays unobstructed)
+    placeTabIfUnplaced(manager, QStringLiteral("Inspector"), QStringLiteral("Warnings"),
+                       ads::BottomDockWidgetArea, false);
+
+    // Preview Window tabbed with Warnings at bottom (Dialog 315, hidden by default)
+    placeTabIfUnplaced(manager, QStringLiteral("Preview"), QStringLiteral("Warnings"),
+                       ads::BottomDockWidgetArea, false);
 
     // Object Palette tabbed with Warnings at bottom (hidden by default)
     placeTabIfUnplaced(manager, QStringLiteral("Object Palette"), QStringLiteral("Warnings"),

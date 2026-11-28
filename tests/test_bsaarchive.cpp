@@ -45,13 +45,15 @@ private slots:
 void TestBsaArchive::initTestCase()
 {
     OpenCK::Logging::Logger::instance().setMinLevel(OpenCK::Logging::LogLevel::Debug);
-    OpenCK::Logging::Logger::instance().init(QStringLiteral("C:/Users/max/AppData/Local/Temp/opencode/test_bsaarchive_log.txt"));
+    OpenCK::Logging::Logger::instance().init(QDir::tempPath() + QStringLiteral("/test_bsaarchive_log.txt"));
 }
 
 void TestBsaArchive::testOpenVoicesArchive()
 {
     const QString path = QStringLiteral(
         "C:/XboxGames/The Elder Scrolls V- Skyrim Special Edition (PC)/Content/Data/Skyrim - Voices_en0.bsa");
+    if (!QFile::exists(path))
+        QSKIP("Skyrim SE Voices archive not installed");
     BsaArchive archive;
     QVERIFY2(openWithWarmup(path, [&] { return archive.open(path); }),
              qPrintable(QStringLiteral("could not open ") + path));
@@ -81,6 +83,8 @@ void TestBsaArchive::testOpenMeshesArchive()
 {
     const QString path = QStringLiteral(
         "C:/XboxGames/The Elder Scrolls V- Skyrim Special Edition (PC)/Content/Data/Skyrim - Meshes0.bsa");
+    if (!QFile::exists(path))
+        QSKIP("Skyrim SE Meshes archive not installed");
     BsaArchive archive;
     QVERIFY2(openWithWarmup(path, [&] { return archive.open(path); }), qPrintable(path));
     QVERIFY(archive.fileCount() > 1000);
@@ -104,6 +108,8 @@ void TestBsaArchive::testOpenMorrowindArchive()
 {
     const QString path = QStringLiteral(
         "C:/XboxGames/The Elder Scrolls III- Morrowind (PC)/Content/Morrowind GOTY English/Data Files/Morrowind.bsa");
+    if (!QFile::exists(path))
+        QSKIP("Morrowind BSA archive not installed");
     BsaArchive archive;
     QVERIFY2(openWithWarmup(path, [&] { return archive.open(path); }), qPrintable(path));
     qDebug() << "morrowind entries:" << archive.fileCount();
@@ -221,6 +227,8 @@ void TestBsaArchive::testExtractFuzRoundTrip()
 {
     const QString path = QStringLiteral(
         "C:/XboxGames/The Elder Scrolls V- Skyrim Special Edition (PC)/Content/Data/Skyrim - Voices_en0.bsa");
+    if (!QFile::exists(path))
+        QSKIP("Skyrim SE Voices archive not installed");
     BsaArchive archive;
     QVERIFY2(openWithWarmup(path, [&] { return archive.open(path); }), qPrintable(path));
 
