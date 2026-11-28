@@ -1202,7 +1202,7 @@ set(OPENCK_STANDALONE_TOOLS
     test_meshresolve
     test_subrecord_diff)
 
-foreach(_opt_test IN ITEMS test_starfieldesm test_groundtruth test_subrecord_roundtrip test_btdterrain test_hknpphysicssystem)
+foreach(_opt_test IN ITEMS test_starfieldesm test_groundtruth test_subrecord_roundtrip test_btdterrain test_hknpphysicssystem test_xwmadecoder)
     if(TARGET ${_opt_test} AND NOT ${_opt_test} IN_LIST OPENCK_CTEST_TARGETS)
         list(APPEND OPENCK_STANDALONE_TOOLS ${_opt_test})
     endif()
