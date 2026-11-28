@@ -7,7 +7,31 @@ All notable changes to OpenCK are documented here. This project follows
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-11-27
+
 ### Added
+- **Parallel ESM Loading & Zero-Copy Zlib Decompression**:
+  `Data::loadAllParallel()` parses top-level GRUPs concurrently across CPU cores using
+  memory-mapped slices and reused `z_stream` buffers, backed by `QHash`-indexed collections.
+- **Per-Cell Deferred `REFR` Materialization & `GRUP` Parent Indexing**:
+  `ESMReader::buildRecordIndex()` tracks enclosing `WRLD` and `CELL` `GRUP` FormIDs during
+  master indexing, and `Data::ensureCellRefsLoaded()` materializes only the selected cell's
+  placed references on demand without loading all ~2M master `REFR`s.
+- **Starfield `OMOD` Template Mesh Resolution**:
+  `Data::resolveOmodTemplateModel()` loads referenced `OMOD` records on demand from deferred
+  masters and prioritizes `Receiver`/`Body` meshes over placeholder dummy receiver NIFs
+  (e.g. `Lawgiver` -> `Weapons\Lawgiver\lawgiver1.nif`).
+- **Option C Hybrid UI Overhaul & OG Creation Kit Cell View Layout**:
+  Added `CommandPaletteDialog`, `IconHelper`, refined dark theme, and kept **Cell View**
+  visible in the right dock area (moving Inspector and 3D Preview to bottom tabs) with
+  automatic `zoomToFit()` framing on Object Window single-click.
+- **Professional Modal Loading Popups**:
+  Upgraded `LoaderDialog` with indeterminate indexing feedback and advisory messaging, and
+  added a modal **Loading Records** progress popup for large deferred master loads
+  (`Data::ensureTypeLoaded()`).
+- **Bundled Blender Discovery**:
+  `BlenderLauncher::getCommonBlenderPaths()` now searches relative to the application
+  directory for bundled Blender installations.
 - **Real NIF geometry for every supported game.** The Gamebryo reader now
   parses Skyrim SE / Fallout 4 inline-triangle shapes (`BSTriShape`,
   `BSSubIndexTriShape`, `BSMeshLODTriShape`), their shader properties and

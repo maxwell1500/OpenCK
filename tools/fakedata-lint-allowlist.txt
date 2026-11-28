@@ -9,3 +9,8 @@ src/model/tools/modmanagerdetection.cpp || Program Files || Reads %ProgramFiles%
 src/model/tools/blenderlauncher.cpp || Program Files || Blender install candidate paths
 src/model/tools/blenderlauncher.hpp || Program Files || Doc comment showing the default install path
 src/model/tools/lootwrapper.cpp || Program Files || LOOT/Steam install detection
+src/model/tools/assettoolcli.cpp || XboxGames || Default game-root fallback when OPENCK_DATA_DIR is unset
+src/model/tools/assettoolcli.cpp || steamapps/common/ || Default Steam game-root fallback when OPENCK_DATA_DIR is unset
+src/view/window/objectwindowdialog.cpp || XboxGames || Fallback Creation Kit filter-file directory when no data dir is active
+src/view/window/papyruscompiler.cpp || XboxGames || Default PapyrusCompiler.exe install fallback
+src/view/window/papyruscompiler.cpp || steamapps/common/ || Default Steam PapyrusCompiler.exe install fallback
