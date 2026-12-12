@@ -1,6 +1,10 @@
 # OpenCK
 
-**OpenCK** is an open-source replacement for Bethesda Game Studios' Creation Kit, written in C++ using the Qt framework. It is heavily inspired by the **OpenCS** project developed by the OpenMW team for Morrowind.
+**OpenCK** is a free, open-source alternative to Bethesda Game Studios' Creation Kit for modding **Skyrim, Fallout 4, Starfield, Oblivion and Morrowind**. It edits `.esp` / `.esm` plugin files, previews `.nif` models, and reads and writes `.bsa` / `.ba2` archives. It is written in C++ with Qt 6 and runs on Windows. It is heavily inspired by the **OpenCS** project developed by the OpenMW team for Morrowind.
+
+**[Download the latest release](https://github.com/maxwell1500/OpenCK/releases/latest)** (Windows 10/11 x64 installer).
+
+> Keywords: Creation Kit alternative, open source Creation Kit, Skyrim mod editor, Fallout 4 mod editor, Starfield mod editor, ESP ESM plugin editor, Gamebryo, NIF viewer, BA2 archive tool.
 
 ## Quick Start
 
