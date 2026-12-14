@@ -17,14 +17,14 @@ struct RefrRecord
 {
     openck::FormComponents components;
     QString editorId;
-    quint32 formId;
-    quint32 baseId;
-    float posX, posY, posZ;
-    float rotX, rotY, rotZ;
-    float scale;
-    quint32 owner;
-    quint32 lockLevel;
-    bool initiallyDisabled;
+    quint32 formId = 0;
+    quint32 baseId = 0;
+    float posX = 0.0f, posY = 0.0f, posZ = 0.0f;
+    float rotX = 0.0f, rotY = 0.0f, rotZ = 0.0f;
+    float scale = 1.0f;
+    quint32 owner = 0;
+    quint32 lockLevel = 0;
+    bool initiallyDisabled = false;
     QVector<quint32> scriptIds;
     QVector<RawSubRecord> rawSubRecords;
     // Subrecord names in on-disk order, recorded at load so save() can

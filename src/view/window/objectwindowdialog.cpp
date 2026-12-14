@@ -2555,7 +2555,7 @@ QString ObjectWindowDialog::getModelPathForRecord(int categoryId, int recordInde
         const auto& coll = mData->getArmorCollection();
         if (recordIndex >= 0 && recordIndex < coll.size())
         {
-            QString resolved = mData->resolveOmodTemplateModel(coll.getRecord(recordIndex).get().rawSubRecords);
+            QString resolved = mData->resolveArmorModel(coll.getRecord(recordIndex).get());
             if (!resolved.isEmpty())
                 return resolved;
         }
@@ -3636,7 +3636,7 @@ ObjectWindowDialog::RecordLookupResult ObjectWindowDialog::getFormComponentsForI
             auto& rec = coll.getRecord(recordIndex).get(); \
             result.components = &rec.components; \
             result.recordPtr = &rec; \
-            result.recordType = #ctype; \
+            result.recordType = CkId(ctype).getTypeName(); \
         } \
         break; \
     }

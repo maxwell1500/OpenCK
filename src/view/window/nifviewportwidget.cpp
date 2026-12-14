@@ -58,6 +58,8 @@
 #include <QDropEvent>
 #include <QMenu>
 #include <QToolButton>
+#include <algorithm>
+#include <vector>
 #include <QWidgetAction>
 #include <QFormLayout>
 #include "../widgets/iconhelper.hpp"
@@ -2210,6 +2212,8 @@ void NifViewportWidget::buildMesh()
 
     // Framing bounds come from the world-space vertices, not the per-shape
     // local bounds: this is what the preview camera needs to fit the object.
+    // Trim extreme 1% outlier vertices (e.g., detached attachment/bone helper
+    // specks in Starfield NIFs) so they cannot pull the framing off-center.
     if (vertices.isEmpty()) {
         m_modelCentre = QVector3D(0.0f, 0.0f, 0.0f);
         m_modelRadius = 0.0f;
@@ -2218,6 +2222,36 @@ void NifViewportWidget::buildMesh()
         for (const QVector3D& v : vertices) {
             lo.setX(qMin(lo.x(), v.x())); lo.setY(qMin(lo.y(), v.y())); lo.setZ(qMin(lo.z(), v.z()));
             hi.setX(qMax(hi.x(), v.x())); hi.setY(qMax(hi.y(), v.y())); hi.setZ(qMax(hi.z(), v.z()));
+        }
+        if (vertices.size() >= 64) {
+            const int n = vertices.size();
+            const int loIdx = qMax(0, n / 20);
+            const int hiIdx = qMin(n - 1, n - 1 - n / 20);
+            std::vector<float> xs(static_cast<size_t>(n));
+            std::vector<float> ys(static_cast<size_t>(n));
+            std::vector<float> zs(static_cast<size_t>(n));
+            for (int i = 0; i < n; ++i) {
+                xs[static_cast<size_t>(i)] = vertices[i].x();
+                ys[static_cast<size_t>(i)] = vertices[i].y();
+                zs[static_cast<size_t>(i)] = vertices[i].z();
+            }
+            auto trimmedRange = [loIdx, hiIdx](std::vector<float>& vals, float& outLo, float& outHi) {
+                std::nth_element(vals.begin(), vals.begin() + loIdx, vals.end());
+                outLo = vals[static_cast<size_t>(loIdx)];
+                std::nth_element(vals.begin() + loIdx, vals.begin() + hiIdx, vals.end());
+                outHi = vals[static_cast<size_t>(hiIdx)];
+            };
+            QVector3D tLo, tHi;
+            float x0, x1, y0, y1, z0, z1;
+            trimmedRange(xs, x0, x1);
+            trimmedRange(ys, y0, y1);
+            trimmedRange(zs, z0, z1);
+            tLo = QVector3D(x0, y0, z0);
+            tHi = QVector3D(x1, y1, z1);
+            if ((tHi - tLo).length() > 1e-4f) {
+                lo = tLo;
+                hi = tHi;
+            }
         }
         m_modelCentre = (lo + hi) * 0.5f;
         m_modelRadius = 0.5f * (hi - lo).length();
@@ -2577,7 +2611,7 @@ void NifViewportWidget::renderMesh()
     shaderProgram->setUniformValue("mProjection", t.proj);
     shaderProgram->setUniformValue("lightDir", mLightDir);
     shaderProgram->setUniformValue("lightColor", mLightColor);
-    shaderProgram->setUniformValue("ambientStrength", mDefaultLighting ? 0.75f : mAmbientStrength);
+    shaderProgram->setUniformValue("ambientStrength", mDefaultLighting ? 0.45f : mAmbientStrength);
     shaderProgram->setUniformValue("shininess", 32.0f);
     shaderProgram->setUniformValue("tex", 0);
     // This path never uploads a mask, so the discard must stay off here; the
@@ -3239,7 +3273,7 @@ void NifViewportWidget::paintGlScene()
         shaderProgram->setUniformValue("mView", view);
         shaderProgram->setUniformValue("lightDir", mLightDir);
         shaderProgram->setUniformValue("lightColor", mLightColor);
-        shaderProgram->setUniformValue("ambientStrength", mDefaultLighting ? 0.75f : mAmbientStrength);
+        shaderProgram->setUniformValue("ambientStrength", mDefaultLighting ? 0.45f : mAmbientStrength);
         shaderProgram->setUniformValue("specularStrength", 1.0f);
         shaderProgram->setUniformValue("uSkinned", false);
         shaderProgram->setUniformValue("tex", 0);
@@ -3634,21 +3668,18 @@ gizmo::ViewTransform NifViewportWidget::currentViewTransform() const
     else
     {
         // Frame the mesh itself: put its bounding sphere in view and size the
-        // ortho window to it. A fixed window plus a fixed scale only works for
-        // objects of one particular size, and Starfield NIFs are ~2-3 units.
-        const float radius = qMax(1.0f, m_modelRadius * 1.25f);
+        // ortho window to it. Starfield weapons/props are in meters (~0.2-0.9m),
+        // so keep the radius floor small (0.05) instead of clamping to 1.0.
+        const float radius = qMax(0.05f, m_modelRadius * 1.15f);
         const float halfExtent = radius / qMax(0.01f, zoom);
         model.translate(-m_modelCentre);
-        float rotXRad = rotationX * 3.14159265f / 180.0f;
-        float rotYRad = rotationY * 3.14159265f / 180.0f;
-        QMatrix4x4 rotXMatrix;
-        rotXMatrix.rotate(rotXRad, 1.0f, 0.0f, 0.0f);
-        QMatrix4x4 rotYMatrix;
-        rotYMatrix.rotate(rotYRad, 0.0f, 1.0f, 0.0f);
-        view = rotYMatrix * rotXMatrix;
+        // Bethesda NIFs are Z-up; QMatrix4x4::rotate takes degrees (not radians).
+        view.rotate(rotationX, 1.0f, 0.0f, 0.0f);
+        view.rotate(rotationY, 0.0f, 0.0f, 1.0f);
         view.translate(-cameraPos);
+        const float clipZ = qMax(50.0f, radius * 20.0f);
         proj.ortho(-halfExtent * aspect, halfExtent * aspect, -halfExtent, halfExtent,
-                   -5000.0f, 5000.0f);
+                   -clipZ, clipZ);
     }
 
     return { view, model, proj, glWidget ? glWidget->size() : QSize(800, 600) };

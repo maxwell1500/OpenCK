@@ -18,9 +18,18 @@ QStringList BlenderLauncher::getCommonBlenderPaths()
 {
     QStringList paths;
 
-#if defined(OPENCK_BUNDLED_BLENDER_VERSION) && defined(OPENCK_BUNDLED_BLENDER_PLATFORM)
     {
-        const QString relBlender = QStringLiteral("blender/blender-") OPENCK_BUNDLED_BLENDER_VERSION
+        QStringList relCandidates;
+#ifdef Q_OS_WIN
+        const QString flatBlender = QStringLiteral("blender/blender.exe");
+#elif defined(Q_OS_MAC)
+        const QString flatBlender = QStringLiteral("blender/Blender.app/Contents/MacOS/Blender");
+#else
+        const QString flatBlender = QStringLiteral("blender/blender");
+#endif
+        relCandidates << flatBlender;
+#if defined(OPENCK_BUNDLED_BLENDER_VERSION) && defined(OPENCK_BUNDLED_BLENDER_PLATFORM)
+        const QString versionedBlender = QStringLiteral("blender/blender-") OPENCK_BUNDLED_BLENDER_VERSION
             QStringLiteral("-") OPENCK_BUNDLED_BLENDER_PLATFORM
 #ifdef Q_OS_WIN
             QStringLiteral("/blender.exe");
@@ -29,28 +38,40 @@ QStringList BlenderLauncher::getCommonBlenderPaths()
 #else
             QStringLiteral("/blender");
 #endif
-        // Walk up from applicationDirPath() so multi-config builds (e.g. build/bin/RelWithDebInfo/)
-        // find build/blender/... as well as installed <appDir>/blender/...
-        QDir dir(QCoreApplication::applicationDirPath());
-        for (int depth = 0; depth < 4; ++depth)
+        relCandidates << versionedBlender
+                      << (QStringLiteral("openck/external/") + versionedBlender);
+#endif
+        // Walk up from applicationDirPath() (and cwd fallback) so multi-config
+        // builds (e.g. build/bin/RelWithDebInfo/) find build/blender/blender.exe
+        // as well as installed <appDir>/blender/...
+        QStringList startDirs;
+        if (QCoreApplication::instance())
+            startDirs << QCoreApplication::applicationDirPath();
+        startDirs << QDir::currentPath();
+
+        bool foundBundled = false;
+        for (const QString& start : startDirs)
         {
-            const QString cand = dir.filePath(relBlender);
-            if (QFile::exists(cand))
+            QDir dir(start);
+            for (int depth = 0; depth < 5 && !foundBundled; ++depth)
             {
-                paths << QDir::cleanPath(cand);
-                break;
+                for (const QString& rel : relCandidates)
+                {
+                    const QString cand = dir.filePath(rel);
+                    if (QFile::exists(cand))
+                    {
+                        paths << QDir::cleanPath(cand);
+                        foundBundled = true;
+                        break;
+                    }
+                }
+                if (!dir.cdUp())
+                    break;
             }
-            const QString extCand = dir.filePath(QStringLiteral("openck/external/") + relBlender);
-            if (QFile::exists(extCand))
-            {
-                paths << QDir::cleanPath(extCand);
-                break;
-            }
-            if (!dir.cdUp())
+            if (foundBundled)
                 break;
         }
     }
-#endif
 
 #ifdef Q_OS_WIN
     paths << "C:\\Program Files\\Blender Foundation\\Blender 2.93\\blender.exe"

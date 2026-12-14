@@ -1153,11 +1153,17 @@ QString ObjectWindowModel::getRecordModelPath(int categoryId, int recordIndex) c
     {
     case CkId::Type_Weap_:
         if (recordIndex >= 0 && recordIndex < mData->getWeaponCollection().size())
-            return mData->getWeaponCollection().getRecord(recordIndex).get().modelPath;
+        {
+            const auto& rec = mData->getWeaponCollection().getRecord(recordIndex).get();
+            if (!rec.modelPath.isEmpty() && !rec.modelPath.contains(QLatin1String("Dummy"), Qt::CaseInsensitive))
+                return rec.modelPath;
+            const QString resolved = mData->resolveOmodTemplateModel(rec.rawSubRecords);
+            return !resolved.isEmpty() ? resolved : rec.modelPath;
+        }
         break;
     case CkId::Type_Armor_:
         if (recordIndex >= 0 && recordIndex < mData->getArmorCollection().size())
-            return mData->getArmorCollection().getRecord(recordIndex).get().modelPath;
+            return mData->resolveArmorModel(mData->getArmorCollection().getRecord(recordIndex).get());
         break;
     case CkId::Type_Stat_:
         if (recordIndex >= 0 && recordIndex < mData->getStatCollection().size())

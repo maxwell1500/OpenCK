@@ -37,6 +37,8 @@ private slots:
     void testCollection_RemoveRecord();
     void testRecord_State_Transitions();
     void testMasterManagement();
+    void testRefrRecord_DefaultValues();
+    void testDeferredMasterLookupsAndArmorParsing();
 };
 
 void TestDataModel::testNpcRecord_DefaultValues()
@@ -281,6 +283,116 @@ void TestDataModel::testMasterManagement()
     QVERIFY(data.hasMaster(QStringLiteral("Dawnguard.esm")));
 
     QVERIFY(!data.removeMaster(QStringLiteral("NonExistent.esm")));
+}
+
+void TestDataModel::testRefrRecord_DefaultValues()
+{
+    RefrRecord refr;
+    QCOMPARE(refr.formId, 0u);
+    QCOMPARE(refr.baseId, 0u);
+    QCOMPARE(refr.posX, 0.0f);
+    QCOMPARE(refr.posY, 0.0f);
+    QCOMPARE(refr.posZ, 0.0f);
+    QCOMPARE(refr.rotX, 0.0f);
+    QCOMPARE(refr.rotY, 0.0f);
+    QCOMPARE(refr.rotZ, 0.0f);
+    QCOMPARE(refr.scale, 1.0f);
+    QCOMPARE(refr.owner, 0u);
+    QCOMPARE(refr.lockLevel, 0u);
+    QCOMPARE(refr.initiallyDisabled, false);
+}
+
+void TestDataModel::testDeferredMasterLookupsAndArmorParsing()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    const QString masterName = QStringLiteral("DeferredTestMaster.esm");
+    const QString masterPath = dir.filePath(masterName);
+    {
+        QFile file(masterPath);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        ESMWriter w;
+        w.setFileFlags(0x01); // Master
+        w.save(file);
+
+        // STAT record (0x00001001)
+        w.startGrup(NAME('STAT'), 0);
+        RecHeader statHdr;
+        statHdr.id = 0x00001001;
+        w.startRecord(NAME('STAT'), statHdr);
+        w.writeSubZString(NAME('EDID'), QStringLiteral("TestCrateStatic"));
+        w.writeSubZString(NAME('MODL'), QStringLiteral("Architecture\\Crate01.nif"));
+        w.endRecord();
+        w.endGrup();
+
+        // OMOD record (0x00002002)
+        w.startGrup(NAME('OMOD'), 0);
+        RecHeader omodHdr;
+        omodHdr.id = 0x00002002;
+        w.startRecord(NAME('OMOD'), omodHdr);
+        w.writeSubZString(NAME('EDID'), QStringLiteral("mod_Lawgiver_Receiver_Standard"));
+        w.writeSubZString(NAME('MODL'), QStringLiteral("Weapons\\Lawgiver\\lawgiver1.nif"));
+        w.endRecord();
+        w.endGrup();
+
+        // ARMA record (0x00003003)
+        w.startGrup(NAME('ARMA'), 0);
+        RecHeader armaHdr;
+        armaHdr.id = 0x00003003;
+        w.startRecord(NAME('ARMA'), armaHdr);
+        w.writeSubZString(NAME('EDID'), QStringLiteral("Spacesuit_Arma"));
+        w.writeSubZString(NAME('MOD2'), QStringLiteral("Clothes\\Spacesuit\\Suit.nif"));
+        w.endRecord();
+        w.endGrup();
+
+        // ARMO record (0x00004004) with 4-byte ARMA FormID in MODL + MOD2 world model
+        w.startGrup(NAME('ARMO'), 0);
+        RecHeader armoHdr;
+        armoHdr.id = 0x00004004;
+        w.startRecord(NAME('ARMO'), armoHdr);
+        w.writeSubZString(NAME('EDID'), QStringLiteral("Spacesuit_Constellation"));
+        w.writeSubData<quint32>(NAME('MODL'), 0x00003003);
+        w.writeSubZString(NAME('MOD2'), QStringLiteral("Clothes\\Spacesuit\\SuitGround.nif"));
+        w.endRecord();
+        w.endGrup();
+
+        w.close();
+        file.close();
+    }
+
+    FilePaths paths;
+    paths.dataDir = QDir(dir.path());
+    Data data(QStringList{ masterPath }, paths);
+    data.preload(masterName, true);
+
+    // 1. Single-record deferred STAT lookup without pre-materializing STAT
+    QCOMPARE(data.getStatCollection().size(), 0);
+    QCOMPARE(data.getModelPathForFormId(0x00001001), QStringLiteral("Architecture\\Crate01.nif"));
+
+    // 2. Single-record deferred OMOD lookup via OBTS without pre-materializing OMOD
+    QCOMPARE(data.getOmodCollection().size(), 0);
+    QByteArray obts(18 + 7, '\0');
+    quint32 includeCount = 1;
+    quint32 omodId = 0x00002002;
+    std::memcpy(obts.data(), &includeCount, 4);
+    obts[15] = 0; // keywordCount = 0 -> includes start at offset 18
+    std::memcpy(obts.data() + 18, &omodId, 4);
+    QVector<RawSubRecord> rawSubs;
+    rawSubs.append({ NAME('OBTS'), obts });
+    QCOMPARE(data.resolveOmodTemplateModel(rawSubs), QStringLiteral("Weapons\\Lawgiver\\lawgiver1.nif"));
+
+    // 3. Deferred header-only EDID lookup
+    QCOMPARE(data.editorIdForFormId(0x00001001), QStringLiteral("TestCrateStatic"));
+    QCOMPARE(data.editorIdForFormId(0x00004004), QStringLiteral("Spacesuit_Constellation"));
+
+    // 4. Deferred ARMO parsing: 4-byte MODL must NOT become binary garbage in modelPath
+    QCOMPARE(data.getModelPathForFormId(0x00004004), QStringLiteral("Clothes\\Spacesuit\\SuitGround.nif"));
+    QCOMPARE(data.getArmorCollection().size(), 1);
+    const ArmorRecord& armo = data.getArmorCollection().getRecord(0).get();
+    QCOMPARE(armo.editorId, QStringLiteral("Spacesuit_Constellation"));
+    QCOMPARE(armo.modelPath, QStringLiteral("Clothes\\Spacesuit\\SuitGround.nif"));
+    QCOMPARE(armo.armatureIds, QVector<quint32>{ 0x00003003 });
 }
 
 QTEST_MAIN(TestDataModel)

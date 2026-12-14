@@ -21,6 +21,12 @@ struct ArmorRecord {
     quint32 value = 0;
     QString iconPath;
     QString modelPath;
+    // Skyrim/FO4/Starfield ARMO stores 4-byte ARMA FormIDs in MODL and world
+    // NIF paths in MOD2/MOD4. Tracking both preserves exact byte round-trips
+    // while exposing clean model paths and ARMA links to preview/search code.
+    QVector<quint32> armatureIds;
+    QString worldModelPath;
+    bool hasModlPath = false;
     float health = 0.0f;
     // Positional replay (loadOrder) + presence/width preservation. FLAG,
     // DNAM and DATA keep their on-disk widths; short DATA falls back to raw.

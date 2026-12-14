@@ -119,7 +119,15 @@ QString BlenderBridge::defaultScriptPath()
     // fall back to searching upward from the working directory.
     QStringList roots;
     if (QCoreApplication::instance())
-        roots << QCoreApplication::applicationDirPath();
+    {
+        QDir appWalk(QCoreApplication::applicationDirPath());
+        for (int depth = 0; depth < 6 && appWalk.exists(); ++depth)
+        {
+            roots << appWalk.absolutePath();
+            if (!appWalk.cdUp())
+                break;
+        }
+    }
     if (const QString env = qEnvironmentVariable("OPENCK_SCRIPTS_DIR"); !env.isEmpty())
         roots << env;
 
@@ -133,10 +141,14 @@ QString BlenderBridge::defaultScriptPath()
 
     for (const QString& root : roots)
     {
-        const QString candidate =
+        const QString direct =
             QDir::cleanPath(root + QStringLiteral("/scripts/blender/openck_livesync.py"));
-        if (QFileInfo::exists(candidate))
-            return candidate;
+        if (QFileInfo::exists(direct))
+            return direct;
+        const QString nested =
+            QDir::cleanPath(root + QStringLiteral("/openck/scripts/blender/openck_livesync.py"));
+        if (QFileInfo::exists(nested))
+            return nested;
     }
     return QString();
 }

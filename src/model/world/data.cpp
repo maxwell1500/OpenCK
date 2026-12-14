@@ -1629,6 +1629,111 @@ QVector<MasterData> Data::getMasters() const
 {
     return reader ? reader->getHeader().masters : m_fallbackHeader.masters;
 }
+ESMReader* Data::deferredMasterReader(int fileIndex) const
+{
+    if (fileIndex < 0 || fileIndex >= m_deferredMasterFiles.size())
+        return nullptr;
+    if (static_cast<int>(m_deferredMasterReaders.size()) <= fileIndex)
+        m_deferredMasterReaders.resize(static_cast<size_t>(fileIndex) + 1);
+    auto& slot = m_deferredMasterReaders[static_cast<size_t>(fileIndex)];
+    if (!slot)
+    {
+        auto r = std::make_unique<ESMReader>(m_deferredMasterFiles[fileIndex], paths);
+        try
+        {
+            r->open();
+        }
+        catch (const std::exception& e)
+        {
+            LOG_WARNING(QString("Data::deferredMasterReader: failed to open '%1': %2")
+                            .arg(m_deferredMasterFiles[fileIndex], QString::fromUtf8(e.what())));
+            return nullptr;
+        }
+        slot = std::move(r);
+    }
+    return slot.get();
+}
+
+bool Data::seekAndPrepareDeferredRecord(int fileIndex, qint64 offset, ESMReader*& outReader) const
+{
+    outReader = deferredMasterReader(fileIndex);
+    if (!outReader)
+        return false;
+    outReader->seekTo(offset);
+    NAME recName = outReader->readName();
+    if (recName == 0)
+        return false;
+    outReader->setCurrentRecordName(recName);
+    return true;
+}
+
+QString Data::resolveArmorModel(const ArmorRecord& rec) const
+{
+    if (!rec.modelPath.isEmpty() && !rec.modelPath.contains(QLatin1String("Dummy"), Qt::CaseInsensitive))
+        return rec.modelPath;
+    const QString omod = resolveOmodTemplateModel(rec.rawSubRecords);
+    if (!omod.isEmpty())
+        return omod;
+    for (quint32 armaId : rec.armatureIds)
+    {
+        if (armaId == 0)
+            continue;
+        const QString armaModel = getModelPathForFormId(armaId);
+        if (!armaModel.isEmpty() && !armaModel.contains(QLatin1String("Dummy"), Qt::CaseInsensitive))
+            return armaModel;
+    }
+    return rec.modelPath;
+}
+
+QString Data::editorIdForFormId(quint32 formId) const
+{
+    if (formId == 0)
+        return QString();
+    auto cached = m_editorIdCache.constFind(formId);
+    if (cached != m_editorIdCache.constEnd())
+        return cached.value();
+
+    auto it = m_masterIndexByFormId.constFind(formId);
+    if (it == m_masterIndexByFormId.constEnd())
+        return QString();
+    const int idx = it.value();
+    if (idx < 0 || idx >= m_masterIndex.size())
+        return QString();
+
+    const MasterIndexEntry entry = m_masterIndex[idx];
+    ESMReader* r = nullptr;
+    if (!seekAndPrepareDeferredRecord(entry.fileIndex, entry.offset, r))
+        return QString();
+
+    QString edid;
+    try
+    {
+        r->readHeader();
+        while (r->isRecLeft())
+        {
+            const NAME sub = r->readNSubHeader();
+            if (sub == 0)
+                break;
+            if (sub == NAME('EDID'))
+            {
+                edid = r->readZString();
+                break;
+            }
+            r->skipSub();
+        }
+        r->skipRemainingRecord();
+        r->endCurrentRecord();
+    }
+    catch (const std::exception&)
+    {
+        r->endCurrentRecord();
+        return QString();
+    }
+
+    m_editorIdCache.insert(formId, edid);
+    return edid;
+}
+
 QString Data::resolveOmodTemplateModel(const QVector<RawSubRecord>& rawSubRecords) const
 {
     auto extractModl = [](const OmodRecord& rec) -> QString {
@@ -1666,10 +1771,12 @@ QString Data::resolveOmodTemplateModel(const QVector<RawSubRecord>& rawSubRecord
                 if (entry.type == NAME('OMOD') &&
                     entry.fileIndex >= 0 && entry.fileIndex < m_deferredMasterFiles.size())
                 {
-                    ESMReader r(m_deferredMasterFiles[entry.fileIndex], paths);
-                    r.open();
-                    r.seekTo(entry.offset);
-                    const_cast<Data*>(this)->omodCollection.load(r, true);
+                    ESMReader* r = nullptr;
+                    if (seekAndPrepareDeferredRecord(entry.fileIndex, entry.offset, r))
+                    {
+                        const_cast<Data*>(this)->omodCollection.load(*r, true);
+                        r->endCurrentRecord();
+                    }
                     for (int i = omodCollection.size() - 1; i >= 0; --i)
                     {
                         const auto& rec = omodCollection.getRecord(i).get();
@@ -1767,8 +1874,17 @@ QString Data::getModelPathForFormId(quint32 formId) const
     if (!(path = findModel(alchCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
     if (!(path = findModel(ingrCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
     if (!(path = findModel(bookCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+    auto findArmorModel = [formId, this]() -> QString {
+        for (int i = 0; i < armorCollection.size(); ++i) {
+            const auto& rec = armorCollection.getRecord(i).get();
+            if (rec.formId == formId)
+                return resolveArmorModel(rec);
+        }
+        return QString();
+    };
+
     if (!(path = findTemplatedModel(weaponCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
-    if (!(path = findTemplatedModel(armorCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+    if (!(path = findArmorModel()).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
     if (!(path = findModel(keymCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
     if (!(path = findModel(slgmCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
     if (!(path = findModel(ammoCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
@@ -1789,43 +1905,45 @@ QString Data::getModelPathForFormId(quint32 formId) const
             const MasterIndexEntry entry = m_masterIndex[idx];
             if (entry.fileIndex >= 0 && entry.fileIndex < m_deferredMasterFiles.size())
             {
-                ESMReader r(m_deferredMasterFiles[entry.fileIndex], paths);
-                r.open();
-                r.seekTo(entry.offset);
+                ESMReader* r = nullptr;
+                if (seekAndPrepareDeferredRecord(entry.fileIndex, entry.offset, r))
+                {
                     auto* self = const_cast<Data*>(this);
                     switch (entry.type)
                     {
-                        case 'STAT': self->statCollection.load(r, true); break;
-                        case 'DOOR': self->doorCollection.load(r, true); break;
-                        case 'FURN': self->furnCollection.load(r, true); break;
-                        case 'ACTI': self->actiCollection.load(r, true); break;
-                        case 'TACT': self->tactCollection.load(r, true); break;
-                        case 'CONT': self->contCollection.load(r, true); break;
-                        case 'TREE': self->treeCollection.load(r, true); break;
-                        case 'FLOR': self->florCollection.load(r, true); break;
-                        case 'MISC': self->miscCollection.load(r, true); break;
-                        case 'MSTT': self->msttCollection.load(r, true); break;
-                        case 'LIGH': self->lighCollection.load(r, true); break;
-                        case 'ALCH': self->alchCollection.load(r, true); break;
-                        case 'INGR': self->ingrCollection.load(r, true); break;
-                        case 'BOOK': self->bookCollection.load(r, true); break;
-                        case 'WEAP': self->weaponCollection.load(r, true); break;
-                        case 'ARMO': self->armorCollection.load(r, true); break;
-                        case 'KEYM': self->keymCollection.load(r, true); break;
-                        case 'SLGM': self->slgmCollection.load(r, true); break;
-                        case 'AMMO': self->ammoCollection.load(r, true); break;
-                        case 'CREA': self->creatureCollection.load(r, true); break;
-                        case 'SCOL': self->scolCollection.load(r, true); break;
-                        case 'PROJ': self->projCollection.load(r, true); break;
-                        case 'EXPL': self->explCollection.load(r, true); break;
-                        case 'GRAS': self->grassCollection.load(r, true); break;
-                        case 'HDPT': self->hdptCollection.load(r, true); break;
-                        case 'APPA': self->appaCollection.load(r, true); break;
-                        case 'ARMA': self->armaCollection.load(r, true); break;
-                        case 'HAIR': self->hairCollection.load(r, true); break;
+                        case 'STAT': self->statCollection.load(*r, true); break;
+                        case 'DOOR': self->doorCollection.load(*r, true); break;
+                        case 'FURN': self->furnCollection.load(*r, true); break;
+                        case 'ACTI': self->actiCollection.load(*r, true); break;
+                        case 'TACT': self->tactCollection.load(*r, true); break;
+                        case 'CONT': self->contCollection.load(*r, true); break;
+                        case 'TREE': self->treeCollection.load(*r, true); break;
+                        case 'FLOR': self->florCollection.load(*r, true); break;
+                        case 'MISC': self->miscCollection.load(*r, true); break;
+                        case 'MSTT': self->msttCollection.load(*r, true); break;
+                        case 'LIGH': self->lighCollection.load(*r, true); break;
+                        case 'ALCH': self->alchCollection.load(*r, true); break;
+                        case 'INGR': self->ingrCollection.load(*r, true); break;
+                        case 'BOOK': self->bookCollection.load(*r, true); break;
+                        case 'WEAP': self->weaponCollection.load(*r, true); break;
+                        case 'ARMO': self->armorCollection.load(*r, true); break;
+                        case 'KEYM': self->keymCollection.load(*r, true); break;
+                        case 'SLGM': self->slgmCollection.load(*r, true); break;
+                        case 'AMMO': self->ammoCollection.load(*r, true); break;
+                        case 'CREA': self->creatureCollection.load(*r, true); break;
+                        case 'SCOL': self->scolCollection.load(*r, true); break;
+                        case 'PROJ': self->projCollection.load(*r, true); break;
+                        case 'EXPL': self->explCollection.load(*r, true); break;
+                        case 'GRAS': self->grassCollection.load(*r, true); break;
+                        case 'HDPT': self->hdptCollection.load(*r, true); break;
+                        case 'APPA': self->appaCollection.load(*r, true); break;
+                        case 'ARMA': self->armaCollection.load(*r, true); break;
+                        case 'HAIR': self->hairCollection.load(*r, true); break;
                         default: break;
                     }
+                    r->endCurrentRecord();
                 }
+            }
         }
         if (!(path = findModel(statCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
         if (!(path = findModel(doorCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
@@ -1842,7 +1960,7 @@ QString Data::getModelPathForFormId(quint32 formId) const
         if (!(path = findModel(ingrCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
         if (!(path = findModel(bookCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
         if (!(path = findTemplatedModel(weaponCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
-        if (!(path = findTemplatedModel(armorCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
+        if (!(path = findArmorModel()).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
         if (!(path = findModel(keymCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
         if (!(path = findModel(slgmCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
         if (!(path = findModel(ammoCollection)).isEmpty()) { m_modelPathCache.insert(formId, path); return path; }
@@ -1944,16 +2062,20 @@ int Data::preload(const QString& filename, bool base_)
         t.start();
         QVector<RecordIndexEntry> fileIndex;
         reader->buildRecordIndex(fileIndex);
+        m_masterIndex.reserve(m_masterIndex.size() + fileIndex.size());
+        m_masterIndexByFormId.reserve(m_masterIndexByFormId.size() + fileIndex.size());
         for (const RecordIndexEntry& entry : fileIndex)
         {
             m_masterIndex.push_back({ entry.type, entry.formId, entry.offset, masterFileIdx });
             m_masterIndexByFormId.insert(entry.formId, m_masterIndex.size() - 1);
             if (entry.type == NAME('CELL') && entry.parentWorldspaceId != 0 && entry.formId != 0)
             {
+                auto cellIt = m_cellParentWorldspace.find(entry.formId);
+                const bool isNewInWs = (cellIt == m_cellParentWorldspace.end() ||
+                                        cellIt.value() != entry.parentWorldspaceId);
                 m_cellParentWorldspace[entry.formId] = entry.parentWorldspaceId;
-                QVector<quint32>& wsCells = m_worldspaceCells[entry.parentWorldspaceId];
-                if (!wsCells.contains(entry.formId))
-                    wsCells.append(entry.formId);
+                if (isNewInWs)
+                    m_worldspaceCells[entry.parentWorldspaceId].append(entry.formId);
             }
             else if ((entry.type == NAME('REFR') || entry.type == NAME('ACHR') || entry.type == NAME('LAND')) &&
                      entry.parentCellId != 0 && entry.formId != 0)

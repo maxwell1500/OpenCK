@@ -3,6 +3,8 @@
 
 #include "idcollection.hpp"
 #include <functional>
+#include <memory>
+#include <vector>
 #include <QSet>
 #include "../../../libs/files/esm/tes3datalayout.hpp"
 #include "metadata.hpp"
@@ -295,6 +297,10 @@ public:
     QVector<MasterData> getMasters() const;
     QString getModelPathForFormId(quint32 formId) const;
     QString resolveOmodTemplateModel(const QVector<RawSubRecord>& rawSubRecords) const;
+    QString resolveArmorModel(const ArmorRecord& rec) const;
+    /// \brief Fast Editor ID lookup for a FormID across loaded collections
+    /// and deferred masters (reads only the EDID subrecord on demand).
+    QString editorIdForFormId(quint32 formId) const;
 
     /// \brief True if this record type is a known, game-specific record of
     /// the detected game (recognized even when not yet implemented).
@@ -1943,10 +1949,14 @@ private:
     QHash<quint32, QVector<MasterIndexEntry>> m_masterRefsByCell;
     QSet<NAME> m_materializedTypes;
     MaterializeProgressCallback m_materializeProgressCb;
-    // Memo for getModelPathForFormId. Mutable because that lookup is
-    // const and a resolved path never changes once the record is loaded.
+    // Memo for getModelPathForFormId / editorIdForFormId. Mutable because
+    // these lookups are const and resolved values don't change on masters.
     mutable QHash<quint32, QString> m_modelPathCache;
+    mutable QHash<quint32, QString> m_editorIdCache;
     QStringList m_deferredMasterFiles;
+    mutable std::vector<std::unique_ptr<ESMReader>> m_deferredMasterReaders;
+    ESMReader* deferredMasterReader(int fileIndex) const;
+    bool seekAndPrepareDeferredRecord(int fileIndex, qint64 offset, ESMReader*& outReader) const;
     QString m_lastPreloadPath;
     GameFormat::Game m_currentGame = GameFormat::Game::Unknown;
 

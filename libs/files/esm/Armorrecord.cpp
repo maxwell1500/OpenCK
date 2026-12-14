@@ -4,6 +4,7 @@
 #include "../../components/tier1_components.hpp"
 #include "../../components/tier2_components.hpp"
 #include "../../components/tesfullname.hpp"
+#include <cstring>
 
 void ArmorRecord::initComponents()
 {
@@ -31,6 +32,9 @@ void ArmorRecord::load(ESMReader& esm, bool)
     dnamExtra.clear();
     hasData = false;
     dataExtra.clear();
+    armatureIds.clear();
+    worldModelPath.clear();
+    hasModlPath = false;
     // Width-preserving scalar read (Starfield packs some flag/word
     // subrecords narrower than 4 bytes; a fixed u32 read would consume the
     // next subrecord). Extra tail bytes ride along for exact re-emit.
@@ -64,6 +68,45 @@ void ArmorRecord::load(ESMReader& esm, bool)
             RawSubRecord raw;
             raw.name = sub;
             esm.readRawSubData(raw.data);
+            rawSubRecords.push_back(raw);
+            loadIsRaw.append(1);
+            continue;
+        }
+        // In Skyrim SE, Fallout 4, and Starfield, ARMO's MODL subrecord is a
+        // 4-byte ARMA (Armor Addon) FormID rather than a NIF path string.
+        // Keep the raw 4 bytes for byte-exact round-trip AND record the ARMA
+        // FormID instead of letting TESModel_Component decode binary garbage.
+        if (sub == NAME('MODL') && esm.subLeft() == 4)
+        {
+            RawSubRecord raw;
+            raw.name = sub;
+            esm.readRawSubData(raw.data);
+            if (raw.data.size() == 4)
+            {
+                quint32 armaId = 0;
+                std::memcpy(&armaId, raw.data.constData(), 4);
+                if (armaId != 0)
+                    armatureIds.append(armaId);
+            }
+            rawSubRecords.push_back(raw);
+            loadIsRaw.append(1);
+            continue;
+        }
+        // World/ground models on TES5/FO4/Starfield ARMO live in MOD2 (male)
+        // and MOD4 (female). Preserve them verbatim in rawSubRecords while
+        // extracting the clean path so preview/UI code can load the NIF.
+        if (sub == NAME('MOD2') || sub == NAME('MOD4'))
+        {
+            RawSubRecord raw;
+            raw.name = sub;
+            esm.readRawSubData(raw.data);
+            QByteArray bytes = raw.data;
+            const int nul = bytes.indexOf('\0');
+            if (nul >= 0)
+                bytes.truncate(nul);
+            const QString candidate = QString::fromUtf8(bytes).trimmed();
+            if (!candidate.isEmpty() && (worldModelPath.isEmpty() || sub == NAME('MOD2')))
+                worldModelPath = candidate;
             rawSubRecords.push_back(raw);
             loadIsRaw.append(1);
             continue;
@@ -128,7 +171,15 @@ void ArmorRecord::load(ESMReader& esm, bool)
     auto* tex = static_cast<tescomponents::TESTexture_Component*>(components.findByName(QStringLiteral("TESTexture")));
     if (tex) iconPath = tex->iconPath;
     auto* model = static_cast<tescomponents::TESModel_Component*>(components.findByName(QStringLiteral("TESModel")));
-    if (model) modelPath = model->modelPath;
+    if (model && !model->modelPath.isEmpty())
+    {
+        modelPath = model->modelPath;
+        hasModlPath = true;
+    }
+    else if (!worldModelPath.isEmpty())
+    {
+        modelPath = worldModelPath;
+    }
 }
 
 void ArmorRecord::save(ESMWriter& esm) const
@@ -138,7 +189,12 @@ void ArmorRecord::save(ESMWriter& esm) const
     auto* tex = static_cast<tescomponents::TESTexture_Component*>(const_cast<ArmorRecord*>(this)->components.findByName(QStringLiteral("TESTexture")));
     if (tex) tex->iconPath = iconPath;
     auto* model = static_cast<tescomponents::TESModel_Component*>(const_cast<ArmorRecord*>(this)->components.findByName(QStringLiteral("TESModel")));
-    if (model) model->modelPath = modelPath;
+    // Only sync modelPath into TESModel_Component when MODL originally held a
+    // string path (or on freshly assembled records with no loadOrder); for
+    // TES5/FO4/Starfield ARMO records whose model came from MOD2/MOD4, avoid
+    // injecting a spurious string MODL subrecord on save.
+    if (model && (hasModlPath || loadOrder.isEmpty()))
+        model->modelPath = modelPath;
 
     const auto writeWidthU32 = [&](NAME name, quint32 value, quint8 width, const QByteArray& extra) {
         quint8 w = width;
@@ -320,6 +376,9 @@ void ArmorRecord::blank()
     value = 0;
     iconPath.clear();
     modelPath.clear();
+    armatureIds.clear();
+    worldModelPath.clear();
+    hasModlPath = false;
     health = 0.0f;
     loadOrder.clear();
     loadIsRaw.clear();

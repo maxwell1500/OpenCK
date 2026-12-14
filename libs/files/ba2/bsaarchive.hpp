@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../../esm/gameformat.hpp"
+#include "../esm/gameformat.hpp"
 
 #include <QString>
 #include <QVector>

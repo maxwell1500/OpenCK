@@ -796,6 +796,9 @@ QString RefrTableModel::resolveBaseName(quint32 baseId, QString* outType) const
     }
 
     if (resolvedName.isEmpty())
+        resolvedName = mData->editorIdForFormId(baseId);
+
+    if (resolvedName.isEmpty())
         resolvedName = QString("0x%1").arg(baseId, 8, 16, QChar('0'));
     else
         resolvedName = QString("%1 (0x%2)").arg(resolvedName).arg(baseId, 8, 16, QChar('0'));

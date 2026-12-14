@@ -573,26 +573,40 @@ void MainWindow::setData(Data* data)
         }
         
         // Create Object Window dock widget
+        ads::CDockAreaWidget* objectArea = nullptr;
         if (!objectWindowDock)
         {
             objectWindowDock = new ObjectWindowDialog(mData, this);
             auto* objectDockWidget = new ads::CDockWidget("Object Window");
             objectDockWidget->setWidget(objectWindowDock);
-            mDockManager->addDockWidget(ads::LeftDockWidgetArea, objectDockWidget);
+            objectArea = mDockManager->addDockWidget(ads::LeftDockWidgetArea, objectDockWidget);
         }
         
-        // Create Cell View on application load (not on-demand) and keep it
-        // visible in the Right dock area (matching OG Creation Kit).
+        // Create Cell View on application load (not on-demand) docked full-width
+        // along the Bottom beneath the Render Window (classic Creation Kit layout).
+        ads::CDockAreaWidget* cellArea = nullptr;
         if (!mCellViewPanel)
         {
             mCellViewPanel = new CellViewPanel(mData, this);
             mCellViewDock = new ads::CDockWidget(QStringLiteral("Cell View"));
             mCellViewDock->setWidget(mCellViewPanel);
-            mDockManager->addDockWidget(ads::RightDockWidgetArea, mCellViewDock);
+            cellArea = mDockManager->addDockWidget(ads::BottomDockWidgetArea, mCellViewDock);
         }
         else
         {
             mCellViewPanel->setData(mData);
+        }
+        if (objectArea)
+        {
+            const int totalW = qMax(width(), 1280);
+            const int leftW = qBound(320, totalW / 4, 420);
+            mDockManager->setSplitterSizes(objectArea, { leftW, qMax(600, totalW - leftW) });
+        }
+        if (cellArea)
+        {
+            const int totalH = qMax(height(), 800);
+            const int bottomH = qBound(240, totalH / 3, 320);
+            mDockManager->setSplitterSizes(cellArea, { qMax(450, totalH - bottomH), bottomH });
         }
         if (mCellViewDock)
         {
@@ -2905,7 +2919,14 @@ void MainWindow::on_actionCells_triggered()
         mCellViewPanel = new CellViewPanel(mData, this);
         mCellViewDock = new ads::CDockWidget(QStringLiteral("Cell View"));
         mCellViewDock->setWidget(mCellViewPanel);
-        mDockManager->addDockWidget(ads::RightDockWidgetArea, mCellViewDock);
+        ads::CDockAreaWidget* cellArea =
+            mDockManager->addDockWidget(ads::BottomDockWidgetArea, mCellViewDock);
+        if (cellArea)
+        {
+            const int totalH = qMax(height(), 800);
+            const int bottomH = qBound(240, totalH / 3, 320);
+            mDockManager->setSplitterSizes(cellArea, { qMax(450, totalH - bottomH), bottomH });
+        }
     }
     else
     {
