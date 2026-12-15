@@ -3,6 +3,7 @@
 
 #include "../filepaths.hpp"
 
+#include <QHash>
 #include <QString>
 #include <QVector>
 
@@ -23,6 +24,7 @@ public:
     void load(QString filename, const FilePaths& paths, const QString& language = "English");
     bool save(QString filename, const FilePaths& paths, const QString& language = "English");
 
+    bool isEmpty() const;
     QString get(Type type, unsigned int index) const;
     bool set(Type type, unsigned int index, const QString& entry);
     unsigned int append(Type type, const QString& entry);
@@ -37,6 +39,7 @@ private:
         "DLSTRINGS"
     };
 
+    void loadTable(QFile& file, Type type);
     void loadLStrings(QFile& file);
     void loadILStrings(QFile& file);
     void loadDLStrings(QFile& file);
@@ -49,11 +52,12 @@ private:
     QVector<QString> strings;
     QVector<QString> ilstrings;
     QVector<QString> dlstrings;
+    QHash<quint32, QString> idMaps[NumTypes];
 
     struct DirectoryEntry
     {
-        int id;
-        int offset;
+        quint32 id = 0;
+        quint32 offset = 0;
     };
 };
 

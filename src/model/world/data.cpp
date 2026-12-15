@@ -2031,7 +2031,7 @@ int Data::preload(const QString& filename, bool base_)
         m_strings = reader->getStrings();
         // Localized BSAs (e.g. Skyrim - Interface.bsa) often omit loose Data/Strings/*.STRINGS;
         // extract them on demand so Cell View displays localized names cleanly.
-        if (m_strings.get(Strings::LString, 0).isEmpty() && m_strings.get(Strings::LString, 1).isEmpty())
+        if (m_strings.isEmpty())
         {
             const QString dataDir = paths.dataDir.absolutePath();
             const QString stem = QFileInfo(fullPath).completeBaseName();

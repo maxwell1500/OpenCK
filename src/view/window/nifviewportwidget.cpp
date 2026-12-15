@@ -3522,6 +3522,12 @@ void NifViewportWidget::paintGlScene()
                 0,4, 1,5, 2,6, 3,7
             };
 
+            // Starfield exterior cells are 100m across vs 4096 Skyrim/FO4 units;
+            // keep fallback marker sizes proportional so unmodeled light/FX refs
+            // never swallow city blocks as 56-meter opaque beige cubes.
+            const float refUnitScale =
+                (m_terrain.cellUnits > 0.0f && m_terrain.cellUnits <= 200.0f) ? (1.0f / 64.0f) : 1.0f;
+
             for (int i = 0; i < cellReferences.size(); ++i) {
                 const ViewportCellRef& ref = cellReferences[i];
                 const bool selected = isRefSelected(i);
@@ -3529,19 +3535,19 @@ void NifViewportWidget::paintGlScene()
                 const bool hasModel = refHasModel.value(i, false);
                 const QVector3D pos = ref.position;
                 const QMatrix4x4 rot = refRotationMatrix(ref);
-                const float half = (selected ? 36.0f : 28.0f) * qMax(0.1f, ref.scale);
+                const float half = (selected ? 36.0f : 28.0f) * refUnitScale * qMax(0.1f, ref.scale);
 
                 QVector3D baseCol(0.78f, 0.74f, 0.68f);
                 QVector3D edgeCol(0.20f, 0.20f, 0.24f);
-                float armLen = 32.0f;
+                float armLen = 32.0f * refUnitScale;
                 if (selected) {
                     baseCol = QVector3D(0.0f, 0.90f, 1.0f);
                     edgeCol = QVector3D(1.0f, 0.85f, 0.0f);
-                    armLen = 52.0f;
+                    armLen = 52.0f * refUnitScale;
                 } else if (hovered) {
                     baseCol = QVector3D(0.95f, 0.95f, 1.0f);
                     edgeCol = QVector3D(1.0f, 1.0f, 1.0f);
-                    armLen = 40.0f;
+                    armLen = 40.0f * refUnitScale;
                 }
 
                 // 3D oriented bounding box corners in local space
@@ -3560,8 +3566,8 @@ void NifViewportWidget::paintGlScene()
                     worldCorners[c] = pos + rot.map(localCorners[c]);
                 }
 
-                // Solid shaded faces only for unmodeled references
-                if (!hasModel) {
+                // Solid shaded faces only when selected/hovered or truly lacking a model path
+                if (!hasModel && (selected || hovered || ref.modelPath.isEmpty())) {
                     for (int f = 0; f < 6; ++f) {
                         const QVector3D faceCol = baseCol * faceShade[f];
                         for (int v = 0; v < 6; ++v) {

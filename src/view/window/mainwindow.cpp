@@ -4741,47 +4741,67 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
 
 
     auto isEditorMarkerPath = [](const QString& mp) {
-        return mp.isEmpty()
-            || mp.startsWith(QStringLiteral("Markers/"), Qt::CaseInsensitive)
-            || mp.startsWith(QStringLiteral("Markers\\"), Qt::CaseInsensitive)
-            || mp.contains(QStringLiteral("InvisibleGeneric"), Qt::CaseInsensitive)
-            || mp.contains(QStringLiteral("Collision"), Qt::CaseInsensitive)
-            || mp.contains(QStringLiteral("marker_"), Qt::CaseInsensitive)
-            || mp.contains(QStringLiteral("fxemptynode"), Qt::CaseInsensitive);
+        if (mp.isEmpty())
+            return true;
+        static const QLatin1String kMarkerSubstrings[] = {
+            QLatin1String("Markers/"),
+            QLatin1String("Markers\\"),
+            QLatin1String("InvisibleGeneric"),
+            QLatin1String("Collision"),
+            QLatin1String("marker_"),
+            QLatin1String("_marker"),
+            QLatin1String("fxemptynode"),
+            QLatin1String("Primitives/"),
+            QLatin1String("Primitives\\"),
+            QLatin1String("AudioMarker"),
+            QLatin1String("IdleMarker"),
+            QLatin1String("NavCut"),
+            QLatin1String("Occlusion"),
+            QLatin1String("RoomBounds"),
+            QLatin1String("PivotDummy"),
+        };
+        for (const QLatin1String& pat : kMarkerSubstrings) {
+            if (mp.contains(pat, Qt::CaseInsensitive))
+                return true;
+        }
+        return false;
     };
 
     const float cellCenterX = static_cast<float>(cx * kCellUnits + kCellUnits * 0.5);
     const float cellCenterY = static_cast<float>(cy * kCellUnits + kCellUnits * 0.5);
     const float nearLimit = static_cast<float>(kCellUnits * 1.6);
+    constexpr int kMaxCellRefs = 350;
+    QVector<ViewportCellRef> neighborRefs;
 
     for (int i = 0; i < coll.size(); ++i)
     {
         if (coll.getRecord(i).isDeleted()) continue;
         const auto& rec = coll.getRecord(i).get();
 
-        bool match = false;
+        bool isPrimary = false;
+        bool isNeighbor = false;
         if (cellFormId == 0)
         {
-            match = true;
+            isPrimary = true;
         }
         else
         {
             const quint32 pCell = mData->parentCellOfRefr(rec.formId);
             if (pCell != 0 && pCell == cellFormId)
             {
-                match = true;
+                isPrimary = true;
             }
             else if (!isInterior && cell)
             {
                 const qint32 gx = static_cast<qint32>(std::floor(rec.posX / kCellUnits));
                 const qint32 gy = static_cast<qint32>(std::floor(rec.posY / kCellUnits));
                 if (gx == cx && gy == cy)
-                    match = true;
-                else if (std::abs(gx - cx) <= 1 && std::abs(gy - cy) <= 1 && cellRefs.size() < 200)
-                    match = true;
+                    isPrimary = true;
+                else if (std::abs(gx - cx) <= 1 && std::abs(gy - cy) <= 1 && neighborRefs.size() < 150)
+                    isNeighbor = true;
             }
         }
-        if (match)
+        if (isPrimary || isNeighbor)
         {
             const QString mp = mData->getModelPathForFormId(rec.baseId);
             if (isEditorMarkerPath(mp))
@@ -4799,13 +4819,30 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
             r.scale = rec.scale;
             r.baseFormId = rec.baseId;
             r.modelPath = mp;
-            cellRefs.append(r);
-            avgPos += r.position;
-            ++matchCount;
-            if (cellRefs.size() >= 250)
-                break;
+            if (isPrimary)
+            {
+                cellRefs.append(r);
+                avgPos += r.position;
+                ++matchCount;
+                if (cellRefs.size() >= kMaxCellRefs)
+                    break;
+            }
+            else
+            {
+                neighborRefs.append(r);
+            }
         }
     }
+    for (int ni = 0; ni < neighborRefs.size() && cellRefs.size() < kMaxCellRefs; ++ni)
+    {
+        cellRefs.append(neighborRefs[ni]);
+        if (matchCount == 0)
+        {
+            avgPos += neighborRefs[ni].position;
+        }
+    }
+    if (matchCount == 0 && !cellRefs.isEmpty())
+        matchCount = cellRefs.size();
     const auto& achrs = mData->getAchrCollection();
     for (int i = 0; i < achrs.size(); ++i)
     {
