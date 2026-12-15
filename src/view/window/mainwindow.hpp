@@ -104,11 +104,11 @@ private slots:
     void on_actionLoadOrder_triggered();
     void on_actionMasterFiles_triggered();
     void on_actionConflictDetection_triggered();
-    void on_actionNifViewport_triggered();
+    void openNifViewport();
     void on_actionScriptEditor_triggered();
     void on_actionDialogueEditor_triggered();
     void on_actionFormIdEditor_triggered();
-    void on_actionAssetBrowser_triggered();
+    void openAssetBrowser();
     void on_actionPluginMerge_triggered();
     void on_actionConflictResolution_triggered();
     void on_actionDialogueTree_triggered();
@@ -129,15 +129,15 @@ private slots:
     void on_actionArchiveBrowser_triggered();
     void on_actionAnimationEditor_triggered();
     void on_actionParticleEffectsEditor_triggered();
-    void on_actionSpellWizard_triggered();
+    void openSpellWizard();
     void on_actionWorldspaces_triggered();
     void on_actionCells_triggered();
     void on_actionLandscapeEditing_triggered();
     void on_actionObjectPalette_triggered();
     void on_actionModManager_triggered();
     void on_actionBashedPatch_triggered();
-    void on_actionAssetValidation_triggered();
-    void on_actionAssetDependencyScanner_triggered();
+    void openAssetValidation();
+    void openAssetDependencyScanner();
     void on_actionCopy_triggered();
     void on_actionCut_triggered();
     void on_actionPaste_triggered();
@@ -155,7 +155,7 @@ private slots:
     void on_actionExportDialogue_triggered();
     void on_actionExportScripts_triggered();
     void on_actionExportTextures_triggered();
-    void on_actionBatchExport_triggered();
+    void openBatchExport();
     void on_actionShortcuts_triggered();
     void on_actionCreateArchive_triggered();
     void on_actionPreviewWindow_triggered();
@@ -169,7 +169,7 @@ private slots:
     void on_actionSaveAllButton_triggered();
     void on_actionCheckOut_triggered();
     void on_actionCheckIn_triggered();
-    void on_actionRunAllTests_triggered();
+    void runAllTests();
     void runValidation();
     void createAndOpenRecord(CkId::Type type, const QString& recordTypeName,
                              const QString& actionName);

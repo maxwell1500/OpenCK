@@ -41,6 +41,7 @@ int main(int argc, char *argv[])
         QCoreApplication a(argc, argv);
         a.setApplicationName("OpenCK");
         a.setOrganizationName("OpenCK");
+        a.setApplicationVersion(QStringLiteral(OPENCK_VERSION));
         return OpenCK::Cli::run(argc, argv);
     }
     
@@ -49,6 +50,7 @@ int main(int argc, char *argv[])
         QApplication a(argc, argv);
         a.setApplicationName("OpenCK");
         a.setOrganizationName("OpenCK");
+        a.setApplicationVersion(QStringLiteral(OPENCK_VERSION));
 
         QString configPath = FilePaths::configFilePath();
         QSettings conf(configPath, QSettings::IniFormat);

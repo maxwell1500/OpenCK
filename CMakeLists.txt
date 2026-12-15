@@ -1330,6 +1330,7 @@ if(Qt6Gamepad_FOUND)
     target_compile_definitions(openck_view PUBLIC OPENCK_WITH_QT_GAMEPAD=1)
 endif()
 
+target_compile_definitions(openck_view PUBLIC OPENCK_VERSION="${PROJECT_VERSION}")
 if(WIN32)
     target_compile_definitions(openck_view PRIVATE NOMINMAX)
     if(MSVC)
@@ -1340,6 +1341,7 @@ endif()
 # ─── Main executable ────────────────────────────────────────────────────────
 set(RESOURCES_DIR ${CMAKE_CURRENT_SOURCE_DIR}/data)
 
+target_compile_definitions(openck_view PUBLIC OPENCK_VERSION="${PROJECT_VERSION}")
 if(WIN32)
     set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} /MANIFEST:NO")
     if(MSVC)
@@ -1372,6 +1374,7 @@ add_executable(openck
     ${RESOURCES_DIR}/resources.qrc
 )
 
+target_compile_definitions(openck_view PUBLIC OPENCK_VERSION="${PROJECT_VERSION}")
 if(WIN32)
     target_sources(openck PRIVATE
         data/manifest/openck.rc
@@ -1423,10 +1426,14 @@ add_custom_command(
         ${CMAKE_CURRENT_SOURCE_DIR}/scripts/blender/icon_generator.py $<TARGET_FILE_DIR:openck>/scripts/blender/
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${CMAKE_CURRENT_SOURCE_DIR}/scripts/blender/openck_livesync.py $<TARGET_FILE_DIR:openck>/scripts/blender/
-    COMMENT "Copying editor.ini and scripts/blender/ next to openck.exe"
+    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:openck>/docs
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${CMAKE_CURRENT_SOURCE_DIR}/docs/USER_GUIDE.md $<TARGET_FILE_DIR:openck>/docs/
+    COMMENT "Copying editor.ini, docs/, and scripts/blender/ next to openck.exe"
 )
 
 # Deploy Qt6 runtime DLLs to output directory
+target_compile_definitions(openck_view PUBLIC OPENCK_VERSION="${PROJECT_VERSION}")
 if(WIN32)
     get_target_property(_qt6_loc Qt6::qmake IMPORTED_LOCATION)
     get_filename_component(QT6_INSTALL_PREFIX "${_qt6_loc}/../../.." ABSOLUTE)
@@ -1513,6 +1520,7 @@ endif()
 # windeployqt copies these to the build dir but `cmake --install` doesn't
 # pick them up automatically. Without this, a user installing the build
 # output would get a non-functional binary.
+target_compile_definitions(openck_view PUBLIC OPENCK_VERSION="${PROJECT_VERSION}")
 if(WIN32)
     # windeployqt writes the Qt DLLs *and* the platform/style/imageformat
     # plugin trees next to the executable. The NSIS package is built from
@@ -1543,6 +1551,10 @@ if(WIN32)
     endif()
     install(FILES LICENSE
         DESTINATION bin
+    )
+    install(FILES docs/USER_GUIDE.md
+        DESTINATION bin/docs
+        OPTIONAL
     )
     install(FILES THIRD_PARTY_NOTICES.md
         DESTINATION bin

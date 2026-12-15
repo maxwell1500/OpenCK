@@ -1168,17 +1168,22 @@ void MainWindow::setupCanonicalMenus()
     // ---- Help -------------------------------------------------------------
     connect(ui->actionDocumentation, &QAction::triggered, this, [this]() {
         QDir dir(QCoreApplication::applicationDirPath());
-        QString docsPath;
+        QString docsTarget;
         for (int depth = 0; depth < 5; ++depth)
         {
+            if (dir.exists(QStringLiteral("docs/USER_GUIDE.md")))
+            {
+                docsTarget = dir.filePath(QStringLiteral("docs/USER_GUIDE.md"));
+                break;
+            }
             if (dir.exists(QStringLiteral("docs")))
             {
-                docsPath = dir.filePath(QStringLiteral("docs"));
+                docsTarget = dir.filePath(QStringLiteral("docs"));
                 break;
             }
             if (!dir.cdUp()) break;
         }
-        if (docsPath.isEmpty() || !QDesktopServices::openUrl(QUrl::fromLocalFile(docsPath)))
+        if (docsTarget.isEmpty() || !QDesktopServices::openUrl(QUrl::fromLocalFile(docsTarget)))
         {
             QMessageBox::information(this, tr("Documentation"),
                 tr("No local documentation folder was found next to the application."));
@@ -1238,7 +1243,7 @@ void MainWindow::setupEditMenu()
 
     // Add Asset Validation action to Tools menu
     QAction* assetValidationAction = new QAction(tr("Validate Assets..."), this);
-    connect(assetValidationAction, &QAction::triggered, this, &MainWindow::on_actionAssetValidation_triggered);
+    connect(assetValidationAction, &QAction::triggered, this, &MainWindow::openAssetValidation);
     ui->menuTools->addSeparator();
     ui->menuTools->addAction(assetValidationAction);
 
@@ -1258,7 +1263,7 @@ void MainWindow::setupEditMenu()
 
     // Add Asset Dependency Scanner action to Tools menu
     QAction* assetDepScanAction = new QAction(tr("Check Asset Dependencies..."), this);
-    connect(assetDepScanAction, &QAction::triggered, this, &MainWindow::on_actionAssetDependencyScanner_triggered);
+    connect(assetDepScanAction, &QAction::triggered, this, &MainWindow::openAssetDependencyScanner);
     ui->menuTools->addAction(assetDepScanAction);
 
     // Cross-game migration: rebuild an archive in another game's container,
@@ -1287,7 +1292,7 @@ void MainWindow::setupEditMenu()
 
     // Add Batch Export action to Tools menu
     QAction* batchExportAction = new QAction(tr("Batch Export..."), this);
-    connect(batchExportAction, &QAction::triggered, this, &MainWindow::on_actionBatchExport_triggered);
+    connect(batchExportAction, &QAction::triggered, this, &MainWindow::openBatchExport);
     ui->menuTools->addAction(batchExportAction);
 
     // Starfield planet (PNDT) editor
@@ -1601,7 +1606,7 @@ void MainWindow::setupTestsMenu()
 {
     ui->menuTools->addSeparator();
     QAction* runAllTestsAction = ui->menuTools->addAction(tr("Run All Tests..."));
-    connect(runAllTestsAction, &QAction::triggered, this, &MainWindow::on_actionRunAllTests_triggered);
+    connect(runAllTestsAction, &QAction::triggered, this, &MainWindow::runAllTests);
 
     QAction* cmdPaletteAction = new QAction(openck::IconHelper::icon(QStringLiteral("search")),
                                             tr("Command Palette..."), this);
@@ -1871,7 +1876,7 @@ void MainWindow::setupWelcomeWidget()
     mDockManager->setCentralWidget(mWelcomeDock);
 }
 
-void MainWindow::on_actionRunAllTests_triggered()
+void MainWindow::runAllTests()
 {
     LOG_INFO("Running all tests from Tests menu");
     TestLogDialog::runAllTests(this);
@@ -2125,11 +2130,15 @@ void MainWindow::on_actionSearchAndReplace_triggered()
 
 void MainWindow::on_actionAbout_triggered()
 {
+    const QString ver = QCoreApplication::applicationVersion().isEmpty()
+        ? QStringLiteral(OPENCK_VERSION)
+        : QCoreApplication::applicationVersion();
     QMessageBox::about(this, "About OpenCK",
-        "<h2>OpenCK</h2>"
-        "<p>An open-source Creation Kit replacement built with Qt 6 and C++.</p>"
-        "<p>Supports ESM/ESP/ESL plugins and NIF/BA2/BSA assets for Morrowind, "
-        "Oblivion, Skyrim (LE/SE/AE), Fallout 3/NV/4, and Starfield.</p>");
+        QStringLiteral("<h2>OpenCK %1</h2>"
+                       "<p>An open-source Creation Kit replacement built with Qt 6 and C++.</p>"
+                       "<p>Supports ESM/ESP/ESL plugins and NIF/BA2/BSA assets for Morrowind, "
+                       "Oblivion, Skyrim (LE/SE/AE), Fallout 3/NV/4, and Starfield.</p>")
+            .arg(ver.toHtmlEscaped()));
 }
 
 void MainWindow::on_actionObjectWindow_triggered()
@@ -2410,7 +2419,7 @@ void MainWindow::on_actionPapyrusDebugger_triggered()
     debugger.exec();
 }
 
-void MainWindow::on_actionNifViewport_triggered()
+void MainWindow::openNifViewport()
 {
     LOG_DEBUG("3D Viewport toggle");
     
@@ -2561,7 +2570,7 @@ void MainWindow::runValidation()
     updateStatus(QString("Validation complete: %1 message(s)").arg(count));
 }
 
-void MainWindow::on_actionAssetValidation_triggered()
+void MainWindow::openAssetValidation()
 {
     if (!mData)
     {
@@ -2583,7 +2592,7 @@ void MainWindow::on_actionAssetValidation_triggered()
     });
     dialog.exec();
 }
-void MainWindow::on_actionAssetDependencyScanner_triggered()
+void MainWindow::openAssetDependencyScanner()
 {
     if (!mData)
     {
@@ -2663,7 +2672,7 @@ void MainWindow::on_actionFormIdEditor_triggered()
     }
 }
 
-void MainWindow::on_actionAssetBrowser_triggered()
+void MainWindow::openAssetBrowser()
 {
     LOG_DEBUG("Asset Browser triggered");
     
@@ -2958,7 +2967,7 @@ void MainWindow::on_actionParticleEffectsEditor_triggered()
     dialog.exec();
 }
 
-void MainWindow::on_actionSpellWizard_triggered()
+void MainWindow::openSpellWizard()
 {
     if (!mData) {
         LOG_INFO("Spell Wizard: No data loaded");
@@ -3299,7 +3308,7 @@ void MainWindow::on_actionExportTextures_triggered()
     exportDialog.exec();
 }
 
-void MainWindow::on_actionBatchExport_triggered()
+void MainWindow::openBatchExport()
 {
     if (!mData)
     {
