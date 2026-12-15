@@ -31,11 +31,16 @@ constexpr quint32 FILE_SIZE_COMPRESS = 0x40000000;
 // 15 = extended with additional length bytes), literals, then a 2-byte LE
 // match offset and match. Returns the number of bytes written to dst (which
 // has dstCapacity bytes available), or -1 on malformed input.
-int lz4DecompressBlock(const QByteArray& src, char* dst, int dstCapacity)
+// Block-level LZ4 decompressor. When decompressing dependent frames (FLG bit 5 = 0),
+// baseOffset points into dst where this block begins while match offsets may look
+// back up to 64 KB into earlier blocks in [dst, dst + baseOffset).
+int lz4DecompressBlock(const QByteArray& src, char* dst, int totalCapacity,
+                       int baseOffset = 0, bool blockIndependent = true)
 {
     const int srcSize = src.size();
+    const int minMatchPos = blockIndependent ? baseOffset : 0;
     int ip = 0;
-    int op = 0;
+    int op = baseOffset;
 
     while (ip < srcSize)
     {
@@ -54,7 +59,7 @@ int lz4DecompressBlock(const QByteArray& src, char* dst, int dstCapacity)
         }
 
         // Copy literals.
-        if (op + literalLength > dstCapacity) return -1;
+        if (op + literalLength > totalCapacity) return -1;
         if (ip + literalLength > srcSize) return -1;
         if (literalLength > 0)
         {
@@ -70,7 +75,7 @@ int lz4DecompressBlock(const QByteArray& src, char* dst, int dstCapacity)
         const quint16 offset = static_cast<quint8>(src.at(ip))
             | (static_cast<quint8>(src.at(ip + 1)) << 8);
         ip += 2;
-        if (offset == 0 || offset > op) return -1;
+        if (offset == 0 || op - offset < minMatchPos) return -1;
 
         // Match length.
         int matchLength = (token & 0x0F) + 4; // minimum match is 4 bytes
@@ -84,7 +89,7 @@ int lz4DecompressBlock(const QByteArray& src, char* dst, int dstCapacity)
             } while (lenByte == 255);
         }
 
-        if (op + matchLength > dstCapacity) return -1;
+        if (op + matchLength > totalCapacity) return -1;
         // Copy match (may overlap, so byte-by-byte).
         const int matchPos = op - offset;
         for (int i = 0; i < matchLength; ++i)
@@ -92,7 +97,7 @@ int lz4DecompressBlock(const QByteArray& src, char* dst, int dstCapacity)
         op += matchLength;
     }
 
-    return op;
+    return op - baseOffset;
 }
 
 // LZ4 frame decompression (the format Skyrim SE uses for compressed BSA
@@ -127,6 +132,7 @@ int lz4DecompressFrame(const QByteArray& src, char* dst, int dstCapacity)
     if (ip + 2 > srcSize) return -1;
     const quint8 flg = static_cast<quint8>(src.at(ip++));
     const quint8 bd = static_cast<quint8>(src.at(ip++));
+    const bool blockIndependent = (flg & 0x20) != 0;
     const bool hasContentSize = (flg & 0x08) != 0;
     const bool hasContentChecksum = (flg & 0x04) != 0;
     const bool hasBlockChecksum = (flg & 0x10) != 0;
@@ -148,17 +154,29 @@ int lz4DecompressFrame(const QByteArray& src, char* dst, int dstCapacity)
         if (!u32(blockSize)) return -1;
         if (blockSize == 0) break; // end mark
 
-        if (static_cast<qint64>(ip) + blockSize > srcSize)
+        const bool uncompressed = (blockSize & 0x80000000u) != 0;
+        const quint32 rawLen = blockSize & 0x7FFFFFFFu;
+        if (rawLen == 0) break;
+        if (static_cast<qint64>(ip) + rawLen > srcSize)
             return -1;
-        const QByteArray block = src.mid(ip, static_cast<int>(blockSize));
-        ip += static_cast<int>(blockSize);
+        const QByteArray block = src.mid(ip, static_cast<int>(rawLen));
+        ip += static_cast<int>(rawLen);
         if (hasBlockChecksum)
             ip += 4; // block checksum (skipped)
 
-        const int written = lz4DecompressBlock(block, dst + op, dstCapacity - op);
-        if (written < 0) return -1;
-        op += written;
-        if (op > dstCapacity) return -1;
+        if (uncompressed)
+        {
+            if (op + static_cast<int>(rawLen) > dstCapacity) return -1;
+            memcpy(dst + op, block.constData(), rawLen);
+            op += static_cast<int>(rawLen);
+        }
+        else
+        {
+            const int written = lz4DecompressBlock(block, dst, dstCapacity, op, blockIndependent);
+            if (written < 0) return -1;
+            op += written;
+            if (op > dstCapacity) return -1;
+        }
     }
 
     if (hasContentChecksum)

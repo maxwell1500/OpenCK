@@ -128,7 +128,7 @@ void FormIdEditorWidget::updateConflictInfo(const QString& formId)
 {
     LOG_INFO(QString("Checking conflicts for FormID: %1").arg(formId));
 
-    bool ok;
+    bool ok = false;
     quint32 formIdValue = formId.isEmpty() ? 0 : formId.toUInt(&ok, 16);
     
     if (!ok)

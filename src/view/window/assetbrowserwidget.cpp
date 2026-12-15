@@ -562,13 +562,13 @@ void AssetBrowserWidget::initPreviewGL()
     mPreviewShader = new QOpenGLShaderProgram();
 
     static const char* vertSrc = R"(
-        #version 330 core
-        layout(location = 0) in vec3 aPosition;
-        layout(location = 1) in vec3 aNormal;
+        #version 130
+        attribute vec3 aPosition;
+        attribute vec3 aNormal;
         uniform mat4 mModel;
         uniform mat4 mView;
         uniform mat4 mProjection;
-        out vec3 vNormal;
+        varying vec3 vNormal;
         void main() {
             gl_Position = mProjection * mView * mModel * vec4(aPosition, 1.0);
             vNormal = aNormal;
@@ -576,9 +576,8 @@ void AssetBrowserWidget::initPreviewGL()
     )";
 
     static const char* fragSrc = R"(
-        #version 330 core
-        in vec3 vNormal;
-        out vec4 FragColor;
+        #version 130
+        varying vec3 vNormal;
         uniform vec3 lightDir;
         uniform vec3 objectColor;
         uniform float ambientStrength;
@@ -587,7 +586,7 @@ void AssetBrowserWidget::initPreviewGL()
             float ambient = ambientStrength;
             float diffuse = max(dot(n, normalize(lightDir)), 0.0);
             vec3 result = (ambient + diffuse) * objectColor;
-            FragColor = vec4(result, 1.0);
+            gl_FragColor = vec4(result, 1.0);
         }
     )";
 
@@ -597,6 +596,8 @@ void AssetBrowserWidget::initPreviewGL()
     if (!mPreviewShader->addShaderFromSourceCode(QOpenGLShader::Fragment, fragSrc)) {
         LOG_WARNING("AssetBrowser: preview fragment shader compile failed");
     }
+    mPreviewShader->bindAttributeLocation("aPosition", 0);
+    mPreviewShader->bindAttributeLocation("aNormal", 1);
     mPreviewShader->link();
 
     mPreviewVBO = new QOpenGLBuffer(QOpenGLBuffer::VertexBuffer);

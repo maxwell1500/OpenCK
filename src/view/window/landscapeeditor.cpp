@@ -755,15 +755,15 @@ void LandscapeEditor::setupOpenGL()
     }
 
     const QString vertexShaderSource = R"(
-        #version 330 core
-        layout(location = 0) in vec3 aPosition;
-        layout(location = 1) in vec3 aNormal;
+        #version 130
+        attribute vec3 aPosition;
+        attribute vec3 aNormal;
 
         uniform mat4 mModel;
         uniform mat4 mView;
         uniform mat4 mProjection;
 
-        out vec3 vNormal;
+        varying vec3 vNormal;
 
         void main()
         {
@@ -773,9 +773,8 @@ void LandscapeEditor::setupOpenGL()
     )";
 
     const QString fragmentShaderSource = R"(
-        #version 330 core
-        in vec3 vNormal;
-        out vec4 FragColor;
+        #version 130
+        varying vec3 vNormal;
 
         uniform vec3 lightDir;
         uniform vec3 objectColor;
@@ -784,14 +783,16 @@ void LandscapeEditor::setupOpenGL()
         {
             vec3 normal = normalize(vNormal);
             vec3 lightDirection = normalize(lightDir);
-            float diffuse = max(dot(normal, lightDirection), 0.0f);
+            float diffuse = max(dot(normal, lightDirection), 0.0);
             vec3 result = (0.3 + diffuse) * objectColor;
-            FragColor = vec4(result, 1.0);
+            gl_FragColor = vec4(result, 1.0);
         }
     )";
 
     shaderProgram->addShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource);
     shaderProgram->addShaderFromSourceCode(QOpenGLShader::Fragment, fragmentShaderSource);
+    shaderProgram->bindAttributeLocation("aPosition", 0);
+    shaderProgram->bindAttributeLocation("aNormal", 1);
     shaderProgram->link();
     shaderProgram->bind();
 
@@ -1193,26 +1194,27 @@ void LandscapeEditor::renderBrushRing()
     if (!ringShaderProgram) {
         ringShaderProgram = new QOpenGLShaderProgram(this);
         const char* vs = R"(
-            #version 330 core
-            layout(location = 0) in vec3 aPos;
-            layout(location = 1) in vec3 aColor;
+            #version 130
+            attribute vec3 aPos;
+            attribute vec3 aColor;
             uniform mat4 mvp;
-            out vec3 vColor;
+            varying vec3 vColor;
             void main() {
                 gl_Position = mvp * vec4(aPos, 1.0);
                 vColor = aColor;
             }
         )";
         const char* fs = R"(
-            #version 330 core
-            in vec3 vColor;
-            out vec4 FragColor;
+            #version 130
+            varying vec3 vColor;
             void main() {
-                FragColor = vec4(vColor, 1.0);
+                gl_FragColor = vec4(vColor, 1.0);
             }
         )";
         ringShaderProgram->addShaderFromSourceCode(QOpenGLShader::Vertex, vs);
         ringShaderProgram->addShaderFromSourceCode(QOpenGLShader::Fragment, fs);
+        ringShaderProgram->bindAttributeLocation("aPos", 0);
+        ringShaderProgram->bindAttributeLocation("aColor", 1);
         ringShaderProgram->link();
         ringVbo.create();
     }

@@ -42,9 +42,9 @@ void MaterialPreviewWidget::ensureShader()
     m_shader = new QOpenGLShaderProgram(this);
 
     const QString vertexShaderSource = R"(
-        #version 330 core
-        layout(location = 0) in vec2 aPos;
-        out vec2 vUV;
+        #version 130
+        attribute vec2 aPos;
+        varying vec2 vUV;
         void main()
         {
             vUV = aPos * 0.5 + 0.5;
@@ -53,9 +53,8 @@ void MaterialPreviewWidget::ensureShader()
     )";
 
     const QString fragmentShaderSource = R"(
-        #version 330 core
-        in vec2 vUV;
-        out vec4 FragColor;
+        #version 130
+        varying vec2 vUV;
 
         uniform sampler2D tex;
         uniform vec3 uAlbedoTint;
@@ -65,27 +64,28 @@ void MaterialPreviewWidget::ensureShader()
 
         void main()
         {
-            vec3 texColor = texture(tex, vUV).rgb;
+            vec3 texColor = texture2D(tex, vUV).rgb;
             vec3 albedo = texColor * uAlbedoTint;
 
             vec3 normal = vec3(0.0, 0.0, 1.0);
             vec3 lightDir = normalize(vec3(0.4, 0.8, 0.6));
             vec3 viewDir = vec3(0.0, 0.0, 1.0);
 
-            float diffuse = max(dot(normal, lightDir), 0.0f);
+            float diffuse = max(dot(normal, lightDir), 0.0);
             vec3 halfV = normalize(lightDir + viewDir);
             float shininess = mix(128.0, 2.0, uRoughness);
-            float specular = pow(max(dot(normal, halfV), 0.0f), shininess);
+            float specular = pow(max(dot(normal, halfV), 0.0), shininess);
 
             vec3 color = albedo * (0.25 + 0.75 * diffuse)
                 + specular * mix(vec3(1.0), albedo, uMetalness) * (1.0 - uRoughness);
             color += uEmissive;
-            FragColor = vec4(color, 1.0);
+            gl_FragColor = vec4(color, 1.0);
         }
     )";
 
     m_shader->addShaderFromSourceCode(QOpenGLShader::Vertex, vertexShaderSource);
     m_shader->addShaderFromSourceCode(QOpenGLShader::Fragment, fragmentShaderSource);
+    m_shader->bindAttributeLocation("aPos", 0);
     if (!m_shader->link())
     {
         LOG_WARNING(QString("MaterialPreviewWidget: shader link failed: %1")

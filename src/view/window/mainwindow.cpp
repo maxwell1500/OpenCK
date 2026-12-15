@@ -4888,15 +4888,33 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
     }
 
     nifViewportWidget->setCellReferences(cellRefs);
-    if (matchCount > 0)
+    if (!isInterior && cell)
+    {
+        const float cellGroundZ = nifViewportWidget->terrainHeightAt(cellCenterX, cellCenterY, -99999.0f);
+        QVector3D surfaceAvg(0.0f, 0.0f, 0.0f);
+        int surfaceCount = 0;
+        for (const ViewportCellRef& r : cellRefs)
+        {
+            if (!r.enabled)
+                continue;
+            // Ignore submerged/under-terrain placeholders (e.g. z = -30000) so the
+            // exterior overview camera stays framed on the surface above terrain.
+            if (cellGroundZ > -99998.0f && std::abs(r.position.z() - cellGroundZ) > kCellUnits)
+                continue;
+            surfaceAvg += r.position;
+            ++surfaceCount;
+        }
+        if (surfaceCount > 0)
+            nifViewportWidget->focusOnReference(surfaceAvg / static_cast<float>(surfaceCount));
+        else if (cellGroundZ > -99998.0f)
+            nifViewportWidget->focusOnReference(QVector3D(cellCenterX, cellCenterY, cellGroundZ));
+        else if (matchCount > 0)
+            nifViewportWidget->focusOnReference(avgPos / static_cast<float>(matchCount));
+    }
+    else if (matchCount > 0)
     {
         avgPos /= static_cast<float>(matchCount);
         nifViewportWidget->focusOnReference(avgPos);
-    }
-    else if (!isInterior && cell)
-    {
-        const float groundZ = nifViewportWidget->terrainHeightAt(cellCenterX, cellCenterY);
-        nifViewportWidget->focusOnReference(QVector3D(cellCenterX, cellCenterY, groundZ));
     }
     updateStatus(tr("Cell 0x%1: loaded %2 reference(s)")
         .arg(cellFormId, 8, 16, QChar('0')).arg(cellRefs.size()));
