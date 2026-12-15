@@ -124,6 +124,7 @@ public:
     Header& getHeader();
 
     const Strings& getStrings() const;
+    void setStrings(const Strings& strings);
 
     bool localised() const;
 

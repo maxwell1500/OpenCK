@@ -538,7 +538,10 @@ static void extractGeometry(const QMap<quint32, NifObject*>& blocks, NifNode* ni
             if (shapeData && !shapeData->vertices.isEmpty()) {
                 TriShape shape;
                 shape.name = avObj->name;
-                copyAvTransform(*triShape, shape.transform);
+                // Do NOT copy triShape's transform onto shape.transform:
+                // extractGeometry() already copied the AVObject TRS onto the
+                // owning Node* (lines 518/729), so copying it again here would
+                // apply every shape's transform twice (T * T) in the viewport.
 
                 // The BSGeometry's shader ref points at the 12-byte shell
                 // that names this shape's .mat file, which is the entry
@@ -2500,7 +2503,9 @@ bool parseBsMeshData(const QByteArray& bytes, BsMeshData& out)
         s >> x >> y >> z;
         if (s.status() != QDataStream::Ok) return false;
         Vector3 v;
-        v.x = x * scale / 65536.0f; v.y = y * scale / 65536.0f; v.z = z * scale / 65536.0f;
+        // SNORM16 vertex coordinates span [-32768, 32767] scaled by maxBound;
+        // dividing by 65536 shrinks every Starfield mesh to 0.5x of its NIF socket/node positions.
+        v.x = x * scale / 32767.0f; v.y = y * scale / 32767.0f; v.z = z * scale / 32767.0f;
         out.vertices.append(v);
     }
 

@@ -21,6 +21,7 @@
 #include "../../model/tools/formidcompactor.hpp"
 #include "../../model/tools/bnetclient.hpp"
 #include "../../model/tools/assetresolver.hpp"
+#include "../../model/tools/btdterrain.hpp"
 #include "../../model/doc/messages.hpp"
 #include "../../model/doc/document.hpp"
 #include "filepaths.hpp"
@@ -4455,11 +4456,13 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
     const bool isInterior = cell ? ((cell->flags & 1) != 0) : false;
     const qint32 cx = cell ? static_cast<qint32>(cell->cellX) : 0;
     const qint32 cy = cell ? static_cast<qint32>(cell->cellY) : 0;
-    constexpr double kCellUnits = 4096.0;
+    const bool isStarfield = (mData->currentGame() == GameFormat::Game::Starfield);
+    const double kCellUnits = isStarfield ? 100.0 : 4096.0;
 
     // Load exterior terrain and water plane if present
     if (!isInterior && cell)
     {
+        mData->ensureCellTerrainLoaded(cellFormId);
         const auto& lands = mData->getLandCollection();
         QVector<NifViewportWidget::TerrainTileInput> ring;
         for (int dy = -1; dy <= 1; ++dy)
@@ -4481,7 +4484,7 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
         }
         if (!ring.isEmpty())
         {
-            nifViewportWidget->setTerrainRing(cx, cy, ring);
+            nifViewportWidget->setTerrainRing(cx, cy, ring, static_cast<float>(kCellUnits));
 
             // Resolve landscape texture for exterior cell
             QString landscapeTexPath;
@@ -4575,6 +4578,88 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
             }
             nifViewportWidget->setTerrainTexture(resolvedTex);
         }
+        else if (isStarfield)
+        {
+            // Starfield exterior terrain lives in terrain/<Worldspace>.btd inside
+            // Starfield - Terrain*.ba2 rather than per-cell LAND records.
+            QVector<NifViewportWidget::TerrainTileInput> btdRing;
+            const quint32 wsId = mData->parentWorldspaceOfCell(cellFormId);
+            const WorldspaceRecord* ws = wsId ? mData->worldspaceByFormId(wsId) : nullptr;
+            const QString dataDir = mData->getPaths().dataDir.absolutePath();
+            if (ws && !ws->editorId.isEmpty() && !dataDir.isEmpty())
+            {
+                const QString btdRel = QStringLiteral("terrain/%1.btd").arg(ws->editorId.toLower());
+                const QString btdPath = AssetResolver::resolveOrExtract(btdRel, dataDir);
+                if (!btdPath.isEmpty())
+                {
+                    QFile bf(btdPath);
+                    if (bf.open(QIODevice::ReadOnly))
+                    {
+                        const BtdTerrain btd = BtdTerrain::read(bf.readAll());
+                        if (btd.ok && !btd.heightMapLOD4.isEmpty() && btd.nCellsX > 0 && btd.nCellsY > 0)
+                        {
+                            const float hRange = btd.worldHeightMax - btd.worldHeightMin;
+                            const int mapW = static_cast<int>(btd.nCellsX * 8);
+                            auto sampleLod4 = [&](int tx, int ty, int sx, int sy) -> float {
+                                if (tx < btd.cellMinX || tx > btd.cellMaxX || ty < btd.cellMinY || ty > btd.cellMaxY)
+                                    return btd.worldHeightMin;
+                                const int gx = qBound(0, (tx - btd.cellMinX) * 8 + sx, mapW - 1);
+                                const int gy = qBound(0, (ty - btd.cellMinY) * 8 + sy, static_cast<int>(btd.nCellsY * 8) - 1);
+                                const quint16 rawH = btd.heightMapLOD4[gy * mapW + gx];
+                                return btd.worldHeightMin + (static_cast<float>(rawH) / 65535.0f) * hRange;
+                            };
+                            for (int dy = -1; dy <= 1; ++dy)
+                            {
+                                for (int dx = -1; dx <= 1; ++dx)
+                                {
+                                    const int tx = cx + dx;
+                                    const int ty = cy + dy;
+                                    if (tx < btd.cellMinX || tx > btd.cellMaxX || ty < btd.cellMinY || ty > btd.cellMaxY)
+                                        continue;
+                                    NifViewportWidget::TerrainTileInput tile;
+                                    tile.cellX = tx;
+                                    tile.cellY = ty;
+                                    tile.isDecoded = true;
+                                    for (int r = 0; r < 33; ++r)
+                                    {
+                                        const float fy = static_cast<float>(r) * 7.0f / 32.0f;
+                                        const int y0 = static_cast<int>(fy);
+                                        const int y1 = qMin(7, y0 + 1);
+                                        const float tyf = fy - y0;
+                                        for (int c = 0; c < 33; ++c)
+                                        {
+                                            const float fx = static_cast<float>(c) * 7.0f / 32.0f;
+                                            const int x0 = static_cast<int>(fx);
+                                            const int x1 = qMin(7, x0 + 1);
+                                            const float txf = fx - x0;
+                                            const float h00 = sampleLod4(tx, ty, x0, y0);
+                                            const float h10 = sampleLod4(tx, ty, x1, y0);
+                                            const float h01 = sampleLod4(tx, ty, x0, y1);
+                                            const float h11 = sampleLod4(tx, ty, x1, y1);
+                                            const float h0 = h00 + (h10 - h00) * txf;
+                                            const float h1 = h01 + (h11 - h01) * txf;
+                                            tile.decodedHeights[r][c] = h0 + (h1 - h0) * tyf;
+                                        }
+                                    }
+                                    tile.baseHeight = tile.decodedHeights[16][16];
+                                    btdRing.append(tile);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!btdRing.isEmpty())
+            {
+                nifViewportWidget->setTerrainRing(cx, cy, btdRing, static_cast<float>(kCellUnits));
+                nifViewportWidget->setTerrainTexture(QString());
+            }
+            else
+            {
+                nifViewportWidget->clearTerrain();
+                nifViewportWidget->setTerrainTexture(QString());
+            }
+        }
         else
         {
             nifViewportWidget->clearTerrain();
@@ -4601,14 +4686,14 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
                 }
             }
         }
-        nifViewportWidget->setWaterPlane(hasWater, waterHeight, cx, cy);
+        nifViewportWidget->setWaterPlane(hasWater, waterHeight, cx, cy, static_cast<float>(kCellUnits));
     }
     else
     {
         nifViewportWidget->clearTerrain();
         nifViewportWidget->setTerrainTexture(QString());
         bool hasWater = cell ? (cell->hasWaterHeight || cell->hasXclw || (cell->flags & 2)) : false;
-        nifViewportWidget->setWaterPlane(hasWater, cell ? cell->waterHeight : 0.0f, cx, cy);
+        nifViewportWidget->setWaterPlane(hasWater, cell ? cell->waterHeight : 0.0f, cx, cy, static_cast<float>(kCellUnits));
     }
 
     // Load navmesh for cell if present
@@ -4655,6 +4740,20 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
     }
 
 
+    auto isEditorMarkerPath = [](const QString& mp) {
+        return mp.isEmpty()
+            || mp.startsWith(QStringLiteral("Markers/"), Qt::CaseInsensitive)
+            || mp.startsWith(QStringLiteral("Markers\\"), Qt::CaseInsensitive)
+            || mp.contains(QStringLiteral("InvisibleGeneric"), Qt::CaseInsensitive)
+            || mp.contains(QStringLiteral("Collision"), Qt::CaseInsensitive)
+            || mp.contains(QStringLiteral("marker_"), Qt::CaseInsensitive)
+            || mp.contains(QStringLiteral("fxemptynode"), Qt::CaseInsensitive);
+    };
+
+    const float cellCenterX = static_cast<float>(cx * kCellUnits + kCellUnits * 0.5);
+    const float cellCenterY = static_cast<float>(cy * kCellUnits + kCellUnits * 0.5);
+    const float nearLimit = static_cast<float>(kCellUnits * 1.6);
+
     for (int i = 0; i < coll.size(); ++i)
     {
         if (coll.getRecord(i).isDeleted()) continue;
@@ -4684,6 +4783,14 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
         }
         if (match)
         {
+            const QString mp = mData->getModelPathForFormId(rec.baseId);
+            if (isEditorMarkerPath(mp))
+                continue;
+            // On exterior cells, ignore far-off persistent worldspace refs when
+            // centering the camera so one outlier ref can't orbit the viewport to emptiness.
+            if (!isInterior && cell &&
+                (std::abs(rec.posX - cellCenterX) > nearLimit || std::abs(rec.posY - cellCenterY) > nearLimit))
+                continue;
             ViewportCellRef r;
             r.position = QVector3D(rec.posX, rec.posY, rec.posZ);
             r.enabled = !rec.initiallyDisabled;
@@ -4691,11 +4798,11 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
             r.rotX = rec.rotX; r.rotY = rec.rotY; r.rotZ = rec.rotZ;
             r.scale = rec.scale;
             r.baseFormId = rec.baseId;
-            r.modelPath = mData->getModelPathForFormId(rec.baseId);
+            r.modelPath = mp;
             cellRefs.append(r);
             avgPos += r.position;
             ++matchCount;
-            if (cellRefs.size() >= 50)
+            if (cellRefs.size() >= 250)
                 break;
         }
     }
@@ -4751,8 +4858,6 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
     }
     else if (!isInterior && cell)
     {
-        const float cellCenterX = cx * 4096.0f + 2048.0f;
-        const float cellCenterY = cy * 4096.0f + 2048.0f;
         const float groundZ = nifViewportWidget->terrainHeightAt(cellCenterX, cellCenterY);
         nifViewportWidget->focusOnReference(QVector3D(cellCenterX, cellCenterY, groundZ));
     }

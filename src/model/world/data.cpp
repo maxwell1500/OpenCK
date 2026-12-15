@@ -6,6 +6,7 @@
 #include "../tools/macrocommand.hpp"
 #include "../tools/deleterecordcommandbase.hpp"
 #include "../tools/editrecordcommand.hpp"
+#include "../tools/assetresolver.hpp"
 #include "columnimp.hpp"
 #include "ckid.hpp"
 #include "idtable.hpp"
@@ -2026,7 +2027,31 @@ int Data::preload(const QString& filename, bool base_)
     _set_se_translator(seh_translator);
 #endif
     if (reader && reader->localised())
+    {
         m_strings = reader->getStrings();
+        // Localized BSAs (e.g. Skyrim - Interface.bsa) often omit loose Data/Strings/*.STRINGS;
+        // extract them on demand so Cell View displays localized names cleanly.
+        if (m_strings.get(Strings::LString, 0).isEmpty() && m_strings.get(Strings::LString, 1).isEmpty())
+        {
+            const QString dataDir = paths.dataDir.absolutePath();
+            const QString stem = QFileInfo(fullPath).completeBaseName();
+            QString resolvedDir;
+            for (const QString& ext : { QStringLiteral("STRINGS"), QStringLiteral("ILSTRINGS"), QStringLiteral("DLSTRINGS") })
+            {
+                const QString rel = QStringLiteral("strings/%1_English.%2").arg(stem, ext);
+                const QString abs = AssetResolver::resolveOrExtract(rel, dataDir);
+                if (!abs.isEmpty() && resolvedDir.isEmpty())
+                    resolvedDir = QFileInfo(abs).absolutePath();
+            }
+            if (!resolvedDir.isEmpty())
+            {
+                FilePaths fallback = paths;
+                fallback.dataDir.setPath(QFileInfo(resolvedDir).absolutePath());
+                m_strings.load(QFileInfo(fullPath).fileName(), fallback);
+                reader->setStrings(m_strings);
+            }
+        }
+    }
     base = base_;
     m_lastPreloadPath = fullPath;
     m_grupStack.clear();
@@ -2555,6 +2580,7 @@ static OPENCK_NOINLINE bool loadFlatGrupSlice(
     const uchar* mapped,
     quint32 extra,
     bool localised,
+    const Strings* strings,
     bool isBase,
     QVector<Data::PluginRecordRef>& outOrder,
     int& outCount)
@@ -2566,6 +2592,8 @@ static OPENCK_NOINLINE bool loadFlatGrupSlice(
 
     ESMReader slice{QString()};
     slice.openMemorySlice(mapped, g.bodyStart, g.grupEnd, false, extra, localised);
+    if (localised && strings)
+        slice.setStrings(*strings);
     while (slice.isLeft())
     {
         const qint64 recPos = slice.filePos();
@@ -2627,7 +2655,7 @@ bool Data::loadAllParallel(Messages& messages, int* recordsLoadedOut)
         int& outCount) -> bool
     {
         auto runFlat = [&](auto& coll) -> bool {
-            return loadFlatGrupSlice(coll, g, mapped, extra, localised, isBase, outOrder, outCount);
+            return loadFlatGrupSlice(coll, g, mapped, extra, localised, &m_strings, isBase, outOrder, outCount);
         };
 
         switch (g.label)
@@ -2793,6 +2821,8 @@ bool Data::loadAllParallel(Messages& messages, int* recordsLoadedOut)
         }
         const int orderBefore = m_pluginOrder.size();
         reader->openMemorySlice(mapped, g.grupStart, g.grupEnd, false, extra, localised);
+        if (localised)
+            reader->setStrings(m_strings);
         while (!continueLoading(messages))
             ++seqCount;
         // Move newly appended order entries into perGrupOrders[gIdx] so final order matches file order
@@ -3371,6 +3401,8 @@ int Data::ensureTypeLoaded(int typeId)
                         openFile = entry.fileIndex;
                         const auto& fi = files[openFile];
                         slice.openMemorySlice(fi.mapped, 0, fi.size, false, fi.extra, fi.localised);
+                        if (fi.localised)
+                            slice.setStrings(m_strings);
                     }
                     slice.seekTo(entry.offset);
                     const NAME recName = slice.readName();
@@ -3491,7 +3523,18 @@ int Data::ensureCellRefsLoaded(quint32 cellFormId)
             }
             else if (entry.type == NAME('LAND'))
             {
+                const int prevSize = landCollection.size();
                 landCollection.load(*r, true);
+                if (landCollection.size() > prevSize)
+                {
+                    auto& land = landCollection.getRecord(landCollection.size() - 1).get();
+                    m_recordParentCell[land.formId] = cellFormId;
+                    if (const CellRecord* cell = cellByFormId(cellFormId))
+                    {
+                        land.cellX = static_cast<qint32>(cell->cellX);
+                        land.cellY = static_cast<qint32>(cell->cellY);
+                    }
+                }
                 ++loaded;
             }
             r->endCurrentRecord();
@@ -3506,6 +3549,68 @@ int Data::ensureCellRefsLoaded(quint32 cellFormId)
         .arg(cellFormId, 8, 16, QChar('0'))
         .arg(loaded)
         .arg(t.elapsed()));
+    return loaded;
+}
+
+int Data::ensureCellTerrainLoaded(quint32 cellFormId)
+{
+    if (cellFormId == 0)
+        return 0;
+    const CellRecord* center = cellByFormId(cellFormId);
+    if (!center || (center->flags & 1) != 0)
+        return 0;
+    const quint32 wsId = parentWorldspaceOfCell(cellFormId);
+    if (wsId == 0)
+        return 0;
+
+    const qint32 cx = static_cast<qint32>(center->cellX);
+    const qint32 cy = static_cast<qint32>(center->cellY);
+    int loaded = 0;
+
+    for (quint32 cid : cellsInWorldspace(wsId))
+    {
+        const CellRecord* c = cellByFormId(cid);
+        if (!c || (c->flags & 1) != 0)
+            continue;
+        if (qAbs(static_cast<qint32>(c->cellX) - cx) > 1 ||
+            qAbs(static_cast<qint32>(c->cellY) - cy) > 1)
+            continue;
+
+        auto it = m_masterRefsByCell.find(cid);
+        if (it == m_masterRefsByCell.end())
+            continue;
+
+        QVector<MasterIndexEntry>& entries = it.value();
+        for (int i = entries.size() - 1; i >= 0; --i)
+        {
+            if (entries[i].type != NAME('LAND'))
+                continue;
+            const MasterIndexEntry entry = entries.takeAt(i);
+            ESMReader* r = nullptr;
+            if (!seekAndPrepareDeferredRecord(entry.fileIndex, entry.offset, r))
+                continue;
+            try
+            {
+                const int prevSize = landCollection.size();
+                landCollection.load(*r, true);
+                if (landCollection.size() > prevSize)
+                {
+                    auto& land = landCollection.getRecord(landCollection.size() - 1).get();
+                    m_recordParentCell[land.formId] = cid;
+                    land.cellX = static_cast<qint32>(c->cellX);
+                    land.cellY = static_cast<qint32>(c->cellY);
+                }
+                r->endCurrentRecord();
+                ++loaded;
+            }
+            catch (const std::exception&)
+            {
+                r->endCurrentRecord();
+            }
+        }
+        if (entries.isEmpty())
+            m_masterRefsByCell.erase(it);
+    }
     return loaded;
 }
 

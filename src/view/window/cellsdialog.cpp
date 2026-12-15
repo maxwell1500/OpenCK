@@ -45,6 +45,7 @@ namespace
 {
 constexpr int kCellUnits = 4096;
 constexpr int kCellUnitsMW = 8192;   // Morrowind exterior cells span 8192 units
+constexpr int kCellUnitsSF = 100;    // Starfield exterior cells span 100 meters
 
 // Morrowind CELL header DATA: 12-byte payload (flags + gridX + gridY); a
 // negative axis marks an interior. Mirrors test_tes3cellrefs's measured layout.
@@ -158,7 +159,7 @@ protected:
                 p.setPen(QPen(QColor(80, 140, 220), 1.5));
                 p.drawRect(cellRect);
 
-                const int step = qMax(512, mUnit / 8);
+                const int step = qMax(10, mUnit / 8);
                 if (step * px <= 32768) {
                     p.setPen(QPen(QColor(48, 56, 70), 1));
                     for (int u = step; u < mUnit; u += step)
@@ -651,9 +652,13 @@ QVariant RefrTableModel::data(const QModelIndex& index, int role) const
         }
         return {};
     }
-    if (index.row() < 0 || index.row() >= static_cast<int>(mRows.size()))
+    if (index.row() < 0 || index.row() >= static_cast<int>(mRows.size()) || !mData)
         return {};
-    const auto* r = mRows[index.row()];
+    const auto& refrs = mData->getRefrCollection();
+    const int idx = mRows[index.row()];
+    if (idx < 0 || idx >= refrs.size())
+        return {};
+    const auto* r = &refrs.getRecord(idx).get();
     switch (index.column())
     {
     case 0: return QStringLiteral("0x%1").arg(r->formId, 8, 16, QChar('0'));
@@ -680,16 +685,19 @@ QVariant RefrTableModel::data(const QModelIndex& index, int role) const
 
 const RefrRecord* RefrTableModel::recordAt(int row) const
 {
-    if (row < 0 || row >= static_cast<int>(mRows.size()))
+    if (!mData || mTes3Mode || row < 0 || row >= static_cast<int>(mRows.size()))
         return nullptr;
-    return mRows[row];
+    const auto& refrs = mData->getRefrCollection();
+    const int idx = mRows[row];
+    if (idx < 0 || idx >= refrs.size())
+        return nullptr;
+    return &refrs.getRecord(idx).get();
 }
 quint32 RefrTableModel::rowFormId(int row) const
 {
     // MW placed references carry no form id of their own.
-    if (mTes3Mode || row < 0 || row >= static_cast<int>(mRows.size()))
-        return 0;
-    return mRows[row]->formId;
+    const RefrRecord* r = recordAt(row);
+    return r ? r->formId : 0;
 }
 
 
@@ -717,6 +725,7 @@ void RefrTableModel::setCell(const CellRecord* cell)
     const qint32 cy = static_cast<qint32>(cell->cellY);
     const quint32 cellFid = cell->formId;
 
+    const int cellUnits = (mData->currentGame() == GameFormat::Game::Starfield) ? kCellUnitsSF : kCellUnits;
     for (int i = 0; i < n; ++i)
     {
         const auto& rec = refrs.getRecord(i);
@@ -731,14 +740,14 @@ void RefrTableModel::setCell(const CellRecord* cell)
         }
         else if (!isInterior)
         {
-            const qint32 gx = static_cast<qint32>(std::floor(r.posX / kCellUnits));
-            const qint32 gy = static_cast<qint32>(std::floor(r.posY / kCellUnits));
+            const qint32 gx = static_cast<qint32>(std::floor(r.posX / cellUnits));
+            const qint32 gy = static_cast<qint32>(std::floor(r.posY / cellUnits));
             if (gx == cx && gy == cy)
                 match = true;
         }
 
         if (!match) continue;
-        mAllRows.push_back(&r);
+        mAllRows.push_back(i);
         mAllPoints.push_back(QPointF(r.posX, r.posY));
     }
     applyFilter();
@@ -825,16 +834,20 @@ void RefrTableModel::applyFilter()
         return;
     }
     mTes3.clear();
+    if (!mData) return;
+    const auto& refrs = mData->getRefrCollection();
     for (int i = 0; i < static_cast<int>(mAllRows.size()); ++i)
     {
-        const auto* r = mAllRows[i];
+        const int colIdx = mAllRows[i];
+        if (colIdx < 0 || colIdx >= refrs.size()) continue;
+        const auto* r = &refrs.getRecord(colIdx).get();
         const QString formId = QStringLiteral("0x%1").arg(r->formId, 8, 16, QChar('0'));
         if (mFilterText.isEmpty()
             || r->editorId.contains(mFilterText, Qt::CaseInsensitive)
             || formId.contains(mFilterText, Qt::CaseInsensitive)
             || resolveBaseName(r->baseId, nullptr).contains(mFilterText, Qt::CaseInsensitive))
         {
-            mRows.push_back(r);
+            mRows.push_back(colIdx);
             mPoints.push_back(mAllPoints[i]);
         }
     }
@@ -940,7 +953,11 @@ CellViewPanel::CellViewPanel(Data* data, QWidget* parent)
 
     mCellModel->setWorldspace(nullptr, true); // default to Interiors
     if (mData && mData->currentGame() == GameFormat::Game::Morrowind)
-        mMapCanvas->setCellUnit(kCellUnitsMW);   // 8192-unit exterior cells
+        mMapCanvas->setCellUnit(kCellUnitsMW);
+    else if (mData && (mData->currentGame() == GameFormat::Game::Starfield))
+        mMapCanvas->setCellUnit(kCellUnitsSF);
+    else
+        mMapCanvas->setCellUnit(kCellUnits);   // 8192-unit exterior cells
     connect(mWorldspaceCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
         this, &CellViewPanel::onWorldspaceChanged);
     connect(mCellTable->selectionModel(), &QItemSelectionModel::currentChanged,
@@ -1085,6 +1102,10 @@ void CellViewPanel::setData(Data* data)
         mRefrModel->setData(data);
     if (mData && mData->currentGame() == GameFormat::Game::Morrowind)
         mMapCanvas->setCellUnit(kCellUnitsMW);
+    else if (mData && (mData->currentGame() == GameFormat::Game::Starfield))
+        mMapCanvas->setCellUnit(kCellUnitsSF);
+    else
+        mMapCanvas->setCellUnit(kCellUnits);
     refreshWorldspaces();
     onWorldspaceChanged(mWorldspaceCombo->currentIndex());
 }

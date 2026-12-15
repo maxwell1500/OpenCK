@@ -709,6 +709,11 @@ const Strings& ESMReader::getStrings() const
     return esm.strings;
 }
 
+void ESMReader::setStrings(const Strings& strings)
+{
+    esm.strings = strings;
+}
+
 bool ESMReader::localised() const
 {
     return esm.localised;

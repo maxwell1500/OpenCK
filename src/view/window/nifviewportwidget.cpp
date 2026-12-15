@@ -3765,9 +3765,10 @@ gizmo::ViewTransform NifViewportWidget::currentViewTransform() const
                         radius = qMax(radius, reach);
                 }
             }
+            const float cUnits = (m_terrain.cellUnits > 0.0f) ? m_terrain.cellUnits : 4096.0f;
             radius = qMax(radius, 1.0f);
             if (m_terrain.hasTerrain)
-                radius = qMax(radius, 2048.0f);
+                radius = qMax(radius, cUnits * 0.5f);
             // Cell contents span wildly different unit scales across families
             // (Starfield NIFs are ~2 units vs Oblivion props in the hundreds),
             // so orbit from the staged references' own bounds, not a fixed 1200.
@@ -3779,10 +3780,11 @@ gizmo::ViewTransform NifViewportWidget::currentViewTransform() const
             view.rotate(rotationY, 0.f, 0.f, 1.f);
             view.translate(-center);
         } else if (m_terrain.hasTerrain) {
-            center = QVector3D(m_terrain.centerCellX * 4096.0f + 2048.0f,
-                               m_terrain.centerCellY * 4096.0f + 2048.0f,
+            const float cUnits = (m_terrain.cellUnits > 0.0f) ? m_terrain.cellUnits : 4096.0f;
+            center = QVector3D(m_terrain.centerCellX * cUnits + cUnits * 0.5f,
+                               m_terrain.centerCellY * cUnits + cUnits * 0.5f,
                                m_terrain.baseHeight);
-            radius = 2896.0f;
+            radius = cUnits * 0.707f;
             const float offCam = QVector3D(center - cameraPos).length();
             const float dist = qMax(2.0f, radius * 2.2f + offCam) / qMax(0.05f, zoom);
             proj.perspective(60.0f, aspect, qMax(0.05f, dist / 2000.f), dist * 10.f + 100.f);

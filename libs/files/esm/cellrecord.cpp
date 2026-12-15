@@ -40,13 +40,36 @@ void CellRecord::load(ESMReader& esm, bool)
         if (handled) continue;
         if (sub == 'FULL')
         {
-            // Starfield FULL is often a 4-byte localized string id rather
-            // than a NUL-terminated name; keep the raw bytes and only
-            // decode a best-effort name for display.
+            // Localized ESMs (Skyrim SE / Fallout 4 / Starfield) store FULL as
+            // a 4-byte uint32 index into the game's .STRINGS table. Keep the
+            // raw bytes for byte-exact saves and resolve clean text if loaded.
             esm.readRawSubData(fullRaw);
-            const int nul = fullRaw.indexOf('\0');
-            cellName = QString::fromUtf8(fullRaw.constData(),
-                nul >= 0 ? nul : fullRaw.size());
+            cellName.clear();
+            if (esm.localised() && fullRaw.size() == 4)
+            {
+                const quint32 strId = static_cast<quint32>(static_cast<quint8>(fullRaw[0]))
+                    | (static_cast<quint32>(static_cast<quint8>(fullRaw[1])) << 8)
+                    | (static_cast<quint32>(static_cast<quint8>(fullRaw[2])) << 16)
+                    | (static_cast<quint32>(static_cast<quint8>(fullRaw[3])) << 24);
+                cellName = esm.getStrings().get(Strings::LString, strId);
+            }
+            else
+            {
+                const int nul = fullRaw.indexOf('\0');
+                const QByteArray slice = (nul >= 0) ? fullRaw.left(nul) : fullRaw;
+                const QString decoded = QString::fromUtf8(slice.constData(), slice.size());
+                bool printable = !decoded.isEmpty();
+                for (QChar ch : decoded)
+                {
+                    if (ch.unicode() < 0x20 || ch == QChar(0xFFFD))
+                    {
+                        printable = false;
+                        break;
+                    }
+                }
+                if (printable)
+                    cellName = decoded;
+            }
             auto* fn = static_cast<tescomponents::TESFullName_Component*>(components.findByName(QStringLiteral("TESFullName")));
             if (fn) fn->fullName = cellName;
             hasFull = true;

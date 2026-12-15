@@ -345,6 +345,10 @@ public:
     /// Returns the number of records parsed (0 if already loaded or none).
     int ensureCellRefsLoaded(quint32 cellFormId);
 
+    /// \brief Materializes LAND records for the 3x3 exterior cell grid
+    /// around \p cellFormId in its worldspace from the deferred-master index.
+    int ensureCellTerrainLoaded(quint32 cellFormId);
+
     /// \brief Begins a time-sliced materialization of one type from the
     /// deferred-master index. Parsing happens in bounded batches via
     /// materializeNextBatch() so the UI thread never blocks on a multi-GB

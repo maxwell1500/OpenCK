@@ -92,8 +92,8 @@ private:
     QString resolveBaseName(quint32 baseId, QString* outType) const;
 
     Data* mData;
-    std::vector<const RefrRecord*> mAllRows;
-    std::vector<const RefrRecord*> mRows;
+    std::vector<int> mAllRows;
+    std::vector<int> mRows;
     QVector<Tes3CellRef> mAllTes3, mTes3;   // TES3 rows are value copies (no stored record)
     QVector<QPointF> mAllPoints;
     QVector<QPointF> mPoints;
