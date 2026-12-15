@@ -106,6 +106,7 @@ void WindowLayout::applyWorkspace(QMainWindow* window, Workspace workspace)
         setVisible(QStringLiteral("Landscape Editor"), false);
         setVisible(QStringLiteral("Object Palette"), false);
         setVisible(QStringLiteral("Script Editor"), false);
+        setVisible(QStringLiteral("Dialogue Editor"), false);
         break;
     case Workspace::Terrain:
         setVisible(QStringLiteral("Object Window"), false);
@@ -113,11 +114,13 @@ void WindowLayout::applyWorkspace(QMainWindow* window, Workspace workspace)
         setVisible(QStringLiteral("Inspector"), false);
         setVisible(QStringLiteral("Preview"), false);
         setVisible(QStringLiteral("Script Editor"), false);
+        setVisible(QStringLiteral("Dialogue Editor"), false);
         setVisible(QStringLiteral("Landscape Editor"), true, true);
         setVisible(QStringLiteral("Object Palette"), true);
         break;
     case Workspace::Quests:
         setVisible(QStringLiteral("Object Window"), true, true);
+        setVisible(QStringLiteral("Dialogue Editor"), true, true);
         setVisible(QStringLiteral("Inspector"), true, true);
         setVisible(QStringLiteral("Warnings"), true, true);
         setVisible(QStringLiteral("Cell View"), false);
@@ -133,6 +136,7 @@ void WindowLayout::applyWorkspace(QMainWindow* window, Workspace workspace)
         setVisible(QStringLiteral("Cell View"), false);
         setVisible(QStringLiteral("Inspector"), false);
         setVisible(QStringLiteral("Preview"), false);
+        setVisible(QStringLiteral("Dialogue Editor"), false);
         setVisible(QStringLiteral("Landscape Editor"), false);
         setVisible(QStringLiteral("Object Palette"), false);
         break;
@@ -144,6 +148,7 @@ void WindowLayout::applyWorkspace(QMainWindow* window, Workspace workspace)
         setVisible(QStringLiteral("Landscape Editor"), false);
         setVisible(QStringLiteral("Object Palette"), false);
         setVisible(QStringLiteral("Script Editor"), false);
+        setVisible(QStringLiteral("Dialogue Editor"), false);
         break;
     }
 }

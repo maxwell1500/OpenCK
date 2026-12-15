@@ -24,12 +24,14 @@ public:
 public slots:
     void onRecordSelected(int categoryId, int recordIndex, const QString& editorId);
     void clear();
-    void showComponents(openck::FormComponents* components, const QString& title);
+    void showComponents(openck::FormComponents* components, const QString& title,
+                        const QString& summary = QString());
 
 private:
     QScrollArea* m_scrollArea;
     openck::EditorPropertyGrid* m_grid;
     QLabel* m_titleLabel;
+    QLabel* m_summaryLabel = nullptr;
     QLabel* m_emptyHintLabel = nullptr;
     QPushButton* m_applyButton = nullptr;
     QTableWidget* m_subRecordsTable;

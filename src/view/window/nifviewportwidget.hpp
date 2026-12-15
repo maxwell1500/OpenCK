@@ -155,6 +155,7 @@ signals:
     void objectDroppedIntoCell(quint32 baseFormId, const QString& editorId, const QVector3D& worldPos);
     void displayFlagsChanged();
     void multiSelectionChanged(const QVector<int>& dataIndices);
+    void openInBlenderRequested();
 public:
     void setSelectedRefIndex(int index);
     void setSelectedRefByDataIndex(int dataIndex);
@@ -555,6 +556,7 @@ private:
     QAction* mActionSelect = nullptr;
     QAction* mActionMove = nullptr;
     QLabel* m_coordLabel = nullptr;
+    QLabel* m_emptyHintLabel = nullptr;
     QAction* mActionRotate = nullptr;
     QAction* mActionScale = nullptr;
     QAction* mActionSnapGrid = nullptr;

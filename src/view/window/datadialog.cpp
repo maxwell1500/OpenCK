@@ -13,12 +13,34 @@
 #include <QModelIndex>
 #include <QMessageBox>
 #include <QSettings>
+#include <QLineEdit>
+#include <QSortFilterProxyModel>
 
 DataDialog::DataDialog(QWidget *parent) :
     QDialog(parent),
     ui(new Ui::datadialog)
 {
     ui->setupUi(this);
+
+    mFilterEdit = new QLineEdit(this);
+    mFilterEdit->setObjectName(QStringLiteral("pluginFilterEdit"));
+    mFilterEdit->setPlaceholderText(tr("Filter plugins by filename..."));
+    mFilterEdit->setClearButtonEnabled(true);
+    if (auto* vlay = findChild<QVBoxLayout*>(QStringLiteral("verticalLayout_2")))
+        vlay->insertWidget(1, mFilterEdit);
+    else if (auto* tbl = tableView(); tbl && tbl->parentWidget() && tbl->parentWidget()->layout())
+        tbl->parentWidget()->layout()->addWidget(mFilterEdit);
+
+    if (auto* btn = activeButton())
+    {
+        btn->setToolTip(tr("Checked plugins load as read-only masters. Select your plugin and click "
+                           "'Set as Active File' to save edits into it."));
+    }
+
+    connect(mFilterEdit, &QLineEdit::textChanged, this, [this](const QString& text) {
+        if (mProxyModel)
+            mProxyModel->setFilterFixedString(text.trimmed());
+    });
 }
 
 DataDialog::~DataDialog()
@@ -189,7 +211,17 @@ void DataDialog::configureTable()
         }
     }
 
-    tableView()->setModel(dataTable.get());
+    if (!mProxyModel)
+    {
+        mProxyModel = std::make_unique<QSortFilterProxyModel>(this);
+        mProxyModel->setFilterCaseSensitivity(Qt::CaseInsensitive);
+        mProxyModel->setFilterKeyColumn(0);
+    }
+    mProxyModel->setSourceModel(dataTable.get());
+    if (mFilterEdit && !mFilterEdit->text().isEmpty())
+        mProxyModel->setFilterFixedString(mFilterEdit->text().trimmed());
+
+    tableView()->setModel(mProxyModel.get());
     tableView()->setSelectionBehavior(QAbstractItemView::SelectRows);
     tableView()->setSelectionMode(QAbstractItemView::SingleSelection);
     tableView()->verticalHeader()->hide();
@@ -198,11 +230,19 @@ void DataDialog::configureTable()
     tableView()->horizontalHeader()->setFrameStyle(QFrame::VLine | QFrame::Plain);
 
     auto selectionModel{ tableView()->selectionModel() };
-    connect(selectionModel, &QItemSelectionModel::currentRowChanged,
-            this, &DataDialog::newSelection);
+    connect(selectionModel, &QItemSelectionModel::currentRowChanged, this,
+            [this](const QModelIndex& cur, const QModelIndex& prev) {
+                const QModelIndex srcCur = (mProxyModel && cur.isValid()) ? mProxyModel->mapToSource(cur) : cur;
+                const QModelIndex srcPrev = (mProxyModel && prev.isValid()) ? mProxyModel->mapToSource(prev) : prev;
+                newSelection(srcCur, srcPrev);
+            });
 
-    connect(tableView(), &QTableView::doubleClicked,
-            dataTable.get(), &DataTable::doubleClicked);
+    connect(tableView(), &QTableView::doubleClicked, this,
+            [this](const QModelIndex& proxyIdx) {
+                const QModelIndex srcIdx = (mProxyModel && proxyIdx.isValid())
+                    ? mProxyModel->mapToSource(proxyIdx) : proxyIdx;
+                dataTable->doubleClicked(srcIdx);
+            });
 }
 
 void DataDialog::configureList()
@@ -267,7 +307,8 @@ void DataDialog::accept()
 
 void DataDialog::on_activeButton_clicked()
 {
-    QModelIndex idx = tableView()->selectionModel()->currentIndex();
+    QModelIndex proxyIdx = tableView()->selectionModel()->currentIndex();
+    QModelIndex idx = (mProxyModel && proxyIdx.isValid()) ? mProxyModel->mapToSource(proxyIdx) : proxyIdx;
     if (!idx.isValid())
     {
         QMessageBox::information(this, "No Selection", "Select a file first, then click Set as Active.");

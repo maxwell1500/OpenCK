@@ -395,7 +395,7 @@ void MainWindow::setData(Data* data)
                            "moment to load and the window may briefly appear unresponsive."),
                         sDlg);
                     note->setWordWrap(true);
-                    note->setStyleSheet(QStringLiteral("color: #9aa0a6;"));
+                    note->setProperty("role", "muted");
 
                     sBar = new QProgressBar(sDlg);
                     sBar->setRange(0, total);
@@ -698,11 +698,26 @@ void MainWindow::setData(Data* data)
             connect(objectWindowDock, &ObjectWindowDialog::recordSelected,
                     this, [this](int cat, int rec, const QString& eid) {
                 auto lookup = objectWindowDock->getFormComponentsForIndex(cat, rec);
+                const QStringList modelPaths = objectWindowDock->getModelPathsForRecord(cat, rec);
+                const QString rawModelPath = objectWindowDock->getModelPathForRecord(cat, rec);
                 if (lookup.components) {
                     QString title = QString("%1 (%2)")
                         .arg(lookup.recordType)
                         .arg(eid);
-                    mInspectorWidget->showComponents(lookup.components, title);
+                    QString summary;
+                    if (!modelPaths.isEmpty())
+                    {
+                        const QString baseShow = modelPaths.first();
+                        const bool differsFromDummy = baseShow.compare(rawModelPath, Qt::CaseInsensitive) != 0
+                            || modelPaths.size() > 1;
+                        if (differsFromDummy)
+                        {
+                            summary = (modelPaths.size() > 1)
+                                ? tr("Assembled 3D Preview: %1 (+%2 parts)").arg(baseShow).arg(modelPaths.size() - 1)
+                                : tr("Resolved 3D Model: %1").arg(baseShow);
+                        }
+                    }
+                    mInspectorWidget->showComponents(lookup.components, title, summary);
                 } else {
                     mInspectorWidget->clear();
                 }
@@ -733,7 +748,6 @@ void MainWindow::setData(Data* data)
                     nifViewportWidget->setCellReferences({});
                     configureViewportData();
                     bool loaded = false;
-                    const QStringList modelPaths = objectWindowDock->getModelPathsForRecord(cat, rec);
                     QStringList resolvedParts;
                     for (const QString& mp : modelPaths)
                     {
@@ -928,6 +942,10 @@ void MainWindow::bindViewportActions()
         sync(ui->actionToggleBounds, nifViewportWidget->isBoundsEnabled());
         sync(ui->actionToggleSky, nifViewportWidget->isSkyEnabled());
         sync(ui->actionToggleCollision, nifViewportWidget->isCollisionEnabled());
+    });
+    connect(nifViewportWidget, &NifViewportWidget::openInBlenderRequested, this, [this]() {
+        if (objectWindowDock)
+            objectWindowDock->openInBlender();
     });
 }
 
@@ -1592,6 +1610,8 @@ void MainWindow::setupOptionCChrome()
         connect(btn, &QPushButton::clicked, this, [this, ws]() {
             if (ws == WindowLayout::Workspace::Scripting && !scriptEditorWidget)
                 on_actionScriptEditor_triggered();
+            else if (ws == WindowLayout::Workspace::Quests && !dialogueEditorWidget)
+                on_actionDialogueEditor_triggered();
             WindowLayout::applyWorkspace(this, ws);
         });
     }
@@ -2060,9 +2080,9 @@ void MainWindow::on_actionAbout_triggered()
 {
     QMessageBox::about(this, "About OpenCK",
         "<h2>OpenCK</h2>"
-        "<p>Version 1.0.0</p>"
-        "<p>An open-source Creation Kit alternative for Elder Scrolls games.</p>"
-        "<p>Built with Qt and designed to be compatible with Skyrim/Starfield modding.</p>");
+        "<p>An open-source Creation Kit replacement built with Qt 6 and C++.</p>"
+        "<p>Supports ESM/ESP/ESL plugins and NIF/BA2/BSA assets for Morrowind, "
+        "Oblivion, Skyrim (LE/SE/AE), Fallout 3/NV/4, and Starfield.</p>");
 }
 
 void MainWindow::on_actionObjectWindow_triggered()
@@ -2389,7 +2409,6 @@ void MainWindow::on_actionDialogueEditor_triggered()
         dialogueEditorWidget = new DialogueEditorWidget(mData, this);
         auto* dockWidget = new ads::CDockWidget("Dialogue Editor");
         dockWidget->setWidget(dialogueEditorWidget);
-        dockWidget->setObjectName("Dialogue Editor Dock");
         mDockManager->addDockWidget(ads::RightDockWidgetArea, dockWidget);
         LOG_INFO("Dialogue Editor dock created");
     }
@@ -2584,7 +2603,6 @@ void MainWindow::on_actionFormIdEditor_triggered()
         formIdEditorWidget = new FormIdEditorWidget(mData, this);
         auto* dockWidget = new ads::CDockWidget("FormID Editor");
         dockWidget->setWidget(formIdEditorWidget);
-        dockWidget->setObjectName("FormID Editor Dock");
         mDockManager->addDockWidget(ads::BottomDockWidgetArea, dockWidget);
         LOG_INFO("FormID Editor dock created");
     }
@@ -2610,7 +2628,6 @@ void MainWindow::on_actionAssetBrowser_triggered()
         }
         auto* dockWidget = new ads::CDockWidget(tr("Asset Browser"));
         dockWidget->setWidget(assetBrowserWidget);
-        dockWidget->setObjectName("Asset Browser Dock");
         mDockManager->addDockWidget(ads::BottomDockWidgetArea, dockWidget);
         LOG_INFO("Asset Browser dock created");
     }
@@ -3394,7 +3411,6 @@ void MainWindow::ensurePreviewWindowDock()
 
     mPreviewDock = new ads::CDockWidget(QStringLiteral("Preview"));
     mPreviewDock->setWidget(previewWindowDock);
-    mPreviewDock->setObjectName(QStringLiteral("Preview Window Dock"));
     mPreviewDock->setFeature(ads::CDockWidget::DockWidgetClosable, true);
 
     if (mWarningsDock && !mWarningsDock->isClosed() && mWarningsDock->dockAreaWidget())

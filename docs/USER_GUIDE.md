@@ -5,18 +5,18 @@
 OpenCK is an open-source replacement for Bethesda Game Studios' Creation Kit, written in C++ using the Qt framework. It is heavily inspired by OpenCS, developed by the OpenMW team for Morrowind.
 
 OpenCK allows you to:
-- Open and edit ESM/ESP files for multiple Bethesda games
-- Manage plugin load orders
-- Edit records (NPCs, weapons, spells, etc.)
-- Create new plugins
-- Work with Skyrim (LE/SE/AE), Oblivion, and Morrowind
+- Open and edit ESM/ESP/ESL files for multiple Bethesda games
+- Manage plugin load orders and master dependencies
+- Edit records (NPCs, weapons, armor, spells, quests, etc.)
+- Inspect 3D NIF meshes and launch Blender / Live-Sync sessions
+- Work with Morrowind, Oblivion, Skyrim (LE/SE/AE), Fallout 3/NV/4, and Starfield
 
 ## Installation
 
 ### System Requirements
 
 - **Operating System**: Windows 10/11 (64-bit)
-- **RAM**: 4GB minimum (8GB recommended)
+- **RAM**: 8GB recommended (16GB for Starfield/heavy load orders)
 - **Storage**: 500MB available space
 - **Qt**: 6.5 or newer (included in distribution)
 
@@ -30,64 +30,51 @@ OpenCK allows you to:
 
 See the [BUILD.md](BUILD.md) file for detailed build instructions.
 
-Quick start:
-```bash
-mkdir build
-cd build
-cmake .. -DCMAKE_PREFIX_PATH="C:/Qt/6.5.3/msvc2019_64"
-cmake --build . --config Release
-```
-
 ## First-Time Setup
 
-### Configuring Game Paths
+### Configuring Game Paths & Blender
 
-Before using OpenCK, you must configure the data paths for your games:
+OpenCK automatically detects installed Bethesda games on startup:
 
-1. Launch OpenCK
-2. Navigate to **Settings** → **Game Configuration**
-3. For each game you want to use:
-   - Select the game from the dropdown
-   - Browse to the game's data directory
-   - Click **Save**
+1. Launch OpenCK (`File -> Data...` or `Ctrl+O` opens the game & plugin selector)
+2. Use the **Game** dropdown at the top of the Data window to switch between detected titles, or click **Browse...** to choose a custom Data directory
+3. To configure defaults, UI theme (`Light` / `Dark` / `System`), or Blender integration, open **Edit / File -> Preferences** (`Preferences -> Blender`)
 
 #### Default Data Directory Locations
 
-**Skyrim Special Edition/Anniversary Edition**
+**Starfield (Steam / Xbox)**
 ```
-C:\Program Files (x86)\Steam\steamapps\common\Skyrim Special Edition\data
-```
-
-**Skyrim Legendary Edition**
-```
-C:\Program Files (x86)\Steam\steamapps\common\Skyrim\data
+C:\Program Files (x86)\Steam\steamapps\common\Starfield\Data
 ```
 
-**Oblivion**
+**Fallout 4**
+```
+C:\Program Files (x86)\Steam\steamapps\common\Fallout 4\Data
+```
+
+**Skyrim Special Edition / Anniversary Edition**
+```
+C:\Program Files (x86)\Steam\steamapps\common\Skyrim Special Edition\Data
+```
+
+**Oblivion / Morrowind**
 ```
 C:\Program Files (x86)\Steam\steamapps\common\Oblivion\Data
-```
-
-**Morrowind**
-```
 C:\Program Files (x86)\Steam\steamapps\common\Morrowind\Data Files
 ```
 
 ### Editor Configuration
 
-OpenCK stores its configuration in `editor.ini` located in the same directory as `openck.exe`. You can manually edit this file if needed.
-
-Key settings:
-- `ActiveGame` - The currently selected game
-- `DataPaths` - JSON object mapping game names to directory paths
+OpenCK stores user preferences, theme selection, and Blender settings in `QtCreationKitSavedSettings.ini` (resolved via `FilePaths::configFilePath()`).
 
 ## Opening Files
 
 ### Opening an Existing Plugin
 
-1. Go to **File** → **Open** (or press `Ctrl+O`)
-2. Navigate to your plugin file (.esm or .esp)
-3. Select the file and click **Open**
+1. Go to **File** → **Data...** (or press `Ctrl+O`)
+2. Check the master/plugin files (`.esm`, `.esp`, `.esl`) to load
+3. Select the plugin you wish to edit and click **Set as Active File** (leaving no active file opens read-only)
+4. Click **OK** to load; type in **Object Window** (`All Forms`) to search records across all categories or double-click any row to edit it.
 
 The plugin will load and display in the main editor window. You can view:
 - **Records**: All records in the plugin

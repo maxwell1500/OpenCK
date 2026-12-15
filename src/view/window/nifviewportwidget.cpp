@@ -6,6 +6,7 @@
 #include <QOpenGLFunctions>
 #include <QMouseEvent>
 #include <QKeyEvent>
+#include <QGuiApplication>
 #include <QWheelEvent>
 #include <QResizeEvent>
 #include <QPaintEvent>
@@ -983,6 +984,17 @@ NifViewportWidget::NifViewportWidget(QWidget* parent) :
     glWidget->setMouseTracking(true);
     glWidget->setFocusPolicy(Qt::StrongFocus);
     glWidget->installEventFilter(this);
+
+    m_emptyHintLabel = new QLabel(
+        tr("<b>Render Window</b><br><br>"
+           "Click a record in <b>Object Window</b> to preview in 3D, or double-click a Cell in <b>Cell View</b>.<br>"
+           "<span style='color:#aeb6c4;'>Left-Drag: Orbit &nbsp;|&nbsp; Wheel: Zoom &nbsp;|&nbsp; Right-Drag + WASD: Fly</span>"),
+        this);
+    m_emptyHintLabel->setAlignment(Qt::AlignCenter);
+    m_emptyHintLabel->setWordWrap(true);
+    m_emptyHintLabel->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    m_emptyHintLabel->setStyleSheet(QStringLiteral("color: rgba(224, 230, 238, 220); background: transparent; padding: 24px;"));
+
     mainSplitter->addWidget(glWidget);
 
     auto* rightPanel = new QWidget();
@@ -3712,6 +3724,16 @@ void NifViewportWidget::paintGlScene()
         label(yScreen, "Y", QColor(50, 255, 50));
         label(zScreen, "Z", QColor(50, 50, 255));
     }
+    if (m_emptyHintLabel) {
+        const bool showHint = (!nifParser && cellReferences.isEmpty() && !m_terrain.hasTerrain && !isShowingPreviewPrimitive());
+        const QRect gRect(glWidget->mapTo(this, QPoint(0, 0)), glWidget->size());
+        if (m_emptyHintLabel->geometry() != gRect)
+            m_emptyHintLabel->setGeometry(gRect);
+        if (m_emptyHintLabel->isVisible() != showHint)
+            m_emptyHintLabel->setVisible(showHint);
+        if (showHint)
+            m_emptyHintLabel->raise();
+    }
     // Overlay text was drawn above, so keep the context current until it is done.
     glWidget->doneCurrent();
 
@@ -4257,6 +4279,46 @@ void NifViewportWidget::mouseReleaseEvent(QMouseEvent* event)
                 unsetCursor();
                 return;
             }
+
+            // Empty viewport or Object Preview right-click menu
+            QMenu menu(this);
+            QAction* actReset = menu.addAction(tr("Reset Camera\tHome"));
+            QAction* actFit = menu.addAction(tr("Fit to Window"));
+            menu.addSeparator();
+            QAction* actGrid = menu.addAction(tr("Show Grid"));
+            actGrid->setCheckable(true);
+            actGrid->setChecked(gridEnabled);
+            QAction* actWire = menu.addAction(tr("Wireframe Mode"));
+            actWire->setCheckable(true);
+            actWire->setChecked(wireframeMode);
+            QAction* actLight = menu.addAction(tr("Default Lighting"));
+            actLight->setCheckable(true);
+            actLight->setChecked(mDefaultLighting);
+            QAction* actBlender = nullptr;
+            if (!currentNifFile.isEmpty()) {
+                menu.addSeparator();
+                actBlender = menu.addAction(tr("Open in Blender..."));
+            }
+
+            QAction* chosen = menu.exec(event->globalPosition().toPoint());
+            if (chosen == actReset) {
+                resetViewToObject();
+            } else if (chosen == actFit) {
+                zoomToFit();
+            } else if (chosen == actGrid) {
+                setGridEnabled(actGrid->isChecked());
+                emit displayFlagsChanged();
+            } else if (chosen == actWire) {
+                setWireframeMode(actWire->isChecked());
+                emit displayFlagsChanged();
+            } else if (chosen == actLight) {
+                setDefaultLightingEnabled(actLight->isChecked());
+            } else if (actBlender && chosen == actBlender) {
+                emit openInBlenderRequested();
+            }
+            dragging = false;
+            unsetCursor();
+            return;
         }
     }
     dragging = false;
@@ -4281,30 +4343,31 @@ void NifViewportWidget::keyPressEvent(QKeyEvent* event)
                       cosf(rotYRad) * cosf(rotXRad),
                       sinf(rotXRad));
     QVector3D right(cosf(rotYRad), sinf(rotYRad), 0.0f);
+    const bool flyingRightDrag = (QGuiApplication::mouseButtons() & Qt::RightButton);
     switch (event->key()) {
     case Qt::Key_Q:
-        if (mSelectedRefIndex >= 0) {
+        if (!flyingRightDrag && mSelectedRefIndex >= 0) {
             setEditMode(EditMode::Select);
             break;
         }
         QWidget::keyPressEvent(event);
         return;
     case Qt::Key_W:
-        if (mSelectedRefIndex >= 0) {
+        if (!flyingRightDrag && mSelectedRefIndex >= 0) {
             setEditMode(EditMode::Move);
             break;
         }
         cameraPos += forward * moveSpeed;
         break;
     case Qt::Key_E:
-        if (mSelectedRefIndex >= 0) {
+        if (!flyingRightDrag && mSelectedRefIndex >= 0) {
             setEditMode(EditMode::Rotate);
             break;
         }
         QWidget::keyPressEvent(event);
         return;
     case Qt::Key_R:
-        if (mSelectedRefIndex >= 0) {
+        if (!flyingRightDrag && mSelectedRefIndex >= 0) {
             setEditMode(EditMode::Scale);
             break;
         }

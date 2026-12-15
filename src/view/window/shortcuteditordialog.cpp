@@ -10,6 +10,7 @@
 #include <QMessageBox>
 #include <QKeyEvent>
 #include <QApplication>
+#include <QRegularExpression>
 
 ShortcutEditorDialog::ShortcutEditorDialog(QWidget* parent)
     : QDialog(parent)
@@ -25,9 +26,14 @@ ShortcutEditorDialog::ShortcutEditorDialog(QWidget* parent)
     infoLabel->setWordWrap(true);
     layout->addWidget(infoLabel);
 
+    mSearchEdit = new QLineEdit(this);
+    mSearchEdit->setPlaceholderText(tr("Filter actions, categories, or shortcuts..."));
+    mSearchEdit->setClearButtonEnabled(true);
+    layout->addWidget(mSearchEdit);
+
     mTable = new QTableWidget();
     mTable->setColumnCount(4);
-    mTable->setHorizontalHeaderLabels({"Action", "Category", "Shortcut", ""});
+    mTable->setHorizontalHeaderLabels({"Action", "Category", "Shortcut", "Default"});
     mTable->horizontalHeader()->setStretchLastSection(true);
     mTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
     mTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
@@ -50,6 +56,14 @@ ShortcutEditorDialog::ShortcutEditorDialog(QWidget* parent)
 
     layout->addWidget(mTable);
 
+    auto* navHintLabel = new QLabel(
+        tr("3D Viewport Controls: Left-Drag = Orbit  |  Wheel = Zoom  |  Right-Drag + WASD = Fly  |  "
+           "Q/W/E/R = Select/Move/Rotate/Scale  |  F = Drop to Ground"),
+        this);
+    navHintLabel->setWordWrap(true);
+    navHintLabel->setProperty("role", "muted");
+    layout->addWidget(navHintLabel);
+
     auto* btnLayout = new QHBoxLayout();
     mRecordBtn = new QPushButton("Record Shortcut");
     mResetBtn = new QPushButton("Reset Selected");
@@ -65,6 +79,7 @@ ShortcutEditorDialog::ShortcutEditorDialog(QWidget* parent)
 
     layout->addLayout(btnLayout);
 
+    connect(mSearchEdit, &QLineEdit::textChanged, this, &ShortcutEditorDialog::applyFilter);
     connect(mRecordBtn, &QPushButton::clicked, this, &ShortcutEditorDialog::recordShortcut);
     connect(mResetBtn, &QPushButton::clicked, this, &ShortcutEditorDialog::resetSelected);
     connect(mResetAllBtn, &QPushButton::clicked, this, &ShortcutEditorDialog::resetAll);
@@ -84,7 +99,9 @@ void ShortcutEditorDialog::populateTable()
     int row = 0;
     for (const auto& entry : entries)
     {
-        auto* nameItem = new QTableWidgetItem(entry.name);
+        QString friendly = entry.name;
+        friendly.replace(QRegularExpression(QStringLiteral("([a-z0-9])([A-Z])")), QStringLiteral("\\1 \\2"));
+        auto* nameItem = new QTableWidgetItem(friendly);
         nameItem->setData(Qt::UserRole, entry.name);
         mTable->setItem(row, 0, nameItem);
 
@@ -104,6 +121,31 @@ void ShortcutEditorDialog::populateTable()
 
     mTable->sortByColumn(1, Qt::AscendingOrder);
     mTable->resizeColumnsToContents();
+    if (mSearchEdit && !mSearchEdit->text().isEmpty())
+        applyFilter(mSearchEdit->text());
+}
+
+void ShortcutEditorDialog::applyFilter(const QString& text)
+{
+    if (!mTable)
+        return;
+    const QString needle = text.trimmed();
+    for (int r = 0; r < mTable->rowCount(); ++r)
+    {
+        bool match = needle.isEmpty();
+        if (!match)
+        {
+            for (int c = 0; c < mTable->columnCount(); ++c)
+            {
+                if (auto* item = mTable->item(r, c); item && item->text().contains(needle, Qt::CaseInsensitive))
+                {
+                    match = true;
+                    break;
+                }
+            }
+        }
+        mTable->setRowHidden(r, !match);
+    }
 }
 
 void ShortcutEditorDialog::updateButtonStates()

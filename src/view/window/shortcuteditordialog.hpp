@@ -5,6 +5,7 @@
 #include <QTableWidget>
 #include <QPushButton>
 #include <QLabel>
+#include <QLineEdit>
 
 class ShortcutEditorDialog : public QDialog
 {
@@ -24,9 +25,11 @@ private slots:
 
 private:
     void populateTable();
+    void applyFilter(const QString& text);
     void updateButtonStates();
     bool eventFilter(QObject* obj, QEvent* event) override;
 
+    QLineEdit* mSearchEdit = nullptr;
     QTableWidget* mTable;
     QPushButton* mRecordBtn;
     QPushButton* mResetBtn;

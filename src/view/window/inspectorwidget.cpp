@@ -41,6 +41,12 @@ InspectorWidget::InspectorWidget(QWidget* parent)
     headerRow->addWidget(m_applyButton);
     layout->addLayout(headerRow);
 
+    m_summaryLabel = new QLabel(this);
+    m_summaryLabel->setProperty("role", "muted");
+    m_summaryLabel->setWordWrap(true);
+    m_summaryLabel->setVisible(false);
+    layout->addWidget(m_summaryLabel);
+
     m_emptyHintLabel = new QLabel(
         tr("Select a record in the Object Window or a reference in the Render Window to inspect its properties."),
         this);
@@ -74,6 +80,7 @@ void InspectorWidget::onRecordSelected(int categoryId, int recordIndex, const QS
     Q_UNUSED(recordIndex);
 
     m_titleLabel->setText(tr("Record: %1").arg(editorId));
+    if (m_summaryLabel) { m_summaryLabel->clear(); m_summaryLabel->setVisible(false); }
     m_subRecordsTable->setVisible(false);
 }
 
@@ -82,6 +89,7 @@ void InspectorWidget::clear()
     m_currentComponents = nullptr;
     m_currentFormIdKey.clear();
     m_titleLabel->setText(tr("No record selected"));
+    if (m_summaryLabel) { m_summaryLabel->clear(); m_summaryLabel->setVisible(false); }
     m_grid->setComponents({});
     if (m_emptyHintLabel) m_emptyHintLabel->setVisible(true);
     if (m_scrollArea) m_scrollArea->setVisible(false);
@@ -89,11 +97,17 @@ void InspectorWidget::clear()
     m_subRecordsTable->setVisible(false);
 }
 
-void InspectorWidget::showComponents(openck::FormComponents* components, const QString& title)
+void InspectorWidget::showComponents(openck::FormComponents* components, const QString& title,
+                                     const QString& summary)
 {
     m_currentComponents = components;
     m_currentFormIdKey = title;
     m_titleLabel->setText(title);
+    if (m_summaryLabel)
+    {
+        m_summaryLabel->setText(summary);
+        m_summaryLabel->setVisible(!summary.isEmpty());
+    }
 
     if (components)
     {

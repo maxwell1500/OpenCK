@@ -312,13 +312,13 @@ ScriptEditorWidget::ScriptEditorWidget(QWidget* parent) :
     m_textEdit->installEventFilter(this);
 
     m_toggleBrowserBtn = new QPushButton("<<", editorArea);
-    m_toggleBrowserBtn->setFixedSize(20, 24);
+    m_toggleBrowserBtn->setFixedSize(28, 24);
     m_toggleBrowserBtn->setToolTip("Toggle Reference Browser");
     connect(m_toggleBrowserBtn, &QPushButton::clicked, this, &ScriptEditorWidget::toggleReferenceBrowser);
     editorLayout->addWidget(m_toggleBrowserBtn, 0);
 
     m_toggleConsoleBtn = new QPushButton("v", editorArea);
-    m_toggleConsoleBtn->setFixedSize(20, 24);
+    m_toggleConsoleBtn->setFixedSize(26, 24);
     m_toggleConsoleBtn->setToolTip("Toggle Console");
     connect(m_toggleConsoleBtn, &QPushButton::clicked, this, &ScriptEditorWidget::toggleConsole);
     editorLayout->addWidget(m_toggleConsoleBtn, 0);
@@ -398,7 +398,8 @@ void ScriptEditorWidget::updateLineNumber(const QRect& rect, int dy)
 void ScriptEditorWidget::lineNumberPaintEvent(QPaintEvent* event)
 {
     QPainter painter(lineNumberWidget);
-    painter.fillRect(event->rect(), QColor(240, 240, 240));
+    const bool dark = ThemeManager::isDarkTheme();
+    painter.fillRect(event->rect(), dark ? QColor(0x25, 0x25, 0x26) : QColor(240, 240, 240));
 
     QTextBlock block = m_textEdit->firstVisibleBlock();
     int blockNumber = block.blockNumber();
@@ -411,14 +412,14 @@ void ScriptEditorWidget::lineNumberPaintEvent(QPaintEvent* event)
             int numX = FoldMarkerWidth;
             int numWidth = lineNumberWidget->width() - FoldMarkerWidth - 4;
 
-            painter.setPen(QColor(120, 120, 120));
+            painter.setPen(dark ? QColor(0x85, 0x85, 0x85) : QColor(120, 120, 120));
             painter.drawText(numX, top, numWidth, m_textEdit->fontMetrics().height(),
                              Qt::AlignRight, QString::number(blockNumber + 1));
 
             BlockData* data = dynamic_cast<BlockData*>(block.userData());
             if (data && data->hasFold && data->endBlockNumber >= 0) {
                 QRect fmRect(numX - fmWidth - 1, top, fmWidth, m_textEdit->fontMetrics().height());
-                painter.setPen(QColor(100, 100, 100));
+                painter.setPen(dark ? QColor(0x9a, 0x9a, 0x9a) : QColor(100, 100, 100));
                 if (data->folded) {
                     painter.drawText(fmRect, Qt::AlignCenter, QStringLiteral("\u25B6"));
                 } else {

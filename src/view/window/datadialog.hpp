@@ -14,6 +14,8 @@
 #include <QVBoxLayout>
 #include <QComboBox>
 #include <QPushButton>
+#include <QLineEdit>
+#include <QSortFilterProxyModel>
 
 #include <memory>
 
@@ -57,6 +59,8 @@ private:
     std::unique_ptr<DataTable> dataTable;
     std::unique_ptr<MastersList> mastersList;
     Ui::datadialog *ui;
+    QLineEdit* mFilterEdit = nullptr;
+    std::unique_ptr<QSortFilterProxyModel> mProxyModel;
     QStringList pendingLoadErrors;
 
     LoaderView loader;
