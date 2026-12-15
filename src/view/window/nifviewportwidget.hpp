@@ -115,6 +115,9 @@ public:
     // False when the file exists but no reader understood it; lastLoadError()
     // then says why. A false return leaves the previous mesh untouched.
     bool loadNif(const QString& fileName);
+    /// Loads a primary NIF and attaches one or more OMOD attachment NIFs via
+    /// BSConnectPoint sockets before building the viewport mesh.
+    bool loadCompositeNif(const QStringList& fileNames);
     QString lastLoadError() const { return mLastLoadError; }
     QString lastRenderError() const { return m_lastRenderError; }
     QOpenGLWidget* viewportChild() const { return glWidget; }
@@ -350,6 +353,10 @@ private:
     // albedo and its material supplies an opacity map.
     QVector<QString> shapeAlphaMaskPaths;
     QVector<QOpenGLTexture*> shapeMaskTextures;
+    QVector<QString> shapeRoughnessPaths;
+    QVector<QOpenGLTexture*> shapeRoughnessTextures;
+    QVector<QString> shapeMetalnessPaths;
+    QVector<QOpenGLTexture*> shapeMetalnessTextures;
     QVector<QOpenGLTexture*> shapeTextures;
     QVector<int> shapeAlphaModes;
     QVector<float> shapeOpacity;

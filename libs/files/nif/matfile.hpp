@@ -105,4 +105,8 @@ public:
     // string. Alpha-only decals have this and no colour map, so without it they
     // would be drawn as opaque blocks over the surface they stamp onto.
     static QString opacityTexture(const QString& materialPath, const QString& dataDir);
+
+    // Base layer's PBR roughness (slot 3) and metalness (slot 4) maps, or empty.
+    static QString roughnessTexture(const QString& materialPath, const QString& dataDir);
+    static QString metalnessTexture(const QString& materialPath, const QString& dataDir);
 };

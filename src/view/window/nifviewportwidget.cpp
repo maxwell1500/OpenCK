@@ -1079,6 +1079,42 @@ bool NifViewportWidget::loadNif(const QString& fileName)
     return true;
 }
 
+bool NifViewportWidget::loadCompositeNif(const QStringList& fileNames)
+{
+    if (fileNames.isEmpty())
+        return false;
+    if (fileNames.size() == 1)
+        return loadNif(fileNames.first());
+
+    const QString primary = fileNames.first();
+    LOG_INFO(QString("Loading composite NIF (%1 parts): %2").arg(fileNames.size()).arg(primary));
+
+    nifParser.reset(new Nif::NifParser());
+    mLastLoadError.clear();
+    if (!nifParser->load(primary)) {
+        mLastLoadError = nifParser->lastError();
+        if (mLastLoadError.isEmpty())
+            mLastLoadError = QStringLiteral("unknown");
+        LOG_ERROR(QString("Failed to load primary NIF %1: %2").arg(primary, mLastLoadError));
+        nifParser.reset();
+        return false;
+    }
+
+    for (int i = 1; i < fileNames.size(); ++i)
+        nifParser->attachCompositeNif(fileNames[i]);
+
+    currentNifFile = primary;
+    nifFileDir = QFileInfo(primary).absolutePath();
+    clearPreviewPrimitive();
+    buildMesh();
+    buildHierarchyTree();
+    initAnimationState();
+    initParticleSystems();
+    resetViewToObject();
+    glWidget->update();
+    return true;
+}
+
 bool NifViewportWidget::saveNif(const QString& fileName)
 {
     if (!nifParser) {
@@ -1447,6 +1483,34 @@ void NifViewportWidget::setTerrainRing(qint32 centerCellX, qint32 centerCellY, c
     if (!m_terrain.hasTerrain && !ring.isEmpty())
         m_terrain.hasTerrain = true;
 
+    // Stitch shared edges between adjacent active tiles in the 3x3 ring so
+    // floating-point or delta-accumulation differences never open dark seams.
+    for (int ty = 0; ty < 3; ++ty)
+    {
+        for (int tx = 0; tx < 3; ++tx)
+        {
+            auto& tile = m_terrain.tiles[ty][tx];
+            if (!tile.active)
+                continue;
+            if (tx + 1 < 3 && m_terrain.tiles[ty][tx + 1].active)
+            {
+                const auto& right = m_terrain.tiles[ty][tx + 1];
+                for (int r = 0; r < 33; ++r)
+                    tile.heights[r][32] = right.heights[r][0];
+            }
+            if (ty + 1 < 3 && m_terrain.tiles[ty + 1][tx].active)
+            {
+                const auto& top = m_terrain.tiles[ty + 1][tx];
+                for (int c = 0; c < 33; ++c)
+                    tile.heights[32][c] = top.heights[0][c];
+            }
+            if (tx + 1 < 3 && ty + 1 < 3 && m_terrain.tiles[ty + 1][tx + 1].active)
+            {
+                tile.heights[32][32] = m_terrain.tiles[ty + 1][tx + 1].heights[0][0];
+            }
+        }
+    }
+
     QVector<TerrainVertex> terrainVerts;
     QVector<OverlayVertex> solidVerts;
     QVector<OverlayVertex> wireVerts;
@@ -1775,6 +1839,8 @@ void NifViewportWidget::clear()
     shapeBaseColors.clear();
     shapeTexturePaths.clear();
     shapeAlphaMaskPaths.clear();
+    shapeRoughnessPaths.clear();
+    shapeMetalnessPaths.clear();
     shapeAlphaModes.clear();
     shapeOpacity.clear();
     shapeSpecularColors.clear();
@@ -2054,35 +2120,62 @@ void NifViewportWidget::setupShaders()
         uniform vec3 specularColor;
         uniform sampler2D tex;
         uniform sampler2D alphaTex;
+        uniform sampler2D roughnessTex;
+        uniform sampler2D metalnessTex;
         uniform bool useTexture;
         uniform bool useAlphaMask;
+        uniform bool useRoughnessTex;
+        uniform bool useMetalnessTex;
 
         void main()
         {
-            // Alpha-only decals (bump/normal maps stamped onto a surface) carry
-            // their mask in the red channel and no colour at all: discarding the
-            // transparent part keeps the surface they decal visible instead of
-            // covering it with an opaque block.
             if (useAlphaMask && texture(alphaTex, vTexCoord).r < 0.5)
                 discard;
 
-            vec3 normal = normalize(vNormal);
-            if (!gl_FrontFacing) normal = -normal;
-            vec3 lightDirection = normalize(lightDir);
-
-            float ambient = ambientStrength;
-            float diffuse = max(dot(normal, lightDirection), 0.0f);
-
-            vec3 viewDirection = normalize(vec3(0.0, 0.0, 5.0) - vec3(0.0));
-            vec3 reflectDirection = reflect(-lightDirection, normal);
-            float spec = specularStrength * pow(max(dot(viewDirection, reflectDirection), 0.0f), shininess);
+            vec3 N = normalize(vNormal);
+            if (!gl_FrontFacing) N = -N;
+            vec3 L = normalize(lightDir);
+            vec3 V = vec3(0.0, 0.0, 1.0);
+            vec3 H = normalize(L + V);
 
             vec4 texColor = useTexture ? texture(tex, vTexCoord) : vec4(1.0);
-            vec3 materialColor = objectColor * vColor.rgb;
-            vec3 lit = (ambient * materialColor + diffuse * lightColor * materialColor) * texColor.rgb + spec * specularColor;
-            vec3 result = lit + emissionColor * materialColor;
+            vec3 baseCol = clamp(objectColor * vColor.rgb * texColor.rgb, 0.0, 1.0);
 
-            FragColor = vec4(result, texColor.a * vColor.a * opacity);
+            // Cook-Torrance GGX PBR driven by Starfield/FO4 roughness & metalness maps
+            float rough = useRoughnessTex ? clamp(texture(roughnessTex, vTexCoord).r, 0.08, 1.0) : 0.55;
+            float metal = useMetalnessTex ? clamp(texture(metalnessTex, vTexCoord).r, 0.0, 1.0) : 0.08;
+
+            vec3 F0 = mix(vec3(0.04), baseCol, metal);
+            float NdotL = max(dot(N, L), 0.0);
+            float NdotV = max(dot(N, V), 0.001);
+            float NdotH = max(dot(N, H), 0.0);
+            float VdotH = max(dot(V, H), 0.0);
+
+            vec3 F = F0 + (vec3(1.0) - F0) * pow(1.0 - VdotH, 5.0);
+            float a = rough * rough;
+            float a2 = a * a;
+            float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+            float D = a2 / max(3.14159265 * denom * denom, 0.0001);
+            float k = (rough + 1.0) * (rough + 1.0) * 0.125;
+            float G = (NdotV / (NdotV * (1.0 - k) + k)) * (NdotL / (NdotL * (1.0 - k) + k));
+            vec3 specPbr = (D * G * F) / max(4.0 * NdotV * NdotL, 0.001) * specularStrength;
+
+            vec3 kD = (vec3(1.0) - F) * (1.0 - metal);
+            vec3 direct = (kD * baseCol + specPbr * specularColor) * lightColor * NdotL;
+
+            // Hemisphere sky/ground ambient + subtle opposing fill light
+            vec3 Lfill = normalize(vec3(-L.x, -L.y * 0.5, 0.6));
+            float fillNdotL = max(dot(N, Lfill), 0.0);
+            float hemi = 0.5 + 0.5 * N.z;
+            vec3 envCol = mix(vec3(0.34, 0.32, 0.30), vec3(0.82, 0.86, 0.92), hemi);
+            vec3 ambientPbr = ambientStrength * envCol * mix(baseCol, baseCol * 0.55 + F0 * 0.45, metal);
+            vec3 fillLight = 0.22 * kD * baseCol * fillNdotL;
+
+            vec3 color = ambientPbr + direct + fillLight + emissionColor * baseCol;
+            // ACES filmic tone map keeps bright metallic highlights rich instead of blowing out
+            color = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
+
+            FragColor = vec4(clamp(color, 0.0, 1.0), texColor.a * vColor.a * opacity);
         }
     )";
 
@@ -2127,6 +2220,8 @@ void NifViewportWidget::buildMesh()
     shapeBaseColors.clear();
     shapeTexturePaths.clear();
     shapeAlphaMaskPaths.clear();
+    shapeRoughnessPaths.clear();
+    shapeMetalnessPaths.clear();
     shapeAlphaModes.clear();
     shapeOpacity.clear();
     shapeSpecularColors.clear();
@@ -2275,6 +2370,14 @@ void NifViewportWidget::clearTextures()
         if (tex) delete tex;
     }
     shapeMaskTextures.clear();
+    for (auto* tex : shapeRoughnessTextures) {
+        if (tex) delete tex;
+    }
+    shapeRoughnessTextures.clear();
+    for (auto* tex : shapeMetalnessTextures) {
+        if (tex) delete tex;
+    }
+    shapeMetalnessTextures.clear();
 }
 
 void NifViewportWidget::buildMeshFromNode(Nif::Node* node, const QMatrix4x4& parentTransform)
@@ -2365,6 +2468,8 @@ void NifViewportWidget::buildMeshFromNode(Nif::Node* node, const QMatrix4x4& par
         // without this the model draws flat grey. A painted material has no
         // albedo, only the tint, and an alpha-only decal carries only a mask.
         shapeAlphaMaskPaths.append(QString());
+        shapeRoughnessPaths.append(QString());
+        shapeMetalnessPaths.append(QString());
         if (!shape.materialPath.isEmpty() && !bgsmMaterial && !mDataDir.isEmpty()) {
             const QColor tint = MatFile::baseTint(shape.materialPath, mDataDir);
             if (tint.isValid()) {
@@ -2373,11 +2478,16 @@ void NifViewportWidget::buildMeshFromNode(Nif::Node* node, const QMatrix4x4& par
             const QString albedo = MatFile::colorTexture(shape.materialPath, mDataDir);
             if (!albedo.isEmpty()) {
                 shapeTexturePaths.last() = albedo;
-            } else {
-                const QString mask = MatFile::opacityTexture(shape.materialPath, mDataDir);
-                if (!mask.isEmpty())
-                    shapeAlphaMaskPaths.last() = mask;
             }
+            const QString mask = MatFile::opacityTexture(shape.materialPath, mDataDir);
+            if (!mask.isEmpty())
+                shapeAlphaMaskPaths.last() = mask;
+            const QString rough = MatFile::roughnessTexture(shape.materialPath, mDataDir);
+            if (!rough.isEmpty())
+                shapeRoughnessPaths.last() = rough;
+            const QString metal = MatFile::metalnessTexture(shape.materialPath, mDataDir);
+            if (!metal.isEmpty())
+                shapeMetalnessPaths.last() = metal;
         }
         shapeAlphaModes.append(static_cast<int>(shape.alphaMode));
         shapeOpacity.append(shape.baseColor.a);
@@ -2618,6 +2728,10 @@ void NifViewportWidget::renderMesh()
     // uniform is set per shape below and would otherwise keep the last value.
     shaderProgram->setUniformValue("alphaTex", 1);
     shaderProgram->setUniformValue("useAlphaMask", false);
+    shaderProgram->setUniformValue("roughnessTex", 2);
+    shaderProgram->setUniformValue("metalnessTex", 3);
+    shaderProgram->setUniformValue("useRoughnessTex", false);
+    shaderProgram->setUniformValue("useMetalnessTex", false);
 
     if (wireframeMode) {
         glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
@@ -2665,6 +2779,26 @@ void NifViewportWidget::renderMesh()
         }
         if (maskTex) maskTex->bind(1);
         shaderProgram->setUniformValue("useAlphaMask", maskTex != nullptr);
+
+        const QString roughPath = (s < shapeRoughnessPaths.size())
+                                      ? shapeRoughnessPaths[s] : QString();
+        QOpenGLTexture* roughTex = nullptr;
+        if (!roughPath.isEmpty()) {
+            ensureTextureIn(shapeRoughnessTextures, s, roughPath);
+            roughTex = (s < shapeRoughnessTextures.size()) ? shapeRoughnessTextures[s] : nullptr;
+        }
+        if (roughTex) roughTex->bind(2);
+        shaderProgram->setUniformValue("useRoughnessTex", roughTex != nullptr);
+
+        const QString metalPath = (s < shapeMetalnessPaths.size())
+                                      ? shapeMetalnessPaths[s] : QString();
+        QOpenGLTexture* metalTex = nullptr;
+        if (!metalPath.isEmpty()) {
+            ensureTextureIn(shapeMetalnessTextures, s, metalPath);
+            metalTex = (s < shapeMetalnessTextures.size()) ? shapeMetalnessTextures[s] : nullptr;
+        }
+        if (metalTex) metalTex->bind(3);
+        shaderProgram->setUniformValue("useMetalnessTex", metalTex != nullptr);
 
         if (isHighlighted) {
             shaderProgram->setUniformValue("emissionColor", QVector3D(0.3f, 0.3f, 0.1f));

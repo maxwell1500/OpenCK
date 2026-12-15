@@ -732,9 +732,19 @@ void MainWindow::setData(Data* data)
                     nifViewportWidget->setCellReferences({});
                     configureViewportData();
                     bool loaded = false;
-                    if (!resolved.isEmpty() && QFileInfo::exists(resolved))
+                    const QStringList modelPaths = objectWindowDock->getModelPathsForRecord(cat, rec);
+                    QStringList resolvedParts;
+                    for (const QString& mp : modelPaths)
                     {
-                        loaded = nifViewportWidget->loadNif(resolved);
+                        const QString r = resolveNifFilePath(mp);
+                        if (!r.isEmpty() && QFileInfo::exists(r))
+                            resolvedParts.append(r);
+                    }
+                    if (!resolvedParts.isEmpty())
+                    {
+                        loaded = (resolvedParts.size() > 1)
+                            ? nifViewportWidget->loadCompositeNif(resolvedParts)
+                            : nifViewportWidget->loadNif(resolvedParts.first());
                         if (loaded)
                             nifViewportWidget->zoomToFit();
                     }

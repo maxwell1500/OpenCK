@@ -79,6 +79,9 @@ QString UseInfoDialog::cellNameForFormId(quint32 cellFormId) const
             return QString("Cell (0x%1)").arg(cellFormId, 8, 16, QChar('0'));
         }
     }
+    const QString deferredEdid = mData->editorIdForFormId(cellFormId);
+    if (!deferredEdid.isEmpty())
+        return deferredEdid;
     return QString("0x%1").arg(cellFormId, 8, 16, QChar('0'));
 }
 

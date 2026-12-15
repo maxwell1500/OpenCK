@@ -1734,7 +1734,7 @@ QString Data::editorIdForFormId(quint32 formId) const
     return edid;
 }
 
-QString Data::resolveOmodTemplateModel(const QVector<RawSubRecord>& rawSubRecords) const
+QStringList Data::resolveOmodTemplateModels(const QVector<RawSubRecord>& rawSubRecords) const
 {
     auto extractModl = [](const OmodRecord& rec) -> QString {
         for (const RawSubRecord& sub : rec.rawSubRecords)
@@ -1789,7 +1789,12 @@ QString Data::resolveOmodTemplateModel(const QVector<RawSubRecord>& rawSubRecord
         return nullptr;
     };
 
-    QString fallback;
+    QStringList primaries;
+    QStringList attachments;
+    QSet<QString> seen;
+
+    // Only walk the first default OBTS template (index 0) so we assemble the
+    // base weapon/armor configuration without mixing alternate variants.
     for (const RawSubRecord& raw : rawSubRecords)
     {
         if (raw.name != NAME('OBTS') || raw.data.size() < 18)
@@ -1810,17 +1815,29 @@ QString Data::resolveOmodTemplateModel(const QVector<RawSubRecord>& rawSubRecord
             const QString modl = extractModl(*rec);
             if (modl.isEmpty())
                 continue;
-            // Prefer the receiver / primary body OMOD over barrel/sight/muzzle
-            // attachments so weapons with a dummy base NIF resolve to their
-            // main weapon mesh rather than a standalone barrel or scope.
+            const QString key = modl.toLower();
+            if (seen.contains(key))
+                continue;
+            seen.insert(key);
             if (rec->editorId.contains(QLatin1String("Receiver"), Qt::CaseInsensitive) ||
                 rec->editorId.contains(QLatin1String("Body"), Qt::CaseInsensitive))
-                return modl;
-            if (fallback.isEmpty())
-                fallback = modl;
+                primaries.append(modl);
+            else
+                attachments.append(modl);
         }
+        if (!primaries.isEmpty() || !attachments.isEmpty())
+            break;
     }
-    return fallback;
+
+    QStringList result = primaries;
+    result.append(attachments);
+    return result;
+}
+
+QString Data::resolveOmodTemplateModel(const QVector<RawSubRecord>& rawSubRecords) const
+{
+    const QStringList all = resolveOmodTemplateModels(rawSubRecords);
+    return all.isEmpty() ? QString() : all.first();
 }
 
 QString Data::getModelPathForFormId(quint32 formId) const
@@ -2081,7 +2098,7 @@ int Data::preload(const QString& filename, bool base_)
                      entry.parentCellId != 0 && entry.formId != 0)
             {
                 m_recordParentCell[entry.formId] = entry.parentCellId;
-                if (entry.type == NAME('REFR'))
+                if (entry.type == NAME('REFR') || entry.type == NAME('LAND'))
                 {
                     m_masterRefsByCell[entry.parentCellId].append(
                         { entry.type, entry.formId, entry.offset, masterFileIdx });
@@ -2214,8 +2231,11 @@ bool Data::continueLoading(Messages& messages)
                 {
                     const quint32 cfid = cellCollection.getRecord(cellCollection.size() - 1).get().formId;
                     m_lastCellFormId = cfid;
-                    m_cellParentWorldspace[cfid] = m_lastWorldspaceFormId;
-                    m_worldspaceCells[m_lastWorldspaceFormId].append(cfid);
+                    if (m_lastWorldspaceFormId != 0 && !m_cellParentWorldspace.contains(cfid))
+                    {
+                        m_cellParentWorldspace[cfid] = m_lastWorldspaceFormId;
+                        m_worldspaceCells[m_lastWorldspaceFormId].append(cfid);
+                    }
                     m_cellIndexByFormId[cfid] = cellCollection.size() - 1;
                 }
                 break;
@@ -3290,6 +3310,150 @@ int Data::ensureTypeLoaded(int typeId)
     const QString typeName = CkId(static_cast<CkId::Type>(typeId)).getTypeName();
     if (m_materializeProgressCb)
         m_materializeProgressCb(typeName, 0, total);
+
+    // Parallel zero-copy materialization for large deferred-master types (e.g.
+    // Starfield.esm's 30,717 zlib-compressed CELLs or 20,607 STATs). Each worker
+    // thread owns its own ESMReader memory slice + z_stream and parses into a
+    // thread-local vector, then the main thread merges into the collection.
+    auto tryParallelMaterialize = [&](auto& coll, bool isCell) -> bool {
+        if (total < 512 || m_matLimit > 0)
+            return false;
+
+        struct MasterSliceInfo {
+            const uchar* mapped = nullptr;
+            qint64 size = 0;
+            quint32 extra = 4;
+            bool localised = false;
+        };
+        QVector<MasterSliceInfo> files(m_deferredMasterFiles.size());
+        for (const MasterIndexEntry& e : m_pendingMaterialize)
+        {
+            if (e.fileIndex < 0 || e.fileIndex >= m_deferredMasterFiles.size())
+                return false;
+            if (!files[e.fileIndex].mapped)
+            {
+                ESMReader* mr = deferredMasterReader(e.fileIndex);
+                if (!mr || mr->tes3() || !mr->mappedData() || mr->mappedSize() <= 0)
+                    return false;
+                files[e.fileIndex] = { mr->mappedData(), mr->mappedSize(),
+                                       mr->recHeaderExtra(), mr->localised() };
+            }
+        }
+
+        const unsigned hw = std::thread::hardware_concurrency();
+        const int numThreads = qBound(2, static_cast<int>(hw > 0 ? hw : 4), 6);
+        using RecT = typename std::decay_t<decltype(coll)>::value_type;
+        struct ParsedRec { RecT rec; quint32 headerFlags = 0; };
+        std::vector<QVector<ParsedRec>> buckets(static_cast<size_t>(numThreads));
+
+        QElapsedTimer timer;
+        timer.start();
+
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<size_t>(numThreads));
+        const int chunk = (total + numThreads - 1) / numThreads;
+        for (int t = 0; t < numThreads; ++t)
+        {
+            const int start = t * chunk;
+            const int end = qMin(total, start + chunk);
+            if (start >= end)
+                break;
+            workers.emplace_back([&, t, start, end]() {
+                auto& out = buckets[static_cast<size_t>(t)];
+                out.reserve(end - start);
+                int openFile = -1;
+                ESMReader slice{QString()};
+                for (int i = start; i < end; ++i)
+                {
+                    const MasterIndexEntry& entry = m_pendingMaterialize[i];
+                    if (entry.fileIndex != openFile)
+                    {
+                        openFile = entry.fileIndex;
+                        const auto& fi = files[openFile];
+                        slice.openMemorySlice(fi.mapped, 0, fi.size, false, fi.extra, fi.localised);
+                    }
+                    slice.seekTo(entry.offset);
+                    const NAME recName = slice.readName();
+                    if (recName == 0)
+                        continue;
+                    slice.setCurrentRecordName(recName);
+                    try
+                    {
+                        ParsedRec item;
+                        item.rec.load(slice, true);
+                        item.headerFlags = slice.currentHeaderFlags();
+                        slice.endCurrentRecord();
+                        out.append(std::move(item));
+                    }
+                    catch (const std::exception&)
+                    {
+                        slice.endCurrentRecord();
+                    }
+                }
+            });
+        }
+        for (auto& w : workers)
+            w.join();
+
+        int parsedTotal = 0;
+        for (const auto& b : buckets)
+            parsedTotal += b.size();
+        coll.reserve(coll.size() + parsedTotal);
+
+        IdAccessor<RecT> accessor;
+        int merged = 0;
+        for (auto& b : buckets)
+        {
+            for (auto& item : b)
+            {
+                const QString id = accessor.getId(item.rec);
+                const int existing = coll.searchId(id);
+                const int idx = coll.load(item.rec, existing, true);
+                if (idx >= 0 && idx < coll.size())
+                {
+                    coll.getRecord(idx).headerFlags = item.headerFlags;
+                    if (isCell)
+                        m_cellIndexByFormId[item.rec.formId] = idx;
+                }
+                ++merged;
+            }
+        }
+        m_matLoaded = merged;
+        m_matPos = total;
+        finishTypeMaterialization();
+        LOG_INFO(QString("Data::ensureTypeLoaded (parallel %1 threads): %2 -> %3 record(s) in %4 ms")
+                     .arg(workers.size())
+                     .arg(typeName)
+                     .arg(merged)
+                     .arg(timer.elapsed()));
+        if (m_materializeProgressCb)
+            m_materializeProgressCb(typeName, total, total);
+        return true;
+    };
+
+    bool ranParallel = false;
+    switch (m_matType)
+    {
+    case 'CELL': ranParallel = tryParallelMaterialize(cellCollection, true); break;
+    case 'STAT': ranParallel = tryParallelMaterialize(statCollection, false); break;
+    case 'NPC_': ranParallel = tryParallelMaterialize(npcCollection, false); break;
+    case 'NAVM': ranParallel = tryParallelMaterialize(navmCollection, false); break;
+    case 'LAND': ranParallel = tryParallelMaterialize(landCollection, false); break;
+    case 'OMOD': ranParallel = tryParallelMaterialize(omodCollection, false); break;
+    case 'WEAP': ranParallel = tryParallelMaterialize(weaponCollection, false); break;
+    case 'ARMO': ranParallel = tryParallelMaterialize(armorCollection, false); break;
+    case 'ARMA': ranParallel = tryParallelMaterialize(armaCollection, false); break;
+    case 'ACTI': ranParallel = tryParallelMaterialize(actiCollection, false); break;
+    case 'FURN': ranParallel = tryParallelMaterialize(furnCollection, false); break;
+    case 'DOOR': ranParallel = tryParallelMaterialize(doorCollection, false); break;
+    case 'CONT': ranParallel = tryParallelMaterialize(contCollection, false); break;
+    case 'MISC': ranParallel = tryParallelMaterialize(miscCollection, false); break;
+    case 'QUST': ranParallel = tryParallelMaterialize(questCollection, false); break;
+    default: break;
+    }
+    if (ranParallel)
+        return m_matLoaded;
+
     while (m_matting)
     {
         materializeNextBatch(typeId, 512);
@@ -3311,35 +3475,34 @@ int Data::ensureCellRefsLoaded(quint32 cellFormId)
 
     QElapsedTimer t;
     t.start();
-    const bool prevBase = base;
-    base = true;
     int loaded = 0;
-    int openFileIdx = -1;
-    Messages messages(Message::Error);
 
     for (const MasterIndexEntry& entry : entries)
     {
-        if (entry.fileIndex < 0 || entry.fileIndex >= m_deferredMasterFiles.size())
+        ESMReader* r = nullptr;
+        if (!seekAndPrepareDeferredRecord(entry.fileIndex, entry.offset, r))
             continue;
-        if (entry.fileIndex != openFileIdx)
+        try
         {
-            openFileIdx = entry.fileIndex;
-            reader.reset(new ESMReader(m_deferredMasterFiles[openFileIdx], paths));
-            reader->open();
+            if (entry.type == NAME('REFR'))
+            {
+                refrCollection.load(*r, true);
+                ++loaded;
+            }
+            else if (entry.type == NAME('LAND'))
+            {
+                landCollection.load(*r, true);
+                ++loaded;
+            }
+            r->endCurrentRecord();
         }
-        reader->seekTo(entry.offset);
-        if (!continueLoading(messages))
-            ++loaded;
+        catch (const std::exception&)
+        {
+            r->endCurrentRecord();
+        }
     }
 
-    if (!m_lastPreloadPath.isEmpty())
-    {
-        reader.reset(new ESMReader(m_lastPreloadPath, paths));
-        reader->open();
-    }
-    base = prevBase;
-
-    LOG_INFO(QString("Data::ensureCellRefsLoaded: cell 0x%1 -> %2 refr(s) in %3 ms")
+    LOG_INFO(QString("Data::ensureCellRefsLoaded: cell 0x%1 -> %2 record(s) in %3 ms")
         .arg(cellFormId, 8, 16, QChar('0'))
         .arg(loaded)
         .arg(t.elapsed()));

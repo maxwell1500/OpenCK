@@ -8,6 +8,8 @@
 #include <QByteArray>
 #include <QHash>
 #include <QtGui/QMatrix4x4>
+#include <QtGui/QQuaternion>
+#include <QtGui/QVector3D>
 
 #include <memory>
 
@@ -98,6 +100,17 @@ struct SkinVertexWeight {
 struct SkinBone {
     QString boneName;
     Node* boneNode = nullptr;  // resolved scene node, null until linked
+};
+
+// FO4 / Starfield BSConnectPoint::Parents entry ("CPA" extra data) defining
+// named attachment sockets (P-Optics, P-Barrel, P-Muzzle, P-Magazine, etc.)
+// for multi-OMOD weapon and armor compositing.
+struct ConnectPoint {
+    QString parent;
+    QString name;
+    QQuaternion rotation;
+    QVector3D translation;
+    float scale = 1.0f;
 };
 
 // Local TRS as NIF stores it on every NiAVObject: a 3x3 row-major rotation
@@ -304,6 +317,16 @@ public:
     // resolves skin-bone names to those nodes. Returns true if it loaded.
     bool attachSkeleton(const QString& skeletonPath);
 
+    // Mounts an OMOD attachment NIF onto this NIF using matching
+    // BSConnectPoint::Parents / BSConnectPoint::Children sockets (or under the
+    // root node when the attachment is authored in weapon-root coordinates).
+    bool attachCompositeNif(const QString& attachmentPath);
+
+    const QVector<ConnectPoint>& connectPoints() const { return m_connectPoints; }
+    void setConnectPoints(const QVector<ConnectPoint>& pts) { m_connectPoints = pts; }
+    const QStringList& childConnectPoints() const { return m_childConnectPoints; }
+    void setChildConnectPoints(const QStringList& pts) { m_childConnectPoints = pts; }
+
     Node* getRoot() const { return root; }
     void setRoot(Node* r) { root = r; }
 
@@ -351,6 +374,8 @@ private:
     Node* root = nullptr;
     quint32 m_version = 0;
     QStringList m_externalMeshes;
+    QVector<ConnectPoint> m_connectPoints;
+    QStringList m_childConnectPoints;
     QString m_lastError;
 };
 

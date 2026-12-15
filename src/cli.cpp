@@ -79,6 +79,27 @@ int cmdInfo(const QString& plugin)
         out << CkId(entry.type).getTypeName() << ": " << count << "\n";
         total += count;
     }
+    const auto& opaques = data.opaqueRecords();
+    if (!opaques.isEmpty())
+    {
+        QMap<QString, int> opaqueCounts;
+        for (const auto& op : opaques)
+        {
+            char tag[5] = {
+                static_cast<char>((op.type >> 0) & 0xFF),
+                static_cast<char>((op.type >> 8) & 0xFF),
+                static_cast<char>((op.type >> 16) & 0xFF),
+                static_cast<char>((op.type >> 24) & 0xFF),
+                '\0'
+            };
+            opaqueCounts[QString::fromLatin1(tag)] += 1;
+        }
+        for (auto it = opaqueCounts.constBegin(); it != opaqueCounts.constEnd(); ++it)
+        {
+            out << it.key() << " (opaque): " << it.value() << "\n";
+            total += it.value();
+        }
+    }
     out << "TOTAL: " << total << "\n";
     out.flush();
     LOG_INFO(QString("CLI info: %1 record(s) in %2").arg(total).arg(plugin));
@@ -122,10 +143,11 @@ int cmdExport(const QStringList& args)
     // Default to all known record types when --types is omitted.
     if (types.isEmpty())
     {
-        types = { "NPC_", "WEAP_", "ARMOR_", "SPEL_", "MGEF", "QUST_",
-                  "DIAL_", "INFO_", "PACK_", "ALCH_", "INGR_", "CONT_",
-                  "ENCH_", "BOOK_", "MISC_", "ACTI_", "STAT_", "RACE_",
-                  "CLASS_", "FACT_", "PERK_", "CEL_", "WRLD_", "LOCT_", "REFR_" };
+        types = { "NPC_", "WEAP", "ARMO", "SPEL", "MGEF", "QUST",
+                  "DIAL", "INFO", "PACK", "ALCH", "INGR", "CONT",
+                  "ENCH", "BOOK", "MISC", "ACTI", "STAT", "RACE",
+                  "CLAS", "FACT", "PERK", "CELL", "WRLD", "LCTN",
+                  "REFR", "MATL", "LAND", "TREE" };
     }
 
     DataExporter::ExportFilter filter;

@@ -91,6 +91,7 @@ public:
     /// wrapping around; selects the match. Returns false when nothing matches.
     bool findRecordText(const QString& text, bool forward);
     QString getModelPathForRecord(int categoryId, int recordIndex) const;
+    QStringList getModelPathsForRecord(int categoryId, int recordIndex) const;
     int getCategoryType(int categoryId) const;
     struct RecordLookupResult {
         openck::FormComponents* components = nullptr;

@@ -97,6 +97,7 @@ static bool runFamilyGateInner(const QString& label, const QString& installRoot,
     viewport.setDataDir(installRoot);
     viewport.setCellReferences(staged);
     viewport.focusOnReference(QVector3D(0.f, 0.f, 0.f));
+    viewport.zoomCamera(1.4f);
     host.show();
     QTest::qWait(400);
 
@@ -199,12 +200,34 @@ void TestViewportFamilies::skyrimSeCellDrawsMeshes()
 
 void TestViewportFamilies::starfieldCellDrawsMeshes()
 {
-    if (!QDir(QStringLiteral("C:/XboxGames/Starfield/Content/Data")).exists()) {
+    auto hasStarfieldEsm = [](const QString& dir) {
+        return !dir.isEmpty() && QFile::exists(dir + QStringLiteral("/Starfield.esm"));
+    };
+    QString root = QStringLiteral("C:/XboxGames/Starfield/Content/Data");
+    if (!hasStarfieldEsm(root)) {
+        const QString envDir = qEnvironmentVariable("OPENCK_STARFIELD_DATA");
+        if (hasStarfieldEsm(envDir))
+            root = envDir;
+    }
+    if (!hasStarfieldEsm(root)) {
+        for (const auto& g : FilePaths::detectGames()) {
+            if (g.gameId == Game_Starfield && hasStarfieldEsm(g.dataPath)) {
+                root = g.dataPath;
+                break;
+            }
+        }
+    }
+    if (!hasStarfieldEsm(root)) {
+        // Also check default Steam and XboxGames install locations.
+        const QString steam = QStringLiteral("C:/Program Files (x86)/Steam/steamapps/common/Starfield/Data");
+        if (hasStarfieldEsm(steam))
+            root = steam;
+    }
+    if (!hasStarfieldEsm(root)) {
         QSKIP("Starfield install fixture not present");
         return;
     }
-    QVERIFY2(runFamilyGate("starfield",
-        "C:/XboxGames/Starfield/Content/Data",
+    QVERIFY2(runFamilyGate("starfield", root,
         {"Starfield.esm"}, QStringLiteral("viewport_render_starfield.png")),
         "Starfield interior cell did not draw >=10 distinct textured meshes");
 }

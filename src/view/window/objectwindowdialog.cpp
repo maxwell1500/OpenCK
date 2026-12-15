@@ -2563,6 +2563,34 @@ QString ObjectWindowDialog::getModelPathForRecord(int categoryId, int recordInde
     return path;
 }
 
+QStringList ObjectWindowDialog::getModelPathsForRecord(int categoryId, int recordIndex) const
+{
+    QStringList paths;
+    if (mData && mModel)
+    {
+        const CkId::Type type = static_cast<CkId::Type>(mModel->getCategoryType(categoryId));
+        if (type == CkId::Type_Weap_)
+        {
+            const auto& coll = mData->getWeaponCollection();
+            if (recordIndex >= 0 && recordIndex < coll.size())
+                paths = mData->resolveOmodTemplateModels(coll.getRecord(recordIndex).get().rawSubRecords);
+        }
+        else if (type == CkId::Type_Armor_)
+        {
+            const auto& coll = mData->getArmorCollection();
+            if (recordIndex >= 0 && recordIndex < coll.size())
+                paths = mData->resolveOmodTemplateModels(coll.getRecord(recordIndex).get().rawSubRecords);
+        }
+    }
+    if (paths.isEmpty())
+    {
+        const QString single = getModelPathForRecord(categoryId, recordIndex);
+        if (!single.isEmpty())
+            paths.append(single);
+    }
+    return paths;
+}
+
 void ObjectWindowDialog::openInBlender()
 {
     QModelIndex index = currentIndex();

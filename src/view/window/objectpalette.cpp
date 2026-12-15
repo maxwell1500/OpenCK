@@ -239,6 +239,20 @@ void ObjectPalette::populateObjectList()
         }
     };
 
+    // Ensure deferred master placeable types are materialized so ObjectPalette
+    // is populated when working on a plugin over a deferred master (e.g., Starfield.esm).
+    const CkId::Type paletteTypes[] = {
+        CkId::Type_Weap_, CkId::Type_Armor_, CkId::Type_Spel_, CkId::Type_Acti_,
+        CkId::Type_Alch_, CkId::Type_Book_,  CkId::Type_Cont_, CkId::Type_Ingr_,
+        CkId::Type_Misc_, CkId::Type_Tree_,  CkId::Type_Stat_, CkId::Type_Door_,
+        CkId::Type_Furn_
+    };
+    for (CkId::Type t : paletteTypes)
+    {
+        if (mData->masterIndexCount(static_cast<int>(t)) > 0)
+            mData->ensureTypeLoaded(static_cast<int>(t));
+    }
+
     addItems(mData->getWeaponCollection());
     addItems(mData->getArmorCollection());
     addItems(mData->getSpellCollection());
@@ -251,6 +265,8 @@ void ObjectPalette::populateObjectList()
     addItems(mData->getTreeCollection());
     addItems(mData->getGameSettings());
     addItems(mData->getStatCollection());
+    addItems(mData->getDoorCollection());
+    addItems(mData->getFurnCollection());
 
     filterProxyModel->sort(0);
 

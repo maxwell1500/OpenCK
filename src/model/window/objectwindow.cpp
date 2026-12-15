@@ -385,9 +385,28 @@ QString ObjectWindowModel::formatFormId(quint32 formId) const
 void ObjectWindowModel::applyFilter(const QString& text)
 {
     mFilter = text;
+    const QString trimmed = mFilter.trimmed();
+
+    // When searching across a deferred master (e.g., Starfield.esm), materialize
+    // lightweight object categories on demand so typing "Lawgiver" or a FormID
+    // finds records even before clicking the Weapons category.
+    if (mData && trimmed.size() >= 2)
+    {
+        for (const auto& cat : mCategories)
+        {
+            const CkId::Type t = static_cast<CkId::Type>(cat.typeId);
+            if (t == CkId::Type_None || t == CkId::Type_Refr_ || t == CkId::Type_Achr_ ||
+                t == CkId::Type_Land_ || t == CkId::Type_Navm_ || t == CkId::Type_Info_ ||
+                t == CkId::Type_Cel_)
+                continue;
+            const int pending = mData->masterIndexCount(cat.typeId);
+            if (pending > 0 && pending <= 25000)
+                mData->ensureTypeLoaded(cat.typeId);
+        }
+    }
+
     rebuildAllRecords();
 
-    const QString trimmed = mFilter.trimmed();
     if (trimmed.isEmpty())
     {
         emit layoutChanged();

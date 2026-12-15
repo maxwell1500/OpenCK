@@ -125,6 +125,13 @@ void NavmeshEditor::loadCells()
     mTree->clear();
     mSelectedCell = nullptr;
 
+    if (mData) {
+        if (mData->masterIndexCount(static_cast<int>(CkId::Type_Cel_)) > 0)
+            mData->ensureTypeLoaded(static_cast<int>(CkId::Type_Cel_));
+        if (mData->masterIndexCount(static_cast<int>(CkId::Type_Navm_)) > 0)
+            mData->ensureTypeLoaded(static_cast<int>(CkId::Type_Navm_));
+    }
+
     auto& cellCollection = mData->getCellCollection();
 
     for (int i = 0; i < cellCollection.size(); i++) {
@@ -268,6 +275,13 @@ void NavmeshEditor::onSave()
     ESMWriter writer;
     writer.setVersion(1.0f);
     writer.save(file);
+
+    if (mData) {
+        if (mData->masterIndexCount(static_cast<int>(CkId::Type_Cel_)) > 0)
+            mData->ensureTypeLoaded(static_cast<int>(CkId::Type_Cel_));
+        if (mData->masterIndexCount(static_cast<int>(CkId::Type_Navm_)) > 0)
+            mData->ensureTypeLoaded(static_cast<int>(CkId::Type_Navm_));
+    }
 
     auto& cellCollection = mData->getCellCollection();
     auto cellRecords = cellCollection.getRecords();

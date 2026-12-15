@@ -140,6 +140,8 @@ struct MatAppearance
 {
     QString albedo;     // install-relative texture path, empty if none
     QString opacity;    // alpha mask (slot 2), empty if none
+    QString roughness;  // PBR roughness map (slot 3), empty if none
+    QString metalness;  // PBR metalness map (slot 4), empty if none
     QColor tint;        // multiplier for the albedo; invalid when untinted
 };
 // shortcut: keyed by resolved .mat path, never invalidated by edits to a loose
@@ -492,6 +494,8 @@ MatAppearance appearanceOf(const QVector<LayerInfo>& layers)
     const LayerInfo& base = layers.first();
     out.albedo = albedoOf(base.files);
     out.opacity = base.files.value(MatChannel_Opacity);
+    out.roughness = base.files.value(MatChannel_Roughness);
+    out.metalness = base.files.value(MatChannel_Metalness);
     if (out.albedo.isEmpty() && !base.hasColor) {
         for (int i = 1; i < layers.size() && out.albedo.isEmpty(); ++i)
             out.albedo = albedoOf(layers.at(i).files);
@@ -540,12 +544,20 @@ MatAppearance resolveAppearance(const QString& materialPath, const QString& data
         // compiled database synthesised. Read the texture sets directly.
         // Slot 0 is the albedo map. See MatChannel for the full measured map
         // and why no other slot may stand in for it.
-        out.albedo = MatFile::textureSlots(mat).value(MatChannel_Albedo);
+        const QMap<int, QString> slotsMap = MatFile::textureSlots(mat);
+        out.albedo = slotsMap.value(MatChannel_Albedo);
+        out.opacity = slotsMap.value(MatChannel_Opacity);
+        out.roughness = slotsMap.value(MatChannel_Roughness);
+        out.metalness = slotsMap.value(MatChannel_Metalness);
     }
     if (!out.albedo.isEmpty())
         out.albedo = dataRelative(out.albedo);
     if (!out.opacity.isEmpty())
         out.opacity = dataRelative(out.opacity);
+    if (!out.roughness.isEmpty())
+        out.roughness = dataRelative(out.roughness);
+    if (!out.metalness.isEmpty())
+        out.metalness = dataRelative(out.metalness);
 
     g_appearanceCache.insert(mat, out);
     return out;
@@ -566,4 +578,14 @@ QColor MatFile::baseTint(const QString& materialPath, const QString& dataDir)
 QString MatFile::opacityTexture(const QString& materialPath, const QString& dataDir)
 {
     return resolveAppearance(materialPath, dataDir).opacity;
+}
+
+QString MatFile::roughnessTexture(const QString& materialPath, const QString& dataDir)
+{
+    return resolveAppearance(materialPath, dataDir).roughness;
+}
+
+QString MatFile::metalnessTexture(const QString& materialPath, const QString& dataDir)
+{
+    return resolveAppearance(materialPath, dataDir).metalness;
 }

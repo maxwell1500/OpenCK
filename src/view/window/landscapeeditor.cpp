@@ -401,6 +401,8 @@ void LandscapeEditor::loadCell(CellRecord* cell)
     if (cell) {
         // Look up LandRecord matching cellX/cellY if available in Data
         if (mData) {
+            if (cell->formId != 0)
+                mData->ensureCellRefsLoaded(cell->formId);
             auto& landColl = mData->getLandCollection();
             for (int i = 0; i < landColl.size(); ++i) {
                 auto& rec = landColl.getRecord(i).get();

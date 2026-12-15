@@ -534,6 +534,34 @@ void SearchDialog::onSearch()
     if (!text.isEmpty())
         addToHistory(text);
 
+    // Materialize deferred master records for the searched type(s) so
+    // SearchDialog finds master records (e.g., Starfield.esm) without needing
+    // the user to expand every category first.
+    if (mData)
+    {
+        if (typeFilter != CkId::Type_None)
+        {
+            const int pending = mData->masterIndexCount(static_cast<int>(typeFilter));
+            if (pending > 0 && (typeFilter != CkId::Type_Refr_ || pending <= 100000))
+                mData->ensureTypeLoaded(static_cast<int>(typeFilter));
+        }
+        else
+        {
+            for (int i = 0; i < mTypeCombo->count(); ++i)
+            {
+                const int tid = mTypeCombo->itemData(i).toInt();
+                if (tid <= 0)
+                    continue;
+                const CkId::Type t = static_cast<CkId::Type>(tid);
+                if (t == CkId::Type_Refr_ || t == CkId::Type_Info_ || t == CkId::Type_Cel_)
+                    continue;
+                const int pending = mData->masterIndexCount(tid);
+                if (pending > 0 && pending <= 50000)
+                    mData->ensureTypeLoaded(tid);
+            }
+        }
+    }
+
     mResults = SearchAlgorithm::searchAdvanced(*mData, criteria);
     populateResults(mResults);
 

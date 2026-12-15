@@ -1491,6 +1491,75 @@ NifSkinAttach* parseSkinAttach(QFile& file, const Header& h, quint32 index, qint
     return attach;
 }
 
+// FO4 / Starfield BSConnectPoint::Parents (CPA): named attachment sockets
+// carrying parent node name, socket name (e.g. "P-Optics"), quaternion (w,x,y,z),
+// translation, and uniform scale.
+bool parseConnectPointParents(QFile& file, const Header& h, quint32 index,
+                              QVector<ConnectPoint>& out)
+{
+    QDataStream s(&file);
+    s.setByteOrder(QDataStream::LittleEndian);
+    Reader r{ s, file.size() };
+    if (!file.seek(h.offsets[index])) return false;
+    const qint64 endOff = h.offsets[index] + static_cast<qint64>(h.blockSize[index]);
+
+    // NiExtraData name: string table index (u32) on >= 20.1.0.3, else sizedString.
+    if (h.version >= 0x14010003u)
+        r.u32();
+    else
+        r.sizedString(256);
+
+    const quint32 count = r.u32();
+    if (!r.ok || count > 2048) return false;
+    for (quint32 i = 0; i < count; ++i) {
+        ConnectPoint cp;
+        cp.parent = r.sizedString(256);
+        cp.name = r.sizedString(256);
+        const float qw = r.f32();
+        const float qx = r.f32();
+        const float qy = r.f32();
+        const float qz = r.f32();
+        const float tx = r.f32();
+        const float ty = r.f32();
+        const float tz = r.f32();
+        const float sc = r.f32();
+        if (!r.ok || file.pos() > endOff) return false;
+        cp.rotation = QQuaternion(qw, qx, qy, qz);
+        cp.translation = QVector3D(tx, ty, tz);
+        cp.scale = (sc > 0.0f && sc < 1000.0f) ? sc : 1.0f;
+        out.append(cp);
+    }
+    return true;
+}
+
+// FO4 / Starfield BSConnectPoint::Children (CPC): target socket names that this
+// attachment NIF snaps onto when composited onto a receiver/body NIF.
+bool parseConnectPointChildren(QFile& file, const Header& h, quint32 index,
+                               QStringList& out)
+{
+    QDataStream s(&file);
+    s.setByteOrder(QDataStream::LittleEndian);
+    Reader r{ s, file.size() };
+    if (!file.seek(h.offsets[index])) return false;
+    const qint64 endOff = h.offsets[index] + static_cast<qint64>(h.blockSize[index]);
+
+    if (h.version >= 0x14010003u)
+        r.u32();
+    else
+        r.sizedString(256);
+
+    r.u8(); // skinned flag
+    const quint32 count = r.u32();
+    if (!r.ok || count > 256) return false;
+    for (quint32 i = 0; i < count; ++i) {
+        const QString target = r.sizedString(256);
+        if (!r.ok || file.pos() > endOff) return false;
+        if (!target.isEmpty())
+            out.append(target);
+    }
+    return true;
+}
+
 // Starfield BSLightingShaderProperty is a 12-byte shell: a u32 index into
 // the header string table naming the .mat file, two reserved fields.
 // (Verified on the base-game NIF: one shader per BSGeometry, 1:1.)
@@ -2774,6 +2843,8 @@ static bool loadRealNifGamebryo(NifParser& parser, const QString& fileName)
     // recognised, the header table is what the file says.
     const QString rootType = header.blockTypes.at(header.typeIndex.at(0));
     bool hasShapeBlocks = false;
+    QVector<ConnectPoint> connectPoints;
+    QStringList childConnectPoints;
     for (quint32 i = 0; i < header.numBlocks; ++i) {
         const QString& type = header.blockTypes.at(header.typeIndex.at(i));
         if (Gamebryo::isShapeType(type))
@@ -2837,6 +2908,12 @@ static bool loadRealNifGamebryo(NifParser& parser, const QString& fileName)
             obj = Gamebryo::parseSkinAttach(file, header, i, consumed);
             if (!obj || consumed != static_cast<qint64>(header.blockSize[i]))
                 { delete obj; obj = new NifObject(); }
+        } else if (type == QLatin1String("BSConnectPoint::Parents")) {
+            Gamebryo::parseConnectPointParents(file, header, i, connectPoints);
+            obj = new NifObject();
+        } else if (type == QLatin1String("BSConnectPoint::Children")) {
+            Gamebryo::parseConnectPointChildren(file, header, i, childConnectPoints);
+            obj = new NifObject();
         } else if (type == QLatin1String("NiTriShape") || type == QLatin1String("NiTriStrips")) {
             // A MaterialData tail varies with the stream version, so the prefix
             // is accepted when it fits inside the declared size.
@@ -3048,6 +3125,9 @@ static bool loadRealNifGamebryo(NifParser& parser, const QString& fileName)
     if (attachedControllers > 0)
         LOG_INFO(QString("Attached %1 animation controller(s)").arg(attachedControllers));
 
+    parser.setConnectPoints(connectPoints);
+    parser.setChildConnectPoints(childConnectPoints);
+
     for (auto it = blocks.begin(); it != blocks.end(); ++it) {
         if (it.value() != rootNode)
             delete it.value();
@@ -3131,6 +3211,95 @@ bool NifParser::attachSkeleton(const QString& skeletonPath)
 
     LOG_INFO(QString("Attached skeleton '%1': %2/%3 bones linked")
                  .arg(skeletonPath).arg(linked).arg(total));
+    return true;
+}
+
+bool NifParser::attachCompositeNif(const QString& attachmentPath)
+{
+    if (!root || attachmentPath.isEmpty())
+        return false;
+
+    NifParser child;
+    if (!child.loadFile(attachmentPath)) {
+        LOG_WARNING(QString("Composite attachment NIF did not load: %1").arg(attachmentPath));
+        return false;
+    }
+    Node* childRoot = child.getRoot();
+    if (!childRoot)
+        return false;
+    child.setRoot(nullptr); // transfer ownership
+
+    // Find a matching BSConnectPoint::Parents socket if the attachment declares
+    // BSConnectPoint::Children target(s). Bethesda names parent sockets "P-Foo"
+    // and child sockets "C-Foo" (e.g. "P-Scope" <-> "C-Scope"), so match either
+    // exact name or suffix after stripping leading "P-" / "C-".
+    auto normalizeSocket = [](const QString& s) -> QString {
+        if (s.startsWith(QLatin1String("P-"), Qt::CaseInsensitive) ||
+            s.startsWith(QLatin1String("C-"), Qt::CaseInsensitive))
+            return s.mid(2);
+        return s;
+    };
+    const ConnectPoint* matched = nullptr;
+    for (const QString& wanted : child.childConnectPoints()) {
+        const QString wantedNorm = normalizeSocket(wanted);
+        for (const ConnectPoint& cp : m_connectPoints) {
+            if (cp.name.compare(wanted, Qt::CaseInsensitive) == 0 ||
+                normalizeSocket(cp.name).compare(wantedNorm, Qt::CaseInsensitive) == 0) {
+                matched = &cp;
+                break;
+            }
+        }
+        if (matched)
+            break;
+    }
+
+    Node* mountParent = root;
+    if (matched && !matched->parent.isEmpty()) {
+        std::function<Node*(Node*, const QString&)> findByName =
+            [&](Node* n, const QString& target) -> Node* {
+                if (!n) return nullptr;
+                if (n->name.compare(target, Qt::CaseInsensitive) == 0)
+                    return n;
+                for (Node* c : n->children) {
+                    if (Node* hit = findByName(c, target))
+                        return hit;
+                }
+                return nullptr;
+            };
+        if (Node* p = findByName(root, matched->parent))
+            mountParent = p;
+    }
+
+    if (matched) {
+        Node* socket = new Node();
+        socket->name = QStringLiteral("CPA_") + matched->name;
+        socket->transform.position = { matched->translation.x(),
+                                       matched->translation.y(),
+                                       matched->translation.z() };
+        socket->transform.scale = matched->scale;
+        socket->transform.rotation = matched->rotation.normalized().toRotationMatrix();
+        socket->children.append(childRoot);
+        mountParent->children.append(socket);
+
+        // Propagate chained connect points (e.g. Receiver -> Barrel -> Muzzle)
+        // transformed into the parent socket's frame.
+        const QMatrix4x4 sockMat = socket->transform.localMatrix();
+        for (ConnectPoint cp : child.connectPoints()) {
+            cp.translation = sockMat.map(cp.translation);
+            cp.rotation = (matched->rotation * cp.rotation).normalized();
+            cp.scale *= matched->scale;
+            if (!matched->parent.isEmpty())
+                cp.parent = matched->parent;
+            m_connectPoints.append(cp);
+        }
+    } else {
+        mountParent->children.append(childRoot);
+        for (const ConnectPoint& cp : child.connectPoints())
+            m_connectPoints.append(cp);
+    }
+
+    LOG_INFO(QString("Attached composite NIF '%1' (socket='%2')")
+                 .arg(attachmentPath, matched ? matched->name : QStringLiteral("root")));
     return true;
 }
 

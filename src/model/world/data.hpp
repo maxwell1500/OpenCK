@@ -297,6 +297,7 @@ public:
     QVector<MasterData> getMasters() const;
     QString getModelPathForFormId(quint32 formId) const;
     QString resolveOmodTemplateModel(const QVector<RawSubRecord>& rawSubRecords) const;
+    QStringList resolveOmodTemplateModels(const QVector<RawSubRecord>& rawSubRecords) const;
     QString resolveArmorModel(const ArmorRecord& rec) const;
     /// \brief Fast Editor ID lookup for a FormID across loaded collections
     /// and deferred masters (reads only the EDID subrecord on demand).
