@@ -583,7 +583,16 @@ void PreferencesDialog::loadSettings()
     if (mBlenderMaxRevisionsSpin)
         mBlenderMaxRevisionsSpin->setValue(conf.value("MaxRevisions", 25).toInt());
     conf.endGroup();
-    refreshBlenderStatus();
+    if (mBlenderStatusLabel)
+    {
+        const QString configured = mBlenderPathEdit->text().trimmed();
+        if (!configured.isEmpty() && !QFileInfo::exists(configured))
+            mBlenderStatusLabel->setText(tr("Configured executable not found on disk. Click Auto-Detect or Browse..."));
+        else if (!configured.isEmpty())
+            mBlenderStatusLabel->setText(tr("Configured: %1 (click Auto-Detect to probe addons)").arg(configured));
+        else
+            mBlenderStatusLabel->setText(tr("Click Auto-Detect to probe bundled/system Blender and NIF addons."));
+    }
 
     conf.beginGroup("LOD");
     mMeshLODCheck->setChecked(conf.value("bEnableMeshLODStreaming", false).toBool());

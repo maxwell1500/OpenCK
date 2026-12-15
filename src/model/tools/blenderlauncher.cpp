@@ -128,6 +128,9 @@ QString BlenderLauncher::configuredBlenderPath()
     return path;
 }
 
+static QString runBlenderOp(const QString& operation, const QStringList& extraArgs, int timeoutMs = 60000,
+                            const QString& blenderExeOverride = QString());
+
 BlenderLauncher::BlenderInfo BlenderLauncher::findBlender()
 {
     BlenderInfo info;
@@ -151,17 +154,23 @@ BlenderLauncher::BlenderInfo BlenderLauncher::findBlender()
             info.version = getBlenderVersion(path);
             info.isNifCompatible = isNifCompatibleVersion(info.version);
 
-            QString pyniflyPath = detectPyNiflyInstallation(path);
-            if (!pyniflyPath.isEmpty()) {
-                info.nifAddonName = "PyNifly";
-                info.nifAddonPath = pyniflyPath;
-                info.isNifCompatible = true;
-            } else {
-                QString niftoolsPath = detectNifToolsInstallation(path);
-                if (!niftoolsPath.isEmpty()) {
-                    info.nifAddonName = "NifTools";
-                    info.nifAddonPath = niftoolsPath;
-                    info.isNifCompatible = true;
+            const QString addonJson = runBlenderOp("detect_addons", QStringList(), 30000, path);
+            if (!addonJson.isEmpty()) {
+                QJsonParseError jerr;
+                const QJsonDocument doc = QJsonDocument::fromJson(addonJson.toUtf8(), &jerr);
+                if (jerr.error == QJsonParseError::NoError && doc.isObject() && !doc.object().contains("error")) {
+                    const QJsonObject res = doc.object();
+                    const QJsonObject py = res["pynifly"].toObject();
+                    const QJsonObject nt = res["niftools"].toObject();
+                    if (py["installed"].toBool()) {
+                        info.nifAddonName = "PyNifly";
+                        info.nifAddonPath = py["path"].toString();
+                        info.isNifCompatible = true;
+                    } else if (nt["installed"].toBool()) {
+                        info.nifAddonName = "NifTools";
+                        info.nifAddonPath = nt["path"].toString();
+                        info.isNifCompatible = true;
+                    }
                 }
             }
 
@@ -315,7 +324,8 @@ QProcess* BlenderLauncher::runHeadless(const QString& scriptPath, const QStringL
     return process;
 }
 
-static QString runBlenderOp(const QString& operation, const QStringList& extraArgs, int timeoutMs = 60000)
+static QString runBlenderOp(const QString& operation, const QStringList& extraArgs, int timeoutMs,
+                            const QString& blenderExeOverride)
 {
     QString scriptPath = QCoreApplication::applicationDirPath() + "/scripts/blender/blender_operations.py";
     if (!QFile::exists(scriptPath)) {
@@ -324,8 +334,10 @@ static QString runBlenderOp(const QString& operation, const QStringList& extraAr
         return QString("{\"success\": false, \"error\": \"%1\"}").arg(err);
     }
 
-    BlenderLauncher::BlenderInfo info = BlenderLauncher::findBlender();
-    if (info.path.isEmpty()) {
+    const QString blenderExe = blenderExeOverride.isEmpty()
+        ? BlenderLauncher::findBlender().path
+        : blenderExeOverride;
+    if (blenderExe.isEmpty()) {
         QString err = "Blender not found for operation. Install Blender 3.0+ from https://www.blender.org/download/";
         qWarning() << err;
         return QString("{\"success\": false, \"error\": \"%1\"}").arg(err);
@@ -336,7 +348,7 @@ static QString runBlenderOp(const QString& operation, const QStringList& extraAr
     QStringList args;
     args << "--background" << "--python" << scriptPath << "--" << operation << extraArgs;
 
-    process.start(info.path, args);
+    process.start(blenderExe, args);
     if (!process.waitForFinished(timeoutMs)) {
         process.kill();
         QString err = QString("Blender operation timed out after %1 ms: %2").arg(timeoutMs).arg(operation);
@@ -356,10 +368,10 @@ static QString runBlenderOp(const QString& operation, const QStringList& extraAr
 
 QString BlenderLauncher::findNifAddonInBlender(const QString& blenderPath, const QString& addonName)
 {
-    Q_UNUSED(addonName);
+    if (blenderPath.isEmpty())
+        return {};
 
-    QStringList opArgs;
-    QString jsonStr = runBlenderOp("detect_addons", QStringList(), 30000);
+    QString jsonStr = runBlenderOp("detect_addons", QStringList(), 30000, blenderPath);
     if (jsonStr.isEmpty()) return {};
 
     QJsonParseError err;

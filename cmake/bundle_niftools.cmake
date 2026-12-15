@@ -20,9 +20,19 @@ set(OPENCK_NIFTOOLS_RELEASE_TAG "v0.1.1")
 # looks, which presents as "the addon does not work" rather than as a missing
 # file, so derive it and fall back to whatever the bundled build actually has.
 set(OPENCK_BLENDER_DIR "${CMAKE_BINARY_DIR}/blender")
-set(OPENCK_BLENDER_ROOT "${OPENCK_BLENDER_DIR}/blender-${OPENCK_BLENDER_VERSION}-${OPENCK_BLENDER_PLATFORM}")
+if(EXISTS "${OPENCK_BLENDER_DIR}/blender.exe" OR EXISTS "${OPENCK_BLENDER_DIR}/blender")
+    set(OPENCK_BLENDER_ROOT "${OPENCK_BLENDER_DIR}")
+else()
+    set(OPENCK_BLENDER_ROOT "${OPENCK_BLENDER_DIR}/blender-${OPENCK_BLENDER_VERSION}-${OPENCK_BLENDER_PLATFORM}")
+endif()
 string(REGEX REPLACE "^blender-" "" OPENCK_BLENDER_SCRIPTS_VERSION "${OPENCK_BLENDER_REVISION}")
-set(OPENCK_BLENDER_ADDONS_DIR "${OPENCK_BLENDER_ROOT}/${OPENCK_BLENDER_SCRIPTS_VERSION}/scripts/addons")
+# Blender 4.2+ loads bundled add-ons from <ver>/scripts/addons_core (legacy
+# <ver>/scripts/addons is ignored by addon_utils.paths() on 4.2+).
+if(IS_DIRECTORY "${OPENCK_BLENDER_ROOT}/${OPENCK_BLENDER_SCRIPTS_VERSION}/scripts/addons_core")
+    set(OPENCK_BLENDER_ADDONS_DIR "${OPENCK_BLENDER_ROOT}/${OPENCK_BLENDER_SCRIPTS_VERSION}/scripts/addons_core")
+else()
+    set(OPENCK_BLENDER_ADDONS_DIR "${OPENCK_BLENDER_ROOT}/${OPENCK_BLENDER_SCRIPTS_VERSION}/scripts/addons")
+endif()
 set(OPENCK_NIFTOOLS_TARGET_DIR "${OPENCK_BLENDER_ADDONS_DIR}/${OPENCK_NIFTOOLS_ADDON_PATH}")
 
 if(NOT IS_DIRECTORY "${OPENCK_BLENDER_ROOT}")

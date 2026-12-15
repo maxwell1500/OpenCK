@@ -34,6 +34,35 @@ def parse_args(argv):
     return opts
 
 
+def _ensure_addon(module_name):
+    """Enable a bundled or user NIF addon in the active Blender session."""
+    import addon_utils
+    try:
+        loaded_default, loaded_state = addon_utils.check(module_name)
+        if loaded_state:
+            return True
+    except Exception:
+        pass
+    try:
+        import bpy
+        bpy.ops.preferences.addon_enable(module=module_name)
+        return True
+    except Exception as exc:
+        print('openck-livesync: could not enable %s: %s' % (module_name, exc))
+        return False
+
+
+def _has_niftools():
+    try:
+        import addon_utils
+        return any(
+            mod.__name__ == 'io_scene_niftools' and mod.bl_info.get('blender', (0, 0, 0))
+            for mod in addon_utils.modules()
+            if hasattr(mod, 'bl_info') and 'nif' in mod.__name__.lower())
+    except Exception:
+        return False
+
+
 def import_nif(filepath, collection_name='OpenCK'):
     """Import a NIF with whichever NIF addon is installed.
 
@@ -49,14 +78,7 @@ def import_nif(filepath, collection_name='OpenCK'):
 
     before = set(bpy.data.objects)
     imported = False
-    try:
-        import addon_utils
-        have_niftools = any(
-            mod.__name__ == 'io_scene_niftools' and mod.bl_info.get('blender', (0, 0, 0))
-            for mod in addon_utils.modules()
-            if hasattr(mod, 'bl_info') and 'nif' in mod.__name__.lower())
-    except Exception:
-        have_niftools = False
+    have_niftools = _has_niftools() and _ensure_addon('io_scene_niftools')
 
     if have_niftools:
         # Different NifTools releases take the game via different keyword
@@ -139,6 +161,9 @@ def export_scene(output_path):
         # An empty save must not clobber a good export.
         print('openck-livesync: scene empty; skipping export')
         return False
+
+    if _has_niftools():
+        _ensure_addon('io_scene_niftools')
 
     try:
         bpy.ops.export_scene.nif(filepath=output_path)

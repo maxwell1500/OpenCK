@@ -1185,6 +1185,12 @@ target_link_libraries(test_materialeditor PRIVATE openck_view openck_model openc
 target_include_directories(test_materialeditor PRIVATE ${TEST_INCLUDE_DIRS})
 openck_add_test(test_materialeditor)
 
+# Asset Version History UI + LiveSyncDialog + NifViewportWidget save/revert + Preferences MaxRevisions
+add_executable(test_assethistorydialog test_assethistorydialog.cpp)
+target_link_libraries(test_assethistorydialog PRIVATE openck_view openck_model openck_files test_stubs Qt6::Test Qt6::Widgets Qt6::OpenGL OpenGL32)
+target_include_directories(test_assethistorydialog PRIVATE ${TEST_INCLUDE_DIRS})
+openck_add_test(test_assethistorydialog)
+
 # Helper that writes a minimal test plugin for manual CLI verification
 add_executable(make_testplugin make_testplugin.cpp)
 target_link_libraries(make_testplugin PRIVATE openck_esm test_stubs Qt6::Core)

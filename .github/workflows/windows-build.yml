@@ -80,13 +80,16 @@ jobs:
           build/test-logs/**/*.log
         if-no-files-found: ignore
 
+    - name: Stage portable bundle
+      shell: pwsh
+      run: |
+        cmake --install build --config Release --prefix build/portable
+
     - name: Upload artifact
       uses: actions/upload-artifact@v4
       with:
         name: openck-windows
-        path: |
-          build/bin/Release/openck.exe
-          data/editor.ini
+        path: build/portable/bin/**
         if-no-files-found: error
 
     - name: Build installer (NSIS)

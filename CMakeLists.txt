@@ -1400,19 +1400,12 @@ target_link_libraries(openck
     ads::qtadvanceddocking-qt6
 )
 
-# Copy settings file to build directory (multi-config safe)
-add_custom_target(copy_ini ALL)
+# Copy settings file and Blender scripts to build output directory (multi-config safe)
 add_custom_command(
-    TARGET copy_ini POST_BUILD
+    TARGET openck POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${CMAKE_CURRENT_SOURCE_DIR}/data/editor.ini
         $<TARGET_FILE_DIR:openck>/
-)
-
-# Copy scripts to build output directory
-add_custom_target(copy_scripts ALL)
-add_custom_command(
-    TARGET copy_scripts POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:openck>/scripts/blender
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${CMAKE_CURRENT_SOURCE_DIR}/scripts/blender/nif_operations.py $<TARGET_FILE_DIR:openck>/scripts/blender/
@@ -1430,6 +1423,7 @@ add_custom_command(
         ${CMAKE_CURRENT_SOURCE_DIR}/scripts/blender/icon_generator.py $<TARGET_FILE_DIR:openck>/scripts/blender/
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${CMAKE_CURRENT_SOURCE_DIR}/scripts/blender/openck_livesync.py $<TARGET_FILE_DIR:openck>/scripts/blender/
+    COMMENT "Copying editor.ini and scripts/blender/ next to openck.exe"
 )
 
 # Deploy Qt6 runtime DLLs to output directory
@@ -1470,6 +1464,21 @@ if(WIN32)
                 "${QT6_INSTALL_PREFIX}/bin/opengl32sw.dll"
                 "$<TARGET_FILE_DIR:openck>/"
             COMMENT "Copying opengl32sw.dll next to openck.exe"
+        )
+    endif()
+    # Bundle MSVC C++ runtime DLLs (vcruntime140*.dll, msvcp140*.dll, concrt140.dll)
+    # so portable zips and installers run on clean Windows machines without the
+    # Visual C++ Redistributable pre-installed (windeployqt skips these when
+    # VCINSTALLDIR is unset).
+    set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION bin)
+    set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
+    include(InstallRequiredSystemLibraries)
+    if(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
+        add_custom_command(TARGET openck POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS}
+                "$<TARGET_FILE_DIR:openck>/"
+            COMMENT "Copying MSVC runtime DLLs next to openck.exe"
         )
     endif()
 endif()
@@ -1523,9 +1532,15 @@ if(WIN32)
         PATTERN "iconengines/*"
         PATTERN "networkinformation/*"
         PATTERN "tls/*"
-        PATTERN "*d.dll" EXCLUDE
+        PATTERN "Qt6*d.dll" EXCLUDE
+        PATTERN "qtadvanceddocking-qt6d.dll" EXCLUDE
         PATTERN "Qt6Test.dll" EXCLUDE
     )
+    if(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
+        install(PROGRAMS ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS}
+            DESTINATION bin
+        )
+    endif()
     install(FILES LICENSE
         DESTINATION bin
     )

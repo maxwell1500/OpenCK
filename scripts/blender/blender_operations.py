@@ -23,7 +23,7 @@ import json
 import traceback
 
 
-NIFTOOLS_ADDON_MODULE = "io_scene_nif"
+NIFTOOLS_ADDON_MODULE = "io_scene_niftools"
 PYNIFLY_ADDON_MODULE = "pynifly"
 
 
@@ -87,18 +87,19 @@ def op_detect_addons():
     try:
         scripts_dir = bpy.utils.script_paths()
         for sdir in scripts_dir:
-            addons_dir = os.path.join(sdir, "addons")
-            if os.path.isdir(addons_dir):
-                for mod_name in (NIFTOOLS_ADDON_MODULE, PYNIFLY_ADDON_MODULE):
-                    if os.path.isdir(os.path.join(addons_dir, mod_name)):
-                        if mod_name == NIFTOOLS_ADDON_MODULE:
-                            result["niftools"]["installed"] = True
-                            if not result["niftools"]["path"]:
-                                result["niftools"]["path"] = os.path.join(addons_dir, mod_name)
-                        else:
-                            result["pynifly"]["installed"] = True
-                            if not result["pynifly"]["path"]:
-                                result["pynifly"]["path"] = os.path.join(addons_dir, mod_name)
+            for sub in ("addons", "addons_core"):
+                addons_dir = os.path.join(sdir, sub)
+                if os.path.isdir(addons_dir):
+                    for mod_name in (NIFTOOLS_ADDON_MODULE, PYNIFLY_ADDON_MODULE):
+                        if os.path.isdir(os.path.join(addons_dir, mod_name)):
+                            if mod_name == NIFTOOLS_ADDON_MODULE:
+                                result["niftools"]["installed"] = True
+                                if not result["niftools"]["path"]:
+                                    result["niftools"]["path"] = os.path.join(addons_dir, mod_name)
+                            else:
+                                result["pynifly"]["installed"] = True
+                                if not result["pynifly"]["path"]:
+                                    result["pynifly"]["path"] = os.path.join(addons_dir, mod_name)
     except (RuntimeError, AttributeError):
         pass
 
