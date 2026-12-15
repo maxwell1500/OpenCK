@@ -20,6 +20,7 @@ class PreferencesDialog : public QDialog
 
 public:
     explicit PreferencesDialog(QWidget* parent = nullptr);
+    void selectCategory(const QString& categoryName);
 
 private slots:
     void saveSettings();
@@ -27,6 +28,9 @@ private slots:
     void browseDataDir();
     void browseCompilerDir();
     void browseScriptSourceDir();
+    void browseBlenderPath();
+    void detectBlenderPath();
+    void refreshBlenderStatus();
     void changePage(int index);
     void onGitRepoChanged();
     void refreshGitPanel();
@@ -43,6 +47,7 @@ private:
     QWidget* createSoundPage();
     QWidget* createArchivePage();
     QWidget* createPapyrusPage();
+    QWidget* createBlenderPage();
     QWidget* createLODPage();
     QWidget* createNetworkPage();
 
@@ -83,6 +88,10 @@ private:
     // Papyrus
     QLineEdit* mCompilerDirEdit;
     QLineEdit* mScriptSourceDirEdit;
+
+    // Blender
+    QLineEdit* mBlenderPathEdit;
+    QLabel* mBlenderStatusLabel;
 
     // LOD
     QCheckBox* mMeshLODCheck;

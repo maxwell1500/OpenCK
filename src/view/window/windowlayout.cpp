@@ -105,11 +105,14 @@ void WindowLayout::applyWorkspace(QMainWindow* window, Workspace workspace)
         setVisible(QStringLiteral("Preview"), false);
         setVisible(QStringLiteral("Landscape Editor"), false);
         setVisible(QStringLiteral("Object Palette"), false);
+        setVisible(QStringLiteral("Script Editor"), false);
         break;
     case Workspace::Terrain:
         setVisible(QStringLiteral("Object Window"), false);
         setVisible(QStringLiteral("Cell View"), true, true);
         setVisible(QStringLiteral("Inspector"), false);
+        setVisible(QStringLiteral("Preview"), false);
+        setVisible(QStringLiteral("Script Editor"), false);
         setVisible(QStringLiteral("Landscape Editor"), true, true);
         setVisible(QStringLiteral("Object Palette"), true);
         break;
@@ -118,20 +121,29 @@ void WindowLayout::applyWorkspace(QMainWindow* window, Workspace workspace)
         setVisible(QStringLiteral("Inspector"), true, true);
         setVisible(QStringLiteral("Warnings"), true, true);
         setVisible(QStringLiteral("Cell View"), false);
+        setVisible(QStringLiteral("Preview"), false);
         setVisible(QStringLiteral("Landscape Editor"), false);
+        setVisible(QStringLiteral("Object Palette"), false);
+        setVisible(QStringLiteral("Script Editor"), false);
         break;
     case Workspace::Scripting:
         setVisible(QStringLiteral("Object Window"), true);
         setVisible(QStringLiteral("Script Editor"), true, true);
         setVisible(QStringLiteral("Warnings"), true, true);
         setVisible(QStringLiteral("Cell View"), false);
+        setVisible(QStringLiteral("Inspector"), false);
+        setVisible(QStringLiteral("Preview"), false);
         setVisible(QStringLiteral("Landscape Editor"), false);
+        setVisible(QStringLiteral("Object Palette"), false);
         break;
     case Workspace::ClassicCK:
         setVisible(QStringLiteral("Object Window"), true, true);
         setVisible(QStringLiteral("Cell View"), true, true);
         setVisible(QStringLiteral("Inspector"), true);
         setVisible(QStringLiteral("Preview"), true);
+        setVisible(QStringLiteral("Landscape Editor"), false);
+        setVisible(QStringLiteral("Object Palette"), false);
+        setVisible(QStringLiteral("Script Editor"), false);
         break;
     }
 }

@@ -13,6 +13,8 @@
 
 
 #include "livesyncdialog.hpp"
+#include "preferencesdialog.hpp"
+#include "../../model/tools/assetresolver.hpp"
 #include "../../model/tools/blenderbridge.hpp"
 
 #include "scripteditordialog.hpp"
@@ -139,22 +141,72 @@ public:
     {
         beginResetModel();
         mCategoryId = categoryId;
+        mGroupCategoryIds.clear();
+        mGroupName.clear();
+        mGroupRows.clear();
+        endResetModel();
+    }
+
+    void setGroup(const QString& groupName, const QVector<int>& categoryIds)
+    {
+        beginResetModel();
+        mCategoryId = -1;
+        mGroupName = groupName;
+        mGroupCategoryIds.clear();
+        QSet<int> seen;
+        for (int cid : categoryIds)
+        {
+            if (cid >= 0 && !seen.contains(cid))
+            {
+                seen.insert(cid);
+                mGroupCategoryIds.append(cid);
+            }
+        }
+        rebuildGroupRowsLocked();
         endResetModel();
     }
 
     void refresh()
     {
         beginResetModel();
+        if (mCategoryId < 0 && !mGroupCategoryIds.isEmpty())
+            rebuildGroupRowsLocked();
         endResetModel();
     }
 
     int categoryId() const { return mCategoryId; }
+    bool isGroupMode() const { return mCategoryId < 0 && !mGroupCategoryIds.isEmpty(); }
+    const QString& groupName() const { return mGroupName; }
+    const QVector<int>& groupCategories() const { return mGroupCategoryIds; }
+
+    bool resolveRow(int sourceRow, int& outCategoryId, int& outVisibleRow) const
+    {
+        if (!mSourceModel || sourceRow < 0)
+            return false;
+        if (mCategoryId >= 0)
+        {
+            if (sourceRow >= mSourceModel->getRecordCountForCategory(mCategoryId))
+                return false;
+            outCategoryId = mCategoryId;
+            outVisibleRow = sourceRow;
+            return true;
+        }
+        if (sourceRow < mGroupRows.size())
+        {
+            outCategoryId = mGroupRows[sourceRow].first;
+            outVisibleRow = mGroupRows[sourceRow].second;
+            return true;
+        }
+        return false;
+    }
 
     int rowCount(const QModelIndex& parent = QModelIndex()) const override
     {
-        if (parent.isValid() || !mSourceModel || mCategoryId < 0)
+        if (parent.isValid() || !mSourceModel)
             return 0;
-        return mSourceModel->getRecordCountForCategory(mCategoryId);
+        if (mCategoryId >= 0)
+            return mSourceModel->getRecordCountForCategory(mCategoryId);
+        return mGroupRows.size();
     }
 
     int columnCount(const QModelIndex& /*parent*/ = QModelIndex()) const override
@@ -178,19 +230,23 @@ public:
 
     QVariant data(const QModelIndex& index, int role = Qt::DisplayRole) const override
     {
-        if (!index.isValid() || !mSourceModel || mCategoryId < 0 || role != Qt::DisplayRole)
+        if (!index.isValid() || !mSourceModel || role != Qt::DisplayRole)
             return QVariant();
 
-        int row = index.row();
+        int catId = -1;
+        int visRow = -1;
+        if (!resolveRow(index.row(), catId, visRow))
+            return QVariant();
+
         switch (index.column())
         {
-        case 0: return mSourceModel->getVisibleRecordEditorId(mCategoryId, row);
-        case 1: return mSourceModel->getVisibleRecordFormId(mCategoryId, row);
+        case 0: return mSourceModel->getVisibleRecordEditorId(catId, visRow);
+        case 1: return mSourceModel->getVisibleRecordFormId(catId, visRow);
         case 2: {
-            int typeId = mSourceModel->getCategoryType(mCategoryId);
+            int typeId = mSourceModel->getCategoryType(catId);
             return (typeId == CkId::Type_None) ? QStringLiteral("-") : CkId(static_cast<CkId::Type>(typeId)).getTypeName();
         }
-        case 3: return mSourceModel->getVisibleRecordModelPath(mCategoryId, row);
+        case 3: return mSourceModel->getVisibleRecordModelPath(catId, visRow);
         default: return QVariant();
         }
     }
@@ -209,11 +265,14 @@ public:
 
     QMimeData* mimeData(const QModelIndexList& indexes) const override
     {
-        if (indexes.isEmpty() || !mSourceModel || mCategoryId < 0)
+        if (indexes.isEmpty() || !mSourceModel)
             return nullptr;
-        int row = indexes.first().row();
-        int actualIndex = mModelActualIndex(row);
-        QModelIndex srcIdx = mSourceModel->getRecordIndexModel(mCategoryId, actualIndex);
+        int catId = -1;
+        int visRow = -1;
+        if (!resolveRow(indexes.first().row(), catId, visRow))
+            return nullptr;
+        int actualIndex = mSourceModel->getRecordActualIndex(catId, visRow);
+        QModelIndex srcIdx = mSourceModel->getRecordIndexModel(catId, actualIndex);
         if (srcIdx.isValid())
             return mSourceModel->mimeData({srcIdx});
         return nullptr;
@@ -221,12 +280,34 @@ public:
 
     int mModelActualIndex(int visibleRow) const
     {
-        return mSourceModel ? mSourceModel->getRecordActualIndex(mCategoryId, visibleRow) : visibleRow;
+        if (!mSourceModel || mCategoryId < 0)
+            return visibleRow;
+        return mSourceModel->getRecordActualIndex(mCategoryId, visibleRow);
     }
 
 private:
+    void rebuildGroupRowsLocked()
+    {
+        mGroupRows.clear();
+        if (!mSourceModel)
+            return;
+        int total = 0;
+        for (int cid : mGroupCategoryIds)
+            total += mSourceModel->getRecordCountForCategory(cid);
+        mGroupRows.reserve(total);
+        for (int cid : mGroupCategoryIds)
+        {
+            const int count = mSourceModel->getRecordCountForCategory(cid);
+            for (int r = 0; r < count; ++r)
+                mGroupRows.append({cid, r});
+        }
+    }
+
     ObjectWindowModel* mSourceModel;
     int mCategoryId;
+    QVector<int> mGroupCategoryIds;
+    QString mGroupName;
+    QVector<QPair<int, int>> mGroupRows;
 };
 
 #include "../../../libs/files/esm/effectshaderrecord.hpp"
@@ -721,6 +802,24 @@ void ObjectWindowDialog::setupUI()
     auto applyFilterNow = [this]() {
         if (mModel)
             mModel->applyFilter(mFilterEdit->text());
+        // If no specific category is selected yet (or All Forms is highlighted),
+        // default into All Forms group mode so typing immediately shows matches.
+        if (mRecordTableModel && mRecordTableModel->categoryId() < 0
+            && mRecordTableModel->groupCategories().isEmpty()
+            && mNavModel && mNavModel->rowCount() > 0)
+        {
+            const QModelIndex allIdx = mNavModel->index(0, 0);
+            if (mTreeView && !mTreeView->currentIndex().isValid())
+                mTreeView->setCurrentIndex(allIdx);
+            QVector<int> cats;
+            for (int r = 0; r < mNavModel->rowCount(allIdx); ++r)
+                cats.append(mNavModel->index(r, 0, allIdx).data(kNavCategoryRole).toInt());
+            mRecordTableModel->setGroup(allIdx.data(Qt::DisplayRole).toString(), cats);
+        }
+        else if (mRecordTableModel)
+        {
+            mRecordTableModel->refresh();
+        }
         updateStatus();
     };
     auto* filterDebounce = new QTimer(this);
@@ -774,8 +873,21 @@ void ObjectWindowDialog::setupUI()
         [this](const QModelIndex& current, const QModelIndex&) {
             const QModelIndex src = navToSource(current);
             updateAddButton(src);
-            if (!current.isValid() || current.data(kNavKindRole).toInt() == NavGroup)
+            if (!current.isValid())
                 return;
+            if (current.data(kNavKindRole).toInt() == NavGroup)
+            {
+                QVector<int> catIds;
+                const int rows = mNavModel ? mNavModel->rowCount(current) : 0;
+                catIds.reserve(rows);
+                for (int r = 0; r < rows; ++r)
+                    catIds.append(mNavModel->index(r, 0, current).data(kNavCategoryRole).toInt());
+                mRecordProxyModel->setFolder(QString());
+                mRecordTableModel->setGroup(current.data(Qt::DisplayRole).toString(), catIds);
+                rebuildFolders(-1);
+                updateStatus();
+                return;
+            }
             const int cat = current.data(kNavCategoryRole).toInt();
             const bool isFolder = current.data(kNavKindRole).toInt() == NavFolder;
             if (mModel->canFetchMore(src))
@@ -797,9 +909,9 @@ void ObjectWindowDialog::setupUI()
             if (!current.isValid() || !mRecordProxyModel || !mRecordTableModel || !mModel)
                 return;
             QModelIndex srcIdx = mRecordProxyModel->mapToSource(current);
-            int visibleRow = srcIdx.row();
-            int cat = mRecordTableModel->categoryId();
-            if (cat >= 0 && visibleRow >= 0 && visibleRow < mModel->getRecordCountForCategory(cat)) {
+            int cat = -1;
+            int visibleRow = -1;
+            if (mRecordTableModel->resolveRow(srcIdx.row(), cat, visibleRow)) {
                 int actualIndex = mModel->getRecordActualIndex(cat, visibleRow);
                 QString eid = mModel->getVisibleRecordEditorId(cat, visibleRow);
                 emit recordSelected(cat, actualIndex, eid);
@@ -810,13 +922,14 @@ void ObjectWindowDialog::setupUI()
         if (!proxyIdx.isValid() || !mRecordProxyModel || !mRecordTableModel || !mModel)
             return;
         QModelIndex srcIdx = mRecordProxyModel->mapToSource(proxyIdx);
-        int visibleRow = srcIdx.row();
-        int cat = mRecordTableModel->categoryId();
-        if (cat >= 0 && visibleRow >= 0 && visibleRow < mModel->getRecordCountForCategory(cat)) {
+        int cat = -1;
+        int visibleRow = -1;
+        if (mRecordTableModel->resolveRow(srcIdx.row(), cat, visibleRow)) {
             int actualIndex = mModel->getRecordActualIndex(cat, visibleRow);
             QString eid = mModel->getVisibleRecordEditorId(cat, visibleRow);
             emit recordSelected(cat, actualIndex, eid);
             emit recordFitToWindow();
+            editSelected();
         }
     });
 
@@ -825,10 +938,12 @@ void ObjectWindowDialog::setupUI()
         QModelIndex modelIdx;
         if (proxyIdx.isValid() && mRecordProxyModel && mRecordTableModel && mModel) {
             QModelIndex srcIdx = mRecordProxyModel->mapToSource(proxyIdx);
-            int visibleRow = srcIdx.row();
-            int cat = mRecordTableModel->categoryId();
-            int actualIndex = mModel->getRecordActualIndex(cat, visibleRow);
-            modelIdx = mModel->getRecordIndexModel(cat, actualIndex);
+            int cat = -1;
+            int visibleRow = -1;
+            if (mRecordTableModel->resolveRow(srcIdx.row(), cat, visibleRow)) {
+                int actualIndex = mModel->getRecordActualIndex(cat, visibleRow);
+                modelIdx = mModel->getRecordIndexModel(cat, actualIndex);
+            }
         }
         updateContextMenu(modelIdx);
         mContextMenu->exec(mRecordTable->viewport()->mapToGlobal(pos));
@@ -909,7 +1024,7 @@ void ObjectWindowDialog::updateContextMenu(const QModelIndex& index)
                            type == CkId::Type_Furn_ || type == CkId::Type_Flor_ ||
                            type == CkId::Type_Ligh_);
             
-            if (hasModel && BlenderLauncher::isBlenderAvailable()) {
+            if (hasModel) {
                 QAction* blenderAction = mContextMenu->addAction("Open in Blender...");
                 connect(blenderAction, &QAction::triggered, this, &ObjectWindowDialog::openInBlender);
 
@@ -1008,6 +1123,15 @@ void ObjectWindowDialog::rebuildNav()
         }
         mNavModel->appendRow(groupItem);
     }
+    if (mNavModel->rowCount() > 0 && mTreeView && mTreeView->selectionModel())
+    {
+        const QModelIndex allIdx = mNavModel->index(0, 0);
+        mTreeView->setCurrentIndex(allIdx);
+        QVector<int> catIds;
+        for (int r = 0; r < mNavModel->rowCount(allIdx); ++r)
+            catIds.append(mNavModel->index(r, 0, allIdx).data(kNavCategoryRole).toInt());
+        mRecordTableModel->setGroup(allIdx.data(Qt::DisplayRole).toString(), catIds);
+    }
     updateStatus();
 }
 
@@ -1084,6 +1208,13 @@ void ObjectWindowDialog::updateStatus()
 {
     if (!mStatusLabel)
         return;
+    if (mRecordTableModel && mRecordTableModel->isGroupMode())
+    {
+        mStatusLabel->setText(tr("%1: %2 records")
+            .arg(mRecordTableModel->groupName())
+            .arg(mRecordProxyModel->rowCount()));
+        return;
+    }
     const int cat = mRecordTableModel->categoryId();
     if (cat < 0)
     {
@@ -1094,7 +1225,13 @@ void ObjectWindowDialog::updateStatus()
     if (!mRecordProxyModel->folder().isEmpty())
         where += QLatin1Char('/') + (mRecordProxyModel->folder() == ObjectWindowModel::NoFolder
                                          ? tr("(no folder)") : mRecordProxyModel->folder());
-    mStatusLabel->setText(tr("%1: %2 records").arg(where).arg(mRecordProxyModel->rowCount()));
+    const int visibleCount = mRecordProxyModel->rowCount();
+    if (visibleCount == 0 && mFilterEdit && !mFilterEdit->text().trimmed().isEmpty())
+    {
+        mStatusLabel->setText(tr("%1: 0 matches — select 'All Forms' to search all categories").arg(where));
+        return;
+    }
+    mStatusLabel->setText(tr("%1: %2 records").arg(where).arg(visibleCount));
 }
 
 void ObjectWindowDialog::updateAddButton(const QModelIndex& index)
@@ -2591,6 +2728,49 @@ QStringList ObjectWindowDialog::getModelPathsForRecord(int categoryId, int recor
     return paths;
 }
 
+QString ObjectWindowDialog::resolveModelDiskPath(const QString& modelPath) const
+{
+    if (modelPath.isEmpty())
+        return QString();
+    if (QFileInfo::exists(modelPath))
+        return modelPath;
+    if (mData)
+    {
+        const QString dataDir = mData->getPaths().dataDir.path();
+        if (!dataDir.isEmpty())
+        {
+            const QString resolved = AssetResolver::resolveOrExtract(modelPath, dataDir);
+            if (!resolved.isEmpty() && QFileInfo::exists(resolved))
+                return resolved;
+        }
+    }
+    return QString();
+}
+
+QString ObjectWindowDialog::ensureBlenderAvailableOrPrompt()
+{
+    const BlenderLauncher::BlenderInfo info = BlenderLauncher::findBlender();
+    if (!info.path.isEmpty())
+        return info.path;
+
+    QMessageBox box(this);
+    box.setIcon(QMessageBox::Information);
+    box.setWindowTitle(tr("Blender Not Configured"));
+    box.setText(tr("OpenCK could not locate Blender on this system."));
+    box.setInformativeText(tr("Open Preferences > Blender to browse for blender.exe or auto-detect an installation."));
+    QPushButton* prefsBtn = box.addButton(tr("Open Preferences..."), QMessageBox::AcceptRole);
+    box.addButton(QMessageBox::Cancel);
+    box.exec();
+    if (box.clickedButton() == prefsBtn)
+    {
+        PreferencesDialog prefs(this);
+        prefs.selectCategory(QStringLiteral("Blender"));
+        if (prefs.exec() == QDialog::Accepted)
+            return BlenderLauncher::findBlender().path;
+    }
+    return QString();
+}
+
 void ObjectWindowDialog::openInBlender()
 {
     QModelIndex index = currentIndex();
@@ -2603,7 +2783,6 @@ void ObjectWindowDialog::openInBlender()
     CkId::Type type = static_cast<CkId::Type>(mModel->getCategoryType(categoryId));
 
     QString modelPath = getModelPathForRecord(categoryId, recordIndex);
-
     if (modelPath.isEmpty())
     {
         QMessageBox::warning(this, "No Model",
@@ -2613,25 +2792,30 @@ void ObjectWindowDialog::openInBlender()
         return;
     }
 
-    QFileInfo fileInfo(modelPath);
-    if (!fileInfo.exists())
+    const QString resolvedPath = resolveModelDiskPath(modelPath);
+    if (resolvedPath.isEmpty())
     {
         QMessageBox::warning(this, "Model Not Found",
-            QString("The model file could not be found:\n\n%1\n\n"
-                    "Please verify the model path is correct.")
+            QString("The model file could not be found on disk or in loaded game archives:\n\n%1\n\n"
+                    "Please verify the model path and game Data directory.")
             .arg(modelPath));
         return;
     }
 
-    if (BlenderLauncher::openInBlender(modelPath))
+    const QString blenderExe = ensureBlenderAvailableOrPrompt();
+    if (blenderExe.isEmpty())
+        return;
+
+    if (BlenderLauncher::openInBlender(resolvedPath, blenderExe))
     {
-        LOG_INFO(QString("Opened %1 (%2) in Blender").arg(editorId).arg(CkId(type).getTypeName()));
+        LOG_INFO(QString("Opened %1 (%2) in Blender: %3")
+                     .arg(editorId, CkId(type).getTypeName(), resolvedPath));
     }
     else
     {
         QMessageBox::critical(this, "Blender Error",
             "Failed to open file in Blender.\n\n"
-            "Please ensure Blender is installed and the path is configured correctly.");
+            "Please verify the Blender path under Settings > Preferences > Blender.");
     }
 }
 
@@ -2646,35 +2830,56 @@ void ObjectWindowDialog::openInBlenderLiveSync()
     const QString editorId = mModel->getRecordEditorId(categoryId, recordIndex);
     const QString modelPath = getModelPathForRecord(categoryId, recordIndex);
 
-    if (modelPath.isEmpty() || !QFileInfo::exists(modelPath))
+    if (modelPath.isEmpty())
     {
         QMessageBox::warning(this, "No Model",
-            QString("The record '%1' has no model file on disk:\n\n%2\n\n"
+            QString("The record '%1' does not have a 3D model assigned.\n\n"
                     "Set a model path in the editor first.")
+            .arg(editorId));
+        return;
+    }
+
+    const QString resolvedPath = resolveModelDiskPath(modelPath);
+    if (resolvedPath.isEmpty())
+    {
+        QMessageBox::warning(this, "Model Not Found",
+            QString("The record '%1' model file could not be found on disk or in game archives:\n\n%2")
             .arg(editorId, modelPath));
         return;
     }
+
+    const QString blenderExe = ensureBlenderAvailableOrPrompt();
+    if (blenderExe.isEmpty())
+        return;
 
     if (!mBlenderBridge)
         mBlenderBridge = std::make_unique<BlenderBridge>(this);
 
     QString error;
-    if (!mBlenderBridge->start(modelPath, QString(), &error))
+    if (!mBlenderBridge->start(resolvedPath, blenderExe, &error))
     {
         QMessageBox::critical(this, "Blender Live-Sync",
             QString("Could not start the live-sync session for %1:\n\n%2\n\n"
-                    "Install Blender 4.4+ with the NifTools addon and set the path in "
-                    "Preferences.")
+                    "Check Settings > Preferences > Blender for your Blender path and NIF addon.")
             .arg(editorId, error));
         return;
     }
 
-    // One session per editor: opening a second model stops watching the
-    // first, which is stated rather than silently replacing it.
-    LiveSyncDialog dialog(mBlenderBridge.get(), this);
-    dialog.exec();
-    LOG_INFO(QString("Live-sync session finished for %1 (%2)")
-                 .arg(editorId, modelPath));
+    // Open modelessly so the artist can inspect OpenCK alongside Blender.
+    if (!mLiveSyncDialog)
+    {
+        mLiveSyncDialog = new LiveSyncDialog(mBlenderBridge.get(), this);
+        mLiveSyncDialog->setAttribute(Qt::WA_DeleteOnClose, true);
+    }
+    else
+    {
+        mLiveSyncDialog->refresh();
+    }
+    mLiveSyncDialog->show();
+    mLiveSyncDialog->raise();
+    mLiveSyncDialog->activateWindow();
+    LOG_INFO(QString("Live-sync session started for %1 (%2)")
+                 .arg(editorId, resolvedPath));
 }
 
 void ObjectWindowDialog::previewNif()
@@ -2698,17 +2903,17 @@ void ObjectWindowDialog::previewNif()
         return;
     }
 
-    QFileInfo fileInfo(modelPath);
-    if (!fileInfo.exists())
+    const QString resolvedPath = resolveModelDiskPath(modelPath);
+    if (resolvedPath.isEmpty())
     {
         QMessageBox::warning(this, "Model Not Found",
-            QString("The model file could not be found:\n\n%1\n\n"
+            QString("The model file could not be found on disk or in game archives:\n\n%1\n\n"
                     "Please verify the model path is correct.")
             .arg(modelPath));
         return;
     }
 
-    NifPreviewDialog previewDialog(modelPath, this);
+    NifPreviewDialog previewDialog(resolvedPath, this);
     previewDialog.exec();
 }
 
@@ -2733,11 +2938,11 @@ void ObjectWindowDialog::compareNifs()
         return;
     }
 
-    QFileInfo fileInfo1(modelPath1);
-    if (!fileInfo1.exists())
+    const QString resolvedPath1 = resolveModelDiskPath(modelPath1);
+    if (resolvedPath1.isEmpty())
     {
         QMessageBox::warning(this, "Model Not Found",
-            QString("The model file could not be found:\n\n%1\n\n"
+            QString("The model file could not be found on disk or in game archives:\n\n%1\n\n"
                     "Please verify the model path is correct.")
             .arg(modelPath1));
         return;
@@ -2757,7 +2962,7 @@ void ObjectWindowDialog::compareNifs()
         return;
     }
 
-    NifComparisonDialog compareDialog(modelPath1, modelPath2, this);
+    NifComparisonDialog compareDialog(resolvedPath1, modelPath2, this);
     compareDialog.exec();
 }
 
@@ -2769,9 +2974,9 @@ QModelIndex ObjectWindowDialog::currentIndex() const
         if (current.isValid())
         {
             QModelIndex srcIdx = mRecordProxyModel->mapToSource(current);
-            int visibleRow = srcIdx.row();
-            int catId = mRecordTableModel->categoryId();
-            if (catId >= 0 && visibleRow >= 0 && visibleRow < mModel->getRecordCountForCategory(catId))
+            int catId = -1;
+            int visibleRow = -1;
+            if (mRecordTableModel->resolveRow(srcIdx.row(), catId, visibleRow))
             {
                 int actualIndex = mModel->getRecordActualIndex(catId, visibleRow);
                 return mModel->getRecordIndexModel(catId, actualIndex);

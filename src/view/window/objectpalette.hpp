@@ -45,9 +45,6 @@ public:
     void clear();
     void populateObjectList();
 
-protected:
-    void paintEvent(QPaintEvent* event) override;
-
 private slots:
     void onSearchTextChanged(const QString& text);
     void onObjectSelected(const QModelIndex& index);
@@ -58,6 +55,7 @@ private slots:
 
 private:
     void setupUI();
+    void updateCountLabel();
     void renderPlacement();
     void syncPlacementsToCell();
     void syncPlacementsToRefrCollection();

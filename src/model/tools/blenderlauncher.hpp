@@ -55,11 +55,15 @@ public:
     /// \brief Find and analyze Blender installation
     /// \return BlenderInfo with path, version, and addon details
     /// 
-    /// Searches common installation locations:
+    /// Checks the user-configured path in preferences first, then searches:
+    /// - Bundled/adjacent OpenCK Blender installations
     /// - C:\Program Files\Blender Foundation\Blender\
     /// - Steam installation directories
     /// - Xbox Game Pass location
     static BlenderInfo findBlender();
+
+    /// \brief Return the user-configured Blender executable path from preferences
+    static QString configuredBlenderPath();
     
     /// \brief Check if Blender is installed and available
     /// \return true if Blender found and executable

@@ -20,10 +20,15 @@
 #include "../../src/view/window/windowlayout.hpp"
 #include "../../src/view/window/cellsdialog.hpp"
 #include "../../src/view/window/worldspacedialog.hpp"
+#include "../../src/view/window/preferencesdialog.hpp"
+#include "../../src/view/window/commandpalettedialog.hpp"
 #include "../../src/model/doc/messages.hpp"
 #include <QFile>
 #include <QSet>
 #include <QTableView>
+#include <QTreeWidget>
+#include <QListWidget>
+#include <QLineEdit>
 
 namespace {
 
@@ -85,6 +90,8 @@ private slots:
     void testMorrowindCellViewDoubleClicksIntoViewport();
     void testSkyrimExteriorWorldspaceCellViewRendersWorld();
     void testWorldspacesDialog();
+    void testScriptingToLevelDesignHidesScriptEditor();
+    void testPreferencesHasBlenderAndCommandPaletteListsIt();
 };
 
 void TestMainWindow::testViewportMultiSelectionAndMarquee()
@@ -722,5 +729,64 @@ void TestMainWindow::testWorldspacesDialog()
         QCOMPARE(tree->model()->data(tree->model()->index(0, 2)).toString(), QStringLiteral("Skyrim"));
     }
 }
+
+void TestMainWindow::testScriptingToLevelDesignHidesScriptEditor()
+{
+    Fixture f;
+    auto* manager = f.window.findChild<ads::CDockManager*>();
+    QVERIFY(manager);
+    f.window.resize(1280, 720);
+    f.window.show();
+    QTest::qWait(200);
+
+    auto clickWorkspace = [&](const QString& label) -> bool {
+        QWidget* cw = f.window.menuBar()->cornerWidget(Qt::TopRightCorner);
+        if (!cw)
+            return false;
+        for (auto* btn : cw->findChildren<QPushButton*>())
+        {
+            if (btn->text() == label)
+            {
+                btn->click();
+                return true;
+            }
+        }
+        return false;
+    };
+
+    QVERIFY(clickWorkspace(QStringLiteral("Scripting")));
+    QTest::qWait(150);
+    ads::CDockWidget* scriptDock = manager->findDockWidget(QStringLiteral("Script Editor"));
+    QVERIFY(scriptDock);
+    QVERIFY(!scriptDock->isClosed());
+
+    QVERIFY(clickWorkspace(QStringLiteral("Level Design")));
+    QTest::qWait(150);
+    QVERIFY(scriptDock->isClosed());
+
+    f.window.close();
+    QTest::qWait(50);
+}
+
+void TestMainWindow::testPreferencesHasBlenderAndCommandPaletteListsIt()
+{
+    Fixture f;
+    PreferencesDialog prefs(&f.window);
+    auto* tree = prefs.findChild<QTreeWidget*>();
+    QVERIFY(tree);
+    QStringList cats;
+    for (int i = 0; i < tree->topLevelItemCount(); ++i)
+        cats << tree->topLevelItem(i)->text(0);
+    QVERIFY2(cats.contains(QStringLiteral("Blender")),
+             qPrintable(QStringLiteral("Categories: %1").arg(cats.join(", "))));
+
+    CommandPaletteDialog cp(&f.window, &f.window);
+    auto* search = cp.findChild<QLineEdit*>();
+    auto* list = cp.findChild<QListWidget*>();
+    QVERIFY(search && list);
+    search->setText(QStringLiteral("blender"));
+    QVERIFY2(list->count() >= 1, "CommandPalette should list Tools > Blender actions");
+}
+
 QTEST_MAIN(TestMainWindow)
 #include "test_mainwindow.moc"

@@ -23,8 +23,10 @@ public:
     explicit LiveSyncDialog(BlenderBridge* bridge, QWidget* parent = nullptr);
     ~LiveSyncDialog() override;
 
-private slots:
+public slots:
     void refresh();
+
+private slots:
     void onExportChanged(const QString& path);
     void onExportVerified(const QString& path, qint64 size);
     void onExportRejected(const QString& path, const QString& reason);

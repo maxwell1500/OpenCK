@@ -1444,6 +1444,34 @@ void MainWindow::setupEditMenu()
     });
     ui->menuTools->addAction(lodGenAction);
     ui->menuTerrain->addAction(lodGenAction);
+
+    QMenu* blenderMenu = ui->menuTools->addMenu(tr("Blender"));
+    QAction* configureBlenderAct = blenderMenu->addAction(tr("Configure Blender..."));
+    connect(configureBlenderAct, &QAction::triggered, this, [this]() {
+        PreferencesDialog dialog(this);
+        dialog.selectCategory(QStringLiteral("Blender"));
+        dialog.exec();
+    });
+    QAction* openInBlenderAct = blenderMenu->addAction(tr("Open Selected Record in Blender..."));
+    connect(openInBlenderAct, &QAction::triggered, this, [this]() {
+        if (!objectWindowDock)
+        {
+            QMessageBox::information(this, tr("Blender"),
+                tr("Load a plugin and select a record with a 3D model first."));
+            return;
+        }
+        objectWindowDock->openInBlender();
+    });
+    QAction* liveSyncBlenderAct = blenderMenu->addAction(tr("Open Selected Record in Blender (Live Sync)..."));
+    connect(liveSyncBlenderAct, &QAction::triggered, this, [this]() {
+        if (!objectWindowDock)
+        {
+            QMessageBox::information(this, tr("Blender Live-Sync"),
+                tr("Load a plugin and select a record with a 3D model first."));
+            return;
+        }
+        objectWindowDock->openInBlenderLiveSync();
+    });
 }
 
 void MainWindow::setupTerrainMenu()
@@ -2339,7 +2367,6 @@ void MainWindow::on_actionScriptEditor_triggered()
         scriptEditorWidget = new ScriptEditorWidget(this);
         auto* dockWidget = new ads::CDockWidget("Script Editor");
         dockWidget->setWidget(scriptEditorWidget);
-        dockWidget->setObjectName("Script Editor Dock");
         mDockManager->addDockWidget(ads::RightDockWidgetArea, dockWidget);
         LOG_INFO("Script Editor dock created");
     }

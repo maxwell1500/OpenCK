@@ -30,6 +30,14 @@
     <property name="title">
      <string>File</string>
     </property>
+     <widget class="QMenu" name="menuExport">
+      <property name="title">
+       <string>Export</string>
+      </property>
+      <addaction name="actionExportDialogue"/>
+      <addaction name="actionExportScripts"/>
+      <addaction name="actionExportTextures"/>
+     </widget>
      <addaction name="actionNewPlugin"/>
      <addaction name="actionData"/>
      <addaction name="actionSave"/>
@@ -175,6 +183,20 @@
      <addaction name="separator"/>
      <addaction name="actionSettings"/>
     </widget>
+    <widget class="QMenu" name="menuTools">
+     <property name="title">
+      <string>Tools</string>
+     </property>
+     <addaction name="actionScriptEditor"/>
+     <addaction name="actionPapyrusDebugger"/>
+     <addaction name="actionMaterialEditor"/>
+     <addaction name="actionFormIdEditor"/>
+     <addaction name="separator"/>
+     <addaction name="actionParticleEffectsEditor"/>
+     <addaction name="actionArchiveBrowser"/>
+     <addaction name="separator"/>
+     <addaction name="actionModManager"/>
+    </widget>
     <widget class="QMenu" name="menuPlugins">
      <property name="title">
       <string>Plugins</string>
@@ -311,28 +333,6 @@
      <string>Exit</string>
     </property>
    </action>
-     <widget class="QMenu" name="menuExport">
-      <property name="title">
-       <string>Export</string>
-      </property>
-      <addaction name="actionExportDialogue"/>
-      <addaction name="actionExportScripts"/>
-      <addaction name="actionExportTextures"/>
-     </widget>
-      <widget class="QMenu" name="menuTools">
-       <property name="title">
-        <string>Tools</string>
-       </property>
-       <addaction name="actionScriptEditor"/>
-       <addaction name="actionPapyrusDebugger"/>
-       <addaction name="actionMaterialEditor"/>
-       <addaction name="actionFormIdEditor"/>
-       <addaction name="separator"/>
-       <addaction name="actionParticleEffectsEditor"/>
-       <addaction name="actionArchiveBrowser"/>
-       <addaction name="separator"/>
-       <addaction name="actionModManager"/>
-      </widget>
      <action name="actionPreviewWindow">
       <property name="text">
        <string>Preview Window...</string>

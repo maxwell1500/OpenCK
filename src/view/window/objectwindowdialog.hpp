@@ -13,6 +13,7 @@
 #include <QJsonValue>
 #include <QList>
 #include <QHash>
+#include <QPointer>
 
 class QTableView;
 class QSplitter;
@@ -132,6 +133,8 @@ private:
     void rebuildFolders(int categoryId);
     void updateStatus();
     QModelIndex navToSource(const QModelIndex& navIndex) const;
+    QString resolveModelDiskPath(const QString& modelPath) const;
+    QString ensureBlenderAvailableOrPrompt();
 
     Data* mData;
     ObjectWindowModel* mModel;
@@ -160,5 +163,6 @@ private:
     // Phase 12.2: live-sync bridge shared by the context menu and the
     // status dialog (one Blender session per editor).
     std::unique_ptr<class BlenderBridge> mBlenderBridge;
+    QPointer<class LiveSyncDialog> mLiveSyncDialog;
 };
 #endif // OBJECTWINDOWDIALOG_H

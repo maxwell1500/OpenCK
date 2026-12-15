@@ -13,6 +13,7 @@
 #include <QJsonArray>
 #include <QCoreApplication>
 #include "../../libs/files/log/logger.hpp"
+#include "filepaths.hpp"
 
 QStringList BlenderLauncher::getCommonBlenderPaths()
 {
@@ -118,18 +119,31 @@ bool BlenderLauncher::validateBlenderInstallation(const QString& path)
     return process.exitCode() == 0 || process.exitCode() == 129;
 }
 
+QString BlenderLauncher::configuredBlenderPath()
+{
+    QSettings conf(FilePaths::configFilePath(), QSettings::IniFormat);
+    conf.beginGroup(QStringLiteral("Blender"));
+    const QString path = conf.value(QStringLiteral("ExecutablePath")).toString().trimmed();
+    conf.endGroup();
+    return path;
+}
+
 BlenderLauncher::BlenderInfo BlenderLauncher::findBlender()
 {
     BlenderInfo info;
     info.isNifCompatible = false;
     info.hasPython = true;
 
-    QStringList candidatePaths = getCommonBlenderPaths();
+    QStringList candidatePaths;
+    const QString configured = configuredBlenderPath();
+    if (!configured.isEmpty())
+        candidatePaths << configured;
 
     QString blenderInPath = QStandardPaths::findExecutable("blender");
-    if (!blenderInPath.isEmpty()) {
-        candidatePaths.prepend(blenderInPath);
-    }
+    if (!blenderInPath.isEmpty())
+        candidatePaths << blenderInPath;
+
+    candidatePaths << getCommonBlenderPaths();
 
     for (const QString& path : candidatePaths) {
         if (validateBlenderInstallation(path)) {
@@ -159,7 +173,7 @@ BlenderLauncher::BlenderInfo BlenderLauncher::findBlender()
         }
     }
 
-    LOG_WARNING("Blender not found. Install Blender 2.93+ for advanced 3D editing features.");
+    LOG_WARNING("Blender not found. Install Blender 2.93+ or set the Blender path in Preferences.");
     return info;
 }
 

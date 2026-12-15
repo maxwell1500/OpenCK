@@ -65,6 +65,7 @@ private slots:
     void testTes3ComponentModelPathLoadsMesh();
     void testTactAndAchrResolution();
     void testRealSkyrimTactAndAchr();
+    void testAllFormsSearchAndDoubleClickOpensEditor();
 };
 void TestObjectWindowModelPath::testWeaponModelPath()
 {
@@ -976,5 +977,47 @@ void TestObjectWindowModelPath::testRealSkyrimTactAndAchr()
     QVERIFY2(hdptModel.contains("HairShortHumanF", Qt::CaseInsensitive),
              qPrintable(QString("Unexpected HDPT model path: %1").arg(hdptModel)));
 }
+
+void TestObjectWindowModelPath::testAllFormsSearchAndDoubleClickOpensEditor()
+{
+    const FilePaths paths;
+    Data data(QStringList(), paths);
+
+    WeaponRecord weap;
+    weap.editorId = QStringLiteral("TestLawgiverPistol");
+    weap.formId = 0x000D0F73;
+    weap.modelPath = QStringLiteral("weapons\\bullpup\\bullpup.nif");
+    data.getWeaponCollection().add(weap);
+
+    DoorRecord door;
+    door.editorId = QStringLiteral("UnrelatedVaultDoor");
+    door.formId = 0x00050001;
+    data.getDoorCollection().add(door);
+
+    ObjectWindowDialog dlg(&data);
+    QTableView* table = dlg.getRecordTable();
+    QVERIFY(table && table->model());
+
+    // All Forms is active by default: typing in the filter finds Weapon records without expanding Items -> Weapon.
+    dlg.getFilterEdit()->setText(QStringLiteral("Lawgiver"));
+    QCOMPARE(table->model()->rowCount(), 1);
+    QCOMPARE(table->model()->data(table->model()->index(0, 0)).toString(), QStringLiteral("TestLawgiverPistol"));
+
+    // Double-clicking the row selects + opens a form dialog (QDialog).
+    bool dialogOpened = false;
+    QTimer::singleShot(100, &dlg, [&]() {
+        for (QWidget* w : QApplication::topLevelWidgets()) {
+            if (w != &dlg && w->isVisible() && qobject_cast<QDialog*>(w)) {
+                dialogOpened = true;
+                w->close();
+            }
+        }
+    });
+    table->selectRow(0);
+    emit table->doubleClicked(table->model()->index(0, 0));
+    QTest::qWait(250);
+    QVERIFY2(dialogOpened, "Double-clicking a record row should open its record editor dialog");
+}
+
 #include "test_objectwindow.moc"
 QTEST_MAIN(TestObjectWindowModelPath)

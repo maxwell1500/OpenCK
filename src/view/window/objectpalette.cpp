@@ -10,9 +10,11 @@
 #include <QComboBox>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
+#include <QGridLayout>
+#include <QFormLayout>
+#include <QSplitter>
 #include <QGroupBox>
 #include <QScrollArea>
-#include <QPainter>
 #include <QMouseEvent>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -78,15 +80,16 @@ ObjectPalette::~ObjectPalette()
 void ObjectPalette::setupUI()
 {
     auto* mainLayout = new QVBoxLayout(this);
+    mainLayout->setContentsMargins(6, 6, 6, 6);
+    mainLayout->setSpacing(6);
 
     auto* topLayout = new QHBoxLayout();
     topLayout->addWidget(new QLabel("Search:"));
     searchEdit = new QLineEdit();
     searchEdit->setPlaceholderText("Search objects...");
+    searchEdit->setClearButtonEnabled(true);
     topLayout->addWidget(searchEdit, 1);
     mainLayout->addLayout(topLayout);
-
-    auto* listLayout = new QHBoxLayout();
 
     objectModel = new QStandardItemModel(this);
     filterProxyModel = new ObjectFilterProxyModel(this);
@@ -95,87 +98,102 @@ void ObjectPalette::setupUI()
     filterProxyModel->setSortCaseSensitivity(Qt::CaseInsensitive);
     filterProxyModel->setFilterCaseSensitivity(Qt::CaseInsensitive);
 
+    auto* splitter = new QSplitter(Qt::Horizontal, this);
+    splitter->setChildrenCollapsible(false);
+
     objectListView = new QListView();
     objectListView->setModel(filterProxyModel);
-    objectListView->setViewMode(QListView::IconMode);
-    objectListView->setIconSize(QSize(32, 32));
-    objectListView->setMaximumWidth(200);
+    objectListView->setViewMode(QListView::ListMode);
     objectListView->setUniformItemSizes(true);
-    listLayout->addWidget(objectListView, 1);
+    objectListView->setMinimumWidth(160);
+    splitter->addWidget(objectListView);
 
-    auto* settingsLayout = new QVBoxLayout();
+    auto* scrollArea = new QScrollArea(this);
+    scrollArea->setWidgetResizable(true);
+    scrollArea->setFrameShape(QFrame::NoFrame);
 
-    auto* positionGroup = new QGroupBox("Position");
-    auto* positionLayout = new QVBoxLayout(positionGroup);
-    positionLayout->addWidget(new QLabel("X:"));
+    auto* settingsContainer = new QWidget(scrollArea);
+    auto* settingsGrid = new QGridLayout(settingsContainer);
+    settingsGrid->setContentsMargins(2, 2, 2, 2);
+    settingsGrid->setSpacing(6);
+
+    auto* positionGroup = new QGroupBox("Position", settingsContainer);
+    auto* positionLayout = new QFormLayout(positionGroup);
+    positionLayout->setContentsMargins(8, 8, 8, 8);
+    positionLayout->setSpacing(4);
     xSpin = new QDoubleSpinBox();
     xSpin->setRange(-100000.0, 100000.0);
     xSpin->setDecimals(3);
-    positionLayout->addWidget(xSpin);
-    positionLayout->addWidget(new QLabel("Y:"));
+    positionLayout->addRow("X:", xSpin);
     ySpin = new QDoubleSpinBox();
     ySpin->setRange(-100000.0, 100000.0);
     ySpin->setDecimals(3);
-    positionLayout->addWidget(ySpin);
-    positionLayout->addWidget(new QLabel("Z:"));
+    positionLayout->addRow("Y:", ySpin);
     zSpin = new QDoubleSpinBox();
     zSpin->setRange(-100000.0, 100000.0);
     zSpin->setDecimals(3);
-    positionLayout->addWidget(zSpin);
-    settingsLayout->addWidget(positionGroup);
+    positionLayout->addRow("Z:", zSpin);
+    settingsGrid->addWidget(positionGroup, 0, 0);
 
-    auto* rotationGroup = new QGroupBox("Rotation");
-    auto* rotationLayout = new QVBoxLayout(rotationGroup);
-    rotationLayout->addWidget(new QLabel("RotX:"));
+    auto* rotationGroup = new QGroupBox("Rotation", settingsContainer);
+    auto* rotationLayout = new QFormLayout(rotationGroup);
+    rotationLayout->setContentsMargins(8, 8, 8, 8);
+    rotationLayout->setSpacing(4);
     rotXSpin = new QDoubleSpinBox();
     rotXSpin->setRange(-360, 360);
     rotXSpin->setSingleStep(1.0);
-    rotationLayout->addWidget(rotXSpin);
-    rotationLayout->addWidget(new QLabel("RotY:"));
+    rotationLayout->addRow("RotX:", rotXSpin);
     rotYSpin = new QDoubleSpinBox();
     rotYSpin->setRange(-360, 360);
     rotYSpin->setSingleStep(1.0);
-    rotationLayout->addWidget(rotYSpin);
-    rotationLayout->addWidget(new QLabel("RotZ:"));
+    rotationLayout->addRow("RotY:", rotYSpin);
     rotZSpin = new QDoubleSpinBox();
     rotZSpin->setRange(-360, 360);
     rotZSpin->setSingleStep(1.0);
-    rotationLayout->addWidget(rotZSpin);
-    settingsLayout->addWidget(rotationGroup);
+    rotationLayout->addRow("RotZ:", rotZSpin);
+    settingsGrid->addWidget(rotationGroup, 0, 1);
 
-    auto* transformGroup = new QGroupBox("Transform");
-    auto* transformLayout = new QVBoxLayout(transformGroup);
-    transformLayout->addWidget(new QLabel("Scale:"));
+    auto* transformGroup = new QGroupBox("Transform", settingsContainer);
+    auto* transformLayout = new QFormLayout(transformGroup);
+    transformLayout->setContentsMargins(8, 8, 8, 8);
+    transformLayout->setSpacing(4);
     scaleSpin = new QDoubleSpinBox();
     scaleSpin->setRange(0.01, 100.0);
     scaleSpin->setSingleStep(0.1);
     scaleSpin->setDecimals(2);
-    transformLayout->addWidget(scaleSpin);
+    scaleSpin->setValue(1.0);
+    transformLayout->addRow("Scale:", scaleSpin);
     activeCheckBox = new QCheckBox("Active");
     activeCheckBox->setChecked(true);
-    transformLayout->addWidget(activeCheckBox);
-    settingsLayout->addWidget(transformGroup);
+    transformLayout->addRow(activeCheckBox);
+    settingsGrid->addWidget(transformGroup, 1, 0);
 
-    auto* gridGroup = new QGroupBox("Grid Snap");
-    auto* gridLayout = new QVBoxLayout(gridGroup);
-    gridLayout->addWidget(new QLabel("Grid Size:"));
+    auto* gridGroup = new QGroupBox("Grid Snap", settingsContainer);
+    auto* gridLayout = new QFormLayout(gridGroup);
+    gridLayout->setContentsMargins(8, 8, 8, 8);
+    gridLayout->setSpacing(4);
     gridSizeSpin = new QSpinBox();
     gridSizeSpin->setRange(1, 1000);
     gridSizeSpin->setValue(64);
     gridSizeSpin->setSingleStep(16);
-    gridLayout->addWidget(gridSizeSpin);
+    gridLayout->addRow("Grid Size:", gridSizeSpin);
     snapPositionCheck = new QCheckBox("Snap Position");
     snapPositionCheck->setChecked(false);
-    gridLayout->addWidget(snapPositionCheck);
+    gridLayout->addRow(snapPositionCheck);
     snapRotationCheck = new QCheckBox("Snap Rotation (15° increments)");
     snapRotationCheck->setChecked(false);
-    gridLayout->addWidget(snapRotationCheck);
-    settingsLayout->addWidget(gridGroup);
+    gridLayout->addRow(snapRotationCheck);
+    settingsGrid->addWidget(gridGroup, 1, 1);
 
-    listLayout->addLayout(settingsLayout, 1);
-    mainLayout->addLayout(listLayout, 3);
+    scrollArea->setWidget(settingsContainer);
+    splitter->addWidget(scrollArea);
+    splitter->setStretchFactor(0, 1);
+    splitter->setStretchFactor(1, 2);
+    splitter->setSizes({240, 560});
+    mainLayout->addWidget(splitter, 1);
 
     auto* buttonLayout = new QHBoxLayout();
+    buttonLayout->setSpacing(4);
     saveButton = new QPushButton("Save Placement");
     loadButton = new QPushButton("Load Placement");
     addPlacementButton = new QPushButton("Add Placement");
@@ -186,11 +204,15 @@ void ObjectPalette::setupUI()
     buttonLayout->addWidget(placementModeButton, 1);
     mainLayout->addLayout(buttonLayout);
 
-    objectCountLabel = new QLabel("Objects: 0");
-    mainLayout->addWidget(objectCountLabel);
-
+    auto* footerLayout = new QHBoxLayout();
+    objectCountLabel = new QLabel("Objects: 0  |  Placements: 0");
+    objectCountLabel->setProperty("role", "muted");
     statusLabel = new QLabel("Ready");
-    mainLayout->addWidget(statusLabel);
+    statusLabel->setProperty("role", "muted");
+    footerLayout->addWidget(objectCountLabel);
+    footerLayout->addStretch(1);
+    footerLayout->addWidget(statusLabel);
+    mainLayout->addLayout(footerLayout);
 
     connect(searchEdit, &QLineEdit::textChanged, this, &ObjectPalette::onSearchTextChanged);
     connect(objectListView, &QListView::clicked, this, &ObjectPalette::onObjectSelected);
@@ -198,6 +220,16 @@ void ObjectPalette::setupUI()
     connect(loadButton, &QPushButton::clicked, this, &ObjectPalette::onLoadPlacementClicked);
     connect(addPlacementButton, &QPushButton::clicked, this, &ObjectPalette::onAddPlacementClicked);
     connect(placementModeButton, &QPushButton::clicked, this, &ObjectPalette::onTogglePlacementMode);
+}
+
+void ObjectPalette::updateCountLabel()
+{
+    if (objectCountLabel)
+    {
+        const int totalObjs = objectModel ? objectModel->rowCount() : 0;
+        objectCountLabel->setText(tr("Objects: %1  |  Placements: %2")
+            .arg(totalObjs).arg(placements.size()));
+    }
 }
 
 void ObjectPalette::loadCell(CellRecord* cell)
@@ -271,7 +303,7 @@ void ObjectPalette::populateObjectList()
     filterProxyModel->sort(0);
 
     int totalCount = objectModel->rowCount();
-    objectCountLabel->setText(QString("Objects: %1").arg(totalCount));
+    updateCountLabel();
     LOG_INFO(QString("ObjectPalette populated with %1 objects").arg(totalCount));
 }
 
@@ -357,7 +389,7 @@ void ObjectPalette::onAddPlacementClicked()
     placement.active = activeCheckBox->isChecked();
 
     placements.append(placement);
-    objectCountLabel->setText(QString("Objects: %1").arg(placements.size()));
+    updateCountLabel();
     statusLabel->setText(QString("Added %1 (FormID: 0x%2)")
         .arg(placement.baseObjectName)
         .arg(placement.baseObjectFormId, 8, 16, QChar('0')));
@@ -456,24 +488,6 @@ void ObjectPalette::onTogglePlacementMode()
     placementMode = !placementMode;
     placementModeButton->setText(placementMode ? "Exit Placement Mode" : "Toggle Placement Mode");
     statusLabel->setText(placementMode ? "Placement mode active" : "Placement mode inactive");
-}
-
-void ObjectPalette::paintEvent(QPaintEvent* event)
-{
-    Q_UNUSED(event);
-
-    QPainter painter(this);
-    painter.fillRect(rect(), QColor(40, 40, 40));
-
-    painter.setPen(QColor(200, 200, 200));
-    painter.drawText(10, 20, QString("Placements: %1").arg(placements.size()));
-
-    int y = 40;
-    for (const auto& p : placements) {
-        QString text = QString("%1 at (%2, %3, %4)").arg(p.baseObjectName).arg(p.x).arg(p.y).arg(p.z);
-        painter.drawText(10, y, text);
-        y += 20;
-    }
 }
 
 float ObjectPalette::snapToGrid(float value, int gridSize) const

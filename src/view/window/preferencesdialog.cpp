@@ -1,6 +1,7 @@
 #include "preferencesdialog.hpp"
 
 #include "../../model/tools/gitrepository.hpp"
+#include "../../model/tools/blenderlauncher.hpp"
 
 #include "logger.hpp"
 #include "thememanager.hpp"
@@ -62,6 +63,7 @@ void PreferencesDialog::setupUI()
         {"Sound",    &PreferencesDialog::createSoundPage},
         {"Archive",  &PreferencesDialog::createArchivePage},
         {"Papyrus",  &PreferencesDialog::createPapyrusPage},
+        {"Blender",  &PreferencesDialog::createBlenderPage},
         {"LOD",      &PreferencesDialog::createLODPage},
         {"Network",  &PreferencesDialog::createNetworkPage},
     };
@@ -96,6 +98,21 @@ void PreferencesDialog::setupUI()
 
     connect(saveBtn,   &QPushButton::clicked, this, &PreferencesDialog::saveSettings);
     connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+}
+
+void PreferencesDialog::selectCategory(const QString& categoryName)
+{
+    if (!mCategoryTree)
+        return;
+    for (int i = 0; i < mCategoryTree->topLevelItemCount(); ++i)
+    {
+        QTreeWidgetItem* item = mCategoryTree->topLevelItem(i);
+        if (item && item->text(0).compare(categoryName, Qt::CaseInsensitive) == 0)
+        {
+            mCategoryTree->setCurrentItem(item);
+            return;
+        }
+    }
 }
 
 QWidget* PreferencesDialog::createGeneralPage()
@@ -339,6 +356,47 @@ QWidget* PreferencesDialog::createPapyrusPage()
     return page;
 }
 
+QWidget* PreferencesDialog::createBlenderPage()
+{
+    auto* page = new QWidget();
+    auto* form = new QFormLayout(page);
+    form->setContentsMargins(12, 12, 12, 12);
+
+    auto* group = new QGroupBox(tr("Blender Integration"));
+    auto* gform = new QFormLayout(group);
+
+    mBlenderPathEdit = new QLineEdit();
+    mBlenderPathEdit->setPlaceholderText(tr("Auto-detect (or browse to blender.exe)..."));
+    auto* browseBtn = new QPushButton(tr("Browse..."));
+    auto* detectBtn = new QPushButton(tr("Auto-Detect"));
+    auto* pathLayout = new QHBoxLayout();
+    pathLayout->setContentsMargins(0, 0, 0, 0);
+    pathLayout->addWidget(mBlenderPathEdit, 1);
+    pathLayout->addWidget(browseBtn);
+    pathLayout->addWidget(detectBtn);
+    auto* pathCont = new QWidget();
+    pathCont->setLayout(pathLayout);
+    gform->addRow(tr("Blender Executable:"), pathCont);
+
+    mBlenderStatusLabel = new QLabel();
+    mBlenderStatusLabel->setWordWrap(true);
+    gform->addRow(tr("Status:"), mBlenderStatusLabel);
+
+    auto* hintLabel = new QLabel(
+        tr("Leave blank to auto-detect bundled or system Blender installations. "
+           "For NIF import/export, install PyNifly or the NifTools addon in Blender."));
+    hintLabel->setWordWrap(true);
+    hintLabel->setProperty("role", "muted");
+    gform->addRow(QString(), hintLabel);
+
+    connect(browseBtn, &QPushButton::clicked, this, &PreferencesDialog::browseBlenderPath);
+    connect(detectBtn, &QPushButton::clicked, this, &PreferencesDialog::detectBlenderPath);
+    connect(mBlenderPathEdit, &QLineEdit::editingFinished, this, &PreferencesDialog::refreshBlenderStatus);
+
+    form->addRow(group);
+    return page;
+}
+
 QWidget* PreferencesDialog::createLODPage()
 {
     auto* page = new QWidget();
@@ -513,6 +571,11 @@ void PreferencesDialog::loadSettings()
     mScriptSourceDirEdit->setText(conf.value("sScriptSourceFolder", "").toString());
     conf.endGroup();
 
+    conf.beginGroup("Blender");
+    mBlenderPathEdit->setText(conf.value("ExecutablePath", "").toString());
+    conf.endGroup();
+    refreshBlenderStatus();
+
     conf.beginGroup("LOD");
     mMeshLODCheck->setChecked(conf.value("bEnableMeshLODStreaming", false).toBool());
     mDynamicLODCheck->setChecked(conf.value("bEnableDynamicLOD", false).toBool());
@@ -560,6 +623,10 @@ void PreferencesDialog::saveSettings()
     conf.beginGroup("Papyrus");
     conf.setValue("sScriptCompilerFolder", mCompilerDirEdit->text());
     conf.setValue("sScriptSourceFolder", mScriptSourceDirEdit->text());
+    conf.endGroup();
+
+    conf.beginGroup("Blender");
+    conf.setValue("ExecutablePath", mBlenderPathEdit->text().trimmed());
     conf.endGroup();
 
     conf.beginGroup("LOD");
@@ -640,6 +707,85 @@ void PreferencesDialog::browseScriptSourceDir()
     );
     if (!dir.isEmpty())
         mScriptSourceDirEdit->setText(dir);
+}
+
+void PreferencesDialog::browseBlenderPath()
+{
+#ifdef Q_OS_WIN
+    const QString filter = tr("Blender Executable (blender.exe);;All Executables (*.exe)");
+#else
+    const QString filter = tr("Blender Executable (blender);;All Files (*)");
+#endif
+    const QString file = QFileDialog::getOpenFileName(
+        this,
+        tr("Select Blender Executable"),
+        mBlenderPathEdit->text(),
+        filter);
+    if (!file.isEmpty())
+    {
+        mBlenderPathEdit->setText(file);
+        refreshBlenderStatus();
+    }
+}
+
+void PreferencesDialog::detectBlenderPath()
+{
+    const QString saved = mBlenderPathEdit->text();
+    mBlenderPathEdit->clear();
+    const BlenderLauncher::BlenderInfo info = BlenderLauncher::findBlender();
+    if (!info.path.isEmpty())
+        mBlenderPathEdit->setText(info.path);
+    else
+        mBlenderPathEdit->setText(saved);
+    refreshBlenderStatus();
+}
+
+void PreferencesDialog::refreshBlenderStatus()
+{
+    if (!mBlenderStatusLabel)
+        return;
+
+    const QString candidate = mBlenderPathEdit->text().trimmed();
+    QString exePath = candidate;
+    QString ver;
+    QString addon;
+
+    if (!candidate.isEmpty())
+    {
+        if (!QFileInfo::exists(candidate))
+        {
+            mBlenderStatusLabel->setText(tr("Executable not found at the specified path."));
+            return;
+        }
+        ver = BlenderLauncher::getBlenderVersion(candidate);
+        if (ver.isEmpty())
+        {
+            mBlenderStatusLabel->setText(tr("Could not run the specified Blender executable."));
+            return;
+        }
+        addon = BlenderLauncher::detectPyNiflyInstallation(candidate).isEmpty()
+            ? (BlenderLauncher::detectNifToolsInstallation(candidate).isEmpty() ? QString() : QStringLiteral("NifTools"))
+            : QStringLiteral("PyNifly");
+    }
+    else
+    {
+        const BlenderLauncher::BlenderInfo info = BlenderLauncher::findBlender();
+        exePath = info.path;
+        ver = info.version;
+        addon = info.nifAddonName;
+    }
+
+    if (exePath.isEmpty())
+    {
+        mBlenderStatusLabel->setText(tr("Blender not detected. Use Browse... to locate blender.exe."));
+        return;
+    }
+
+    const QString addonText = addon.isEmpty()
+        ? tr("no NIF addon detected")
+        : tr("NIF addon: %1").arg(addon);
+    mBlenderStatusLabel->setText(tr("Detected Blender %1 at %2 (%3)")
+        .arg(ver.isEmpty() ? tr("unknown") : ver, exePath, addonText));
 }
 
 void PreferencesDialog::onGitRepoChanged()
