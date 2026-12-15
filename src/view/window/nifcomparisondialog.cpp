@@ -14,6 +14,7 @@
 #include <QDir>
 #include <QApplication>
 #include "../../libs/files/log/logger.hpp"
+#include "../../libs/files/nif/nifparser.hpp"
 #include "../../model/tools/blenderlauncher.hpp"
 
 NifComparisonDialog::NifComparisonDialog(const QString& nif1Path, const QString& nif2Path, QWidget* parent)
@@ -103,6 +104,10 @@ NifComparisonDialog::NifComparisonDialog(const QString& nif1Path, const QString&
     if (!nif2Path.isEmpty()) {
         m_nif2Label->setText(tr("NIF File 2: %1").arg(nif2Path));
     }
+    if (!nif1Path.isEmpty() && !nif2Path.isEmpty()
+        && QFileInfo::exists(nif1Path) && QFileInfo::exists(nif2Path)) {
+        displayResults();
+    }
 }
 
 void NifComparisonDialog::onNif1Selected()
@@ -145,7 +150,6 @@ void NifComparisonDialog::onCloseClicked()
 
 void NifComparisonDialog::loadComparison(const QString& nif1Path, const QString& nif2Path)
 {
-    // Generate previews for both NIFs
     QFileInfo nifInfo1(nif1Path);
     QFileInfo nifInfo2(nif2Path);
 
@@ -155,86 +159,71 @@ void NifComparisonDialog::loadComparison(const QString& nif1Path, const QString&
     QDir().mkpath(previewDir1);
     QDir().mkpath(previewDir2);
 
-    // Generate previews using Blender script
-    QString scriptPath = QApplication::applicationDirPath() + "/scripts/blender/preview_generator.py";
-    
-    if (QFile::exists(scriptPath)) {
-        QString blenderPath = BlenderLauncher::getRecommendedBlenderPath();
-        if (blenderPath.isEmpty()) {
-            m_resultsLabel->setText(tr("Blender not found. Please install Blender."));
+    auto loadPreviewLabel = [](const QString& previewDir, QLabel* label) {
+        if (!label)
             return;
-        }
-        
-        auto* process1 = new QProcess(this);
-        auto* process2 = new QProcess(this);
+        QDir dir(previewDir);
+        const QStringList files = dir.entryList({ QStringLiteral("preview_*.png") }, QDir::Files, QDir::Name);
+        if (files.isEmpty())
+            return;
+        QPixmap pixmap(dir.absoluteFilePath(files.first()));
+        if (!pixmap.isNull())
+            label->setPixmap(pixmap.scaled(300, 300, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    };
 
-        connect(process2, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-                this, [this, process2](int exitCode, QProcess::ExitStatus) {
-            process2->deleteLater();
-            if (exitCode != 0) {
-                LOG_WARNING("Blender preview generation failed for second NIF (exit code: " + QString::number(exitCode) + ")");
-            }
-            displayResults();
-        });
+    loadPreviewLabel(previewDir1, m_nif1Preview);
+    loadPreviewLabel(previewDir2, m_nif2Preview);
+    displayResults();
 
-        connect(process1, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-                this, [this, process1, process2, blenderPath, scriptPath, nif2Path, previewDir2](int exitCode, QProcess::ExitStatus) {
-            process1->deleteLater();
-            if (exitCode != 0) {
-                LOG_WARNING("Blender preview generation failed for first NIF (exit code: " + QString::number(exitCode) + ")");
-            }
-            process2->start(blenderPath, QStringList()
-                << "--background"
-                << "--python"
-                << scriptPath
-                << "--"
-                << nif2Path
-                << previewDir2
-                << "256"
-                << "256"
-                << "4");
-        });
+    // Generate updated previews asynchronously using Blender if available.
+    QString scriptPath = QApplication::applicationDirPath() + "/scripts/blender/preview_generator.py";
+    if (!QFile::exists(scriptPath))
+        return;
 
-        process1->start(blenderPath, QStringList() 
-            << "--background" 
-            << "--python" 
-            << scriptPath 
-            << "--" 
-            << nif1Path 
-            << previewDir1
+    QString blenderPath = BlenderLauncher::findBlenderExecutableFast();
+    if (blenderPath.isEmpty())
+        return;
+
+    auto* process1 = new QProcess(this);
+    auto* process2 = new QProcess(this);
+
+    connect(process2, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [this, process2, previewDir2, loadPreviewLabel](int exitCode, QProcess::ExitStatus) {
+        process2->deleteLater();
+        if (exitCode != 0)
+            LOG_WARNING("Blender preview generation failed for second NIF (exit code: " + QString::number(exitCode) + ")");
+        loadPreviewLabel(previewDir2, m_nif2Preview);
+        displayResults();
+    });
+
+    connect(process1, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [this, process1, process2, blenderPath, scriptPath, nif2Path, previewDir1, previewDir2, loadPreviewLabel](int exitCode, QProcess::ExitStatus) {
+        process1->deleteLater();
+        if (exitCode != 0)
+            LOG_WARNING("Blender preview generation failed for first NIF (exit code: " + QString::number(exitCode) + ")");
+        loadPreviewLabel(previewDir1, m_nif1Preview);
+        process2->start(blenderPath, QStringList()
+            << "--background"
+            << "--python"
+            << scriptPath
+            << "--"
+            << nif2Path
+            << previewDir2
             << "256"
             << "256"
             << "4");
-    } else {
-        displayResults();
-    }
+    });
 
-    // Load previews
-    QDir previewDir1Dir(previewDir1);
-    QStringList filters;
-    filters << "preview_*.png";
-    QStringList previewFiles1 = previewDir1Dir.entryList(filters, QDir::Files, QDir::Name);
-
-    if (!previewFiles1.isEmpty()) {
-        QString previewPath = QDir(previewDir1).absoluteFilePath(previewFiles1[0]);
-        QPixmap pixmap(previewPath);
-        if (!pixmap.isNull()) {
-            m_nif1Preview->setPixmap(pixmap.scaled(300, 300, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-        }
-    }
-
-    QDir previewDir2Dir(previewDir2);
-    QStringList previewFiles2 = previewDir2Dir.entryList(filters, QDir::Files, QDir::Name);
-
-    if (!previewFiles2.isEmpty()) {
-        QString previewPath = QDir(previewDir2).absoluteFilePath(previewFiles2[0]);
-        QPixmap pixmap(previewPath);
-        if (!pixmap.isNull()) {
-            m_nif2Preview->setPixmap(pixmap.scaled(300, 300, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-        }
-    }
-
-    displayResults();
+    process1->start(blenderPath, QStringList()
+        << "--background"
+        << "--python"
+        << scriptPath
+        << "--"
+        << nif1Path
+        << previewDir1
+        << "256"
+        << "256"
+        << "4");
 }
 
 void NifComparisonDialog::displayResults()
@@ -242,19 +231,53 @@ void NifComparisonDialog::displayResults()
     QString results;
     QTextStream stream(&results);
 
-    // Load NIF data using PyNifly
-    QString scriptPath = QApplication::applicationDirPath() + "/scripts/blender/nif_batch.py";
-    
-    // For now, display basic file info
     QFileInfo nifInfo1(m_nif1Path);
     QFileInfo nifInfo2(m_nif2Path);
 
+    struct NifMetrics {
+        bool valid = false;
+        int shapes = 0;
+        int verts = 0;
+        int tris = 0;
+    };
+    auto probeMetrics = [](const QString& path) -> NifMetrics {
+        NifMetrics m;
+        Nif::NifParser parser;
+        if (!parser.load(path))
+            return m;
+        m.valid = true;
+        m.verts = parser.totalVertexCount();
+        std::function<void(const Nif::Node*)> walk = [&](const Nif::Node* node) {
+            if (!node) return;
+            m.shapes += node->shapes.size();
+            for (const auto& s : node->shapes)
+                m.tris += static_cast<int>(s.indices.size() / 3);
+            for (const Nif::Node* c : node->children)
+                walk(c);
+        };
+        walk(parser.getRoot());
+        return m;
+    };
+
+    const NifMetrics g1 = probeMetrics(m_nif1Path);
+    const NifMetrics g2 = probeMetrics(m_nif2Path);
+
     stream << "<h3>Comparison Results</h3>";
     stream << "<table>";
-    stream << "<tr><td><b>File 1:</b></td><td>" << nifInfo1.fileName() << "</td></tr>";
-    stream << "<tr><td><b>File 2:</b></td><td>" << nifInfo2.fileName() << "</td></tr>";
-    stream << "<tr><td><b>Size 1:</b></td><td>" << nifInfo1.size() << " bytes</td></tr>";
-    stream << "<tr><td><b>Size 2:</b></td><td>" << nifInfo2.size() << " bytes</td></tr>";
+    stream << "<tr><td><b>File 1:</b></td><td>" << nifInfo1.fileName() << " (" << nifInfo1.size() << " bytes)</td></tr>";
+    stream << "<tr><td><b>File 2:</b></td><td>" << nifInfo2.fileName() << " (" << nifInfo2.size() << " bytes)</td></tr>";
+    if (g1.valid && g2.valid)
+    {
+        const int dShapes = g2.shapes - g1.shapes;
+        const int dVerts = g2.verts - g1.verts;
+        const int dTris = g2.tris - g1.tris;
+        stream << "<tr><td><b>Geometry 1:</b></td><td>" << g1.shapes << " shapes, " << g1.verts << " verts, " << g1.tris << " tris</td></tr>";
+        stream << "<tr><td><b>Geometry 2:</b></td><td>" << g2.shapes << " shapes, " << g2.verts << " verts, " << g2.tris << " tris</td></tr>";
+        stream << "<tr><td><b>Delta (2 − 1):</b></td><td>"
+               << (dShapes >= 0 ? "+" : "") << dShapes << " shapes, "
+               << (dVerts >= 0 ? "+" : "") << dVerts << " verts, "
+               << (dTris >= 0 ? "+" : "") << dTris << " tris</td></tr>";
+    }
     stream << "<tr><td><b>Modified 1:</b></td><td>" << nifInfo1.lastModified().toString() << "</td></tr>";
     stream << "<tr><td><b>Modified 2:</b></td><td>" << nifInfo2.lastModified().toString() << "</td></tr>";
     stream << "</table>";

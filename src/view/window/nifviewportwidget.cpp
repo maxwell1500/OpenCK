@@ -4300,10 +4300,12 @@ void NifViewportWidget::mouseReleaseEvent(QMouseEvent* event)
             actLight->setCheckable(true);
             actLight->setChecked(mDefaultLighting);
             QAction* actBlender = nullptr;
+            QAction* actBlenderLive = nullptr;
             QAction* actHistory = nullptr;
             if (!currentNifFile.isEmpty()) {
                 menu.addSeparator();
                 actBlender = menu.addAction(tr("Open in Blender..."));
+                actBlenderLive = menu.addAction(tr("Open in Blender (Live Sync)..."));
                 actHistory = menu.addAction(tr("Version History / Revert..."));
             }
 
@@ -4322,6 +4324,8 @@ void NifViewportWidget::mouseReleaseEvent(QMouseEvent* event)
                 setDefaultLightingEnabled(actLight->isChecked());
             } else if (actBlender && chosen == actBlender) {
                 emit openInBlenderRequested();
+            } else if (actBlenderLive && chosen == actBlenderLive) {
+                emit openInBlenderLiveSyncRequested();
             } else if (actHistory && chosen == actHistory) {
                 AssetHistoryDialog dlg(currentNifFile, QFileInfo(currentNifFile).fileName(), this);
                 connect(&dlg, &AssetHistoryDialog::assetReverted, this, [this](const QString& revertedPath) {

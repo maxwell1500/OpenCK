@@ -243,20 +243,34 @@ void TestAssetHistoryDialog::testLiveSyncDialogHistoryControls()
     QVERIFY(bridge.armSession(ctx, output));
 
     LiveSyncDialog dlg(&bridge);
+    QPushButton* commitBtn = findButtonByText(&dlg, QStringLiteral("Commit Verified Export to Asset"));
+    QVERIFY(commitBtn != nullptr);
+    // Must stay disabled until Blender writes a verified export.
+    QVERIFY(!commitBtn->isEnabled());
+
     QPushButton* historyBtn = findButtonByText(&dlg, QStringLiteral("Version History / Revert..."));
     QVERIFY(historyBtn != nullptr);
     QVERIFY(historyBtn->isEnabled());
 
-    bool foundCountLabel = false;
-    for (QLabel* lbl : dlg.findChildren<QLabel*>())
-    {
-        if (lbl->text() == QStringLiteral("Revisions saved: 1"))
+    auto hasCountLabel = [&dlg](const QString& expected) {
+        for (QLabel* lbl : dlg.findChildren<QLabel*>())
         {
-            foundCountLabel = true;
-            break;
+            if (lbl->text() == expected)
+                return true;
         }
-    }
-    QVERIFY(foundCountLabel);
+        return false;
+    };
+    QVERIFY(hasCountLabel(QStringLiteral("Revisions saved: 1")));
+
+    // Write a verified export to output and wait for Commit button to enable.
+    QSignalSpy verifiedSpy(&bridge, &BlenderBridge::exportVerified);
+    writeMeshWithVerts(output, QStringLiteral("shield_v2"), 5);
+    QTRY_COMPARE_WITH_TIMEOUT(verifiedSpy.count(), 1, 10000);
+    QVERIFY(commitBtn->isEnabled());
+
+    commitBtn->click();
+    QVERIFY(!commitBtn->isEnabled());
+    QVERIFY(hasCountLabel(QStringLiteral("Revisions saved: 2")));
 
     QPushButton* stopBtn = findButtonByText(&dlg, QStringLiteral("Stop Watching"));
     QVERIFY(stopBtn != nullptr);

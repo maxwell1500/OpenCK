@@ -117,6 +117,12 @@ def import_nif(filepath, collection_name='OpenCK'):
             for other in list(obj.users_collection):
                 other.objects.unlink(obj)
             collection.objects.link(obj)
+        # Remove Blender's factory default starter Cube if it was present before
+        # importing the primary OpenCK mesh so it isn't exported back into NIFs.
+        if collection_name == 'OpenCK':
+            starter_cube = bpy.data.objects.get('Cube')
+            if starter_cube is not None and starter_cube in before:
+                bpy.data.objects.remove(starter_cube, do_unlink=True)
     return True
 
 

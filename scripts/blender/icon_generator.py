@@ -47,8 +47,22 @@ def setup_camera(target):
     constraint.track_axis = 'TRACK_NEGATIVE_Z'
     constraint.up_axis = 'UP_Y'
 
+def _ensure_nif_addon():
+    try:
+        import addon_utils
+        loaded, state = addon_utils.check('io_scene_niftools')
+        if not state and any(m.__name__ == 'io_scene_niftools' for m in addon_utils.modules()):
+            bpy.ops.preferences.addon_enable(module='io_scene_niftools')
+    except Exception:
+        pass
+
+
 def generate_icon(nif_path, output_path, size=512):
     """Render a single icon of the NIF at the given size."""
+    _ensure_nif_addon()
+    starter_cube = bpy.data.objects.get('Cube')
+    if starter_cube is not None:
+        bpy.data.objects.remove(starter_cube, do_unlink=True)
     try:
         bpy.ops.import_scene.nif(filepath=nif_path)
     except Exception as e:
@@ -73,10 +87,16 @@ def generate_icon(nif_path, output_path, size=512):
     setup_background()
     setup_camera(target)
 
-    bpy.context.scene.render.image_format = 'PNG'
+    bpy.context.scene.render.image_settings.file_format = 'PNG'
     bpy.context.scene.render.resolution_x = size
     bpy.context.scene.render.resolution_y = size
-    bpy.context.scene.render.engine = 'BLENDER_EEVEE' if 'BLENDER_EEVEE' in bpy.context.scene.render
+    engine_items = [
+        item.identifier
+        for item in bpy.context.scene.render.bl_rna.properties['engine'].enum_items
+    ]
+    bpy.context.scene.render.engine = (
+        'BLENDER_EEVEE_NEXT' if 'BLENDER_EEVEE_NEXT' in engine_items else 'BLENDER_EEVEE'
+    )
     bpy.context.scene.render.filepath = output_path
     bpy.ops.render.render(write_still=True)
     print(f"Rendered icon: {output_path}")

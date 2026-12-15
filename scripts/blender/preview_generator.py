@@ -13,8 +13,22 @@ import sys
 import os
 import math
 
+def _ensure_nif_addon():
+    try:
+        import addon_utils
+        _, state = addon_utils.check('io_scene_niftools')
+        if not state and any(m.__name__ == 'io_scene_niftools' for m in addon_utils.modules()):
+            bpy.ops.preferences.addon_enable(module='io_scene_niftools')
+    except Exception:
+        pass
+
+
 def generate_preview(nif_path, output_dir, width=256, height=256, num_angles=4):
     """Generate preview images of a NIF file from multiple angles."""
+    _ensure_nif_addon()
+    starter_cube = bpy.data.objects.get('Cube')
+    if starter_cube is not None:
+        bpy.data.objects.remove(starter_cube, do_unlink=True)
 
     try:
         bpy.ops.import_scene.nif(filepath=nif_path)
@@ -27,16 +41,7 @@ def generate_preview(nif_path, output_dir, width=256, height=256, num_angles=4):
         print("No mesh objects found after import")
         return False
 
-    for obj in imported_meshes:
-        bpy.data.objects.remove(bpy.data.objects.get('Cube'), do_unlink=True) if 'Cube' in bpy.data.objects else None
-        break
-
-    for obj in bpy.context.scene.objects:
-        if obj.type == 'MESH':
-            imported_mesh = obj
-            break
-    else:
-        imported_mesh = None
+    imported_mesh = imported_meshes[0]
 
     bpy.ops.object.camera_add(location=(5, 5, 5))
     camera = bpy.context.active_object
@@ -49,7 +54,7 @@ def generate_preview(nif_path, output_dir, width=256, height=256, num_angles=4):
         constraint.track_axis = 'TRACK_NEGATIVE_Z'
         constraint.up_axis = 'UP_Y'
 
-    bpy.context.scene.render.image_format = 'PNG'
+    bpy.context.scene.render.image_settings.file_format = 'PNG'
     bpy.context.scene.render.resolution_x = width
     bpy.context.scene.render.resolution_y = height
     bpy.context.scene.render.film_transparent = True

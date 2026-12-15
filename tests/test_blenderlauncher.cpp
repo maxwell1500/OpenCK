@@ -19,6 +19,8 @@ private slots:
 
 void TestBlenderLauncher::testFindBlender()
 {
+    const QString fastPath = BlenderLauncher::findBlenderExecutableFast();
+    QVERIFY(fastPath.isEmpty() || QFileInfo::exists(fastPath));
     BlenderLauncher::BlenderInfo info = BlenderLauncher::findBlender();
     // May or may not find Blender depending on system
     QVERIFY(!info.path.isEmpty() || info.path.isEmpty());

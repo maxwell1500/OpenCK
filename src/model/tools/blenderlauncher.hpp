@@ -62,6 +62,10 @@ public:
     /// - Xbox Game Pass location
     static BlenderInfo findBlender();
 
+    /// \brief Fast non-blocking check for the configured or installed Blender executable.
+    /// Does not spawn external Blender subprocesses for version or addon probing.
+    static QString findBlenderExecutableFast();
+
     /// \brief Return the user-configured Blender executable path from preferences
     static QString configuredBlenderPath();
     

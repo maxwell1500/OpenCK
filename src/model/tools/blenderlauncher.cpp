@@ -119,6 +119,30 @@ bool BlenderLauncher::validateBlenderInstallation(const QString& path)
     return process.exitCode() == 0 || process.exitCode() == 129;
 }
 
+QString BlenderLauncher::findBlenderExecutableFast()
+{
+    QStringList candidatePaths;
+    const QString configured = configuredBlenderPath();
+    if (!configured.isEmpty())
+        candidatePaths << configured;
+
+    const QString blenderInPath = QStandardPaths::findExecutable(QStringLiteral("blender"));
+    if (!blenderInPath.isEmpty())
+        candidatePaths << blenderInPath;
+
+    candidatePaths << getCommonBlenderPaths();
+
+    for (const QString& path : candidatePaths)
+    {
+        if (path.isEmpty())
+            continue;
+        const QFileInfo fi(path);
+        if (fi.exists() && fi.isFile())
+            return QDir::cleanPath(path);
+    }
+    return {};
+}
+
 QString BlenderLauncher::configuredBlenderPath()
 {
     QSettings conf(FilePaths::configFilePath(), QSettings::IniFormat);
@@ -233,12 +257,11 @@ bool BlenderLauncher::openInBlender(const QString& filePath, const QString& blen
 {
     QString actualBlenderPath = blenderPath;
     if (actualBlenderPath.isEmpty()) {
-        BlenderInfo info = findBlender();
-        if (info.path.isEmpty()) {
+        actualBlenderPath = findBlenderExecutableFast();
+        if (actualBlenderPath.isEmpty()) {
             LOG_ERROR("Blender not found. Please install Blender 2.93+ to use this feature.");
             return false;
         }
-        actualBlenderPath = info.path;
     }
 
     QFileInfo fileInfo(filePath);
@@ -247,7 +270,52 @@ bool BlenderLauncher::openInBlender(const QString& filePath, const QString& blen
         return false;
     }
 
-    QProcess::startDetached(actualBlenderPath, QStringList() << filePath);
+    if (filePath.endsWith(QStringLiteral(".nif"), Qt::CaseInsensitive)) {
+        QString scriptPath;
+        QStringList roots;
+        if (QCoreApplication::instance())
+            roots << QCoreApplication::applicationDirPath();
+        roots << QDir::currentPath();
+        for (const QString& start : roots) {
+            QDir dir(start);
+            for (int depth = 0; depth < 6 && scriptPath.isEmpty(); ++depth) {
+                for (const QString& rel : {
+                         QStringLiteral("scripts/blender/openck_livesync.py"),
+                         QStringLiteral("openck/scripts/blender/openck_livesync.py")
+                     }) {
+                    const QString cand = dir.filePath(rel);
+                    if (QFile::exists(cand)) {
+                        scriptPath = QDir::cleanPath(cand);
+                        break;
+                    }
+                }
+                if (!dir.cdUp())
+                    break;
+            }
+        }
+        if (scriptPath.isEmpty()) {
+            LOG_ERROR("openck_livesync.py not found; cannot import NIF into Blender.");
+            return false;
+        }
+        const QStringList args = {
+            QStringLiteral("--python"),
+            scriptPath,
+            QStringLiteral("--"),
+            QStringLiteral("--op=open"),
+            QStringLiteral("--nif=") + QDir::toNativeSeparators(fileInfo.absoluteFilePath())
+        };
+        if (!QProcess::startDetached(actualBlenderPath, args)) {
+            LOG_ERROR(QString("Failed to start Blender for NIF: %1").arg(filePath));
+            return false;
+        }
+        LOG_INFO(QString("Opened NIF %1 in Blender via %2").arg(filePath, scriptPath));
+        return true;
+    }
+
+    if (!QProcess::startDetached(actualBlenderPath, QStringList() << filePath)) {
+        LOG_ERROR(QString("Failed to start Blender for file: %1").arg(filePath));
+        return false;
+    }
     LOG_INFO(QString("Opened %1 in Blender").arg(filePath));
     return true;
 }

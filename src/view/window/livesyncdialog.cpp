@@ -30,6 +30,15 @@ void LiveSyncDialog::buildUi()
 {
     auto* layout = new QVBoxLayout(this);
 
+    auto* workflowHint = new QLabel(
+        tr("<b>Workflow:</b> 1. Edit the model in Blender  →  "
+           "2. Press <b>Ctrl+S</b> in Blender to auto-export & verify  →  "
+           "3. Click <b>Commit Verified Export to Asset</b> below."),
+        this);
+    workflowHint->setWordWrap(true);
+    workflowHint->setProperty("role", "muted");
+    layout->addWidget(workflowHint);
+
     mList = new QListWidget(this);
     layout->addWidget(mList);
 
@@ -67,6 +76,7 @@ void LiveSyncDialog::refresh()
     mList->clear();
     if (!mBridge || !mBridge->hasSession())
     {
+        mHasVerifiedExport = false;
         mDetailLabel->setText(tr("No Blender session is being watched."));
         mCommitBtn->setEnabled(false);
         if (mHistoryBtn) mHistoryBtn->setEnabled(false);
@@ -88,7 +98,11 @@ void LiveSyncDialog::refresh()
     rows << tr("Watching: %1").arg(mBridge->outputPath());
     mList->addItems(rows);
 
-    mCommitBtn->setEnabled(true);
+    mCommitBtn->setEnabled(mHasVerifiedExport);
+    if (!mHasVerifiedExport)
+    {
+        mDetailLabel->setText(tr("Waiting for Ctrl+S export in Blender before Commit becomes available."));
+    }
     if (mHistoryBtn) mHistoryBtn->setEnabled(true);
     if (mHistoryLabel) mHistoryLabel->setText(tr("Revisions saved: %1").arg(revCount));
     mStopBtn->setEnabled(true);
@@ -102,7 +116,8 @@ void LiveSyncDialog::onExportChanged(const QString& path)
 
 void LiveSyncDialog::onExportVerified(const QString& path, qint64 size)
 {
-    mDetailLabel->setText(tr("Export verified (%1 bytes, parses as a NIF): %2")
+    mHasVerifiedExport = true;
+    mDetailLabel->setText(tr("Export verified (%1 bytes, parses as a NIF): %2 — ready to commit.")
                               .arg(size)
                               .arg(QFileInfo(path).fileName()));
     mCommitBtn->setEnabled(true);
@@ -113,6 +128,7 @@ void LiveSyncDialog::onExportRejected(const QString& path, const QString& reason
     // The original asset was never touched; say so explicitly, because a
     // failed round trip is exactly when a modder wonders what state their
     // plugin is in.
+    mHasVerifiedExport = false;
     mDetailLabel->setText(tr("Export rejected (%1): %2. The plugin asset is unchanged.")
                               .arg(QFileInfo(path).fileName(), reason));
     mCommitBtn->setEnabled(false);
@@ -120,7 +136,8 @@ void LiveSyncDialog::onExportRejected(const QString& path, const QString& reason
 
 void LiveSyncDialog::onCommitted(const QString& assetPath, const QString&)
 {
-    mDetailLabel->setText(tr("Committed to %1").arg(assetPath));
+    mHasVerifiedExport = false;
+    mDetailLabel->setText(tr("Committed to %1 — viewport updated. Press Ctrl+S in Blender for further edits.").arg(assetPath));
     mCommitBtn->setEnabled(false);
     if (mHistoryLabel)
     {

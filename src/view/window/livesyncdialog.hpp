@@ -48,6 +48,7 @@ private:
     QPushButton* mCommitBtn;
     QPushButton* mHistoryBtn = nullptr;
     QPushButton* mStopBtn;
+    bool mHasVerifiedExport = false;
 };
 
 #endif // LIVESYNCDIALOG_HPP

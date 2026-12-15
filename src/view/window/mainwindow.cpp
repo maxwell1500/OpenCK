@@ -22,6 +22,7 @@
 #include "../../model/tools/bnetclient.hpp"
 #include "../../model/tools/assetresolver.hpp"
 #include "../../model/tools/btdterrain.hpp"
+#include "../../model/tools/blenderlauncher.hpp"
 #include "../../model/doc/messages.hpp"
 #include "../../model/doc/document.hpp"
 #include "filepaths.hpp"
@@ -785,20 +786,21 @@ void MainWindow::setData(Data* data)
                             nifViewportWidget->zoomToFit();
                     });
 
-            connect(objectWindowDock, &ObjectWindowDialog::assetReverted,
-                    this, [this](const QString& revertedPath) {
-                        if (nifViewportWidget && mLoadedCellFormId == 0
-                            && QFileInfo::exists(revertedPath))
-                        {
-                            nifViewportWidget->loadNif(revertedPath);
-                            nifViewportWidget->zoomToFit();
-                        }
-                        if (previewWindowDock && mPreviewDock && !mPreviewDock->isClosed()
-                            && QFileInfo::exists(revertedPath))
-                        {
-                            previewWindowDock->loadNif(revertedPath, previewWindowDock->currentEditorId());
-                        }
-                    });
+            auto reloadAssetViewport = [this](const QString& assetPath) {
+                if (!QFileInfo::exists(assetPath))
+                    return;
+                if (nifViewportWidget && mLoadedCellFormId == 0)
+                {
+                    nifViewportWidget->loadNif(assetPath);
+                    nifViewportWidget->zoomToFit();
+                }
+                if (previewWindowDock && mPreviewDock && !mPreviewDock->isClosed())
+                {
+                    previewWindowDock->loadNif(assetPath, previewWindowDock->currentEditorId());
+                }
+            };
+            connect(objectWindowDock, &ObjectWindowDialog::assetReverted, this, reloadAssetViewport);
+            connect(objectWindowDock, &ObjectWindowDialog::assetModified, this, reloadAssetViewport);
         }
 
         // Create Landscape Editor dock widget tabbed at bottom
@@ -959,8 +961,28 @@ void MainWindow::bindViewportActions()
         sync(ui->actionToggleCollision, nifViewportWidget->isCollisionEnabled());
     });
     connect(nifViewportWidget, &NifViewportWidget::openInBlenderRequested, this, [this]() {
+        const QString vpFile = nifViewportWidget ? nifViewportWidget->currentFile() : QString();
+        if (!vpFile.isEmpty() && QFileInfo::exists(vpFile))
+        {
+            if (!BlenderLauncher::openInBlender(vpFile))
+            {
+                QMessageBox::information(this, tr("Blender"),
+                    tr("Could not launch Blender. Configure Blender under Settings > Preferences > Blender."));
+            }
+            return;
+        }
         if (objectWindowDock)
             objectWindowDock->openInBlender();
+    });
+    connect(nifViewportWidget, &NifViewportWidget::openInBlenderLiveSyncRequested, this, [this]() {
+        const QString vpFile = nifViewportWidget ? nifViewportWidget->currentFile() : QString();
+        if (objectWindowDock && !vpFile.isEmpty() && QFileInfo::exists(vpFile))
+        {
+            objectWindowDock->startLiveSyncForPath(vpFile);
+            return;
+        }
+        if (objectWindowDock)
+            objectWindowDock->openInBlenderLiveSync();
     });
 }
 

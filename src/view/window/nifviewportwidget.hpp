@@ -156,6 +156,7 @@ signals:
     void displayFlagsChanged();
     void multiSelectionChanged(const QVector<int>& dataIndices);
     void openInBlenderRequested();
+    void openInBlenderLiveSyncRequested();
 public:
     void setSelectedRefIndex(int index);
     void setSelectedRefByDataIndex(int dataIndex);

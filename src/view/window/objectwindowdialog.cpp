@@ -2755,9 +2755,9 @@ QString ObjectWindowDialog::resolveModelDiskPath(const QString& modelPath) const
 
 QString ObjectWindowDialog::ensureBlenderAvailableOrPrompt()
 {
-    const BlenderLauncher::BlenderInfo info = BlenderLauncher::findBlender();
-    if (!info.path.isEmpty())
-        return info.path;
+    const QString fastPath = BlenderLauncher::findBlenderExecutableFast();
+    if (!fastPath.isEmpty())
+        return fastPath;
 
     QMessageBox box(this);
     box.setIcon(QMessageBox::Information);
@@ -2772,7 +2772,7 @@ QString ObjectWindowDialog::ensureBlenderAvailableOrPrompt()
         PreferencesDialog prefs(this);
         prefs.selectCategory(QStringLiteral("Blender"));
         if (prefs.exec() == QDialog::Accepted)
-            return BlenderLauncher::findBlender().path;
+            return BlenderLauncher::findBlenderExecutableFast();
     }
     return QString();
 }
@@ -2839,41 +2839,24 @@ void ObjectWindowDialog::openInBlender()
     }
 }
 
-void ObjectWindowDialog::openInBlenderLiveSync()
+bool ObjectWindowDialog::startLiveSyncForPath(const QString& resolvedPath, const QString& displayLabel)
 {
-    QModelIndex index = currentIndex();
-    if (!index.isValid() || !mModel->isRecord(index))
-        return;
+    if (resolvedPath.isEmpty() || !QFileInfo::exists(resolvedPath))
+        return false;
 
-    const int categoryId = mModel->getCategoryIndex(index);
-    const int recordIndex = mModel->getRecordIndex(index);
-    const QString editorId = mModel->getRecordEditorId(categoryId, recordIndex);
-    const QString modelPath = getModelPathForRecord(categoryId, recordIndex);
-
-    if (modelPath.isEmpty())
-    {
-        QMessageBox::warning(this, "No Model",
-            QString("The record '%1' does not have a 3D model assigned.\n\n"
-                    "Set a model path in the editor first.")
-            .arg(editorId));
-        return;
-    }
-
-    const QString resolvedPath = resolveModelDiskPath(modelPath);
-    if (resolvedPath.isEmpty())
-    {
-        QMessageBox::warning(this, "Model Not Found",
-            QString("The record '%1' model file could not be found on disk or in game archives:\n\n%2")
-            .arg(editorId, modelPath));
-        return;
-    }
-
+    const QString label = displayLabel.isEmpty() ? QFileInfo(resolvedPath).fileName() : displayLabel;
     const QString blenderExe = ensureBlenderAvailableOrPrompt();
     if (blenderExe.isEmpty())
-        return;
+        return false;
 
     if (!mBlenderBridge)
+    {
         mBlenderBridge = std::make_unique<BlenderBridge>(this);
+        connect(mBlenderBridge.get(), &BlenderBridge::committed,
+                this, [this](const QString& assetPath, const QString&) {
+                    emit assetModified(assetPath);
+                });
+    }
 
     QString error;
     if (!mBlenderBridge->start(resolvedPath, blenderExe, &error))
@@ -2881,8 +2864,8 @@ void ObjectWindowDialog::openInBlenderLiveSync()
         QMessageBox::critical(this, "Blender Live-Sync",
             QString("Could not start the live-sync session for %1:\n\n%2\n\n"
                     "Check Settings > Preferences > Blender for your Blender path and NIF addon.")
-            .arg(editorId, error));
-        return;
+            .arg(label, error));
+        return false;
     }
 
     // Open modelessly so the artist can inspect OpenCK alongside Blender.
@@ -2901,7 +2884,20 @@ void ObjectWindowDialog::openInBlenderLiveSync()
     mLiveSyncDialog->raise();
     mLiveSyncDialog->activateWindow();
     LOG_INFO(QString("Live-sync session started for %1 (%2)")
-                 .arg(editorId, resolvedPath));
+                 .arg(label, resolvedPath));
+    return true;
+}
+
+void ObjectWindowDialog::openInBlenderLiveSync()
+{
+    QString editorId;
+    int categoryId = -1;
+    int recordIndex = -1;
+    QString resolvedPath;
+    if (!resolveSelectedRecordModel(editorId, categoryId, recordIndex, resolvedPath))
+        return;
+
+    startLiveSyncForPath(resolvedPath, editorId);
 }
 
 void ObjectWindowDialog::openAssetHistory()

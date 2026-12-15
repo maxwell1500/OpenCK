@@ -62,6 +62,7 @@ signals:
     // and re-frames the viewport so it fills the window.
     void recordFitToWindow();
     void assetReverted(const QString& resolvedNifPath);
+    void assetModified(const QString& resolvedNifPath);
 
 public slots:
     void filterChanged(const QString& text);
@@ -112,6 +113,7 @@ public slots:
     void batchReferenceActions();
     void openInBlender();
     void openInBlenderLiveSync();
+    bool startLiveSyncForPath(const QString& resolvedPath, const QString& displayLabel = QString());
     void openAssetHistory();
     void previewNif();
     void compareNifs();
