@@ -164,6 +164,27 @@ def export_scene(output_path):
 
     if _has_niftools():
         _ensure_addon('io_scene_niftools')
+        try:
+            if hasattr(bpy.context.scene, 'niftools_scene'):
+                nts = bpy.context.scene.niftools_scene
+                if getattr(nts, 'game', 'UNKNOWN') in ('UNKNOWN', ''):
+                    nts.game = 'SKYRIM'
+                bs_games = ('SKYRIM', 'SKYRIM_SE', 'FALLOUT_3', 'FALLOUT_NV', 'OBLIVION')
+                if getattr(nts, 'game', '') in bs_games:
+                    updated_mats = False
+                    for obj in bpy.data.objects:
+                        if obj.type != 'MESH' or not obj.data:
+                            continue
+                        for mat in getattr(obj.data, 'materials', []):
+                            if mat and hasattr(mat, 'niftools_shader'):
+                                if getattr(mat.niftools_shader, 'bs_shadertype', 'None') == 'None':
+                                    mat.niftools_shader.bs_shadertype = 'BSLightingShaderProperty'
+                                    mat.update_tag()
+                                    updated_mats = True
+                    if updated_mats and bpy.context.view_layer:
+                        bpy.context.view_layer.update()
+        except Exception as exc:
+            print('openck-livesync: warning initializing niftools scene defaults: %s' % exc)
 
     try:
         bpy.ops.export_scene.nif(filepath=output_path)
