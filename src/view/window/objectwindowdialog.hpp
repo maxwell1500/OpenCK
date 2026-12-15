@@ -61,6 +61,7 @@ signals:
     // Emitted when a record is double-clicked: the caller previews the model
     // and re-frames the viewport so it fills the window.
     void recordFitToWindow();
+    void assetReverted(const QString& resolvedNifPath);
 
 public slots:
     void filterChanged(const QString& text);
@@ -111,6 +112,7 @@ public slots:
     void batchReferenceActions();
     void openInBlender();
     void openInBlenderLiveSync();
+    void openAssetHistory();
     void previewNif();
     void compareNifs();
 
@@ -134,6 +136,8 @@ private:
     void updateStatus();
     QModelIndex navToSource(const QModelIndex& navIndex) const;
     QString resolveModelDiskPath(const QString& modelPath) const;
+    bool resolveSelectedRecordModel(QString& outEditorId, int& outCategoryId,
+                                    int& outRecordIndex, QString& outResolvedPath);
     QString ensureBlenderAvailableOrPrompt();
 
     Data* mData;

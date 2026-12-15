@@ -1,4 +1,5 @@
 #include "blenderbridge.hpp"
+#include "assetversionstore.hpp"
 
 #include "../../../libs/files/nif/nifparser.hpp"
 #include "../../../libs/files/nif/nifblockfile.hpp"
@@ -199,6 +200,16 @@ bool BlenderBridge::armSession(const AssetContext& context, const QString& outpu
     // yet when the session arms, and a watcher bound to a missing path
     // never fires. directoryChanged also catches the atomic-ish
     // truncate-then-write sequence editors use.
+    if (QFileInfo::exists(context.nifPath))
+    {
+        AssetVersionStore::captureSnapshot(
+            context.nifPath,
+            QStringLiteral("Initial Baseline"),
+            QString(),
+            AssetVersionStore::findSidecarBlend(context.nifPath),
+            true);
+    }
+
     mWatcher.addPath(QFileInfo(outputPath).absolutePath());
     connect(&mWatcher, &QFileSystemWatcher::directoryChanged, this,
             &BlenderBridge::onDirectoryChanged);
@@ -357,9 +368,17 @@ bool BlenderBridge::commit(QString* error)
         return false;
     }
 
-    // Preserve the original as <name>.openckbak next to it, then swap the
-    // export into place atomically. A failed commit must never leave a
-    // half-written game asset behind.
+    // Preserve the original as <name>.openckbak next to it AND record an
+    // immutable snapshot in AssetVersionStore, then swap the export into
+    // place atomically.
+    if (QFile::exists(asset))
+    {
+        AssetVersionStore::captureSnapshot(
+            asset,
+            QStringLiteral("Pre-Commit Backup"),
+            QString(),
+            AssetVersionStore::findSidecarBlend(asset));
+    }
     const QString backup = QFileInfo(asset).absolutePath() + "/"
         + QFileInfo(asset).completeBaseName() + QStringLiteral(".openckbak");
     if (QFile::exists(asset) && !QFile::exists(backup))
@@ -415,6 +434,11 @@ bool BlenderBridge::commit(QString* error)
     sLastCommitLog = QStringLiteral("%1 <- %2 at %3")
                          .arg(asset, mOutputPath,
                               QDateTime::currentDateTime().toString(Qt::ISODate));
+    AssetVersionStore::captureSnapshot(
+        asset,
+        QStringLiteral("Blender Live-Sync"),
+        QStringLiteral("Committed verified Blender export (%1 bytes)").arg(exportInfo.size()),
+        AssetVersionStore::findSidecarBlend(mOutputPath));
     mVerified = false;
     emit committed(asset, mOutputPath);
     LOG_INFO(QString("BlenderBridge: committed %1").arg(sLastCommitLog));

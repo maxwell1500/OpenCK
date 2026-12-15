@@ -846,6 +846,12 @@ target_link_libraries(test_blenderbridge PRIVATE openck_model test_stubs Qt6::Te
 target_include_directories(test_blenderbridge PRIVATE ${TEST_INCLUDE_DIRS})
 openck_add_test(test_blenderbridge)
 
+# AssetVersionStore: NIF and Blender snapshot backup, comparison, and reversible rollback
+add_executable(test_assetversionstore test_assetversionstore.cpp)
+target_link_libraries(test_assetversionstore PRIVATE openck_model test_stubs Qt6::Test)
+target_include_directories(test_assetversionstore PRIVATE ${TEST_INCLUDE_DIRS})
+openck_add_test(test_assetversionstore)
+
 # Phase 10: plugin record diff / text export / 3-way merge
 add_executable(test_plugindiff test_plugindiff.cpp)
 target_link_libraries(test_plugindiff PRIVATE openck_model Qt6::Test)

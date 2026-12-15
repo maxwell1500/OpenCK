@@ -92,6 +92,7 @@ private:
     // Blender
     QLineEdit* mBlenderPathEdit;
     QLabel* mBlenderStatusLabel;
+    QSpinBox* mBlenderMaxRevisionsSpin = nullptr;
 
     // LOD
     QCheckBox* mMeshLODCheck;

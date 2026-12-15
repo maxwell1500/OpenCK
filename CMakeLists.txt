@@ -815,6 +815,7 @@ set(MODEL_SOURCES
     src/model/tools/archiveconverter.cpp
     src/model/tools/recordmigrator.cpp
     src/model/tools/plugindiff.cpp
+    src/model/tools/assetversionstore.cpp
     src/model/tools/blenderbridge.cpp
     src/model/tools/plugintextexport.cpp
     src/model/tools/recordmerger.cpp
@@ -905,6 +906,7 @@ set(MODEL_HEADERS
     src/model/tools/archiveconverter.hpp
     src/model/tools/recordmigrator.hpp
     src/model/tools/plugindiff.hpp
+    src/model/tools/assetversionstore.hpp
     src/model/tools/blenderbridge.hpp
     src/model/tools/plugintextexport.hpp
     src/model/tools/recordmerger.hpp
@@ -1143,6 +1145,7 @@ src/view/window/scriptmanagerdialog.cpp
     src/view/window/migrationdialog.cpp
     src/view/window/recorddiffdialog.cpp
     src/view/window/livesyncdialog.cpp
+    src/view/window/assethistorydialog.cpp
     src/view/window/pluginmergedialog.cpp
     src/view/window/validationreportdialog.cpp
     src/view/window/nifpreviewdialog.cpp
@@ -1282,6 +1285,7 @@ set(VIEW_HEADERS
     src/view/window/migrationdialog.hpp
     src/view/window/recorddiffdialog.hpp
     src/view/window/livesyncdialog.hpp
+    src/view/window/assethistorydialog.hpp
     src/view/window/pluginmergedialog.hpp
     src/view/window/validationreportdialog.hpp
     src/view/window/nifpreviewdialog.hpp

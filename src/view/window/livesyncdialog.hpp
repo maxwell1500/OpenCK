@@ -26,6 +26,9 @@ public:
 public slots:
     void refresh();
 
+signals:
+    void assetReverted(const QString& nifPath);
+
 private slots:
     void onExportChanged(const QString& path);
     void onExportVerified(const QString& path, qint64 size);
@@ -33,6 +36,7 @@ private slots:
     void onCommitted(const QString& assetPath, const QString& fromExport);
     void onCommit();
     void onStopWatching();
+    void onOpenHistory();
 
 private:
     void buildUi();
@@ -40,7 +44,9 @@ private:
     BlenderBridge* mBridge;
     QListWidget* mList;
     QLabel* mDetailLabel;
+    QLabel* mHistoryLabel = nullptr;
     QPushButton* mCommitBtn;
+    QPushButton* mHistoryBtn = nullptr;
     QPushButton* mStopBtn;
 };
 

@@ -784,6 +784,21 @@ void MainWindow::setData(Data* data)
                         if (nifViewportWidget && mLoadedCellFormId == 0)
                             nifViewportWidget->zoomToFit();
                     });
+
+            connect(objectWindowDock, &ObjectWindowDialog::assetReverted,
+                    this, [this](const QString& revertedPath) {
+                        if (nifViewportWidget && mLoadedCellFormId == 0
+                            && QFileInfo::exists(revertedPath))
+                        {
+                            nifViewportWidget->loadNif(revertedPath);
+                            nifViewportWidget->zoomToFit();
+                        }
+                        if (previewWindowDock && mPreviewDock && !mPreviewDock->isClosed()
+                            && QFileInfo::exists(revertedPath))
+                        {
+                            previewWindowDock->loadNif(revertedPath, previewWindowDock->currentEditorId());
+                        }
+                    });
         }
 
         // Create Landscape Editor dock widget tabbed at bottom
@@ -1489,6 +1504,16 @@ void MainWindow::setupEditMenu()
             return;
         }
         objectWindowDock->openInBlenderLiveSync();
+    });
+    QAction* assetHistoryBlenderAct = blenderMenu->addAction(tr("Asset Version History / Revert..."));
+    connect(assetHistoryBlenderAct, &QAction::triggered, this, [this]() {
+        if (!objectWindowDock)
+        {
+            QMessageBox::information(this, tr("Asset Version History"),
+                tr("Load a plugin and select a record with a 3D model first."));
+            return;
+        }
+        objectWindowDock->openAssetHistory();
     });
 }
 

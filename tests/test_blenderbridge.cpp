@@ -7,6 +7,7 @@
 #include <QSaveFile>
 
 #include "src/model/tools/blenderbridge.hpp"
+#include "src/model/tools/assetversionstore.hpp"
 #include "libs/files/nif/nifparser.hpp"
 #include "libs/files/log/logger.hpp"
 
@@ -52,6 +53,7 @@ private slots:
     void testExportVerificationRejectsGarbage();
     void testCommitSwapsVerifiedExport();
     void testCommitRequiresVerifiedExport();
+    void testMultiCommitHistoryAndRevertRollback();
 };
 
 void TestBlenderBridge::initTestCase()
@@ -268,6 +270,71 @@ void TestBlenderBridge::testCommitRequiresVerifiedExport()
 
     bridge.stop();   // idempotent without a session
     QVERIFY(!bridge.hasSession());
+}
+
+void TestBlenderBridge::testMultiCommitHistoryAndRevertRollback()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    const QString mesh = dir.filePath("sword.nif");
+    writeNifFixture(mesh, QStringLiteral("sword_base"));
+    const QByteArray baseBytes = [&]() {
+        QFile f(mesh);
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+    }();
+    QVERIFY(!baseBytes.isEmpty());
+
+    const QString output = dir.filePath("sword_opencklive.nif");
+    const QString blendSidecar = dir.filePath("sword_opencklive.blend");
+
+    BlenderBridge::AssetContext context;
+    context.nifPath = mesh;
+    BlenderBridge bridge;
+    QVERIFY(bridge.armSession(context, output));
+
+    // Baseline should already be recorded on session arm.
+    auto revs = AssetVersionStore::listRevisions(mesh);
+    QCOMPARE(revs.size(), 1);
+    const QString baselineRev = revs.first().id;
+    QVERIFY(revs.first().pinned);
+
+    // Commit 1 (good edit with sidecar .blend)
+    {
+        QFile bf(blendSidecar);
+        QVERIFY(bf.open(QIODevice::WriteOnly));
+        bf.write("BLENDER-SCENE-REV1");
+    }
+    QSignalSpy verified(&bridge, &BlenderBridge::exportVerified);
+    Nif::NifParser goodEdit;
+    auto* root = new Nif::Node();
+    root->name = QStringLiteral("sword_v1");
+    Nif::TriShape shape;
+    shape.name = QStringLiteral("blade_v1");
+    shape.vertices = { {0,0,0}, {2,0,0}, {0,2,0}, {1,1,0} };
+    shape.indices = { 0,1,2 };
+    root->shapes.append(shape);
+    goodEdit.setRoot(root);
+    QVERIFY(goodEdit.save(output));
+    QTRY_COMPARE_WITH_TIMEOUT(verified.count(), 1, 10000);
+    QString err;
+    QVERIFY2(bridge.commit(&err), qPrintable(err));
+
+    revs = AssetVersionStore::listRevisions(mesh);
+    QCOMPARE(revs.size(), 2);
+    QCOMPARE(revs[1].source, QStringLiteral("Blender Live-Sync"));
+    QCOMPARE(revs[1].vertexCount, 4);
+    QVERIFY(!revs[1].blendBlobPath.isEmpty());
+
+    // Roll back to baseline -> restores baseBytes and records Pre-Revert Backup.
+    QVERIFY2(AssetVersionStore::revertToRevision(mesh, baselineRev, &err), qPrintable(err));
+    QFile afterRevert(mesh);
+    QVERIFY(afterRevert.open(QIODevice::ReadOnly));
+    QCOMPARE(afterRevert.readAll(), baseBytes);
+
+    revs = AssetVersionStore::listRevisions(mesh);
+    QCOMPARE(revs.size(), 3);
+    QCOMPARE(revs.last().source, QStringLiteral("Pre-Revert Backup"));
 }
 
 QTEST_MAIN(TestBlenderBridge)

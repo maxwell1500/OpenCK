@@ -13,6 +13,7 @@
 
 
 #include "livesyncdialog.hpp"
+#include "assethistorydialog.hpp"
 #include "preferencesdialog.hpp"
 #include "../../model/tools/assetresolver.hpp"
 #include "../../model/tools/blenderbridge.hpp"
@@ -1033,6 +1034,11 @@ void ObjectWindowDialog::updateContextMenu(const QModelIndex& index)
                     "Open the mesh, skeleton and collision in Blender and watch "
                     "what you save back into the plugin");
                 connect(liveSyncAction, &QAction::triggered, this, &ObjectWindowDialog::openInBlenderLiveSync);
+
+                QAction* historyAction = mContextMenu->addAction("Asset Version History / Revert...");
+                historyAction->setToolTip(
+                    "View NIF and Blender snapshots, compare changes in 3D, or revert to an earlier backup");
+                connect(historyAction, &QAction::triggered, this, &ObjectWindowDialog::openAssetHistory);
 
                 QAction* previewAction = mContextMenu->addAction("Preview NIF...");
                 connect(previewAction, &QAction::triggered, this, &ObjectWindowDialog::previewNif);
@@ -2771,37 +2777,51 @@ QString ObjectWindowDialog::ensureBlenderAvailableOrPrompt()
     return QString();
 }
 
-void ObjectWindowDialog::openInBlender()
+bool ObjectWindowDialog::resolveSelectedRecordModel(QString& outEditorId,
+                                                      int& outCategoryId,
+                                                      int& outRecordIndex,
+                                                      QString& outResolvedPath)
 {
     QModelIndex index = currentIndex();
     if (!index.isValid() || !mModel->isRecord(index))
-        return;
+        return false;
 
-    int categoryId = mModel->getCategoryIndex(index);
-    int recordIndex = mModel->getRecordIndex(index);
-    QString editorId = mModel->getRecordEditorId(categoryId, recordIndex);
-    CkId::Type type = static_cast<CkId::Type>(mModel->getCategoryType(categoryId));
+    outCategoryId = mModel->getCategoryIndex(index);
+    outRecordIndex = mModel->getRecordIndex(index);
+    outEditorId = mModel->getRecordEditorId(outCategoryId, outRecordIndex);
 
-    QString modelPath = getModelPathForRecord(categoryId, recordIndex);
+    const QString modelPath = getModelPathForRecord(outCategoryId, outRecordIndex);
     if (modelPath.isEmpty())
     {
         QMessageBox::warning(this, "No Model",
             QString("The record '%1' does not have a 3D model assigned.\n\n"
                     "Please set a model path in the editor first.")
-            .arg(editorId));
-        return;
+            .arg(outEditorId));
+        return false;
     }
 
-    const QString resolvedPath = resolveModelDiskPath(modelPath);
-    if (resolvedPath.isEmpty())
+    outResolvedPath = resolveModelDiskPath(modelPath);
+    if (outResolvedPath.isEmpty())
     {
         QMessageBox::warning(this, "Model Not Found",
             QString("The model file could not be found on disk or in loaded game archives:\n\n%1\n\n"
                     "Please verify the model path and game Data directory.")
             .arg(modelPath));
-        return;
+        return false;
     }
+    return true;
+}
 
+void ObjectWindowDialog::openInBlender()
+{
+    QString editorId;
+    int categoryId = -1;
+    int recordIndex = -1;
+    QString resolvedPath;
+    if (!resolveSelectedRecordModel(editorId, categoryId, recordIndex, resolvedPath))
+        return;
+
+    CkId::Type type = static_cast<CkId::Type>(mModel->getCategoryType(categoryId));
     const QString blenderExe = ensureBlenderAvailableOrPrompt();
     if (blenderExe.isEmpty())
         return;
@@ -2870,6 +2890,8 @@ void ObjectWindowDialog::openInBlenderLiveSync()
     {
         mLiveSyncDialog = new LiveSyncDialog(mBlenderBridge.get(), this);
         mLiveSyncDialog->setAttribute(Qt::WA_DeleteOnClose, true);
+        connect(mLiveSyncDialog, &LiveSyncDialog::assetReverted,
+                this, &ObjectWindowDialog::assetReverted);
     }
     else
     {
@@ -2880,6 +2902,20 @@ void ObjectWindowDialog::openInBlenderLiveSync()
     mLiveSyncDialog->activateWindow();
     LOG_INFO(QString("Live-sync session started for %1 (%2)")
                  .arg(editorId, resolvedPath));
+}
+
+void ObjectWindowDialog::openAssetHistory()
+{
+    QString editorId;
+    int categoryId = -1;
+    int recordIndex = -1;
+    QString resolvedPath;
+    if (!resolveSelectedRecordModel(editorId, categoryId, recordIndex, resolvedPath))
+        return;
+
+    AssetHistoryDialog dlg(resolvedPath, editorId, this);
+    connect(&dlg, &AssetHistoryDialog::assetReverted, this, &ObjectWindowDialog::assetReverted);
+    dlg.exec();
 }
 
 void ObjectWindowDialog::previewNif()

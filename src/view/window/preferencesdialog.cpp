@@ -382,6 +382,13 @@ QWidget* PreferencesDialog::createBlenderPage()
     mBlenderStatusLabel->setWordWrap(true);
     gform->addRow(tr("Status:"), mBlenderStatusLabel);
 
+    mBlenderMaxRevisionsSpin = new QSpinBox();
+    mBlenderMaxRevisionsSpin->setRange(1, 500);
+    mBlenderMaxRevisionsSpin->setValue(25);
+    mBlenderMaxRevisionsSpin->setToolTip(
+        tr("Maximum unpinned NIF/Blender backup snapshots kept per asset (pinned baselines are never pruned)."));
+    gform->addRow(tr("Max History Snapshots:"), mBlenderMaxRevisionsSpin);
+
     auto* hintLabel = new QLabel(
         tr("Leave blank to auto-detect bundled or system Blender installations. "
            "For NIF import/export, install PyNifly or the NifTools addon in Blender."));
@@ -573,6 +580,8 @@ void PreferencesDialog::loadSettings()
 
     conf.beginGroup("Blender");
     mBlenderPathEdit->setText(conf.value("ExecutablePath", "").toString());
+    if (mBlenderMaxRevisionsSpin)
+        mBlenderMaxRevisionsSpin->setValue(conf.value("MaxRevisions", 25).toInt());
     conf.endGroup();
     refreshBlenderStatus();
 
@@ -627,6 +636,8 @@ void PreferencesDialog::saveSettings()
 
     conf.beginGroup("Blender");
     conf.setValue("ExecutablePath", mBlenderPathEdit->text().trimmed());
+    if (mBlenderMaxRevisionsSpin)
+        conf.setValue("MaxRevisions", mBlenderMaxRevisionsSpin->value());
     conf.endGroup();
 
     conf.beginGroup("LOD");

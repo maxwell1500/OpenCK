@@ -143,10 +143,19 @@ def export_scene(output_path):
     try:
         bpy.ops.export_scene.nif(filepath=output_path)
         print('openck-livesync: exported %s' % output_path)
-        return True
     except Exception as exc:
         print('openck-livesync: export failed: %s' % exc)
         return False
+
+    # Also save a sidecar .blend copy alongside the NIF export so visual edits
+    # (modifiers, materials, unapplied nodes) stay paired in OpenCK's history.
+    try:
+        blend_sidecar = os.path.splitext(output_path)[0] + '.blend'
+        bpy.ops.wm.save_as_mainfile(filepath=blend_sidecar, copy=True)
+        print('openck-livesync: saved sidecar %s' % blend_sidecar)
+    except Exception as exc:
+        print('openck-livesync: sidecar .blend skipped: %s' % exc)
+    return True
 
 
 def on_save_post(_scene, output_path_holder=None):

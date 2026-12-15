@@ -27,6 +27,7 @@
 #include "logger.hpp"
 
 #include "../../model/tools/assetresolver.hpp"
+#include "../../model/tools/assetversionstore.hpp"
 #include <QOpenGLShaderProgram>
 #include <QOpenGLBuffer>
 #include <QOpenGLVertexArrayObject>
@@ -64,6 +65,7 @@
 #include <QWidgetAction>
 #include <QFormLayout>
 #include "../widgets/iconhelper.hpp"
+#include "assethistorydialog.hpp"
 #include "mesheditordialog.hpp"
 #include <cmath>
 #include <cstddef>
@@ -1133,9 +1135,12 @@ bool NifViewportWidget::saveNif(const QString& fileName)
         LOG_ERROR("No NIF loaded to save");
         return false;
     }
+    if (QFileInfo::exists(fileName))
+        AssetVersionStore::captureSnapshot(fileName, QStringLiteral("Pre-Save Backup"));
     const bool ok = nifParser->save(fileName);
     if (ok) {
         currentNifFile = fileName;
+        AssetVersionStore::captureSnapshot(fileName, QStringLiteral("OpenCK Mesh Save"));
     }
     return ok;
 }
@@ -4295,9 +4300,11 @@ void NifViewportWidget::mouseReleaseEvent(QMouseEvent* event)
             actLight->setCheckable(true);
             actLight->setChecked(mDefaultLighting);
             QAction* actBlender = nullptr;
+            QAction* actHistory = nullptr;
             if (!currentNifFile.isEmpty()) {
                 menu.addSeparator();
                 actBlender = menu.addAction(tr("Open in Blender..."));
+                actHistory = menu.addAction(tr("Version History / Revert..."));
             }
 
             QAction* chosen = menu.exec(event->globalPosition().toPoint());
@@ -4315,6 +4322,13 @@ void NifViewportWidget::mouseReleaseEvent(QMouseEvent* event)
                 setDefaultLightingEnabled(actLight->isChecked());
             } else if (actBlender && chosen == actBlender) {
                 emit openInBlenderRequested();
+            } else if (actHistory && chosen == actHistory) {
+                AssetHistoryDialog dlg(currentNifFile, QFileInfo(currentNifFile).fileName(), this);
+                connect(&dlg, &AssetHistoryDialog::assetReverted, this, [this](const QString& revertedPath) {
+                    if (loadNif(revertedPath))
+                        zoomToFit();
+                });
+                dlg.exec();
             }
             dragging = false;
             unsetCursor();
