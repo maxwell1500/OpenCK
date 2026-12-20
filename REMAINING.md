@@ -10,6 +10,135 @@
 > Vvardenfell.esp; the full-scale untouched round-trip is zero-diff for all
 > five game masters; GUI + CLI smoke tests pass.
 
+## OpenCK v3.0 — Clean-Room Non-Qt Engine & Jolt Havok Replacement (ACTIVE)
+
+> **Fresh-session entrypoint:** Read `AGENTS.md` and this section first. This
+> is the single source of truth for v3.0 progress, parity honesty, anti-fake
+> rules, and the current paste-ready prompt for cheaper worker models.
+>
+> **Current state (as of `885e210` / `v2.1.0`+):**
+> - **Data pipeline:** `openck.exe` (Qt 6 Editor) emits real **Gamebryo `20.2.0.7` `.nif`**
+>   (`bsVersion 83`, verified 12/12 in Blender 4.2.5 + `io_scene_niftools` v0.1.1),
+>   Skyrim SE `formVersion=44` `.esm` (`TES4` Master flag `0x1`, `HEDR=1.70`, `INTV=1`,
+>   `NPC_` `FULL` + `ACBS(24)`, `SPEL` `FULL` + `SPIT(36)`, `QUST` `DNAM(12)` +
+>   `QOBJ(2)`/`FNAM(4)`/`NNAM`, `INFO` `VMAD` `ver=5, fmt=2` with `ScriptProperty::Object`
+>   bindings), and real big-endian **PEX 3.2** `.pex` + `.psc` (`compileTopicInfoFragment`).
+> - **Runtime gap:** `openck_player.exe` is still a **Qt 6 Widgets + OpenGL** app with
+>   AABB collision and procedural bob/sway (NOT Bethesda's Gamebryo engine, NO Havok
+>   SDK/runtime, NO `.hkx` behavior graphs, NO `bhkCollisionObject` blocks in starter
+>   `.nif`s yet).
+> - **v3.0 target:** Build **`openck_engine.exe`** — a **zero-Qt, clean-room C++17**
+>   engine using **Jolt Physics (MIT)** as a Havok replacement (+ `bhk*`/`hknp` shape
+>   translator), **SDL2**, **OpenAL Soft**, **Recast & Detour**, **Dear ImGui**, real
+>   skeletal animation + `BlendTreeModel` state machine, and **Lua** alongside
+>   `ObScript`/`PEX`.
+> - **Honest parity expectation:** 90–95% parity on physics, character movement,
+>   projectiles/raycasts, audio, and navmesh AI is realistic with Jolt + OpenAL +
+>   Recast/Detour. Arbitrary retail Skyrim/FO4/Starfield compiled `.hkx` **behavior
+>   graphs** are the hardest tail (~50–70% via progressive adapter; 100% clean-room
+>   state machine for original creator games). Retail `.esm` + `.pex` files have
+>   **not** yet been loaded inside retail `SkyrimSE.exe`, SSEEdit, or Champollion.
+
+### v3.0 Global Anti-Fake Rules (Include in Every Worker Prompt)
+1. **Zero stubs / fake fallbacks:** Never return `true`, empty vectors, or dummy
+   values for unimplemented behavior. Never write custom `NNIF` or placeholder
+   formats under Bethesda extensions.
+2. **Zero Qt in `openck_engine`:** Must not link `Qt6Core`, `Qt6Gui`, `Qt6Widgets`,
+   or `Qt6OpenGL`. Verify with `dumpbin /dependents` (zero `Qt6*.dll` entries).
+3. **Strict file scope:** Edit only the files named in the active milestone.
+4. **Independent verification required:** Build cleanly and pass real automated
+   gates (unit tests, physics kinematics math, `dumpbin`, Blender NifTools, Python
+   binary validators). Never claim pass without pasted stdout.
+5. **Honest reporting:** Explicitly list every failure, limitation, or skipped check.
+
+### v3.0 Milestone Tracker
+
+- [ ] **M0 — Engine Skeleton & Vendored Deps** *(NEXT — prompt below)*
+  - `openck/engine/` with **Jolt Physics** (MIT), **SDL2** (zlib), **Dear ImGui** (MIT)
+    via pinned FetchContent/vendored tags; `OPENCK_BUILD_ENGINE` option in `CMakeLists.txt`.
+  - Gate: `openck_engine.exe --version`, `--headless-ticks 180`, `test_engine_m0.exe`,
+    `dumpbin /dependents` shows **0 `Qt6*.dll`**.
+- [ ] **M1 — Jolt Physics Core & `CharacterVirtual`**
+  - `engine/physics/PhysicsWorld` (layers, fixed-timestep, `CharacterVirtual`
+    stairs/slopes/jump/crouch, `CastRay`/`CastShape`, box/sphere/capsule/convex/mesh/heightfield
+    rigid bodies, hinge/fixed/swing-twist constraints).
+  - Gate: headless `test_physics_jolt` kinematics (`g = -9.81`), slope/wall, raycast
+    triangle normal, and hinged door constraint limits.
+- [ ] **M2 — Real `bhk*`/`hknp` Collision Translator & NIF Collision Writer**
+  - Translate `bhkCollisionObject`, `bhkRigidBody`, `bhkBoxShape`, `bhkSphereShape`,
+    `bhkCapsuleShape`, `bhkConvexVerticesShape`, `bhkMoppBvTreeShape`/`bhkCompressedMeshShape`,
+    and existing `HknpPhysicsSystem` (`hknp`) into Jolt shapes.
+  - Add real `bhkCollisionObject` + `bhkRigidBody` + collision shape emission to
+    `NifBlockFile::saveGamebryoStaticMesh`.
+  - Gate: Blender 4.2.5 + `io_scene_niftools` v0.1.1 imports starter `.nif`s with
+    collision intact; `test_bhk_to_jolt` converts shapes cleanly.
+- [ ] **M3 — Non-Qt Format & Rendering Layer**
+  - Decouple `.esm`/`.nif` (reject `NNIF`!)/`.dds`/`.mat`/`.bsa`/`.ba2` loading from Qt;
+    OpenGL 4.5 PBR-lite renderer, shadows, skybox, vertex colors, SDL2 raw mouse look.
+  - Gate: renders `SunforgeTestGame` cells in `openck_engine.exe` with real Jolt
+    floor/wall collisions (screenshot check).
+- [ ] **M4 — Skeletal Animation, Ragdolls & State Machine**
+  - GPU skinning (4 bone weights), `.kf`/glTF clips, clean-room `BlendTreeModel`
+    state machine, Jolt `Ragdoll` collapse on death, progressive `.hkx` clip/skeleton adapter.
+  - Gate: idle -> walk -> attack blend + physical ragdoll collapse verified by tests/frames.
+- [ ] **M5 — Recast & Detour AI + OpenAL 3D Audio**
+  - Bake 3D navmeshes (+ `NAVM` import), crowd steering, patrol/chase/strafe/cover AI;
+    OpenAL Soft + existing `ogg`/`vorbis`/`xwma`/`fuz` decoders.
+  - Gate: headless AI routes around obstacle wall & checks LOS; OpenAL decodes `.ogg`/`.wav`.
+- [ ] **M6 — Gameplay, Dear ImGui UI, Lua + ObScript/PEX & Saves**
+  - Port `GameRuntimeState` logic (Qt-free): stats/XP, inventory, quests, dialogue,
+    doors, shooter reload/recoil/ballistics, Dear ImGui HUD/menus/settings, Lua +
+    ObScript/PEX VMs, atomic JSON saves.
+  - Gate: end-to-end automated simulation + manual playtest of Fantasy RPG and Sci-Fi
+    Shooter starters with zero Qt DLLs.
+- [ ] **M7 — Exporter Switchover, `GameOwnershipGuard` & `v3.0.0` Release**
+  - Switch `GameExporter` to ship `openck_engine.exe` (retire Qt `openck_player.exe`),
+    preserve `GameOwnershipGuard` anti-piracy blocking (`exit 2`), bump `VERSION 3.0.0`,
+    pass CI + isolated `C:\Windows\System32` PATH launch, tag `v3.0.0`.
+
+### Active Paste-Ready Worker Prompt — Milestone `M0`
+
+When starting a fresh session or handing work to a cheaper model, paste the block
+below. After it finishes, have a reviewer session verify the diff, build, tests,
+and `dumpbin /dependents`, check off `M0` above, and replace this block with `M1`.
+
+```text
+TASK: OpenCK v3.0 Milestone M0 — Non-Qt `openck_engine` Skeleton + Vendored Jolt Physics & SDL2
+
+Repo root: C:\Users\max\Projects\OpenCK\openck
+Build dir: C:\Users\max\Projects\OpenCK\build
+
+STRICT ANTI-FAKE RULES:
+1. Do NOT link ANY Qt6 library (Qt6Core, Qt6Gui, Qt6Widgets, Qt6OpenGL, etc.) into `openck_engine` or its tests.
+2. Do NOT write stubs pretending Jolt/SDL2 exist. Use real FetchContent or vendored source under `openck/external/` (prefer pinned git tags / CMake FetchContent with documented commit/tag so builds are reproducible).
+3. Do NOT modify existing `openck`, `openck_player`, `openck_esm`, `openck_files`, `openck_model`, or `openck_view` code except minimal opt-in `add_subdirectory(engine)` guarded by `option(OPENCK_BUILD_ENGINE "Build clean-room non-Qt v3.0 engine runtime" ON)` in `openck/CMakeLists.txt`.
+4. Do NOT commit or push git changes.
+5. Report every failure, warning, or skipped check honestly.
+
+DELIVERABLES:
+1. Create `openck/engine/` with:
+   - `openck/engine/CMakeLists.txt` fetching/configuring (all MIT/zlib, pinned tags):
+     - Jolt Physics (`jrouwe/JoltPhysics`, tag `v5.2.0` or latest stable v5.x; enable `DOUBLE_PRECISION=OFF`, `FLOATING_POINT_EXCEPTIONS_ENABLED=OFF`, `USE_SSE4_2=ON` or safe x64 default, `TARGET_UNIT_TESTS=OFF`, `TARGET_HELLO_WORLD=OFF`, `TARGET_PERFORMANCE_TEST=OFF`, `TARGET_SAMPLES=OFF`, `TARGET_VIEWER=OFF`)
+     - SDL2 (`libsdl-org/SDL`, tag `release-2.30.11` or compatible stable 2.30.x, static or DLL copied post-build)
+     - Dear ImGui (`ocornut/imgui`, tag `v1.91.5`, compiled with `imgui_impl_sdl2` + `imgui_impl_opengl3`)
+     - Note: defer OpenAL Soft and Recast/Detour to M5 to keep M0 fast and minimal.
+   - `openck/engine/src/main.cpp`:
+     - Pure C++17 (zero Qt headers).
+     - CLI flags: `--version` (prints `openck_engine 3.0.0-m0` and exits 0), `--headless-ticks <N>` (initializes Jolt PhysicsSystem, spawns a static floor box + dynamic falling box at y=10, steps N ticks at 1/60s, prints final box Y position, verifies it fell and stopped on floor, exits 0 without opening a window!).
+     - Default GUI mode: opens SDL2 OpenGL 3.3+ core window (`OpenCK Engine 3.0 (M0)`), initializes Jolt + ImGui, renders clear background + falling physics cube stats in an ImGui overlay window, exits cleanly on Escape or window close.
+   - `openck/engine/tests/test_engine_m0.cpp`:
+     - Pure C++17 standalone test executable (NO QtTest!) verifying Jolt `PhysicsSystem` gravity drop matches kinematic expectation within tolerance and rests on static floor (`exit 0` on pass, non-zero on fail), registered via `add_test(...)`.
+2. Wire `add_subdirectory(engine)` in `openck/CMakeLists.txt` behind `OPENCK_BUILD_ENGINE` (default `ON`, Windows/MSVC x64 clean).
+3. Build `openck_engine` and `test_engine_m0` in `C:\Users\max\Projects\OpenCK\build` (`RelWithDebInfo`).
+
+REQUIRED VERIFICATION (run and paste exact stdout):
+1. `.\build\bin\RelWithDebInfo\openck_engine.exe --version`
+2. `.\build\bin\RelWithDebInfo\openck_engine.exe --headless-ticks 180`
+3. `.\build\bin\RelWithDebInfo\test_engine_m0.exe`
+4. `dumpbin /dependents .\build\bin\RelWithDebInfo\openck_engine.exe` (must show ZERO `Qt6*.dll` dependencies!)
+5. `git -C openck status --short`
+```
+
 ### 2026-10-31 — Five-game untouched round-trip is clean
 
 `test_fullscale_roundtrip` now loads, saves, and re-diffs every main master

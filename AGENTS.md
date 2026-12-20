@@ -213,3 +213,26 @@ build, which is what the LGPL dynamic-link clause intends.
 - Don't add a comment to a header file unless the comment explains
   *why*, not *what*. The user has asked repeatedly not to add filler
   comments.
+
+## OpenCK v3.0 — Clean-Room Non-Qt Engine (`openck_engine.exe`)
+
+- **Current baseline (`v2.1.0`+):** `openck.exe` (Qt 6 Editor) emits real
+  Gamebryo `20.2.0.7` `.nif` (`bsVersion 83`, verified 12/12 in Blender 4.2.5 +
+  `io_scene_niftools` v0.1.1), Skyrim SE `formVersion=44` `.esm`, and big-endian
+  PEX 3.2 `.pex` + `VMAD` Object property bindings (`885e210`). The current
+  `openck_player.exe` runtime is still **Qt 6 Widgets + OpenGL** (NOT
+  Bethesda's Gamebryo engine).
+- **v3.0 roadmap & worker prompts live in `REMAINING.md`** (section
+  `OpenCK v3.0 — Clean-Room Non-Qt Engine & Jolt Havok Replacement`). Always
+  check the active milestone status there before starting work and update it
+  when a milestone gate passes.
+- **Hard rules for v3.0 (`openck/engine/`):**
+  - `openck_engine.exe` must have **zero Qt6 dependencies** (verify via
+    `dumpbin /dependents`; zero `Qt6*.dll`).
+  - Use **Jolt Physics (MIT)** as the clean-room Havok replacement (with a real
+    `bhk*`/`hknp` shape translator and real `bhkCollisionObject` export).
+  - Never write stubs returning `true`, fake `NNIF` files, or unverified claims
+    about retail parity. Always run real verification gates (unit tests,
+    `dumpbin`, Blender NifTools, Python binary validators) and report limits
+    bluntly.
+
