@@ -762,13 +762,18 @@ public:
     void load(ESMReader& esm) override {}
 
     quint32 flags = 0;
-    quint16 baseSpell = 0;
-    quint16 fatigue = 0;
-    quint16 barterGold = 0;
+    quint16 baseSpell = 0;       // magickaOffset in Skyrim/FO4/Starfield 24-byte ACBS
+    quint16 fatigue = 0;         // staminaOffset in Skyrim/FO4/Starfield 24-byte ACBS
+    quint16 barterGold = 0;      // legacy 18-byte layout only
     qint16 level = 0;
     quint16 calcMin = 0;
     quint16 calcMax = 0;
     quint16 speedMult = 0;
+    quint16 dispositionBase = 0; // Skyrim/FO4/Starfield 24-byte ACBS (0x10)
+    quint16 templateFlags = 0;   // Skyrim/FO4/Starfield 24-byte ACBS (0x12)
+    quint16 healthOffset = 0;    // Skyrim/FO4/Starfield 24-byte ACBS (0x14)
+    quint16 bleedoutOverride = 0;// Skyrim/FO4/Starfield 24-byte ACBS (0x16)
+    bool extendedAcbs = false;   // true = 24-byte TES5/FO4/SF layout; false = legacy 18-byte layout
 
     QString name() const override { return QStringLiteral("Actor Base Data"); }
     QString className() const override { return QStringLiteral("TESActorBaseData"); }
@@ -783,14 +788,44 @@ public:
     {
         if (subrecordName == NAME('ACBS'))
         {
-            flags = esm.readType<quint32>();
-            baseSpell = esm.readType<quint16>();
-            fatigue = esm.readType<quint16>();
-            barterGold = esm.readType<quint16>();
-            level = esm.readType<qint16>();
-            calcMin = esm.readType<quint16>();
-            calcMax = esm.readType<quint16>();
-            speedMult = esm.readType<quint16>();
+            if (esm.subLeft() >= 24)
+            {
+                // UESP Skyrim/FO4/Starfield 24-byte ACBS layout (no barterGold).
+                flags = esm.readType<quint32>();
+                baseSpell = esm.readType<quint16>();
+                fatigue = esm.readType<quint16>();
+                barterGold = 0;
+                level = esm.readType<qint16>();
+                calcMin = esm.readType<quint16>();
+                calcMax = esm.readType<quint16>();
+                speedMult = esm.readType<quint16>();
+                dispositionBase = esm.readType<quint16>();
+                templateFlags = esm.readType<quint16>();
+                healthOffset = esm.readType<quint16>();
+                bleedoutOverride = esm.readType<quint16>();
+                extendedAcbs = true;
+                if (esm.subLeft() > 0)
+                    esm.skip(static_cast<int>(esm.subLeft()));
+            }
+            else
+            {
+                // Legacy 18-byte layout preserved for Oblivion/existing OpenCK plugins.
+                flags = esm.readType<quint32>();
+                baseSpell = esm.readType<quint16>();
+                fatigue = esm.readType<quint16>();
+                barterGold = esm.readType<quint16>();
+                level = esm.readType<qint16>();
+                calcMin = esm.readType<quint16>();
+                calcMax = esm.readType<quint16>();
+                speedMult = esm.subLeft() >= 2 ? esm.readType<quint16>() : 0;
+                dispositionBase = 0;
+                templateFlags = 0;
+                healthOffset = 0;
+                bleedoutOverride = 0;
+                extendedAcbs = false;
+                if (esm.subLeft() > 0)
+                    esm.skip(static_cast<int>(esm.subLeft()));
+            }
         }
     }
 
@@ -800,11 +835,25 @@ public:
         esm.writeType<quint32>(flags);
         esm.writeType<quint16>(baseSpell);
         esm.writeType<quint16>(fatigue);
-        esm.writeType<quint16>(barterGold);
-        esm.writeType<qint16>(level);
-        esm.writeType<quint16>(calcMin);
-        esm.writeType<quint16>(calcMax);
-        esm.writeType<quint16>(speedMult);
+        if (extendedAcbs)
+        {
+            esm.writeType<qint16>(level);
+            esm.writeType<quint16>(calcMin);
+            esm.writeType<quint16>(calcMax);
+            esm.writeType<quint16>(speedMult);
+            esm.writeType<quint16>(dispositionBase);
+            esm.writeType<quint16>(templateFlags);
+            esm.writeType<quint16>(healthOffset);
+            esm.writeType<quint16>(bleedoutOverride);
+        }
+        else
+        {
+            esm.writeType<quint16>(barterGold);
+            esm.writeType<qint16>(level);
+            esm.writeType<quint16>(calcMin);
+            esm.writeType<quint16>(calcMax);
+            esm.writeType<quint16>(speedMult);
+        }
         esm.endSubRecord();
     }
 
@@ -836,6 +885,9 @@ public:
         c->flags = flags; c->baseSpell = baseSpell; c->fatigue = fatigue;
         c->barterGold = barterGold; c->level = level;
         c->calcMin = calcMin; c->calcMax = calcMax; c->speedMult = speedMult;
+        c->dispositionBase = dispositionBase; c->templateFlags = templateFlags;
+        c->healthOffset = healthOffset; c->bleedoutOverride = bleedoutOverride;
+        c->extendedAcbs = extendedAcbs;
         return c;
     }
 
@@ -846,6 +898,9 @@ public:
         flags = o->flags; baseSpell = o->baseSpell; fatigue = o->fatigue;
         barterGold = o->barterGold; level = o->level;
         calcMin = o->calcMin; calcMax = o->calcMax; speedMult = o->speedMult;
+        dispositionBase = o->dispositionBase; templateFlags = o->templateFlags;
+        healthOffset = o->healthOffset; bleedoutOverride = o->bleedoutOverride;
+        extendedAcbs = o->extendedAcbs;
     }
 
     bool isEqualTo(const Component* other) const override
@@ -855,7 +910,12 @@ public:
         return flags == o->flags && baseSpell == o->baseSpell
             && fatigue == o->fatigue && barterGold == o->barterGold
             && level == o->level && calcMin == o->calcMin
-            && calcMax == o->calcMax && speedMult == o->speedMult;
+            && calcMax == o->calcMax && speedMult == o->speedMult
+            && dispositionBase == o->dispositionBase
+            && templateFlags == o->templateFlags
+            && healthOffset == o->healthOffset
+            && bleedoutOverride == o->bleedoutOverride
+            && extendedAcbs == o->extendedAcbs;
     }
 
     void mergeWith(const Component* other) override { copyFrom(other); }

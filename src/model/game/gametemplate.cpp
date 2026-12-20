@@ -23,6 +23,7 @@
 #include "../../../libs/files/esm/statrecord.hpp"
 #include "../../../libs/files/esm/Tes3record.hpp"
 #include "../../../libs/files/esm/weaprecord.hpp"
+#include "../../../libs/files/nif/nifblockfile.hpp"
 #include "../../../libs/files/nif/nifparser.hpp"
 
 #include <QDir>
@@ -593,23 +594,15 @@ Nif::TriShape makeCylinderShape(const QString& name,
 
 bool saveStarterNif(const QString& absPath, const QString& rootName, const QVector<Nif::TriShape>& shapes, QString* errorOut)
 {
-    Nif::NifParser parser;
-    auto* root = new Nif::Node();
-    root->name = rootName;
+    QVector<Nif::TriShape> prepared;
+    prepared.reserve(shapes.size());
     for (Nif::TriShape s : shapes)
     {
         if (s.normals.size() != s.vertices.size())
             s.recalculateNormals();
-        root->shapes.append(s);
+        prepared.append(s);
     }
-    parser.setRoot(root);
-    if (!parser.save(absPath))
-    {
-        if (errorOut)
-            *errorOut = QStringLiteral("Failed to save starter NIF '%1'.").arg(absPath);
-        return false;
-    }
-    return true;
+    return NifBlockFile::saveGamebryoStaticMesh(absPath, prepared, rootName, errorOut);
 }
 
 QByteArray makeZBytes(const QString& text)
@@ -2156,6 +2149,9 @@ GameTemplateResult GameTemplate::populateData(Data& data,
     }();
 
     // 9. NPCs
+    const bool useExtendedAcbs = (config.schemaFormat == GameFormat::Game::Skyrim
+        || config.schemaFormat == GameFormat::Game::Fallout4
+        || config.schemaFormat == GameFormat::Game::Starfield);
     auto addNpc = [&](const QString& edid, const QString& full, quint8 aggression,
                       quint32 hp, quint32 level, const QVector<quint32>& items, quint32 spellId) -> quint32 {
         NpcRecord npc;
@@ -2166,6 +2162,11 @@ GameTemplateResult GameTemplate::populateData(Data& data,
         npc.level = level;
         npc.acbs.level = static_cast<qint16>(level);
         npc.acbs.speedMult = 100;
+        if (auto* ab = static_cast<tescomponents::TESActorBaseData_Component*>(
+                npc.components.findByName(QStringLiteral("TESActorBaseData"))))
+        {
+            ab->extendedAcbs = useExtendedAcbs;
+        }
         npc.health = hp;
         npc.magicka = 80;
         npc.stamina = 100;

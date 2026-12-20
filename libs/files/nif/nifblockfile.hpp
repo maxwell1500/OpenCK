@@ -188,6 +188,13 @@ public:
     QByteArray serialize() const;
     bool save(const QString& path) const;
 
+    // Write a Gamebryo NIF v20.2.0.7 (userVersion=12, userVersion2=83, Skyrim
+    // LE/SE compatible) static mesh container from TriShape data.
+    static bool saveGamebryoStaticMesh(const QString& path,
+                                       const QVector<Nif::TriShape>& shapes,
+                                       const QString& rootName = QStringLiteral("SceneRoot"),
+                                       QString* errorOut = nullptr);
+
     // --- Keyframe codec -----------------------------------------------------
     // Real Bethesda layouts, not the internal dialect used by nifrecord.cpp.
     // The two data blocks differ per game generation, and both are decoded

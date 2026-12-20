@@ -33,6 +33,11 @@ void ESMWriter::setNextObjectId(quint32 nextObjectId)
     header.nextObjectID = nextObjectId;
 }
 
+void ESMWriter::setInternalVersion(quint32 v)
+{
+    header.internalVersion = v;
+}
+
 void ESMWriter::clearMasters()
 {
     header.masters.clear();
@@ -66,6 +71,7 @@ void ESMWriter::save(QIODevice& device)
 void ESMWriter::startRecord(NAME name, RecHeader header)
 {
     recordsWritten++;
+    m_wroteFullInCurrentRecord = false;
     if (m_tes3)
     {
         // TES3 record header: name(4) + size(4) + unknown(4) + flags(4).
@@ -77,6 +83,8 @@ void ESMWriter::startRecord(NAME name, RecHeader header)
         recPos = stream.device()->pos();
         return;
     }
+    if (header.version == 0 && m_defaultFormVersion != 0)
+        header.version = m_defaultFormVersion;
     recSizePos = stream.device()->pos() + static_cast<qint64>(sizeof(NAME));
     header.save(*this, swapName(name));
     recPos = stream.device()->pos();
@@ -92,6 +100,8 @@ void ESMWriter::endRecord()
 
 void ESMWriter::startSubRecord(NAME name)
 {
+    if (name == NAME('FULL'))
+        m_wroteFullInCurrentRecord = true;
     writeType<NAME>(swapName(name));
     subSizePos = stream.device()->pos();
     if (m_tes3)
@@ -175,6 +185,8 @@ void ESMWriter::writeSubZString(NAME name, const QString &str)
 
 void ESMWriter::writeRawSubRecord(const RawSubRecord& raw)
 {
+    if (raw.name == NAME('FULL'))
+        m_wroteFullInCurrentRecord = true;
     const qint32 size = static_cast<qint32>(raw.data.size());
     if (!m_tes3 && size > 0xFFFF)
     {

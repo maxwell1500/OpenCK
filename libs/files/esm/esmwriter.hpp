@@ -25,6 +25,10 @@ public:
     void setDescription(const QString& description);
     void setNumRecords(qint32 numRecords);
     void setNextObjectId(quint32 nextObjectId);
+    void setInternalVersion(quint32 v);
+    void setDefaultFormVersion(quint16 v) { m_defaultFormVersion = v; }
+    quint16 defaultFormVersion() const { return m_defaultFormVersion; }
+    bool wroteFullInCurrentRecord() const { return m_wroteFullInCurrentRecord; }
     void clearMasters();
     void addMaster(QString name, quint64 size = 0);
 
@@ -106,6 +110,8 @@ private:
     QByteArray buf;
     QDataStream stream;
     quint32 mFileFlags = 0;
+    quint16 m_defaultFormVersion = 0;
+    bool m_wroteFullInCurrentRecord = false;
     bool m_tes3 = false;
 };
 

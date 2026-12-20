@@ -2,11 +2,14 @@
 #include <QRegularExpression>
 #include <QRegularExpressionMatch>
 
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QSaveFile>
 #include <QSet>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <functional>
 
@@ -155,6 +158,24 @@ void appendQuat(QByteArray& out, const Nif::QuaternionKeyframe& q)
     appendF32(out, q.x);
     appendF32(out, q.y);
     appendF32(out, q.z);
+}
+
+void appendI32(QByteArray& out, qint32 v)
+{
+    appendU32(out, static_cast<quint32>(v));
+}
+
+void appendExportString(QByteArray& out, const QByteArray& ascii)
+{
+    appendU8(out, static_cast<quint8>(ascii.size() + 1));
+    out.append(ascii);
+    appendU8(out, 0u);
+}
+
+void appendSizedString(QByteArray& out, const QByteArray& ascii)
+{
+    appendU32(out, static_cast<quint32>(ascii.size()));
+    out.append(ascii);
 }
 
 // NIF ExportString: u8 length (including the NUL) + that many bytes. The
@@ -4344,6 +4365,412 @@ bool NifBlockFile::save(const QString& path) const
                       .arg(path, file.errorString()));
         return false;
     }
+    return true;
+}
+
+bool NifBlockFile::saveGamebryoStaticMesh(const QString& path,
+                                          const QVector<Nif::TriShape>& shapes,
+                                          const QString& rootName,
+                                          QString* errorOut)
+{
+    auto fail = [errorOut](const QString& msg) {
+        if (errorOut) *errorOut = msg;
+        LOG_ERROR(QStringLiteral("NifBlockFile::saveGamebryoStaticMesh: %1").arg(msg));
+        return false;
+    };
+
+    if (path.isEmpty())
+        return fail(QStringLiteral("output path is empty"));
+
+    if (static_cast<qint64>(shapes.size()) > (kMaxBlocks - 1) / 4)
+        return fail(QStringLiteral("too many shapes (%1)").arg(shapes.size()));
+
+    for (int i = 0; i < shapes.size(); ++i) {
+        const Nif::TriShape& shape = shapes.at(i);
+        if (shape.vertices.size() > 65535) {
+            return fail(QStringLiteral("shape %1 has %2 vertices (max 65535)")
+                            .arg(i).arg(shape.vertices.size()));
+        }
+        if (shape.indices.size() % 3 != 0) {
+            return fail(QStringLiteral("shape %1 has %2 indices (not a multiple of 3)")
+                            .arg(i).arg(shape.indices.size()));
+        }
+        const int triCount = shape.indices.size() / 3;
+        if (triCount > 65535) {
+            return fail(QStringLiteral("shape %1 has %2 triangles (max 65535)")
+                            .arg(i).arg(triCount));
+        }
+        const unsigned int vertCount = static_cast<unsigned int>(shape.vertices.size());
+        for (int j = 0; j < shape.indices.size(); ++j) {
+            const unsigned int idx = shape.indices.at(j);
+            if (idx >= vertCount) {
+                return fail(QStringLiteral("shape %1 index %2 (%3) out of range (vertex count %4)")
+                                .arg(i).arg(j).arg(idx).arg(vertCount));
+            }
+        }
+    }
+
+    // Build deduplicated string table starting with rootName at index 0.
+    QVector<QByteArray> stringTable;
+    QHash<QByteArray, qint32> stringIndex;
+    auto internString = [&](const QString& s) -> qint32 {
+        const QByteArray bytes = s.toLatin1();
+        auto it = stringIndex.constFind(bytes);
+        if (it != stringIndex.constEnd())
+            return it.value();
+        const qint32 idx = static_cast<qint32>(stringTable.size());
+        stringTable.append(bytes);
+        stringIndex.insert(bytes, idx);
+        return idx;
+    };
+
+    const QString effectiveRootName = rootName.isEmpty()
+        ? QStringLiteral("SceneRoot")
+        : rootName;
+    const qint32 rootNameIdx = internString(effectiveRootName);
+
+    QVector<qint32> shapeNameIndices;
+    shapeNameIndices.reserve(shapes.size());
+    for (int i = 0; i < shapes.size(); ++i) {
+        const QString shapeName = shapes.at(i).name.isEmpty()
+            ? QStringLiteral("Shape_%1").arg(i)
+            : shapes.at(i).name;
+        shapeNameIndices.append(internString(shapeName));
+    }
+
+    quint32 maxStringLen = 0;
+    for (const QByteArray& s : stringTable)
+        maxStringLen = std::max(maxStringLen, static_cast<quint32>(s.size()));
+    if (maxStringLen > static_cast<quint32>(kMaxStringLength)) {
+        return fail(QStringLiteral("string table entry length %1 exceeds max %2")
+                        .arg(maxStringLen).arg(kMaxStringLength));
+    }
+
+    const int numShapes = shapes.size();
+    const quint32 numBlocks = static_cast<quint32>(1 + 4 * numShapes);
+
+    QStringList blockTypes;
+    blockTypes.append(QStringLiteral("NiNode"));
+    if (numShapes > 0) {
+        blockTypes.append(QStringLiteral("NiTriShape"));
+        blockTypes.append(QStringLiteral("NiTriShapeData"));
+        blockTypes.append(QStringLiteral("BSLightingShaderProperty"));
+        blockTypes.append(QStringLiteral("BSShaderTextureSet"));
+    }
+
+    QVector<quint16> blockTypeIndices;
+    blockTypeIndices.reserve(static_cast<int>(numBlocks));
+    blockTypeIndices.append(0u);
+    for (int i = 0; i < numShapes; ++i) {
+        blockTypeIndices.append(1u);
+        blockTypeIndices.append(2u);
+        blockTypeIndices.append(3u);
+        blockTypeIndices.append(4u);
+    }
+
+    QVector<QByteArray> blockPayloads;
+    blockPayloads.reserve(static_cast<int>(numBlocks));
+
+    auto appendIdentityRotation = [](QByteArray& buf) {
+        appendF32(buf, 1.0f); appendF32(buf, 0.0f); appendF32(buf, 0.0f);
+        appendF32(buf, 0.0f); appendF32(buf, 1.0f); appendF32(buf, 0.0f);
+        appendF32(buf, 0.0f); appendF32(buf, 0.0f); appendF32(buf, 1.0f);
+    };
+
+    // Block 0: Root NiNode
+    {
+        QByteArray node;
+        node.reserve(80 + 4 * numShapes);
+        appendI32(node, rootNameIdx);
+        appendU32(node, 0u);  // numExtraData
+        appendI32(node, -1);  // controller
+        appendU32(node, 14u); // flags (4-byte uint32 required for bsVersion = 83)
+        appendVec3(node, Nif::Vector3{0.0f, 0.0f, 0.0f});
+        appendIdentityRotation(node);
+        appendF32(node, 1.0f); // scale
+        appendI32(node, -1);   // collisionObject
+        appendU32(node, static_cast<quint32>(numShapes));
+        for (int i = 0; i < numShapes; ++i)
+            appendI32(node, 1 + i * 4);
+        appendU32(node, 0u); // numEffects
+        blockPayloads.append(node);
+    }
+
+    // Per-shape blocks: NiTriShape, NiTriShapeData, BSLightingShaderProperty, BSShaderTextureSet
+    for (int i = 0; i < numShapes; ++i) {
+        const Nif::TriShape& shape = shapes.at(i);
+        const qint32 shapeBlockIdx = 1 + i * 4;
+        const qint32 dataBlockIdx = shapeBlockIdx + 1;
+        const qint32 shaderBlockIdx = shapeBlockIdx + 2;
+        const qint32 texSetBlockIdx = shapeBlockIdx + 3;
+
+        // 1. NiTriShape
+        {
+            QByteArray triShape;
+            triShape.reserve(97);
+            appendI32(triShape, shapeNameIndices.at(i));
+            appendU32(triShape, 0u);  // numExtraData
+            appendI32(triShape, -1);  // controller
+            appendU32(triShape, 14u); // flags (4-byte uint32 required for bsVersion = 83)
+            appendVec3(triShape, shape.transform.position);
+
+            bool rotValid = true;
+            bool rotAllZero = true;
+            for (int row = 0; row < 3 && rotValid; ++row) {
+                for (int col = 0; col < 3; ++col) {
+                    const float val = shape.transform.rotation(row, col);
+                    if (!std::isfinite(val)) {
+                        rotValid = false;
+                        break;
+                    }
+                    if (val != 0.0f)
+                        rotAllZero = false;
+                }
+            }
+            if (rotValid && !rotAllZero) {
+                for (int row = 0; row < 3; ++row)
+                    for (int col = 0; col < 3; ++col)
+                        appendF32(triShape, shape.transform.rotation(row, col));
+            } else {
+                appendIdentityRotation(triShape);
+            }
+
+            const float scale = (std::isfinite(shape.transform.scale) && shape.transform.scale != 0.0f)
+                ? shape.transform.scale
+                : 1.0f;
+            appendF32(triShape, scale);
+            appendI32(triShape, -1);             // collisionObject
+            appendI32(triShape, dataBlockIdx);   // dataRef
+            appendI32(triShape, -1);             // skinInstanceRef
+            appendU32(triShape, 0u);             // numMaterials
+            appendI32(triShape, -1);             // activeMaterial
+            appendU8(triShape, 0u);              // materialNeedsUpdate
+            appendI32(triShape, shaderBlockIdx); // bsProperties[0]
+            appendI32(triShape, -1);             // bsProperties[1]
+            blockPayloads.append(triShape);
+        }
+
+        // 2. NiTriShapeData
+        {
+            const int vCount = shape.vertices.size();
+            const quint16 numVerts = static_cast<quint16>(vCount);
+            const quint16 numTris = static_cast<quint16>(shape.indices.size() / 3);
+            const bool hasUvs = (vCount > 0) && (shape.uvs.size() == vCount);
+            const bool hasProvidedNormals = (shape.normals.size() == vCount);
+            const bool hasColors = (shape.colors.size() == vCount);
+
+            QVector<Nif::Vector3> computedNormals;
+            if (!hasProvidedNormals && vCount > 0) {
+                computedNormals.fill(Nif::Vector3{0.0f, 0.0f, 0.0f}, vCount);
+                for (int t = 0; t + 2 < shape.indices.size(); t += 3) {
+                    const int i0 = static_cast<int>(shape.indices.at(t));
+                    const int i1 = static_cast<int>(shape.indices.at(t + 1));
+                    const int i2 = static_cast<int>(shape.indices.at(t + 2));
+                    const Nif::Vector3& p0 = shape.vertices.at(i0);
+                    const Nif::Vector3& p1 = shape.vertices.at(i1);
+                    const Nif::Vector3& p2 = shape.vertices.at(i2);
+                    const float e1x = p1.x - p0.x;
+                    const float e1y = p1.y - p0.y;
+                    const float e1z = p1.z - p0.z;
+                    const float e2x = p2.x - p0.x;
+                    const float e2y = p2.y - p0.y;
+                    const float e2z = p2.z - p0.z;
+                    const float nx = e1y * e2z - e1z * e2y;
+                    const float ny = e1z * e2x - e1x * e2z;
+                    const float nz = e1x * e2y - e1y * e2x;
+                    computedNormals[i0].x += nx;
+                    computedNormals[i0].y += ny;
+                    computedNormals[i0].z += nz;
+                    computedNormals[i1].x += nx;
+                    computedNormals[i1].y += ny;
+                    computedNormals[i1].z += nz;
+                    computedNormals[i2].x += nx;
+                    computedNormals[i2].y += ny;
+                    computedNormals[i2].z += nz;
+                }
+                for (int v = 0; v < vCount; ++v) {
+                    Nif::Vector3& n = computedNormals[v];
+                    const float lenSq = n.x * n.x + n.y * n.y + n.z * n.z;
+                    if (!std::isfinite(lenSq) || lenSq < 1e-16f) {
+                        n = Nif::Vector3{0.0f, 0.0f, 1.0f};
+                    } else {
+                        const float invLen = 1.0f / std::sqrt(lenSq);
+                        n.x *= invLen;
+                        n.y *= invLen;
+                        n.z *= invLen;
+                    }
+                }
+            }
+
+            Nif::Vector3 center{0.0f, 0.0f, 0.0f};
+            float radius = 0.0f;
+            if (vCount > 0) {
+                Nif::Vector3 minV = shape.vertices.at(0);
+                Nif::Vector3 maxV = shape.vertices.at(0);
+                for (int v = 1; v < vCount; ++v) {
+                    const Nif::Vector3& p = shape.vertices.at(v);
+                    minV.x = std::min(minV.x, p.x);
+                    minV.y = std::min(minV.y, p.y);
+                    minV.z = std::min(minV.z, p.z);
+                    maxV.x = std::max(maxV.x, p.x);
+                    maxV.y = std::max(maxV.y, p.y);
+                    maxV.z = std::max(maxV.z, p.z);
+                }
+                center.x = 0.5f * (minV.x + maxV.x);
+                center.y = 0.5f * (minV.y + maxV.y);
+                center.z = 0.5f * (minV.z + maxV.z);
+                float maxDistSq = 0.0f;
+                for (int v = 0; v < vCount; ++v) {
+                    const Nif::Vector3& p = shape.vertices.at(v);
+                    const float dx = p.x - center.x;
+                    const float dy = p.y - center.y;
+                    const float dz = p.z - center.z;
+                    maxDistSq = std::max(maxDistSq, dx * dx + dy * dy + dz * dz);
+                }
+                radius = std::sqrt(maxDistSq);
+            }
+
+            QByteArray geom;
+            appendI32(geom, 0);                    // groupId
+            appendU16(geom, numVerts);             // numVertices
+            appendU8(geom, 0u);                    // keepFlags
+            appendU8(geom, 0u);                    // compressFlags
+            appendU8(geom, 1u);                    // hasVertices
+            for (int v = 0; v < vCount; ++v)
+                appendVec3(geom, shape.vertices.at(v));
+            appendU16(geom, hasUvs ? 1u : 0u);     // bsDataFlags
+            appendU32(geom, 0u);                   // materialCrc
+            appendU8(geom, 1u);                    // hasNormals
+            const QVector<Nif::Vector3>& normals = hasProvidedNormals ? shape.normals : computedNormals;
+            for (int v = 0; v < vCount; ++v)
+                appendVec3(geom, normals.at(v));
+            appendVec3(geom, center);              // bounding sphere center
+            appendF32(geom, radius);               // bounding sphere radius
+            appendU8(geom, 1u);                    // hasVertexColors
+            for (int v = 0; v < vCount; ++v) {
+                const Nif::Color4 c = hasColors ? shape.colors.at(v) : shape.baseColor;
+                appendF32(geom, c.r);
+                appendF32(geom, c.g);
+                appendF32(geom, c.b);
+                appendF32(geom, c.a);
+            }
+            if (hasUvs) {
+                for (int v = 0; v < vCount; ++v) {
+                    const Nif::Vector2& uv = shape.uvs.at(v);
+                    appendF32(geom, uv.u);
+                    appendF32(geom, uv.v);
+                }
+            }
+            appendU16(geom, 0u);                                    // consistencyFlags
+            appendI32(geom, -1);                                    // additionalDataRef
+            appendU16(geom, numTris);                               // numTriangles
+            appendU32(geom, static_cast<quint32>(numTris) * 3u);    // numTrianglePoints
+            appendU8(geom, 1u);                                     // hasTriangles
+            for (unsigned int idx : shape.indices)
+                appendU16(geom, static_cast<quint16>(idx));
+            appendU16(geom, 0u);                                    // numMatchGroups
+            blockPayloads.append(geom);
+        }
+
+        // 3. BSLightingShaderProperty (100 bytes for bsVersion = 83)
+        {
+            QByteArray shader;
+            shader.reserve(100);
+            appendU32(shader, 0u);           // shaderType
+            appendI32(shader, -1);           // nameIdx
+            appendU32(shader, 0u);           // numExtraData
+            appendI32(shader, -1);           // controller
+            appendU32(shader, 0x80400003u);  // sf1
+            appendU32(shader, 0x00000021u);  // sf2 (ZBuffer_Write | Vertex_Colors)
+            appendF32(shader, 0.0f);         // uvOffset.u
+            appendF32(shader, 0.0f);         // uvOffset.v
+            appendF32(shader, 1.0f);         // uvScale.u
+            appendF32(shader, 1.0f);         // uvScale.v
+            appendI32(shader, texSetBlockIdx); // textureSetRef
+            appendF32(shader, shape.emissionColor.r);
+            appendF32(shader, shape.emissionColor.g);
+            appendF32(shader, shape.emissionColor.b);
+            appendF32(shader, 1.0f);         // emissiveMultiple
+            appendU32(shader, 0u);           // textureClampMode
+            appendF32(shader, qBound(0.0f, shape.opacity, 1.0f));
+            appendF32(shader, 1.0f);         // refractionStrength
+            appendF32(shader, qBound(1.0f, shape.specularExponent, 999.0f));
+            const bool specZero = (shape.specularColor.r == 0.0f
+                                && shape.specularColor.g == 0.0f
+                                && shape.specularColor.b == 0.0f);
+            appendF32(shader, specZero ? 1.0f : shape.specularColor.r);
+            appendF32(shader, specZero ? 1.0f : shape.specularColor.g);
+            appendF32(shader, specZero ? 1.0f : shape.specularColor.b);
+            appendF32(shader, 1.0f);         // specStrength
+            appendF32(shader, 0.0f);         // lightingEffect1
+            appendF32(shader, 0.0f);         // lightingEffect2
+            blockPayloads.append(shader);
+        }
+
+        // 4. BSShaderTextureSet (9 texture slots)
+        {
+            QByteArray texSet;
+            appendU32(texSet, 9u);
+            appendSizedString(texSet, shape.texture.toLatin1());
+            for (int slot = 1; slot < 9; ++slot)
+                appendU32(texSet, 0u);
+            blockPayloads.append(texSet);
+        }
+    }
+
+    // Serialize header + block payloads + root footer.
+    QByteArray out;
+    out.append("Gamebryo File Format, Version 20.2.0.7\n", 39);
+    appendU32(out, 0x14020007u); // version
+    appendU8(out, 1u);           // endian (little-endian)
+    appendU32(out, 12u);         // userVersion
+    appendU32(out, numBlocks);   // numBlocks
+    appendU32(out, 83u);         // userVersion2 (Skyrim bs_version = 83)
+
+    // Export info: 3 short NUL-terminated strings prefixed with uint8(len + 1).
+    appendExportString(out, QByteArrayLiteral("OpenCK"));
+    appendExportString(out, QByteArray());
+    appendExportString(out, QByteArray());
+
+    // Block types table.
+    appendU16(out, static_cast<quint16>(blockTypes.size()));
+    for (const QString& type : blockTypes)
+        appendSizedString(out, type.toLatin1());
+
+    // Block type indices.
+    for (quint16 ti : blockTypeIndices)
+        appendU16(out, ti);
+
+    // Block sizes.
+    for (const QByteArray& payload : blockPayloads)
+        appendU32(out, static_cast<quint32>(payload.size()));
+
+    // String table.
+    appendU32(out, static_cast<quint32>(stringTable.size()));
+    appendU32(out, maxStringLen);
+    for (const QByteArray& s : stringTable)
+        appendSizedString(out, s);
+
+    // Groups.
+    appendU32(out, 0u); // numGroups
+
+    // Block payloads.
+    for (const QByteArray& payload : blockPayloads)
+        out.append(payload);
+
+    // Footer: 1 root pointing at block 0.
+    appendU32(out, 1u); // numRoots
+    appendI32(out, 0);  // root[0]
+
+    const QString parentDir = QFileInfo(path).absolutePath();
+    if (!parentDir.isEmpty() && !QDir().mkpath(parentDir))
+        return fail(QStringLiteral("cannot create directory '%1'").arg(parentDir));
+
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly))
+        return fail(QStringLiteral("cannot open '%1' for writing: %2").arg(path, file.errorString()));
+    if (file.write(out) != out.size() || !file.commit())
+        return fail(QStringLiteral("failed to write '%1': %2").arg(path, file.errorString()));
     return true;
 }
 

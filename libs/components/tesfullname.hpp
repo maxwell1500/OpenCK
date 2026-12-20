@@ -37,7 +37,15 @@ public:
     static QString staticClassName() { return QStringLiteral("TESFullName"); }
 
     void load(ESMReader& esm) override { (void)esm; }
-    void save(ESMWriter& esm) const override { (void)esm; }
+    void save(ESMWriter& esm) const override
+    {
+        // Guard against duplicate FULL subrecords when a record (e.g. WATR)
+        // writes FULL directly before calling components.saveAll(esm).
+        if (!fullName.isEmpty() && !esm.wroteFullInCurrentRecord())
+        {
+            esm.writeSubZString(NAME('FULL'), fullName);
+        }
+    }
 
     std::vector<std::unique_ptr<EditorProperty>> createEditorProperties() override
     {

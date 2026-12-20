@@ -107,8 +107,64 @@ void Document::save(const QString& savePath)
     // Set the full TES4 header BEFORE the TES4 record is written, or the
     // MAST/version/author fields never reach the file.
     const auto& readerHeader = data->getReaderHeader();
-    writer.setFileFlags(mFileFlags);
-    writer.setVersion(readerHeader.version > 0.0f ? readerHeader.version : 1.0f);
+    const GameFormat::Game game = data->currentGame();
+    if (game != GameFormat::Game::Morrowind)
+    {
+        quint32 fileFlags = mFileFlags;
+        if (savePath.endsWith(QStringLiteral(".esm"), Qt::CaseInsensitive)
+            && (fileFlags & (FileFlag::Master | FileFlag::LightMaster)) == 0)
+        {
+            fileFlags |= static_cast<quint32>(FileFlag::Master);
+        }
+        writer.setFileFlags(fileFlags);
+
+        float defaultVersion = 1.0f;
+        quint16 defaultFormVersion = 0;
+        quint32 defaultInternalVersion = 0;
+        switch (game)
+        {
+        case GameFormat::Game::Skyrim:
+            defaultVersion = 1.7f;
+            defaultFormVersion = 44;
+            defaultInternalVersion = 1;
+            break;
+        case GameFormat::Game::Fallout4:
+            defaultVersion = 1.0f;
+            defaultFormVersion = 131;
+            defaultInternalVersion = 1;
+            break;
+        case GameFormat::Game::Starfield:
+            defaultVersion = 0.96f;
+            defaultFormVersion = 569;
+            defaultInternalVersion = 1;
+            break;
+        case GameFormat::Game::Oblivion:
+        default:
+            defaultVersion = 1.0f;
+            defaultFormVersion = 0;
+            defaultInternalVersion = 0;
+            break;
+        }
+
+        // Only apply per-game defaults when saving a brand-new/blank header
+        // so loaded retail plugins preserve their exact version/formVersion/INTV.
+        const bool hasLoadedHeader =
+            (readerHeader.recHeader.size != 0 || readerHeader.recHeader.id != 0);
+        writer.setVersion(hasLoadedHeader
+            ? (readerHeader.version > 0.0f ? readerHeader.version : defaultVersion)
+            : defaultVersion);
+        writer.setDefaultFormVersion(hasLoadedHeader
+            ? readerHeader.recHeader.version
+            : defaultFormVersion);
+        writer.setInternalVersion(hasLoadedHeader
+            ? readerHeader.internalVersion
+            : defaultInternalVersion);
+    }
+    else
+    {
+        writer.setFileFlags(mFileFlags);
+        writer.setVersion(readerHeader.version > 0.0f ? readerHeader.version : 1.0f);
+    }
     if (!readerHeader.author.isEmpty())
         writer.setAuthor(readerHeader.author);
     if (!readerHeader.description.isEmpty())
@@ -120,7 +176,7 @@ void Document::save(const QString& savePath)
     }
     LOG_INFO(QString("Writing header with %1 master files").arg(readerHeader.masters.size()));
 
-    if (data->currentGame() == GameFormat::Game::Morrowind)
+    if (game == GameFormat::Game::Morrowind)
     {
         writer.setTes3(true);
         writer.setTes3FileType(readerHeader.tes3FileType);
