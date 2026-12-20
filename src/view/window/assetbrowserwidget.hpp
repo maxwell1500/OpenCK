@@ -31,6 +31,7 @@ public:
     ~AssetBrowserWidget();
 
     void setDataDirectories(const QStringList& dirs);
+    void setProjectRoot(const QString& projectDir);
 
 signals:
     void assetSelected(const QString& filePath, const QString& fileType);
@@ -77,11 +78,14 @@ private:
     QPlainTextEdit* mPipelineLog;
     AssetToolCliBridge* mCliBridge;
     QStringList mDataDirs;
-    enum class FilterMode { All, Models, Textures, Sounds };
+    enum class FilterMode { All, Models, Textures, Sounds, Scripts, Plugins };
     FilterMode mCurrentFilter;
     QStringList mModelExts;
     QStringList mTextureExts;
     QStringList mSoundExts;
+    QStringList mScriptExts;
+    QStringList mPluginExts;
+    QString mProjectRoot;
 
     QMap<QString, QStringList> mDependencies;
     QMap<QString, QPixmap> mThumbnailCache;

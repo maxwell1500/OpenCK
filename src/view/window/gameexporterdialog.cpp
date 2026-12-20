@@ -1,9 +1,12 @@
 #include "gameexporterdialog.hpp"
 
+#include "../../model/game/gameproject.hpp"
 #include "../../model/world/data.hpp"
 #include "../../../libs/files/esm/gameformat.hpp"
 
+#include <QBrush>
 #include <QCheckBox>
+#include <QColor>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDesktopServices>
@@ -15,11 +18,13 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QStandardPaths>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -56,6 +61,104 @@ QString defaultExportOutputDir(const QString& slug)
     return QDir(base).filePath(QStringLiteral("OpenCK/Exports/%1").arg(slug));
 }
 
+QString normalizedPathKey(const QString& path)
+{
+    if (path.trimmed().isEmpty())
+        return QString();
+    return QDir::cleanPath(QDir::fromNativeSeparators(path.trimmed())).toLower();
+}
+
+QString findProjectManifestPath(const QString& pluginPath, const QString& sourceDataDir)
+{
+    QStringList candidateDirs;
+    auto addDirAndParent = [&candidateDirs](const QString& rawDir) {
+        const QString trimmed = rawDir.trimmed();
+        if (trimmed.isEmpty())
+            return;
+        const QDir dir(QDir::fromNativeSeparators(trimmed));
+        const QString clean = QDir::cleanPath(dir.absolutePath());
+        if (!candidateDirs.contains(clean, Qt::CaseInsensitive))
+            candidateDirs.append(clean);
+        QDir parent = dir;
+        if (parent.cdUp())
+        {
+            const QString parentClean = QDir::cleanPath(parent.absolutePath());
+            if (!candidateDirs.contains(parentClean, Qt::CaseInsensitive))
+                candidateDirs.append(parentClean);
+        }
+    };
+
+    if (!sourceDataDir.trimmed().isEmpty())
+        addDirAndParent(sourceDataDir);
+    if (!pluginPath.trimmed().isEmpty())
+        addDirAndParent(QFileInfo(QDir::fromNativeSeparators(pluginPath.trimmed())).absolutePath());
+
+    for (const QString& dir : candidateDirs)
+    {
+        const QString manifest = GameProject::defaultManifestPath(dir);
+        if (!manifest.isEmpty() && QFileInfo::exists(manifest) && QFileInfo(manifest).isFile())
+            return manifest;
+    }
+    return QString();
+}
+
+QString deriveDefaultProjectDirForSave(const QString& pluginPath, const QString& sourceDataDir)
+{
+    QString baseDir = sourceDataDir.trimmed();
+    if (baseDir.isEmpty() && !pluginPath.trimmed().isEmpty())
+        baseDir = QFileInfo(QDir::fromNativeSeparators(pluginPath.trimmed())).absolutePath();
+    if (baseDir.isEmpty())
+        return QString();
+
+    QDir dir(QDir::fromNativeSeparators(baseDir));
+    if (dir.dirName().compare(QStringLiteral("Data"), Qt::CaseInsensitive) == 0 && dir.cdUp())
+        return QDir::cleanPath(dir.absolutePath());
+    return QDir::cleanPath(dir.absolutePath());
+}
+
+QString resolveRelativePathIfExists(const QString& rawPath, const QStringList& baseDirs)
+{
+    const QString trimmed = rawPath.trimmed();
+    if (trimmed.isEmpty())
+        return QString();
+    const QString cleanRaw = QDir::fromNativeSeparators(trimmed);
+    const QFileInfo fi(cleanRaw);
+    if (fi.isAbsolute())
+        return QDir::cleanPath(cleanRaw);
+
+    for (const QString& baseDir : baseDirs)
+    {
+        if (baseDir.trimmed().isEmpty())
+            continue;
+        const QString candidate = QDir::cleanPath(QDir(baseDir).filePath(cleanRaw));
+        if (QFileInfo::exists(candidate))
+            return candidate;
+    }
+    if (!baseDirs.isEmpty() && !baseDirs.first().trimmed().isEmpty())
+        return QDir::cleanPath(QDir(baseDirs.first()).filePath(cleanRaw));
+    return QDir::cleanPath(cleanRaw);
+}
+
+QString toProjectRelativeIfInside(const QString& baseDir, const QString& absPath)
+{
+    const QString cleanPath = QDir::cleanPath(QDir::fromNativeSeparators(absPath.trimmed()));
+    if (cleanPath.isEmpty() || baseDir.trimmed().isEmpty())
+        return cleanPath;
+
+    QString cleanBase = QDir::cleanPath(QDir(baseDir).absolutePath());
+    QString cleanCand = QDir::cleanPath(QFileInfo(cleanPath).absoluteFilePath());
+#ifdef Q_OS_WIN
+    const bool inside = cleanCand.toLower().startsWith(
+        (cleanBase.endsWith(QLatin1Char('/')) ? cleanBase : cleanBase + QLatin1Char('/')).toLower());
+#else
+    const bool inside = cleanCand.startsWith(
+        cleanBase.endsWith(QLatin1Char('/')) ? cleanBase : cleanBase + QLatin1Char('/'));
+#endif
+    if (inside)
+        return QDir(cleanBase).relativeFilePath(cleanCand);
+    return cleanPath;
+}
+
 } // namespace
 
 // ============================================================================
@@ -75,6 +178,7 @@ GameExporterDialog::GameExporterDialog(const QString& pluginPath,
     : QDialog(parent)
     , mLoadedData(loadedData)
 {
+    mInitializing = true;
     setupUi();
 
     if (!pluginPath.isEmpty())
@@ -86,6 +190,10 @@ GameExporterDialog::GameExporterDialog(const QString& pluginPath,
     if (!initialStartCell.isEmpty())
         setStartCell(initialStartCell);
 
+    mInitializing = false;
+
+    tryLoadProjectManifest();
+    refreshModPluginsStatus();
     refreshOwnershipStatus();
     updateActionButtons();
 }
@@ -93,7 +201,7 @@ GameExporterDialog::GameExporterDialog(const QString& pluginPath,
 void GameExporterDialog::setupUi()
 {
     setWindowTitle(tr("Build Standalone Game Executable (.exe)"));
-    resize(680, 620);
+    resize(700, 760);
 
     auto* mainLayout = new QVBoxLayout(this);
 
@@ -210,6 +318,47 @@ void GameExporterDialog::setupUi()
 
     mainLayout->addWidget(metaGroup);
 
+    // Creator Add-on Mods (Optional) section
+    auto* modsGroup = new QGroupBox(tr("Creator Add-on Mods (Optional)"), this);
+    auto* modsLayout = new QHBoxLayout(modsGroup);
+    mModPluginsList = new QListWidget(this);
+    mModPluginsList->setObjectName(QStringLiteral("modPluginsList"));
+    mModPluginsList->setMinimumHeight(68);
+    mModPluginsList->setMaximumHeight(110);
+    mModPluginsList->setAlternatingRowColors(true);
+    modsLayout->addWidget(mModPluginsList, 1);
+
+    auto* modBtnCol = new QVBoxLayout();
+    modBtnCol->setSpacing(4);
+    mAddModBtn = new QPushButton(tr("Add Mod..."), this);
+    mAddModBtn->setObjectName(QStringLiteral("addModButton"));
+    mRemoveModBtn = new QPushButton(tr("Remove"), this);
+    mRemoveModBtn->setObjectName(QStringLiteral("removeModButton"));
+    mMoveModUpBtn = new QPushButton(tr("Up"), this);
+    mMoveModUpBtn->setObjectName(QStringLiteral("moveModUpButton"));
+    mMoveModDownBtn = new QPushButton(tr("Down"), this);
+    mMoveModDownBtn->setObjectName(QStringLiteral("moveModDownButton"));
+    modBtnCol->addWidget(mAddModBtn);
+    modBtnCol->addWidget(mRemoveModBtn);
+    modBtnCol->addWidget(mMoveModUpBtn);
+    modBtnCol->addWidget(mMoveModDownBtn);
+    modBtnCol->addStretch();
+    modsLayout->addLayout(modBtnCol);
+    mainLayout->addWidget(modsGroup);
+
+    auto* manifestRow = new QHBoxLayout();
+    mProjectManifestLabel = new QLabel(tr("Project Manifest: No project.json detected."), this);
+    mProjectManifestLabel->setObjectName(QStringLiteral("projectManifestLabel"));
+    mProjectManifestLabel->setWordWrap(true);
+    mProjectManifestLabel->setStyleSheet(QStringLiteral(
+        "QLabel { color: #8b949e; font-size: 11px; padding: 1px 4px; }"));
+    mSaveProjectCheck = new QCheckBox(tr("Save settings to project.json on Export"), this);
+    mSaveProjectCheck->setObjectName(QStringLiteral("saveProjectCheck"));
+    mSaveProjectCheck->setChecked(false);
+    manifestRow->addWidget(mProjectManifestLabel, 1);
+    manifestRow->addWidget(mSaveProjectCheck);
+    mainLayout->addLayout(manifestRow);
+
     mScriptingRuntimeLabel = new QLabel(
         tr("Scripting Runtime: ObScript::VM is live for runtime scripts and dialogue conditions; "
            "Papyrus::VM handles core Papyrus scripts."),
@@ -243,6 +392,9 @@ void GameExporterDialog::setupUi()
     mExportBtn->setObjectName(QStringLiteral("exportButton"));
     mExportBtn->setDefault(true);
 
+    mSaveProjectBtn = new QPushButton(tr("Save Settings to project.json"), this);
+    mSaveProjectBtn->setObjectName(QStringLiteral("saveProjectButton"));
+
     mOpenFolderBtn = new QPushButton(tr("Open Output Folder"), this);
     mOpenFolderBtn->setObjectName(QStringLiteral("openFolderButton"));
     mOpenFolderBtn->setEnabled(false);
@@ -254,6 +406,7 @@ void GameExporterDialog::setupUi()
     mCloseBtn = new QPushButton(tr("Close"), this);
 
     btnRow->addWidget(mExportBtn);
+    btnRow->addWidget(mSaveProjectBtn);
     btnRow->addWidget(mOpenFolderBtn);
     btnRow->addWidget(mLaunchBtn);
     btnRow->addStretch();
@@ -268,10 +421,17 @@ void GameExporterDialog::setupUi()
     connect(mPluginEdit, &QLineEdit::textChanged, this, &GameExporterDialog::refreshOwnershipStatus);
     connect(mTitleEdit, &QLineEdit::textChanged, this, &GameExporterDialog::onTitleChanged);
     connect(mSlugEdit, &QLineEdit::textEdited, this, &GameExporterDialog::onSlugEdited);
+    connect(mAddModBtn, &QPushButton::clicked, this, &GameExporterDialog::addModPlugin);
+    connect(mRemoveModBtn, &QPushButton::clicked, this, &GameExporterDialog::removeSelectedModPlugin);
+    connect(mMoveModUpBtn, &QPushButton::clicked, this, &GameExporterDialog::moveModPluginUp);
+    connect(mMoveModDownBtn, &QPushButton::clicked, this, &GameExporterDialog::moveModPluginDown);
+    connect(mModPluginsList, &QListWidget::currentRowChanged, this, &GameExporterDialog::updateModButtons);
+    connect(mSaveProjectBtn, &QPushButton::clicked, this, &GameExporterDialog::saveSettingsToProject);
     connect(mExportBtn, &QPushButton::clicked, this, &GameExporterDialog::runExport);
     connect(mOpenFolderBtn, &QPushButton::clicked, this, &GameExporterDialog::openOutputFolder);
     connect(mLaunchBtn, &QPushButton::clicked, this, &GameExporterDialog::launchExportedGame);
     connect(mCloseBtn, &QPushButton::clicked, this, &QDialog::accept);
+    updateModButtons();
 }
 
 void GameExporterDialog::setPluginPath(const QString& pluginPath)
@@ -291,12 +451,21 @@ void GameExporterDialog::setPluginPath(const QString& pluginPath)
             mOutputDirEdit->setText(QDir::toNativeSeparators(defaultExportOutputDir(slug)));
         }
     }
-    refreshOwnershipStatus();
+    if (!mInitializing)
+    {
+        tryLoadProjectManifest();
+        refreshOwnershipStatus();
+    }
 }
 
 void GameExporterDialog::setSourceDataDir(const QString& dataDir)
 {
     mSourceDataEdit->setText(QDir::toNativeSeparators(dataDir));
+    if (!mInitializing)
+    {
+        tryLoadProjectManifest();
+        refreshOwnershipStatus();
+    }
 }
 
 void GameExporterDialog::setLoadedData(Data* data)
@@ -417,6 +586,399 @@ void GameExporterDialog::onSlugEdited()
     mSlugManuallyEdited = !mSlugEdit->text().trimmed().isEmpty();
 }
 
+void GameExporterDialog::addModPlugin()
+{
+    const QString initialDir = mSourceDataEdit->text().trimmed();
+    const QStringList paths = QFileDialog::getOpenFileNames(
+        this,
+        tr("Select Creator Add-on Mod Plugin(s)"),
+        initialDir,
+        tr("Plugin Files (*.esp *.esm);;All Files (*)"));
+    if (paths.isEmpty())
+        return;
+
+    for (const QString& path : paths)
+        addModPluginEntry(path);
+
+    refreshModPluginsStatus();
+    refreshOwnershipStatus();
+}
+
+void GameExporterDialog::removeSelectedModPlugin()
+{
+    const int row = mModPluginsList->currentRow();
+    if (row < 0)
+        return;
+    delete mModPluginsList->takeItem(row);
+    refreshModPluginsStatus();
+    refreshOwnershipStatus();
+}
+
+void GameExporterDialog::moveModPluginUp()
+{
+    const int row = mModPluginsList->currentRow();
+    if (row <= 0)
+        return;
+    QListWidgetItem* item = mModPluginsList->takeItem(row);
+    mModPluginsList->insertItem(row - 1, item);
+    mModPluginsList->setCurrentRow(row - 1);
+    updateModButtons();
+}
+
+void GameExporterDialog::moveModPluginDown()
+{
+    const int row = mModPluginsList->currentRow();
+    if (row < 0 || row >= mModPluginsList->count() - 1)
+        return;
+    QListWidgetItem* item = mModPluginsList->takeItem(row);
+    mModPluginsList->insertItem(row + 1, item);
+    mModPluginsList->setCurrentRow(row + 1);
+    updateModButtons();
+}
+
+void GameExporterDialog::updateModButtons()
+{
+    const int row = mModPluginsList->currentRow();
+    const int count = mModPluginsList->count();
+    mRemoveModBtn->setEnabled(row >= 0);
+    mMoveModUpBtn->setEnabled(row > 0);
+    mMoveModDownBtn->setEnabled(row >= 0 && row < count - 1);
+}
+
+void GameExporterDialog::setModPlugins(const QStringList& modPaths)
+{
+    mModPluginsList->clear();
+    for (const QString& path : modPaths)
+        addModPluginEntry(path);
+    refreshModPluginsStatus();
+}
+
+QStringList GameExporterDialog::modPluginPaths() const
+{
+    QStringList out;
+    out.reserve(mModPluginsList->count());
+    for (int i = 0; i < mModPluginsList->count(); ++i)
+    {
+        const QString p = mModPluginsList->item(i)->data(Qt::UserRole).toString().trimmed();
+        if (!p.isEmpty())
+            out.append(p);
+    }
+    return out;
+}
+
+void GameExporterDialog::addModPluginEntry(const QString& modPath)
+{
+    const QString clean = QDir::cleanPath(QDir::fromNativeSeparators(modPath.trimmed()));
+    if (clean.isEmpty())
+        return;
+
+    const QString key = normalizedPathKey(clean);
+    for (int i = 0; i < mModPluginsList->count(); ++i)
+    {
+        if (normalizedPathKey(mModPluginsList->item(i)->data(Qt::UserRole).toString()) == key)
+            return;
+    }
+
+    auto* item = new QListWidgetItem(mModPluginsList);
+    item->setData(Qt::UserRole, clean);
+    updateModPluginItemStatus(item);
+}
+
+bool GameExporterDialog::updateModPluginItemStatus(QListWidgetItem* item)
+{
+    if (!item)
+        return false;
+
+    const QString modPath = item->data(Qt::UserRole).toString().trimmed();
+    const QFileInfo fi(modPath);
+    const QString fileName = fi.fileName().isEmpty() ? modPath : fi.fileName();
+    const QString ext = fi.suffix().toLower();
+    const QString nativePath = QDir::toNativeSeparators(modPath);
+
+    const bool isReservedRetail =
+        GameExporter::isBlockedRetailPackageFile(fileName)
+        || (!fi.symLinkTarget().isEmpty()
+            && GameExporter::isBlockedRetailPackageFile(QFileInfo(fi.symLinkTarget()).fileName()))
+        || (!fi.canonicalFilePath().isEmpty()
+            && GameExporter::isBlockedRetailPackageFile(QFileInfo(fi.canonicalFilePath()).fileName()));
+
+    if (!fi.exists() || !fi.isFile())
+    {
+        if (isReservedRetail)
+        {
+            item->setText(tr("[Blocked - Reserved Retail] %1").arg(fileName));
+            item->setForeground(QColor(QStringLiteral("#ffa198")));
+            item->setBackground(QColor(QStringLiteral("#3d181a")));
+            item->setToolTip(tr("Blocked: '%1' is a reserved retail master and cannot be bundled.\nPath: %2")
+                                 .arg(fileName, nativePath));
+            return false;
+        }
+        item->setText(tr("[Missing] %1").arg(fileName));
+        item->setForeground(QColor(QStringLiteral("#d29922")));
+        item->setBackground(QBrush());
+        item->setToolTip(tr("Mod plugin file not found; exporter will skip it with a warning.\nPath: %1")
+                             .arg(nativePath));
+        return false;
+    }
+
+    if (ext != QLatin1String("esp") && ext != QLatin1String("esm"))
+    {
+        item->setText(tr("[Unsupported] %1").arg(fileName));
+        item->setForeground(QColor(QStringLiteral("#d29922")));
+        item->setBackground(QBrush());
+        item->setToolTip(tr("Unsupported extension '.%1' (expected .esp or .esm); exporter will skip it.\nPath: %2")
+                             .arg(ext, nativePath));
+        return false;
+    }
+
+    const GameOwnershipGuard::OwnershipCheckResult check =
+        GameOwnershipGuard::verifyExecutionAllowed(modPath);
+
+    if (!check.allowed)
+    {
+        item->setText(tr("[Blocked - Unowned] %1").arg(fileName));
+        item->setForeground(QColor(QStringLiteral("#ffa198")));
+        item->setBackground(QColor(QStringLiteral("#3d181a")));
+        item->setToolTip(tr("Blocked by Ownership Guard: %1\nPath: %2")
+                             .arg(check.reason, nativePath));
+        return true;
+    }
+
+    if (isReservedRetail)
+    {
+        item->setText(tr("[Blocked - Reserved Retail] %1").arg(fileName));
+        item->setForeground(QColor(QStringLiteral("#ffa198")));
+        item->setBackground(QColor(QStringLiteral("#3d181a")));
+        item->setToolTip(tr("Reserved retail master '%1' (%2) will NOT be bundled as an add-on mod.\nPath: %3")
+                             .arg(fileName, check.verificationSource, nativePath));
+        return false;
+    }
+
+    if (check.requirement == GameOwnershipGuard::OwnershipRequirement::OriginalStandalone)
+    {
+        item->setText(tr("[OK - Standalone] %1").arg(fileName));
+        item->setForeground(QColor(QStringLiteral("#7ee787")));
+        item->setBackground(QBrush());
+        item->setToolTip(tr("Original standalone add-on mod (zero retail masters).\nPath: %1")
+                             .arg(nativePath));
+    }
+    else
+    {
+        item->setText(tr("[OK - Retail Licensed] %1").arg(fileName));
+        item->setForeground(QColor(QStringLiteral("#79c0ff")));
+        item->setBackground(QBrush());
+        item->setToolTip(tr("Requires licensed retail master '%1' (verified via %2).\nPath: %3")
+                             .arg(check.matchedRetailMaster, check.verificationSource, nativePath));
+    }
+    return false;
+}
+
+void GameExporterDialog::refreshModPluginsStatus()
+{
+    bool anyBlocked = false;
+    for (int i = 0; i < mModPluginsList->count(); ++i)
+    {
+        if (updateModPluginItemStatus(mModPluginsList->item(i)))
+            anyBlocked = true;
+    }
+    mHasBlockedModPlugin = anyBlocked;
+    updateModButtons();
+}
+
+void GameExporterDialog::tryLoadProjectManifest()
+{
+    const QString manifestPath = findProjectManifestPath(
+        mPluginEdit->text().trimmed(),
+        mSourceDataEdit->text().trimmed());
+
+    if (manifestPath.isEmpty())
+    {
+        if (mProjectJsonPath.isEmpty())
+        {
+            mProjectManifestLabel->setText(tr("Project Manifest: No project.json detected."));
+            mSaveProjectCheck->setChecked(false);
+        }
+        return;
+    }
+
+    if (normalizedPathKey(manifestPath) == normalizedPathKey(mProjectJsonPath))
+        return;
+
+    GameProject proj;
+    QString err;
+    if (!GameProject::loadFromFile(manifestPath, &proj, &err))
+    {
+        mProjectManifestLabel->setText(
+            tr("Project Manifest: Failed to load '%1' (%2).")
+                .arg(QDir::toNativeSeparators(manifestPath), err));
+        return;
+    }
+
+    mProjectJsonPath = manifestPath;
+    const QString projectDir = QFileInfo(manifestPath).absolutePath();
+    QString effectiveDataDir = QDir::fromNativeSeparators(mSourceDataEdit->text().trimmed());
+    if (effectiveDataDir.isEmpty() && !proj.workspaceDataDir.trimmed().isEmpty())
+        effectiveDataDir = QDir::cleanPath(QDir::fromNativeSeparators(proj.workspaceDataDir.trimmed()));
+    else if (effectiveDataDir.isEmpty())
+        effectiveDataDir = QFileInfo(QDir::fromNativeSeparators(mPluginEdit->text().trimmed())).absolutePath();
+
+    const QStringList resolveBases = { effectiveDataDir, projectDir };
+
+    {
+        const QSignalBlocker bPlugin(mPluginEdit);
+        if (mPluginEdit->text().trimmed().isEmpty() && !proj.pluginFileName.trimmed().isEmpty())
+        {
+            const QString resolvedPlugin = resolveRelativePathIfExists(proj.pluginFileName, resolveBases);
+            mPluginEdit->setText(QDir::toNativeSeparators(resolvedPlugin));
+        }
+    }
+    if (mSourceDataEdit->text().trimmed().isEmpty() && !proj.workspaceDataDir.trimmed().isEmpty())
+        mSourceDataEdit->setText(QDir::toNativeSeparators(proj.workspaceDataDir.trimmed()));
+
+    {
+        const QSignalBlocker bTitle(mTitleEdit);
+        if (!proj.title.trimmed().isEmpty())
+            mTitleEdit->setText(proj.title.trimmed());
+    }
+
+    if (!proj.slug.trimmed().isEmpty())
+    {
+        mSlugEdit->setText(proj.slug.trimmed());
+        mSlugManuallyEdited = true;
+    }
+    else if (!proj.title.trimmed().isEmpty())
+    {
+        mSlugEdit->setText(GameExporter::slugify(proj.title.trimmed()));
+        mSlugManuallyEdited = false;
+    }
+
+    if (!proj.author.trimmed().isEmpty())
+        mAuthorEdit->setText(proj.author.trimmed());
+    if (!proj.version.trimmed().isEmpty())
+        mVersionEdit->setText(proj.version.trimmed());
+    if (proj.schemaFormat != GameFormat::Game::Unknown)
+        mSchemaCombo->setCurrentIndex(schemaComboIndexForFormat(proj.schemaFormat));
+
+    const int genreIdx = mGenreCombo->findData(proj.genre.trimmed().toLower());
+    if (genreIdx >= 0)
+        mGenreCombo->setCurrentIndex(genreIdx);
+
+    if (!proj.startCell.trimmed().isEmpty())
+        setStartCell(proj.startCell.trimmed());
+
+    if (!proj.exportOutputDir.trimmed().isEmpty())
+        mOutputDirEdit->setText(QDir::toNativeSeparators(proj.exportOutputDir.trimmed()));
+
+    if (!proj.customIconPath.trimmed().isEmpty())
+    {
+        const QString iconResolved = resolveRelativePathIfExists(proj.customIconPath, resolveBases);
+        mIconEdit->setText(QDir::toNativeSeparators(iconResolved));
+    }
+    if (!proj.customSplashPath.trimmed().isEmpty())
+    {
+        const QString splashResolved = resolveRelativePathIfExists(proj.customSplashPath, resolveBases);
+        mSplashEdit->setText(QDir::toNativeSeparators(splashResolved));
+    }
+
+    QStringList resolvedMods;
+    for (const QString& mod : proj.modPlugins)
+    {
+        if (!mod.trimmed().isEmpty())
+            resolvedMods.append(resolveRelativePathIfExists(mod, resolveBases));
+    }
+    setModPlugins(resolvedMods);
+
+    mSaveProjectCheck->setChecked(true);
+    mProjectManifestLabel->setText(
+        tr("Project Manifest: Synced with %1").arg(QDir::toNativeSeparators(manifestPath)));
+}
+
+void GameExporterDialog::saveSettingsToProject()
+{
+    saveSettingsToProjectInternal(/*interactive=*/true);
+}
+
+bool GameExporterDialog::saveSettingsToProjectInternal(bool interactive)
+{
+    const QString pluginPath = QDir::fromNativeSeparators(mPluginEdit->text().trimmed());
+    const QString sourceDataDir = QDir::fromNativeSeparators(mSourceDataEdit->text().trimmed());
+
+    QString manifestPath = mProjectJsonPath;
+    if (manifestPath.isEmpty())
+        manifestPath = findProjectManifestPath(pluginPath, sourceDataDir);
+    if (manifestPath.isEmpty())
+    {
+        const QString projectDir = deriveDefaultProjectDirForSave(pluginPath, sourceDataDir);
+        if (projectDir.isEmpty())
+        {
+            if (interactive)
+            {
+                QMessageBox::warning(this, tr("Save Project Settings"),
+                                     tr("Select a plugin or source Data directory before saving project.json."));
+            }
+            return false;
+        }
+        manifestPath = GameProject::defaultManifestPath(projectDir);
+    }
+
+    GameProject proj;
+    if (QFileInfo::exists(manifestPath))
+        GameProject::loadFromFile(manifestPath, &proj);
+
+    proj.title = mTitleEdit->text().trimmed();
+    proj.slug = mSlugEdit->text().trimmed();
+    proj.author = mAuthorEdit->text().trimmed();
+    proj.version = mVersionEdit->text().trimmed().isEmpty()
+        ? QStringLiteral("1.0.0")
+        : mVersionEdit->text().trimmed();
+    proj.schemaFormat = GameTemplate::schemaFromIndex(mSchemaCombo->currentIndex());
+    proj.schemaName = mSchemaCombo->currentText().trimmed();
+    proj.genre = mGenreCombo->currentData().toString();
+
+    if (!sourceDataDir.isEmpty())
+        proj.workspaceDataDir = QDir::cleanPath(sourceDataDir);
+    else if (proj.workspaceDataDir.isEmpty() && !pluginPath.isEmpty())
+        proj.workspaceDataDir = QDir::cleanPath(QFileInfo(pluginPath).absolutePath());
+
+    if (!pluginPath.isEmpty())
+        proj.pluginFileName = toProjectRelativeIfInside(proj.workspaceDataDir, pluginPath);
+
+    proj.startCell = mStartCellCombo->currentText().trimmed();
+    proj.exportOutputDir = QDir::fromNativeSeparators(mOutputDirEdit->text().trimmed());
+    proj.customIconPath = QDir::fromNativeSeparators(mIconEdit->text().trimmed());
+    proj.customSplashPath = QDir::fromNativeSeparators(mSplashEdit->text().trimmed());
+
+    QStringList savedMods;
+    for (const QString& modPath : modPluginPaths())
+        savedMods.append(toProjectRelativeIfInside(proj.workspaceDataDir, modPath));
+    proj.modPlugins = savedMods;
+
+    QString err;
+    if (!proj.saveToFile(manifestPath, &err))
+    {
+        if (interactive)
+        {
+            QMessageBox::warning(this, tr("Save Project Settings Failed"),
+                                 tr("Failed to save '%1': %2").arg(QDir::toNativeSeparators(manifestPath), err));
+        }
+        else if (mLogEdit)
+        {
+            mLogEdit->appendPlainText(tr("Warning: Failed to sync project.json: %1").arg(err));
+        }
+        return false;
+    }
+
+    mProjectJsonPath = manifestPath;
+    mSaveProjectCheck->setChecked(true);
+    mProjectManifestLabel->setText(
+        tr("Project Manifest: Synced with %1").arg(QDir::toNativeSeparators(manifestPath)));
+    if (interactive && mAuditSummaryLabel)
+        mAuditSummaryLabel->setText(tr("Saved settings to %1").arg(QDir::toNativeSeparators(manifestPath)));
+    if (mLogEdit)
+        mLogEdit->appendPlainText(tr("Synced settings to project.json: %1").arg(QDir::toNativeSeparators(manifestPath)));
+    return true;
+}
+
 void GameExporterDialog::refreshOwnershipStatus()
 {
     const QString pluginPath = mPluginEdit->text().trimmed();
@@ -439,27 +1001,38 @@ void GameExporterDialog::refreshOwnershipStatus()
     const GameOwnershipGuard::OwnershipCheckResult check =
         GameOwnershipGuard::verifyExecutionAllowed(pluginPath);
 
-    if (check.allowed && check.requirement == GameOwnershipGuard::OwnershipRequirement::OriginalStandalone)
+    if (!check.allowed)
+    {
+        mOwnershipBadge->setText(tr("Blocked by Ownership Guard: %1").arg(check.reason));
+        mOwnershipBadge->setStyleSheet(QStringLiteral(
+            "QLabel { background-color: #3d181a; color: #ffa198; border: 1px solid #f85149; border-radius: 4px; }"));
+        mExportBtn->setEnabled(false);
+        return;
+    }
+
+    if (mHasBlockedModPlugin)
+    {
+        mOwnershipBadge->setText(tr("Blocked by Ownership Guard: One or more add-on mod plugins require an unowned retail master. Remove blocked mods to export."));
+        mOwnershipBadge->setStyleSheet(QStringLiteral(
+            "QLabel { background-color: #3d181a; color: #ffa198; border: 1px solid #f85149; border-radius: 4px; }"));
+        mExportBtn->setEnabled(false);
+        return;
+    }
+
+    if (check.requirement == GameOwnershipGuard::OwnershipRequirement::OriginalStandalone)
     {
         mOwnershipBadge->setText(tr("Standalone Original Game: Allowed on any PC (zero retail masters)."));
         mOwnershipBadge->setStyleSheet(QStringLiteral(
             "QLabel { background-color: #163322; color: #7ee787; border: 1px solid #2ea043; border-radius: 4px; }"));
         mExportBtn->setEnabled(true);
     }
-    else if (check.allowed)
+    else
     {
         mOwnershipBadge->setText(tr("Licensed Retail Dependency Verified (%1 via %2): Export allowed; retail archives/masters will NOT be bundled.")
                                      .arg(check.matchedRetailMaster, check.verificationSource));
         mOwnershipBadge->setStyleSheet(QStringLiteral(
             "QLabel { background-color: #122d44; color: #79c0ff; border: 1px solid #388bfd; border-radius: 4px; }"));
         mExportBtn->setEnabled(true);
-    }
-    else
-    {
-        mOwnershipBadge->setText(tr("Blocked by Ownership Guard: %1").arg(check.reason));
-        mOwnershipBadge->setStyleSheet(QStringLiteral(
-            "QLabel { background-color: #3d181a; color: #ffa198; border: 1px solid #f85149; border-radius: 4px; }"));
-        mExportBtn->setEnabled(false);
     }
 }
 
@@ -478,11 +1051,14 @@ void GameExporterDialog::runExport()
     opts.genre = mGenreCombo->currentData().toString();
     opts.iconPath = QDir::fromNativeSeparators(mIconEdit->text().trimmed());
     opts.splashPath = QDir::fromNativeSeparators(mSplashEdit->text().trimmed());
+    opts.modPlugins = modPluginPaths();
     opts.bundleAssets = mBundleAssetsCheck->isChecked();
     opts.createPortableZip = mPortableZipCheck->isChecked();
 
     mProgressBar->setValue(15);
     mLogEdit->clear();
+    if (mSaveProjectCheck && mSaveProjectCheck->isChecked())
+        saveSettingsToProjectInternal(/*interactive=*/false);
     mLogEdit->appendPlainText(tr("Running GameOwnershipGuard preflight check..."));
 
     mLastResult = GameExporter::exportGame(opts);

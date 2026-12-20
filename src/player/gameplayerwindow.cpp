@@ -215,6 +215,8 @@ void GamePlayerWindow::setupUi()
     auto* topRow = new QHBoxLayout();
     m_notifLabel = new QLabel(m_hudOverlay);
     m_notifLabel->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    m_notifLabel->setWordWrap(true);
+    m_notifLabel->setMaximumWidth(560);
     m_notifLabel->setStyleSheet(QStringLiteral(
         "color: #f6e7a8; background: rgba(12, 14, 18, 130); padding: 6px 10px; border-radius: 4px; font-weight: 600;"));
     m_notifLabel->setVisible(false);
@@ -660,6 +662,7 @@ bool GamePlayerWindow::startFromGameJson(const QString& gameJsonPath,
     m_titleSubheading->setText(QStringLiteral("[%1] Cell: %2").arg(genreTag, m_runtime->currentCellName()));
     m_titleContinueBtn->setEnabled(QFileInfo::exists(quickSavePath()));
 
+    applyGenreAtmosphere();
     syncViewportFromCell();
     syncHud();
     setOverlayMode(m_showTitleOnStart ? OverlayMode::TitleScreen : OverlayMode::Playing);
@@ -683,6 +686,7 @@ bool GamePlayerWindow::startFromPlugin(const QString& pluginPath,
     m_titleSubheading->setText(QStringLiteral("Cell: %1").arg(m_runtime->currentCellName()));
     m_titleContinueBtn->setEnabled(QFileInfo::exists(quickSavePath()));
 
+    applyGenreAtmosphere();
     syncViewportFromCell();
     syncHud();
     setOverlayMode(m_showTitleOnStart ? OverlayMode::TitleScreen : OverlayMode::Playing);
@@ -690,6 +694,39 @@ bool GamePlayerWindow::startFromPlugin(const QString& pluginPath,
         setPointerLocked(true);
     m_tickTimer->start();
     return true;
+}
+
+void GamePlayerWindow::applyGenreAtmosphere()
+{
+    if (!m_viewport)
+        return;
+
+    const QString genre = m_runtime->genreMode();
+    m_viewport->setSkyEnabled(true);
+    if (genre == QLatin1String("shooter"))
+    {
+        // Cool slate-steel sci-fi / tactical key lighting with readable ambient fill
+        m_viewport->setTimeOfDay(NifViewportWidget::TimeOfDay::Night);
+        m_viewport->setCellLighting(QVector3D(0.42f, 0.48f, 0.56f),
+                                    QVector3D(0.86f, 0.92f, 1.00f),
+                                    QVector3D(-0.35f, 0.85f, 0.45f));
+    }
+    else if (genre == QLatin1String("hybrid"))
+    {
+        // Warm amber-dusk frontier palette
+        m_viewport->setTimeOfDay(NifViewportWidget::TimeOfDay::Sunset);
+        m_viewport->setCellLighting(QVector3D(0.48f, 0.44f, 0.46f),
+                                    QVector3D(1.00f, 0.78f, 0.58f),
+                                    QVector3D(0.70f, 0.45f, 0.42f));
+    }
+    else
+    {
+        // Warm sunlit fantasy RPG golden-hour palette
+        m_viewport->setTimeOfDay(NifViewportWidget::TimeOfDay::Morning);
+        m_viewport->setCellLighting(QVector3D(0.56f, 0.53f, 0.48f),
+                                    QVector3D(1.00f, 0.90f, 0.74f),
+                                    QVector3D(-0.45f, 0.70f, 0.55f));
+    }
 }
 
 void GamePlayerWindow::syncViewportFromCell()
@@ -1238,7 +1275,10 @@ void GamePlayerWindow::performQuickLoad()
     }
     QString err;
     if (m_runtime->loadFromJson(path, &err))
+    {
+        applyGenreAtmosphere();
         syncViewportFromCell();
+    }
     else
         m_runtime->showMessage(QStringLiteral("Load failed: %1").arg(err));
     syncHud();

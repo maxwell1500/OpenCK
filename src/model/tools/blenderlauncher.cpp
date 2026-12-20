@@ -253,6 +253,74 @@ bool BlenderLauncher::isNifCompatibleVersion(const QString& version)
     return versionNum >= 404;
 }
 
+QString BlenderLauncher::addonGuidanceSummary(const BlenderInfo& info)
+{
+    if (info.path.trimmed().isEmpty()) {
+        return QStringLiteral(
+            "Blender was not found. Install Blender 4.x (4.4+ recommended) from "
+            "https://www.blender.org/download/, then install the PyNifly addon "
+            "(Edit > Preferences > Add-ons > Install from Disk) for NIF import/export, "
+            "or set your Blender executable path in Settings > Preferences > Blender.");
+    }
+
+    int majorVersion = 0;
+    const int versionNum = parseVersionNumber(info.version);
+    if (versionNum > 0) {
+        majorVersion = versionNum / 100;
+    } else {
+        bool ok = false;
+        const int parsedMajor = info.version.trimmed().toInt(&ok);
+        if (ok && parsedMajor > 0)
+            majorVersion = parsedMajor;
+    }
+
+    const QString verLabel = info.version.trimmed().isEmpty()
+        ? QStringLiteral("Blender")
+        : QStringLiteral("Blender %1").arg(info.version.trimmed());
+
+    if (info.nifAddonName.contains(QStringLiteral("PyNifly"), Qt::CaseInsensitive)) {
+        return QStringLiteral(
+            "%1 with PyNifly detected — ready for NIF round-tripping.")
+            .arg(verLabel);
+    }
+
+    if (info.nifAddonName.contains(QStringLiteral("NifTools"), Qt::CaseInsensitive)) {
+        if (majorVersion >= 4) {
+            return QStringLiteral(
+                "%1 with NifTools (io_scene_niftools) detected. Upstream io_scene_niftools "
+                "is incompatible with Blender 4.x because Blender 4.0 removed Object.face_maps. "
+                "Switch to PyNifly for NIF round-tripping in Blender 4.x, or use Blender 3.6 LTS "
+                "if legacy NifTools is required.")
+                .arg(verLabel);
+        }
+        return QStringLiteral(
+            "%1 with NifTools (io_scene_niftools) detected. Legacy NifTools works with "
+            "Blender 3.6 LTS, while PyNifly is recommended for Blender 4.x workflows "
+            "(Blender 4.0 removed Object.face_maps).")
+            .arg(verLabel);
+    }
+
+    if (info.nifAddonName.trimmed().isEmpty()) {
+        if (majorVersion >= 4) {
+            return QStringLiteral(
+                "%1 detected, but no NIF addon is installed. Download the latest PyNifly "
+                "release zip, install it via Edit > Preferences > Add-ons > Install from Disk, "
+                "enable it, and rescan. Avoid legacy io_scene_niftools on Blender 4.x "
+                "(incompatible due to removed Object.face_maps).")
+                .arg(verLabel);
+        }
+        return QStringLiteral(
+            "%1 detected, but no NIF addon is installed. Install the PyNifly addon "
+            "(Edit > Preferences > Add-ons > Install from Disk), enable it, and rescan "
+            "for NIF round-tripping.")
+            .arg(verLabel);
+    }
+
+    return QStringLiteral(
+        "%1 with %2 detected and configured for NIF editing.")
+        .arg(verLabel, info.nifAddonName.trimmed());
+}
+
 bool BlenderLauncher::openInBlender(const QString& filePath, const QString& blenderPath)
 {
     QString actualBlenderPath = blenderPath;

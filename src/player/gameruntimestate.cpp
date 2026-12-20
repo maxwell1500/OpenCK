@@ -41,6 +41,10 @@ constexpr float kWalkSpeed = 240.0f;
 constexpr float kSprintMultiplier = 1.55f;
 constexpr float kGravity = 980.0f;
 constexpr float kJumpVelocity = 380.0f;
+constexpr float kPapyrusUpdateInterval = 0.25f;
+constexpr int kScriptWatchdogInstructions = 10000;
+constexpr float kNpcAttackAnimDuration = 0.28f;
+constexpr float kNpcDeathAnimDuration = 0.35f;
 
 QString decodeZBytes(const QByteArray& raw)
 {
@@ -281,6 +285,107 @@ bool isHealSpellName(const QString& idOrName)
         || lower.contains(QLatin1String("ward"));
 }
 
+bool isPapyrusSource(const QString& source)
+{
+    const int n = source.size();
+    int i = 0;
+
+    while (i < n)
+    {
+        const QChar c = source[i];
+        if (c.isSpace())
+        {
+            ++i;
+            continue;
+        }
+        const QChar next = (i + 1 < n) ? source[i + 1] : QChar();
+        if (c == QLatin1Char(';') && next == QLatin1Char('/'))
+        {
+            i += 2;
+            while (i + 1 < n && !(source[i] == QLatin1Char('/') && source[i + 1] == QLatin1Char(';')))
+                ++i;
+            i = (i + 1 < n) ? i + 2 : n;
+            continue;
+        }
+        if (c == QLatin1Char('/') && next == QLatin1Char('-'))
+        {
+            i += 2;
+            while (i + 1 < n && !(source[i] == QLatin1Char('-') && source[i + 1] == QLatin1Char('/')))
+                ++i;
+            i = (i + 1 < n) ? i + 2 : n;
+            continue;
+        }
+        if (c == QLatin1Char('{'))
+        {
+            ++i;
+            while (i < n && source[i] != QLatin1Char('}'))
+                ++i;
+            if (i < n)
+                ++i;
+            continue;
+        }
+        if (c == QLatin1Char(';'))
+        {
+            while (i < n && source[i] != QLatin1Char('\n'))
+                ++i;
+            continue;
+        }
+        break;
+    }
+
+    if (i >= n)
+        return false;
+
+    const QString rest = source.mid(i);
+    if (rest.startsWith(QLatin1String("scriptname"), Qt::CaseInsensitive))
+    {
+        constexpr int kLen = 10;
+        if (rest.size() == kLen || rest[kLen].isSpace())
+            return true;
+    }
+
+    if (rest.startsWith(QLatin1String("event"), Qt::CaseInsensitive)
+        && rest.size() > 5
+        && rest[5].isSpace()
+        && rest[5] != QLatin1Char('\n'))
+    {
+        int j = 5;
+        while (j < rest.size() && rest[j].isSpace() && rest[j] != QLatin1Char('\n'))
+            ++j;
+        const QString afterEvent = rest.mid(j);
+        static const QLatin1String kEvents[] = {
+            QLatin1String("oninit"),
+            QLatin1String("onactivate"),
+            QLatin1String("onupdate"),
+            QLatin1String("ondeath")
+        };
+        for (const QLatin1String& ev : kEvents)
+        {
+            if (afterEvent.startsWith(ev, Qt::CaseInsensitive))
+            {
+                const int endPos = ev.size();
+                if (afterEvent.size() == endPos
+                    || afterEvent[endPos].isSpace()
+                    || afterEvent[endPos] == QLatin1Char('('))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+QString papyrusScriptKey(const QString& editorId, const QString& scriptName, int index)
+{
+    if (!editorId.isEmpty())
+        return editorId;
+    if (!scriptName.isEmpty())
+        return scriptName;
+    return QStringLiteral("papyrus_%1").arg(index);
+}
+
 } // namespace
 
 GameRuntimeState::GameRuntimeState(QObject* parent)
@@ -446,6 +551,11 @@ bool GameRuntimeState::loadPluginInternal(const QString& pluginPath,
     m_questIdxByFormId.clear();
     m_scripts.clear();
     m_fragmentLocals.clear();
+    m_papyrusFragments.clear();
+    m_papyrusFragmentStates.clear();
+    m_scriptDiagnostics.clear();
+    m_seenRuntimeDiagnostics.clear();
+    m_papyrusUpdateAccum = 0.0f;
 
     m_currentCellEditorId.clear();
     m_currentCellName.clear();
@@ -884,12 +994,7 @@ void GameRuntimeState::indexTes3Records()
             const QString src = firstSubString(rec.rawSubRecords, NAME('SCTX'));
             if (src.trimmed().isEmpty())
                 continue;
-            ScriptRuntime rt;
-            rt.editorId = rec.editorId;
-            rt.source = src;
-            rt.unit = ObScript::VM::compileSource(src, false);
-            rt.locals = rt.unit.defaultLocals;
-            m_scripts.append(std::move(rt));
+            registerScriptRecord(rec.editorId, src);
         }
     }
 
@@ -1210,12 +1315,7 @@ void GameRuntimeState::indexTes4Records()
             m_scriptNameByFormId.insert(s.formId, s.editorId);
         if (s.scriptText.trimmed().isEmpty())
             continue;
-        ScriptRuntime rt;
-        rt.editorId = s.editorId;
-        rt.source = s.scriptText;
-        rt.unit = ObScript::VM::compileSource(s.scriptText, false);
-        rt.locals = rt.unit.defaultLocals;
-        m_scripts.append(std::move(rt));
+        registerScriptRecord(s.editorId, s.scriptText);
     }
 
     const auto& souns = m_data->getSounCollection();
@@ -1366,6 +1466,7 @@ void GameRuntimeState::enterTes3Cell(const QString& cellEditorId, const QVector3
             npc.wanderTarget = cur.position;
             npc.wanderTimer = 2.0f + float((npc.refFormId % 5u)) * 0.6f;
             npc.strafeDir = (npc.refFormId & 1u) ? 1.0f : -1.0f;
+            npc.animPhase = float(npc.refFormId % 100u) * 0.0628f;
             npc.ranged = (m_genreMode == QLatin1String("shooter"));
             for (const QString& itemName : n.itemNames)
             {
@@ -1384,6 +1485,7 @@ void GameRuntimeState::enterTes3Cell(const QString& cellEditorId, const QVector3
                 npc.health = ps.health;
                 npc.hostile = ps.hostile;
                 npc.dead = ps.dead;
+                npc.deathAnimProgress = npc.dead ? 1.0f : 0.0f;
                 cur.position = ps.position;
                 cur.rotation = ps.rotation;
             }
@@ -1561,6 +1663,7 @@ void GameRuntimeState::enterTes4Cell(quint32 cellFormId, const QVector3D* spawnP
             npc.wanderTarget = ref.position;
             npc.wanderTimer = 2.0f + float((npc.refFormId % 5u)) * 0.6f;
             npc.strafeDir = (npc.refFormId & 1u) ? 1.0f : -1.0f;
+            npc.animPhase = float(npc.refFormId % 100u) * 0.0628f;
             npc.ranged = (m_genreMode == QLatin1String("shooter"));
             for (quint32 itemFid : n.itemIds)
             {
@@ -1580,6 +1683,7 @@ void GameRuntimeState::enterTes4Cell(quint32 cellFormId, const QVector3D* spawnP
                 npc.health = ps.health;
                 npc.hostile = ps.hostile;
                 npc.dead = ps.dead;
+                npc.deathAnimProgress = npc.dead ? 1.0f : 0.0f;
                 ref.position = ps.position;
                 ref.rotation = ps.rotation;
             }
@@ -1931,23 +2035,16 @@ void GameRuntimeState::updateNpcAi(float dt)
                 return false;
             }
         }
+        if ((nextPos - npc.position).lengthSquared() > 1e-4f)
+            npc.movingThisTick = true;
         npc.position = nextPos;
-        for (CellWorldRef& cr : m_cellRefs)
-        {
-            if (cr.formId == npc.refFormId)
-            {
-                cr.position = npc.position;
-                cr.rotation = npc.rotation;
-                break;
-            }
-        }
-        emit refTransformChanged(npc.refFormId, npc.position, npc.rotation);
         return true;
     };
 
     for (int i = 0; i < m_liveNpcs.size(); ++i)
     {
         LiveNpc& npc = m_liveNpcs[i];
+        npc.movingThisTick = false;
         if (npc.dead)
             continue;
 
@@ -2029,6 +2126,7 @@ void GameRuntimeState::updateNpcAi(float dt)
             if (npc.attackCooldown <= 0.0f && !m_playerStats.dead && distXY <= 900.0f)
             {
                 npc.attackCooldown = 1.45f;
+                npc.attackAnimTimer = kNpcAttackAnimDuration;
                 const QVector3D npcEye = npc.position + QVector3D(0.0f, 0.0f, 130.0f);
                 const QVector3D playerCenter = m_playerPos + QVector3D(0.0f, 0.0f, 110.0f);
                 RuntimeTracerBeam beam;
@@ -2093,6 +2191,7 @@ void GameRuntimeState::updateNpcAi(float dt)
         else if (npc.attackCooldown <= 0.0f && !m_playerStats.dead)
         {
             npc.attackCooldown = 1.25f;
+            npc.attackAnimTimer = kNpcAttackAnimDuration;
             const float mitigation = 100.0f / (100.0f + std::max(0.0f, m_playerStats.armorRating));
             const float dmg = npc.damage * mitigation;
             m_playerStats.health = std::max(0.0f, m_playerStats.health - dmg);
@@ -2106,6 +2205,84 @@ void GameRuntimeState::updateNpcAi(float dt)
                 showMessage(QStringLiteral("%1 strikes for %2 damage!").arg(npc.name).arg(qRound(dmg)));
             }
         }
+    }
+}
+
+void GameRuntimeState::updateNpcProceduralAnimation(float dt)
+{
+    const float blend = std::min(1.0f, dt * 8.0f);
+
+    for (int i = 0; i < m_liveNpcs.size(); ++i)
+    {
+        LiveNpc& npc = m_liveNpcs[i];
+        QVector3D visualPos = npc.position;
+        QVector3D visualRot = npc.rotation;
+
+        if (npc.dead)
+        {
+            if (npc.deathAnimProgress >= 1.0f)
+                continue;
+            npc.deathAnimProgress = std::min(1.0f, npc.deathAnimProgress + dt / kNpcDeathAnimDuration);
+            const float t = npc.deathAnimProgress;
+            const float s = t * t * (3.0f - 2.0f * t);
+            visualRot.setX(s * npc.rotation.x());
+            visualRot.setY(npc.rotation.y() + 0.08f * s);
+            npc.animSpeed = 0.0f;
+            npc.attackAnimTimer = 0.0f;
+        }
+        else
+        {
+            const float targetSpeed = npc.movingThisTick ? 1.0f : 0.0f;
+            npc.animSpeed += (targetSpeed - npc.animSpeed) * blend;
+
+            npc.animPhase += dt * (2.1f + 5.4f * npc.animSpeed);
+            constexpr float kPhaseWrap = 2.0f * kPi * 20.0f;
+            if (npc.animPhase > kPhaseWrap)
+                npc.animPhase = std::fmod(npc.animPhase, kPhaseWrap);
+
+            const float idleWeight = 1.0f - npc.animSpeed;
+            const float breathZ = (std::sin(npc.animPhase) * 0.5f + 0.5f) * 1.8f * idleWeight;
+            const float yawScan = (m_dialogueNpcIndex == i)
+                ? 0.0f
+                : std::sin(npc.animPhase * 0.45f) * 0.06f * idleWeight;
+
+            const float strideZ = std::abs(std::sin(npc.animPhase)) * 3.8f * npc.animSpeed;
+            const float strideRoll = std::sin(npc.animPhase) * 0.055f * npc.animSpeed;
+            const float stridePitch = 0.045f * npc.animSpeed;
+
+            float attackPulse = 0.0f;
+            if (npc.attackAnimTimer > 0.0f)
+            {
+                npc.attackAnimTimer = std::max(0.0f, npc.attackAnimTimer - dt);
+                const float u = 1.0f - (npc.attackAnimTimer / kNpcAttackAnimDuration);
+                attackPulse = std::sin(u * kPi);
+            }
+
+            const float yaw = npc.rotation.z();
+            const QVector3D fwd(-std::sin(yaw), std::cos(yaw), 0.0f);
+            visualPos += QVector3D(0.0f, 0.0f, breathZ + strideZ) + fwd * (12.0f * attackPulse);
+            visualRot.setX(visualRot.x() + stridePitch + 0.28f * attackPulse);
+            visualRot.setY(visualRot.y() + strideRoll);
+            visualRot.setZ(visualRot.z() + yawScan);
+        }
+
+        bool changed = false;
+        for (CellWorldRef& cr : m_cellRefs)
+        {
+            if (cr.formId == npc.refFormId)
+            {
+                if ((cr.position - visualPos).lengthSquared() > 1e-6f
+                    || (cr.rotation - visualRot).lengthSquared() > 1e-6f)
+                {
+                    cr.position = visualPos;
+                    cr.rotation = visualRot;
+                    changed = true;
+                }
+                break;
+            }
+        }
+        if (changed)
+            emit refTransformChanged(npc.refFormId, visualPos, visualRot);
     }
 }
 
@@ -2259,12 +2436,35 @@ void GameRuntimeState::tick(float dtSeconds)
     // Magicka regeneration
     m_playerStats.magicka = std::min(m_playerStats.maxMagicka, m_playerStats.magicka + 6.0f * dt);
 
-    // 2. NPC AI & combat
+    // 2. NPC AI, combat & procedural animation cues
     updateNpcAi(dt);
+    updateNpcProceduralAnimation(dt);
 
-    // 3. ObScript SCPT GameMode scripts (10k instruction watchdog)
+    // 3. ObScript SCPT GameMode scripts + Papyrus OnInit / throttled OnUpdate (10k instruction watchdog)
+    m_papyrusUpdateAccum += dt;
+    const bool runPapyrusUpdate = (m_papyrusUpdateAccum >= kPapyrusUpdateInterval);
+    if (runPapyrusUpdate)
+        m_papyrusUpdateAccum = 0.0f;
+
     for (ScriptRuntime& script : m_scripts)
     {
+        if (script.isPapyrus)
+        {
+            if (!script.papyrusOk)
+                continue;
+            const QString instKey = script.selfRefId.isEmpty() ? QStringLiteral("default") : script.selfRefId;
+            const auto instIt = script.papyrusInstances.constFind(instKey);
+            if (instIt == script.papyrusInstances.constEnd() || !instIt.value().initialized)
+            {
+                // runPapyrusEvent fires OnInit once and marks the instance initialized.
+                runPapyrusEvent(script, QStringLiteral("OnInit"), instKey, script.selfRefId, script.editorId);
+            }
+            if (runPapyrusUpdate && script.papyrusScript.events.contains(QStringLiteral("onupdate")))
+            {
+                runPapyrusEvent(script, QStringLiteral("OnUpdate"), instKey, script.selfRefId, script.editorId);
+            }
+            continue;
+        }
         if (!script.unit.ok)
             continue;
         const bool hasGameMode = script.unit.blockPrograms.contains(QStringLiteral("gamemode"))
@@ -2274,7 +2474,7 @@ void GameRuntimeState::tick(float dtSeconds)
         ObScript::ExecutionContext ctx;
         ctx.selfEditorId = script.editorId;
         ctx.activeBlock = QStringLiteral("GameMode");
-        ctx.maxInstructions = 10000;
+        ctx.maxInstructions = kScriptWatchdogInstructions;
         m_vm.executeUnit(script.unit, *this, ctx, &script.locals);
     }
 
@@ -2495,20 +2695,33 @@ GameRuntimeState::ActionResult GameRuntimeState::activateNearest(float maxRange)
 
     if (ref.isActivator)
     {
+        const quint32 refFormId = ref.formId;
+        const QString refFormIdStr = QString::number(refFormId);
+        const QString selfEdid = ref.editorId.isEmpty() ? ref.baseEditorId : ref.editorId;
+        const QString displayName = ref.displayName;
+        const QVector<ObScript::Value> activateArgs{ ObScript::Value::fromString(QStringLiteral("player")) };
+
         for (ScriptRuntime& script : m_scripts)
         {
+            if (script.isPapyrus)
+            {
+                if (script.papyrusOk && script.papyrusScript.events.contains(QStringLiteral("onactivate")))
+                    runPapyrusEvent(script, QStringLiteral("OnActivate"), refFormIdStr, refFormIdStr, selfEdid, activateArgs);
+                continue;
+            }
             if (script.unit.ok && script.unit.blockPrograms.contains(QStringLiteral("onactivate")))
             {
                 ObScript::ExecutionContext ctx;
-                ctx.selfRefId = QString::number(ref.formId);
-                ctx.selfEditorId = ref.editorId.isEmpty() ? ref.baseEditorId : ref.editorId;
+                ctx.selfRefId = refFormIdStr;
+                ctx.selfEditorId = selfEdid;
                 ctx.activeBlock = QStringLiteral("OnActivate");
+                ctx.maxInstructions = kScriptWatchdogInstructions;
                 m_vm.executeUnit(script.unit, *this, ctx, &script.locals);
             }
         }
         res.ok = true;
         res.actionType = QStringLiteral("activator");
-        res.message = QStringLiteral("Activated %1").arg(ref.displayName);
+        res.message = QStringLiteral("Activated %1").arg(displayName);
         showMessage(res.message);
         return res;
     }
@@ -2529,44 +2742,51 @@ void GameRuntimeState::applyDamageToNpc(int npcIdx, float amount)
     npc.health = std::max(0.0f, npc.health - std::max(0.0f, amount));
     if (npc.health <= 0.0f)
     {
+        const quint32 npcRefFormId = npc.refFormId;
+        const QString npcRefIdStr = QString::number(npcRefFormId);
+        const QString npcEditorId = npc.editorId;
+        const QString npcName = npc.name;
+        const float npcMaxHealth = npc.maxHealth;
+
         npc.dead = true;
+        npc.attackAnimTimer = 0.0f;
+        npc.deathAnimProgress = 0.0f;
+        // Canonical persisted rotation is slumped horizontally; visual tilt eases in updateNpcProceduralAnimation().
+        npc.rotation.setX(kPi * 0.5f);
+
         PersistedNpcState ps;
         ps.cellEditorId = m_currentCellEditorId;
-        ps.editorId = npc.editorId;
+        ps.editorId = npcEditorId;
         ps.refEditorId = npc.refEditorId;
         ps.position = npc.position;
         ps.rotation = npc.rotation;
         ps.health = 0.0f;
-        ps.maxHealth = npc.maxHealth;
+        ps.maxHealth = npcMaxHealth;
         ps.hostile = npc.hostile;
         ps.dead = true;
-        m_npcStateByRefFormId.insert(npc.refFormId, ps);
+        m_npcStateByRefFormId.insert(npcRefFormId, ps);
 
-        // Tip defeated NPC horizontally so death is visually clear in 3D viewport
-        npc.rotation.setX(kPi * 0.5f);
-        for (CellWorldRef& cr : m_cellRefs)
-        {
-            if (cr.formId == npc.refFormId)
-            {
-                cr.rotation = npc.rotation;
-                break;
-            }
-        }
-        emit refTransformChanged(npc.refFormId, npc.position, npc.rotation);
-
+        const QVector<ObScript::Value> deathArgs{ ObScript::Value::fromString(QStringLiteral("player")) };
         for (ScriptRuntime& script : m_scripts)
         {
+            if (script.isPapyrus)
+            {
+                if (script.papyrusOk && script.papyrusScript.events.contains(QStringLiteral("ondeath")))
+                    runPapyrusEvent(script, QStringLiteral("OnDeath"), npcRefIdStr, npcRefIdStr, npcEditorId, deathArgs);
+                continue;
+            }
             if (script.unit.ok && script.unit.blockPrograms.contains(QStringLiteral("ondeath")))
             {
                 ObScript::ExecutionContext ctx;
-                ctx.selfRefId = QString::number(npc.refFormId);
-                ctx.selfEditorId = npc.editorId;
+                ctx.selfRefId = npcRefIdStr;
+                ctx.selfEditorId = npcEditorId;
                 ctx.activeBlock = QStringLiteral("OnDeath");
+                ctx.maxInstructions = kScriptWatchdogInstructions;
                 m_vm.executeUnit(script.unit, *this, ctx, &script.locals);
             }
         }
-        showMessage(QStringLiteral("Defeated %1!").arg(npc.name));
-        gainXp(std::max(25, qRound(npc.maxHealth * 0.5f)));
+        showMessage(QStringLiteral("Defeated %1!").arg(npcName));
+        gainXp(std::max(25, qRound(npcMaxHealth * 0.5f)));
     }
     else
     {
@@ -3158,6 +3378,106 @@ bool GameRuntimeState::evaluateCtdaConditions(const QVector<CtdaCondition>& cond
     return overall;
 }
 
+void GameRuntimeState::registerScriptRecord(const QString& editorId, const QString& source)
+{
+    ScriptRuntime rt;
+    rt.editorId = editorId;
+    rt.source = source;
+    if (isPapyrusSource(source))
+    {
+        rt.isPapyrus = true;
+        rt.papyrusScript = Papyrus::VM::compileSource(source);
+        rt.papyrusOk = rt.papyrusScript.isValid();
+        const QString label = papyrusScriptKey(rt.editorId, rt.papyrusScript.scriptName, m_scripts.size());
+        recordPapyrusDiagnostics(label, rt.papyrusScript.diagnostics, true);
+    }
+    else
+    {
+        rt.unit = ObScript::VM::compileSource(source, false);
+        rt.locals = rt.unit.defaultLocals;
+    }
+    m_scripts.append(std::move(rt));
+}
+
+void GameRuntimeState::recordPapyrusDiagnostics(const QString& scriptLabel,
+                                                const QVector<Papyrus::Diagnostic>& diags,
+                                                bool isCompile)
+{
+    for (const Papyrus::Diagnostic& d : diags)
+    {
+        const QString sev = d.severity.isEmpty() ? QStringLiteral("error") : d.severity;
+        const QString formatted = (d.line > 0)
+            ? QStringLiteral("[Papyrus %1] %2:%3: %4").arg(sev, scriptLabel).arg(d.line).arg(d.message)
+            : QStringLiteral("[Papyrus %1] %2: %3").arg(sev, scriptLabel, d.message);
+
+        if (isCompile || !m_seenRuntimeDiagnostics.contains(formatted))
+        {
+            if (m_scriptDiagnostics.size() < 128 && !m_scriptDiagnostics.contains(formatted))
+                m_scriptDiagnostics.append(formatted);
+            if (!isCompile)
+                m_seenRuntimeDiagnostics.insert(formatted);
+            showMessage(formatted);
+        }
+    }
+}
+
+bool GameRuntimeState::runPapyrusEvent(ScriptRuntime& script,
+                                       const QString& eventName,
+                                       const QString& instanceKey,
+                                       const QString& selfRefId,
+                                       const QString& selfEditorId,
+                                       const QVector<ObScript::Value>& args)
+{
+    if (!script.isPapyrus || !script.papyrusOk)
+        return false;
+
+    const QString key = instanceKey.isEmpty() ? QStringLiteral("default") : instanceKey;
+    const QString label = script.editorId.isEmpty()
+        ? (script.papyrusScript.scriptName.isEmpty() ? QStringLiteral("PapyrusScript") : script.papyrusScript.scriptName)
+        : script.editorId;
+
+    Papyrus::VM::InstanceState& inst = script.papyrusInstances[key];
+    ObScript::ExecutionContext ctx;
+    ctx.selfRefId = selfRefId;
+    ctx.selfEditorId = selfEditorId.isEmpty() ? label : selfEditorId;
+    ctx.maxInstructions = kScriptWatchdogInstructions;
+
+    if (!inst.initialized)
+    {
+        if (script.papyrusScript.events.contains(QStringLiteral("oninit")))
+        {
+            ctx.activeBlock = QStringLiteral("OnInit");
+            QVector<Papyrus::Diagnostic> initDiags;
+            const bool initOk = m_papyrusVm.executeEvent(
+                script.papyrusScript, QStringLiteral("OnInit"), {}, *this, ctx, inst, &initDiags);
+            recordPapyrusDiagnostics(label, initDiags, false);
+            inst.initialized = true;
+            if (eventName.compare(QLatin1String("OnInit"), Qt::CaseInsensitive) == 0)
+                return initOk;
+        }
+        else
+        {
+            inst.initialized = true;
+            if (eventName.compare(QLatin1String("OnInit"), Qt::CaseInsensitive) == 0)
+                return false;
+        }
+    }
+    else if (eventName.compare(QLatin1String("OnInit"), Qt::CaseInsensitive) == 0)
+    {
+        return false;
+    }
+
+    if (!script.papyrusScript.events.contains(eventName.toLower()))
+        return false;
+
+    ctx.activeBlock = eventName;
+    QVector<Papyrus::Diagnostic> runDiags;
+    const bool ok = m_papyrusVm.executeEvent(
+        script.papyrusScript, eventName, args, *this, ctx, inst, &runDiags);
+    recordPapyrusDiagnostics(label, runDiags, false);
+    return ok;
+}
+
 void GameRuntimeState::executeFragment(const QString& cacheKey,
                                        const QString& source,
                                        const QString& selfRefId,
@@ -3165,11 +3485,71 @@ void GameRuntimeState::executeFragment(const QString& cacheKey,
 {
     if (source.trimmed().isEmpty())
         return;
+
+    if (isPapyrusSource(source))
+    {
+        auto it = m_papyrusFragments.find(cacheKey);
+        if (it == m_papyrusFragments.end() || it.value().source != source)
+        {
+            PapyrusFragmentCacheEntry entry;
+            entry.source = source;
+            entry.script = Papyrus::VM::compileSource(source);
+            entry.ok = entry.script.isValid();
+            recordPapyrusDiagnostics(cacheKey, entry.script.diagnostics, true);
+            it = m_papyrusFragments.insert(cacheKey, std::move(entry));
+        }
+        if (!it.value().ok)
+            return;
+
+        const QString stateKey = selfRefId.isEmpty()
+            ? cacheKey
+            : (cacheKey + QLatin1Char(':') + selfRefId);
+        Papyrus::VM::InstanceState& inst = m_papyrusFragmentStates[stateKey];
+
+        ObScript::ExecutionContext ctx;
+        ctx.selfRefId = selfRefId;
+        ctx.selfEditorId = selfEditorId;
+        ctx.maxInstructions = kScriptWatchdogInstructions;
+
+        if (!inst.initialized)
+        {
+            if (it.value().script.events.contains(QStringLiteral("oninit")))
+            {
+                ctx.activeBlock = QStringLiteral("OnInit");
+                QVector<Papyrus::Diagnostic> initDiags;
+                m_papyrusVm.executeEvent(
+                    it.value().script, QStringLiteral("OnInit"), {}, *this, ctx, inst, &initDiags);
+                recordPapyrusDiagnostics(cacheKey, initDiags, false);
+            }
+            inst.initialized = true;
+        }
+
+        const QStringList candidateEvents = {
+            QStringLiteral("OnActivate"),
+            QStringLiteral("OnUpdate"),
+            QStringLiteral("OnDeath")
+        };
+        const QVector<ObScript::Value> eventArgs{ ObScript::Value::fromString(QStringLiteral("player")) };
+        for (const QString& ev : candidateEvents)
+        {
+            if (it.value().script.events.contains(ev.toLower()))
+            {
+                ctx.activeBlock = ev;
+                QVector<Papyrus::Diagnostic> runDiags;
+                m_papyrusVm.executeEvent(
+                    it.value().script, ev, eventArgs, *this, ctx, inst, &runDiags);
+                recordPapyrusDiagnostics(cacheKey, runDiags, false);
+                break;
+            }
+        }
+        return;
+    }
+
     ObScript::ExecutionContext ctx;
     ctx.selfRefId = selfRefId;
     ctx.selfEditorId = selfEditorId;
     ctx.activeBlock = QStringLiteral("Fragment");
-    ctx.maxInstructions = 10000;
+    ctx.maxInstructions = kScriptWatchdogInstructions;
     m_vm.executeSource(cacheKey, source, /*isFragment=*/true, *this, ctx, &m_fragmentLocals);
 }
 
@@ -3789,6 +4169,10 @@ void GameRuntimeState::resurrectActor(const QString& targetRef)
         npc.dead = false;
         npc.health = npc.maxHealth;
         npc.rotation.setX(0.0f);
+        npc.rotation.setY(0.0f);
+        npc.animSpeed = 0.0f;
+        npc.attackAnimTimer = 0.0f;
+        npc.deathAnimProgress = 0.0f;
         m_npcStateByRefFormId.remove(npc.refFormId);
         for (CellWorldRef& cr : m_cellRefs)
         {
@@ -3963,6 +4347,7 @@ void GameRuntimeState::spawnActor(const QString& npcId, double x, double y, doub
     npc.damage = def.damage;
     npc.homePos = pos;
     npc.wanderTarget = pos;
+    npc.animPhase = float(npc.refFormId % 100u) * 0.0628f;
     npc.ranged = (m_genreMode == QLatin1String("shooter"));
     m_liveNpcs.append(npc);
 }
@@ -4126,19 +4511,51 @@ bool GameRuntimeState::saveToJson(const QString& filePath, QString* errorOut) co
     root.insert(QStringLiteral("unlockedRefs"), unlockedArr);
 
     QJsonObject scriptsObj;
-    for (const ScriptRuntime& rt : m_scripts)
+    QJsonObject papyrusObj;
+    for (int i = 0; i < m_scripts.size(); ++i)
     {
+        const ScriptRuntime& rt = m_scripts[i];
+        if (rt.isPapyrus)
+        {
+            QJsonObject instMapObj;
+            for (auto instIt = rt.papyrusInstances.constBegin(); instIt != rt.papyrusInstances.constEnd(); ++instIt)
+            {
+                QJsonObject instObj;
+                instObj.insert(QStringLiteral("initialized"), instIt.value().initialized);
+                QJsonObject varsObj;
+                for (auto varIt = instIt.value().vars.constBegin(); varIt != instIt.value().vars.constEnd(); ++varIt)
+                    varsObj.insert(varIt.key(), serializeValue(varIt.value()));
+                instObj.insert(QStringLiteral("vars"), varsObj);
+                instMapObj.insert(instIt.key(), instObj);
+            }
+            papyrusObj.insert(papyrusScriptKey(rt.editorId, rt.papyrusScript.scriptName, i), instMapObj);
+            continue;
+        }
         QJsonObject localsObj;
         for (auto it = rt.locals.constBegin(); it != rt.locals.constEnd(); ++it)
             localsObj.insert(it.key(), serializeValue(it.value()));
         scriptsObj.insert(rt.editorId, localsObj);
     }
     root.insert(QStringLiteral("scriptLocals"), scriptsObj);
+    root.insert(QStringLiteral("papyrusState"), papyrusObj);
 
     QJsonObject fragObj;
     for (auto it = m_fragmentLocals.constBegin(); it != m_fragmentLocals.constEnd(); ++it)
         fragObj.insert(it.key(), serializeValue(it.value()));
     root.insert(QStringLiteral("fragmentLocals"), fragObj);
+
+    QJsonObject papyrusFragObj;
+    for (auto it = m_papyrusFragmentStates.constBegin(); it != m_papyrusFragmentStates.constEnd(); ++it)
+    {
+        QJsonObject instObj;
+        instObj.insert(QStringLiteral("initialized"), it.value().initialized);
+        QJsonObject varsObj;
+        for (auto varIt = it.value().vars.constBegin(); varIt != it.value().vars.constEnd(); ++varIt)
+            varsObj.insert(varIt.key(), serializeValue(varIt.value()));
+        instObj.insert(QStringLiteral("vars"), varsObj);
+        papyrusFragObj.insert(it.key(), instObj);
+    }
+    root.insert(QStringLiteral("papyrusFragmentState"), papyrusFragObj);
 
     QSaveFile out(filePath);
     if (!out.open(QIODevice::WriteOnly))
@@ -4313,8 +4730,36 @@ bool GameRuntimeState::loadFromJson(const QString& filePath, QString* errorOut)
         m_globals.insert(it.key().toLower(), static_cast<float>(it.value().toDouble()));
 
     const QJsonObject scriptsObj = root.value(QStringLiteral("scriptLocals")).toObject();
-    for (ScriptRuntime& rt : m_scripts)
+    const bool hasPapyrusState = root.contains(QStringLiteral("papyrusState"));
+    const QJsonObject papyrusObj = hasPapyrusState
+        ? root.value(QStringLiteral("papyrusState")).toObject()
+        : QJsonObject();
+    for (int i = 0; i < m_scripts.size(); ++i)
     {
+        ScriptRuntime& rt = m_scripts[i];
+        if (rt.isPapyrus)
+        {
+            if (hasPapyrusState)
+            {
+                const QString key = papyrusScriptKey(rt.editorId, rt.papyrusScript.scriptName, i);
+                if (papyrusObj.contains(key))
+                {
+                    rt.papyrusInstances.clear();
+                    const QJsonObject instMapObj = papyrusObj.value(key).toObject();
+                    for (auto instIt = instMapObj.constBegin(); instIt != instMapObj.constEnd(); ++instIt)
+                    {
+                        const QJsonObject instObj = instIt.value().toObject();
+                        Papyrus::VM::InstanceState inst;
+                        inst.initialized = instObj.value(QStringLiteral("initialized")).toBool(false);
+                        const QJsonObject varsObj = instObj.value(QStringLiteral("vars")).toObject();
+                        for (auto varIt = varsObj.constBegin(); varIt != varsObj.constEnd(); ++varIt)
+                            inst.vars.insert(varIt.key().toLower(), deserializeValue(varIt.value().toObject()));
+                        rt.papyrusInstances.insert(instIt.key(), inst);
+                    }
+                }
+            }
+            continue;
+        }
         if (scriptsObj.contains(rt.editorId))
         {
             const QJsonObject localsObj = scriptsObj.value(rt.editorId).toObject();
@@ -4328,6 +4773,22 @@ bool GameRuntimeState::loadFromJson(const QString& filePath, QString* errorOut)
     const QJsonObject fragObj = root.value(QStringLiteral("fragmentLocals")).toObject();
     for (auto it = fragObj.constBegin(); it != fragObj.constEnd(); ++it)
         m_fragmentLocals.insert(it.key(), deserializeValue(it.value().toObject()));
+
+    if (root.contains(QStringLiteral("papyrusFragmentState")))
+    {
+        m_papyrusFragmentStates.clear();
+        const QJsonObject papyrusFragObj = root.value(QStringLiteral("papyrusFragmentState")).toObject();
+        for (auto it = papyrusFragObj.constBegin(); it != papyrusFragObj.constEnd(); ++it)
+        {
+            const QJsonObject instObj = it.value().toObject();
+            Papyrus::VM::InstanceState inst;
+            inst.initialized = instObj.value(QStringLiteral("initialized")).toBool(false);
+            const QJsonObject varsObj = instObj.value(QStringLiteral("vars")).toObject();
+            for (auto varIt = varsObj.constBegin(); varIt != varsObj.constEnd(); ++varIt)
+                inst.vars.insert(varIt.key().toLower(), deserializeValue(varIt.value().toObject()));
+            m_papyrusFragmentStates.insert(it.key(), inst);
+        }
+    }
 
     showMessage(QStringLiteral("Game loaded."));
     return true;

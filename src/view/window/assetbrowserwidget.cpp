@@ -127,6 +127,8 @@ AssetBrowserWidget::AssetBrowserWidget(QWidget* parent)
     mModelExts << "nif" << "obj" << "fbx";
     mTextureExts << "dds" << "tga" << "png" << "jpg" << "jpeg" << "bmp" << "gif";
     mSoundExts << "wav" << "mp3" << "ogg" << "flac" << "xwm";
+    mScriptExts << "psc" << "pas" << "obscript" << "txt";
+    mPluginExts << "esm" << "esp" << "esl";
 
     setupUI();
 
@@ -178,7 +180,7 @@ void AssetBrowserWidget::setupUI()
     toolbar->addWidget(mSearchEdit, 1);
 
     mFilterCombo = new QComboBox();
-    mFilterCombo->addItems({tr("All Assets"), tr("Models"), tr("Textures"), tr("Sounds")});
+    mFilterCombo->addItems({tr("All Assets"), tr("Models"), tr("Textures"), tr("Sounds"), tr("Scripts"), tr("Plugins")});
     toolbar->addWidget(mFilterCombo);
 
     mainLayout->addLayout(toolbar);
@@ -329,6 +331,34 @@ void AssetBrowserWidget::setDataDirectories(const QStringList& dirs)
     }
 }
 
+void AssetBrowserWidget::setProjectRoot(const QString& projectDir)
+{
+    const QString cleaned = QDir::cleanPath(projectDir.trimmed());
+    if (cleaned.isEmpty() || !QDir(cleaned).exists())
+        return;
+
+    mProjectRoot = cleaned;
+    QStringList dirs = { cleaned };
+    const QString nestedData = QDir(cleaned).filePath(QStringLiteral("Data"));
+    if (QDir(nestedData).exists())
+        dirs.append(QDir::cleanPath(nestedData));
+
+    mDataDirs = dirs;
+    const QModelIndex dirRoot = mDirModel->setRootPath(cleaned);
+    mDirTree->setRootIndex(dirRoot);
+    mDirTree->setCurrentIndex(dirRoot);
+    mDirTree->expand(dirRoot);
+    if (QDir(nestedData).exists()) {
+        const QModelIndex dataIdx = mDirModel->index(QDir::cleanPath(nestedData));
+        if (dataIdx.isValid())
+            mDirTree->expand(dataIdx);
+    }
+
+    const QModelIndex fileRoot = mFileModel->setRootPath(cleaned);
+    mFileList->setRootIndex(fileRoot);
+    onFilterChanged(static_cast<int>(mCurrentFilter));
+}
+
 void AssetBrowserWidget::onDirectoryChanged(const QModelIndex& index)
 {
     QString path = mDirModel->filePath(index);
@@ -367,6 +397,12 @@ void AssetBrowserWidget::onFilterChanged(int filterIndex)
     case FilterMode::Sounds:
         nameFilters = mSoundExts;
         break;
+    case FilterMode::Scripts:
+        nameFilters = mScriptExts;
+        break;
+    case FilterMode::Plugins:
+        nameFilters = mPluginExts;
+        break;
     case FilterMode::All:
     default:
         nameFilters = QStringList();
@@ -383,7 +419,9 @@ void AssetBrowserWidget::onFilterChanged(int filterIndex)
         mFileModel->setNameFilters(QStringList());
     }
 
-    onSearchTextChanged(mSearchEdit->text());
+    if (!mSearchEdit->text().isEmpty()) {
+        onSearchTextChanged(mSearchEdit->text());
+    }
 }
 
 void AssetBrowserWidget::onSearchTextChanged(const QString& text)
@@ -398,9 +436,11 @@ void AssetBrowserWidget::onSearchTextChanged(const QString& text)
     case FilterMode::Models: baseExts = mModelExts; break;
     case FilterMode::Textures: baseExts = mTextureExts; break;
     case FilterMode::Sounds: baseExts = mSoundExts; break;
+    case FilterMode::Scripts: baseExts = mScriptExts; break;
+    case FilterMode::Plugins: baseExts = mPluginExts; break;
     default:
-        baseExts = QStringList() << mModelExts << mTextureExts << mSoundExts;
-        break;
+        mFileModel->setNameFilters({ QString("*%1*").arg(text) });
+        return;
     }
 
     QStringList matchingFilters;
@@ -513,6 +553,37 @@ void AssetBrowserWidget::updatePreview(const QString& filePath)
         mPreviewImage->setText(tr("3D Model\n%1").arg(info.fileName()));
         mPreviewImage->setStyleSheet(
             "background-color: #333; border: 1px solid #555; color: #aaa;");
+        return;
+    }
+
+    if (mScriptExts.contains(ext)) {
+        mPreviewImage->setPixmap(QPixmap());
+        QString snippet;
+        QFile f(filePath);
+        if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            snippet = QString::fromUtf8(f.read(600)).trimmed();
+            if (f.size() > 600)
+                snippet += QStringLiteral("\n...");
+        }
+        mPreviewImage->setText(snippet.isEmpty()
+            ? tr("Script File\n%1").arg(info.fileName())
+            : tr("Script: %1\n\n%2").arg(info.fileName(), snippet));
+        mPreviewImage->setStyleSheet(
+            "background-color: #252526; border: 1px solid #555; color: #d4d4d4; padding: 6px; font-family: Consolas, monospace;");
+        auto* playBtn = findChild<QPushButton*>("playBtn");
+        if (playBtn) playBtn->setEnabled(true);
+        return;
+    }
+
+    if (mPluginExts.contains(ext)) {
+        mPreviewImage->setPixmap(QPixmap());
+        mPreviewImage->setText(tr("Plugin File\n%1\n%2 KB")
+            .arg(info.fileName())
+            .arg(info.size() / 1024));
+        mPreviewImage->setStyleSheet(
+            "background-color: #333; border: 1px solid #555; color: #ccc;");
+        auto* playBtn = findChild<QPushButton*>("playBtn");
+        if (playBtn) playBtn->setEnabled(false);
         return;
     }
 
@@ -964,6 +1035,8 @@ QString AssetBrowserWidget::fileTypeForExtension(const QString& ext) const
     if (mModelExts.contains(lower)) return tr("Model");
     if (mTextureExts.contains(lower)) return tr("Texture");
     if (mSoundExts.contains(lower)) return tr("Sound");
+    if (mScriptExts.contains(lower)) return tr("Script");
+    if (mPluginExts.contains(lower)) return tr("Plugin");
     return tr("Unknown");
 }
 

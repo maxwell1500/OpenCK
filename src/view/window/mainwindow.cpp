@@ -137,6 +137,9 @@
 #include <QVBoxLayout>
 #include <QHeaderView>
 #include <QFileDialog>
+#include <QFrame>
+#include <QListWidget>
+#include <QProcess>
 #include <QSettings>
 #include <QCloseEvent>
 #include <QRegularExpression>
@@ -152,6 +155,58 @@
 #include "../../model/game/gametemplate.hpp"
 #include "../../player/gameplayerwindow.hpp"
 #include "gameexporterdialog.hpp"
+
+namespace
+{
+
+GameId gameIdFromFormat(GameFormat::Game format)
+{
+    switch (format)
+    {
+    case GameFormat::Game::Morrowind: return Game_Morrowind;
+    case GameFormat::Game::Oblivion:  return Game_Oblivion;
+    case GameFormat::Game::Skyrim:    return Game_Skyrim;
+    case GameFormat::Game::Fallout4:  return Game_Fallout4;
+    case GameFormat::Game::Starfield: return Game_Starfield;
+    default:                          return Game_None;
+    }
+}
+
+QString genreFromTemplateKind(GameTemplateKind kind)
+{
+    switch (kind)
+    {
+    case GameTemplateKind::SciFiShooterStarter:
+        return QStringLiteral("shooter");
+    case GameTemplateKind::FantasyRpgStarter:
+    case GameTemplateKind::BlankOriginal:
+    default:
+        return QStringLiteral("rpg");
+    }
+}
+
+QString locateOpenCkPlayerBinary()
+{
+    const QDir appDir(QCoreApplication::applicationDirPath());
+#ifdef Q_OS_WIN
+    const QStringList candidates = {
+        appDir.filePath(QStringLiteral("openck_player.exe")),
+        appDir.filePath(QStringLiteral("openck_player"))
+    };
+#else
+    const QStringList candidates = {
+        appDir.filePath(QStringLiteral("openck_player"))
+    };
+#endif
+    for (const QString& candidate : candidates)
+    {
+        if (QFileInfo::exists(candidate) && QFileInfo(candidate).isFile())
+            return QDir::cleanPath(candidate);
+    }
+    return QString();
+}
+
+} // namespace
 
 MainWindow::MainWindow(QWidget *parent) :
     QMainWindow(parent),
@@ -283,6 +338,8 @@ MainWindow::MainWindow(QWidget *parent) :
 }
 MainWindow::~MainWindow()
 {
+    stopActivePreview();
+
     // Hide first: closing the window is what releases the Render Window's
     // OpenGL context, and destroying an initialized QOpenGLWidget that is still
     // visible faults inside Qt's GL cleanup. File > Exit quits the application
@@ -560,6 +617,8 @@ void MainWindow::setData(Data* data)
             // Drop to Ground (F): snap each selected reference onto terrain.
             connect(nifViewportWidget, &NifViewportWidget::dropSelectionToGroundRequested,
                     this, &MainWindow::dropViewportSelectionToGround);
+            connect(nifViewportWidget, &NifViewportWidget::viewportHintMessage,
+                    this, [this](const QString& msg) { updateStatus(msg); });
 
             // Duplicate (Ctrl+D): clone each selected reference in place.
             connect(nifViewportWidget, &NifViewportWidget::duplicateSelectionRequested,
@@ -682,6 +741,16 @@ void MainWindow::setData(Data* data)
             connect(mWarningsWidget, &WarningsDockWidget::recordDoubleClicked, this, [this](const QString& recordId) {
                 if (objectWindowDock)
                     objectWindowDock->selectRecord(recordId);
+            });
+            connect(mWarningsWidget, &WarningsDockWidget::scanAssetsRequested, this, [this]() {
+                if (!mData || !mWarningsWidget)
+                    return;
+                const QString dataDir = mData->getPaths().dataDir.absolutePath();
+                mWarningsWidget->setDiagnosticSource(mData, dataDir);
+                const auto items = WarningsDockWidget::scanProjectAssets(mData, dataDir);
+                mWarningsWidget->setWarningItems(items);
+                updateWarningsBadge(mWarningsWidget->count());
+                updateStatus(tr("Asset scan complete: %1 issue(s) found").arg(items.size()));
             });
             mWarningsDock = new ads::CDockWidget("Warnings");
             mWarningsDock->setWidget(mWarningsWidget);
@@ -1652,7 +1721,8 @@ void MainWindow::setupTestsMenu()
 
     QAction* cmdPaletteAction = new QAction(openck::IconHelper::icon(QStringLiteral("search")),
                                             tr("Command Palette..."), this);
-    cmdPaletteAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+K")));
+    cmdPaletteAction->setShortcuts({ QKeySequence(QStringLiteral("Ctrl+K")),
+                                     QKeySequence(QStringLiteral("Ctrl+Shift+P")) });
     connect(cmdPaletteAction, &QAction::triggered, this, &MainWindow::openCommandPalette);
     ui->menuHelp->insertAction(ui->actionDocumentation, cmdPaletteAction);
     ui->menuHelp->insertSeparator(ui->actionDocumentation);
@@ -1843,9 +1913,9 @@ void MainWindow::setupWelcomeWidget()
     outer->addStretch(1);
 
     auto* center = new QWidget(welcome);
-    center->setMaximumWidth(560);
+    center->setMaximumWidth(720);
     auto* vbox = new QVBoxLayout(center);
-    vbox->setSpacing(14);
+    vbox->setSpacing(12);
 
     auto* title = new QLabel(tr("OpenCK"), center);
     QFont tf = title->font();
@@ -1856,37 +1926,139 @@ void MainWindow::setupWelcomeWidget()
     vbox->addWidget(title);
 
     auto* subtitle = new QLabel(
-        tr("Open-source Creation Kit for Bethesda ESM/ESP/ESL plugins and NIF assets.\n"
-           "Open a data file or create a new plugin to begin."), center);
+        tr("Open-source Creation Kit & standalone game builder for ESM/ESP/ESL plugins and NIF assets.\n"
+           "Start a new standalone game project, reopen a project.json manifest, or load a licensed retail plugin."),
+        center);
     subtitle->setProperty("role", "muted");
     subtitle->setAlignment(Qt::AlignCenter);
     subtitle->setWordWrap(true);
     vbox->addWidget(subtitle);
 
-    auto* btnRow = new QHBoxLayout();
-    btnRow->setSpacing(10);
-    btnRow->addStretch();
+    // Primary actions
+    auto* primaryRow = new QHBoxLayout();
+    primaryRow->setSpacing(10);
+    primaryRow->addStretch();
 
-    auto* openBtn = new QPushButton(openck::IconHelper::icon(QStringLiteral("open")),
-                                    tr("Open Data Files (Ctrl+O)"), center);
-    openBtn->setProperty("role", "primary");
-    openBtn->setMinimumHeight(34);
-    connect(openBtn, &QPushButton::clicked, this, &MainWindow::on_actionData_triggered);
-    btnRow->addWidget(openBtn);
+    auto* newGameBtn = new QPushButton(openck::IconHelper::icon(QStringLiteral("new")),
+                                       tr("New Game Project…"), center);
+    newGameBtn->setObjectName(QStringLiteral("welcomeNewGameProjectBtn"));
+    newGameBtn->setProperty("role", "primary");
+    newGameBtn->setMinimumHeight(36);
+    newGameBtn->setToolTip(tr("Create a new standalone starter game project with project.json manifest"));
+    connect(newGameBtn, &QPushButton::clicked, this, &MainWindow::on_actionNewStarterGameProject_triggered);
+    primaryRow->addWidget(newGameBtn);
 
-    auto* newBtn = new QPushButton(openck::IconHelper::icon(QStringLiteral("new")),
-                                   tr("New Plugin (Ctrl+N)"), center);
-    newBtn->setMinimumHeight(34);
-    connect(newBtn, &QPushButton::clicked, this, &MainWindow::on_actionNewPlugin_triggered);
-    btnRow->addWidget(newBtn);
+    auto* openProjectBtn = new QPushButton(openck::IconHelper::icon(QStringLiteral("open")),
+                                           tr("Open Project (project.json)…"), center);
+    openProjectBtn->setObjectName(QStringLiteral("welcomeOpenProjectBtn"));
+    openProjectBtn->setMinimumHeight(36);
+    openProjectBtn->setToolTip(tr("Open and validate an existing OpenCK project.json manifest"));
+    connect(openProjectBtn, &QPushButton::clicked, this, [this]() {
+        const QString path = QFileDialog::getOpenFileName(
+            this,
+            tr("Open Game Project"),
+            QString(),
+            tr("OpenCK Project (project.json *.json);;All Files (*)"));
+        if (!path.isEmpty())
+            openProjectManifest(path);
+    });
+    primaryRow->addWidget(openProjectBtn);
+
+    auto* openRetailBtn = new QPushButton(openck::IconHelper::icon(QStringLiteral("open")),
+                                          tr("Open Retail Plugin (Licensed)…"), center);
+    openRetailBtn->setObjectName(QStringLiteral("welcomeOpenRetailBtn"));
+    openRetailBtn->setMinimumHeight(36);
+    openRetailBtn->setToolTip(tr("Open a Bethesda ESM/ESP/ESL plugin from a licensed retail installation"));
+    connect(openRetailBtn, &QPushButton::clicked, this, &MainWindow::on_actionData_triggered);
+    primaryRow->addWidget(openRetailBtn);
+    primaryRow->addStretch();
+    vbox->addLayout(primaryRow);
+
+    // Secondary actions
+    auto* secondaryRow = new QHBoxLayout();
+    secondaryRow->setSpacing(10);
+    secondaryRow->addStretch();
+
+    auto* newPluginBtn = new QPushButton(tr("New Blank Plugin (Ctrl+N)"), center);
+    newPluginBtn->setObjectName(QStringLiteral("welcomeNewPluginBtn"));
+    connect(newPluginBtn, &QPushButton::clicked, this, &MainWindow::on_actionNewPlugin_triggered);
+    secondaryRow->addWidget(newPluginBtn);
 
     auto* prefsBtn = new QPushButton(openck::IconHelper::icon(QStringLiteral("preferences")),
                                      tr("Preferences"), center);
-    prefsBtn->setMinimumHeight(34);
+    prefsBtn->setObjectName(QStringLiteral("welcomePrefsBtn"));
     connect(prefsBtn, &QPushButton::clicked, this, &MainWindow::on_actionPreferences_triggered);
-    btnRow->addWidget(prefsBtn);
-    btnRow->addStretch();
-    vbox->addLayout(btnRow);
+    secondaryRow->addWidget(prefsBtn);
+    secondaryRow->addStretch();
+    vbox->addLayout(secondaryRow);
+
+    // Recent Projects section
+    auto* recentHeader = new QHBoxLayout();
+    auto* recentLabel = new QLabel(tr("<b>Recent Projects</b>"), center);
+    recentHeader->addWidget(recentLabel);
+    recentHeader->addStretch();
+
+    auto* pruneBtn = new QPushButton(tr("Prune Missing"), center);
+    pruneBtn->setObjectName(QStringLiteral("welcomePruneRecentBtn"));
+    pruneBtn->setToolTip(tr("Remove recent entries whose project.json files no longer exist on disk"));
+    connect(pruneBtn, &QPushButton::clicked, this, [this]() {
+        const int removed = RecentProjectsStore().pruneMissing();
+        refreshRecentProjectsList();
+        updateStatus(tr("Pruned %1 missing recent project(s)").arg(removed));
+    });
+    recentHeader->addWidget(pruneBtn);
+    vbox->addLayout(recentHeader);
+
+    mRecentProjectsList = new QListWidget(center);
+    mRecentProjectsList->setObjectName(QStringLiteral("welcomeRecentProjectsList"));
+    mRecentProjectsList->setMaximumHeight(150);
+    mRecentProjectsList->setMinimumHeight(96);
+    mRecentProjectsList->setAlternatingRowColors(true);
+    connect(mRecentProjectsList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
+        if (!item)
+            return;
+        const QString path = item->data(Qt::UserRole).toString();
+        if (!path.isEmpty())
+            openProjectManifest(path);
+    });
+    vbox->addWidget(mRecentProjectsList);
+
+    mRecentProjectsEmptyLabel = new QLabel(
+        tr("No recent projects yet. Create a New Game Project or open a project.json manifest."),
+        center);
+    mRecentProjectsEmptyLabel->setProperty("role", "muted");
+    mRecentProjectsEmptyLabel->setAlignment(Qt::AlignCenter);
+    vbox->addWidget(mRecentProjectsEmptyLabel);
+
+    refreshRecentProjectsList();
+
+    // Getting Started / Quick Tips card
+    auto* tipsCard = new QFrame(center);
+    tipsCard->setObjectName(QStringLiteral("welcomeQuickTipsCard"));
+    tipsCard->setFrameShape(QFrame::StyledPanel);
+    tipsCard->setFrameShadow(QFrame::Plain);
+    auto* tipsLayout = new QVBoxLayout(tipsCard);
+    tipsLayout->setContentsMargins(12, 10, 12, 10);
+    tipsLayout->setSpacing(4);
+
+    auto* tipsTitle = new QLabel(tr("<b>Getting Started &amp; Quick Tips</b>"), tipsCard);
+    tipsLayout->addWidget(tipsTitle);
+
+    auto* tipsBody = new QLabel(
+        tr("• <b>Schema Choice:</b> Use <i>Morrowind / Oblivion</i> for classic TES3/TES4 records, or "
+           "<i>Skyrim / Fallout 4 / Starfield</i> for modern Papyrus-era worlds.<br>"
+           "• <b>Live Script Execution:</b> <i>ObScript::VM</i> runs directly for Morrowind/Oblivion; "
+           "<i>Papyrus::VM</i> (with ObScript for console/conditions) powers Skyrim/FO4/Starfield. "
+           "Use the Script Editor's <i>Validate Script</i> and <i>Recipes</i> toolbar controls.<br>"
+           "• <b>Ownership Guard (GameOwnershipGuard):</b> Original standalone plugins export freely "
+           "as self-contained executables; plugins referencing retail masters require a licensed local install.<br>"
+           "• <b>Shortcuts:</b> Press <b>F5</b> to launch/restart Test Play, and <b>Ctrl+Shift+P</b> "
+           "(or <b>Ctrl+K</b>) to open the Command Palette."),
+        tipsCard);
+    tipsBody->setWordWrap(true);
+    tipsBody->setTextFormat(Qt::RichText);
+    tipsLayout->addWidget(tipsBody);
+    vbox->addWidget(tipsCard);
 
     const auto detectedGames = FilePaths::detectGames();
     if (!detectedGames.isEmpty())
@@ -1901,11 +2073,6 @@ void MainWindow::setupWelcomeWidget()
         vbox->addWidget(gamesLabel);
     }
 
-    auto* hintLabel = new QLabel(tr("Tip: Press Ctrl+K anytime to open the Command Palette."), center);
-    hintLabel->setProperty("role", "accent");
-    hintLabel->setAlignment(Qt::AlignCenter);
-    vbox->addWidget(hintLabel);
-
     auto* hcenter = new QHBoxLayout();
     hcenter->addStretch(1);
     hcenter->addWidget(center);
@@ -1919,6 +2086,151 @@ void MainWindow::setupWelcomeWidget()
     mWelcomeDock->setFeature(ads::CDockWidget::DockWidgetMovable, false);
     mWelcomeDock->setFeature(ads::CDockWidget::DockWidgetFloatable, false);
     mDockManager->setCentralWidget(mWelcomeDock);
+}
+
+void MainWindow::refreshRecentProjectsList()
+{
+    if (!mRecentProjectsList)
+        return;
+
+    mRecentProjectsList->clear();
+    const QVector<RecentProjectsStore::Entry> entries = RecentProjectsStore().list();
+    if (mRecentProjectsEmptyLabel)
+        mRecentProjectsEmptyLabel->setVisible(entries.isEmpty());
+
+    for (const RecentProjectsStore::Entry& entry : entries)
+    {
+        const bool exists = QFileInfo::exists(entry.projectJsonPath);
+        const QString displayTitle = entry.title.isEmpty()
+            ? QFileInfo(entry.projectJsonPath).dir().dirName()
+            : entry.title;
+        QString meta = entry.schemaName;
+        if (!entry.genre.isEmpty())
+            meta = meta.isEmpty() ? entry.genre : QStringLiteral("%1 • %2").arg(meta, entry.genre);
+
+        QString text = meta.isEmpty()
+            ? QStringLiteral("%1 — %2").arg(displayTitle, QDir::toNativeSeparators(entry.projectJsonPath))
+            : QStringLiteral("%1  [%2] — %3").arg(displayTitle, meta, QDir::toNativeSeparators(entry.projectJsonPath));
+        if (!exists)
+            text += tr("  (missing)");
+
+        auto* item = new QListWidgetItem(text, mRecentProjectsList);
+        item->setData(Qt::UserRole, entry.projectJsonPath);
+        item->setToolTip(QDir::toNativeSeparators(entry.projectJsonPath));
+        if (!exists)
+            item->setForeground(palette().color(QPalette::Disabled, QPalette::Text));
+    }
+}
+
+bool MainWindow::openProjectManifest(const QString& projectJsonPath)
+{
+    const QString cleanManifestPath = QDir::cleanPath(QFileInfo(projectJsonPath).absoluteFilePath());
+    GameProject proj;
+    QString loadErr;
+    if (!GameProject::loadFromFile(cleanManifestPath, &proj, &loadErr))
+    {
+        LOG_WARNING(QString("Failed to load project manifest '%1': %2").arg(cleanManifestPath, loadErr));
+        updateStatus(tr("Failed to open project: %1").arg(loadErr));
+        QMessageBox::critical(this, tr("Open Project Failed"),
+                              tr("Could not load project manifest:\n%1\n\n%2")
+                                  .arg(QDir::toNativeSeparators(cleanManifestPath), loadErr));
+        return false;
+    }
+
+    const QString projectDir = QFileInfo(cleanManifestPath).absolutePath();
+    if (!proj.workspaceDataDir.trimmed().isEmpty() && QFileInfo(proj.workspaceDataDir.trimmed()).isRelative())
+    {
+        proj.workspaceDataDir = QDir::cleanPath(QDir(projectDir).filePath(proj.workspaceDataDir.trimmed()));
+    }
+
+    const GameProjectValidator::ValidationReport report = GameProjectValidator::validate(proj);
+    QStringList errorLines;
+    QStringList warningLines;
+    for (const GameProjectValidator::ValidationIssue& issue : report.issues)
+    {
+        if (issue.severity == GameProjectValidator::ValidationIssue::Severity::Error)
+            errorLines.append(QStringLiteral("[ERROR] %1: %2").arg(issue.code, issue.message));
+        else if (issue.severity == GameProjectValidator::ValidationIssue::Severity::Warning)
+            warningLines.append(QStringLiteral("[WARNING] %1: %2").arg(issue.code, issue.message));
+    }
+
+    if (report.hasErrors())
+    {
+        QString detail = errorLines.join(QLatin1Char('\n'));
+        if (!warningLines.isEmpty())
+            detail += QStringLiteral("\n\n") + warningLines.join(QLatin1Char('\n'));
+        LOG_WARNING(QString("Project validation failed for '%1':\n%2").arg(cleanManifestPath, detail));
+        updateStatus(tr("Project validation failed (%1 error(s))").arg(errorLines.size()));
+        QMessageBox::critical(this, tr("Project Validation Failed"),
+                              tr("Project '%1' cannot be opened:\n\n%2")
+                                  .arg(proj.title.isEmpty() ? cleanManifestPath : proj.title, detail));
+        return false;
+    }
+
+    if (report.hasWarnings())
+    {
+        const QString warnText = warningLines.join(QLatin1Char('\n'));
+        LOG_WARNING(QString("Project validation warnings for '%1':\n%2").arg(cleanManifestPath, warnText));
+        updateStatus(tr("Project opened with %1 warning(s)").arg(warningLines.size()));
+        QMessageBox::warning(this, tr("Project Warnings"),
+                             tr("Project '%1' opened with warnings:\n\n%2")
+                                 .arg(proj.title.isEmpty() ? cleanManifestPath : proj.title, warnText));
+    }
+
+    const QString resolvedPlugin = proj.resolvedPluginPath();
+    const QFileInfo fi(resolvedPlugin);
+    const QString dataDir = !proj.workspaceDataDir.trimmed().isEmpty()
+        ? QDir::cleanPath(proj.workspaceDataDir.trimmed())
+        : fi.absolutePath();
+    const QString programDir = projectDir;
+
+    mActiveProject = proj;
+    mHasActiveProject = true;
+    mActiveProjectPath = cleanManifestPath;
+    mPendingStartCellEditorId = proj.startCell.trimmed();
+
+    RecentProjectsStore::Entry entry;
+    entry.title = proj.title.isEmpty() ? fi.completeBaseName() : proj.title;
+    entry.projectJsonPath = cleanManifestPath;
+    entry.schemaName = proj.schemaName.isEmpty() ? GameFormat::gameName(proj.schemaFormat) : proj.schemaName;
+    entry.genre = proj.genre;
+    RecentProjectsStore().recordOpened(entry);
+    refreshRecentProjectsList();
+
+    if (assetBrowserWidget)
+        assetBrowserWidget->setProjectRoot(projectDir);
+
+    updateWindowTitle();
+    emit openStarterPluginRequested(QStringList{ fi.fileName() },
+                                    resolvedPlugin,
+                                    false,
+                                    gameIdFromFormat(proj.schemaFormat),
+                                    dataDir,
+                                    programDir);
+    updateStatus(tr("Opened project: %1").arg(entry.title));
+    return true;
+}
+
+void MainWindow::stopActivePreview()
+{
+    if (mTestPlayWindow)
+    {
+        mTestPlayWindow->close();
+        mTestPlayWindow.clear();
+    }
+    if (mActivePreviewProcess)
+    {
+        QProcess* proc = mActivePreviewProcess.data();
+        mActivePreviewProcess.clear();
+        proc->disconnect(this);
+        if (proc->state() != QProcess::NotRunning)
+        {
+            proc->terminate();
+            if (!proc->waitForFinished(1000))
+                proc->kill();
+        }
+        proc->deleteLater();
+    }
 }
 
 void MainWindow::runAllTests()
@@ -2045,9 +2357,15 @@ void MainWindow::applyShortcuts()
     ui->actionRefreshViewport->setShortcut(mgr.get("Refresh"));
     ui->actionRefreshViewport->setToolTip(tr("Refresh Viewport (%1)").arg(mgr.get("Refresh").toString()));
 
-    // Gameplay Menu (Test Play F5)
+    // Gameplay Menu (Test Play F5) & Project Actions
+    ui->actionNewStarterGameProject->setToolTip(
+        tr("Create a standalone starter game project with project.json manifest, .esm plugin, and procedural .nif assets"));
+    ui->actionBuildGameExecutable->setToolTip(
+        tr("Package the active plugin and assets into a standalone executable (.exe) verified by GameOwnershipGuard"));
     ui->actionTestPlay->setShortcut(mgr.get("TestPlay"));
-    ui->actionTestPlay->setToolTip(tr("Test Play (%1)").arg(mgr.get("TestPlay").toString()));
+    ui->actionTestPlay->setToolTip(
+        tr("Launch or restart Test Play with latest changes (%1) — spawns in the active cell or project start cell")
+            .arg(mgr.get("TestPlay").toString()));
     
     // ========================================================================
     // WORLD MENU SHORTCUTS
@@ -2553,20 +2871,55 @@ void MainWindow::on_actionNewStarterGameProject_triggered()
         return;
 
     const GameTemplateConfig cfg = dialog.config();
-    GameId gameId = Game_None;
-    switch (cfg.schemaFormat)
-    {
-    case GameFormat::Game::Morrowind: gameId = Game_Morrowind; break;
-    case GameFormat::Game::Oblivion:  gameId = Game_Oblivion; break;
-    case GameFormat::Game::Skyrim:    gameId = Game_Skyrim; break;
-    case GameFormat::Game::Fallout4:  gameId = Game_Fallout4; break;
-    case GameFormat::Game::Starfield: gameId = Game_Starfield; break;
-    default:                          gameId = Game_None; break;
-    }
+    const GameId gameId = gameIdFromFormat(cfg.schemaFormat);
 
     const QFileInfo fi(res.pluginPath);
     const QString dataDir = fi.absolutePath();
     const QString programDir = QFileInfo(dataDir).dir().absolutePath();
+    const QString projectDir = (QFileInfo(dataDir).fileName().compare(QLatin1String("Data"), Qt::CaseInsensitive) == 0)
+        ? programDir
+        : dataDir;
+    const QString manifestPath = GameProject::defaultManifestPath(projectDir);
+
+    GameProject proj;
+    if (QFileInfo::exists(manifestPath))
+    {
+        GameProject::loadFromFile(manifestPath, &proj);
+    }
+    else
+    {
+        proj.title = cfg.gameTitle;
+        proj.slug = GameExporter::slugify(cfg.gameTitle);
+        proj.author = cfg.author;
+        proj.version = QStringLiteral("1.0.0");
+        proj.schemaFormat = cfg.schemaFormat;
+        proj.schemaName = GameFormat::gameName(cfg.schemaFormat);
+        proj.genre = genreFromTemplateKind(cfg.kind);
+        proj.workspaceDataDir = dataDir;
+        proj.pluginFileName = fi.fileName();
+        proj.startCell = res.startCellEditorId;
+
+        QString manifestErr;
+        if (!proj.saveToFile(manifestPath, &manifestErr))
+        {
+            LOG_WARNING(QString("Failed to save project manifest '%1': %2").arg(manifestPath, manifestErr));
+        }
+    }
+
+    mActiveProject = proj;
+    mHasActiveProject = true;
+    mActiveProjectPath = manifestPath;
+
+    RecentProjectsStore::Entry recent;
+    recent.title = proj.title.isEmpty() ? fi.completeBaseName() : proj.title;
+    recent.projectJsonPath = manifestPath;
+    recent.schemaName = proj.schemaName.isEmpty() ? GameFormat::gameName(proj.schemaFormat) : proj.schemaName;
+    recent.genre = proj.genre;
+    RecentProjectsStore().recordOpened(recent);
+    refreshRecentProjectsList();
+
+    if (assetBrowserWidget)
+        assetBrowserWidget->setProjectRoot(projectDir);
 
     mPendingStartCellEditorId = res.startCellEditorId;
     emit openStarterPluginRequested(QStringList{ fi.fileName() },
@@ -2655,10 +3008,50 @@ void MainWindow::on_actionTestPlay_triggered()
     if (ownership.requirement == GameOwnershipGuard::OwnershipRequirement::RetailBaseRequired)
         retailFallback = ownership.matchedInstallPath;
 
-    if (mTestPlayWindow)
+    QString startCell = activeCellEditorId();
+    if (startCell.isEmpty() && mHasActiveProject)
+        startCell = mActiveProject.startCell.trimmed();
+
+    stopActivePreview();
+    updateStatus(tr("Launching Test Play (F5 restarts with latest changes)..."));
+
+    const QString playerExe = locateOpenCkPlayerBinary();
+    if (!playerExe.isEmpty())
     {
-        mTestPlayWindow->close();
-        mTestPlayWindow.clear();
+        auto* proc = new QProcess(this);
+        proc->setProgram(playerExe);
+        QStringList args;
+        args << QStringLiteral("--plugin") << launchPluginPath
+             << QStringLiteral("--data") << dataDir;
+        if (!startCell.isEmpty())
+            args << QStringLiteral("--cell") << startCell;
+        proc->setArguments(args);
+
+        connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                this, [this, proc](int exitCode, QProcess::ExitStatus status) {
+            if (mActivePreviewProcess == proc)
+                mActivePreviewProcess.clear();
+            if (status == QProcess::CrashExit || exitCode != 0)
+                updateStatus(tr("Test Play exited (code %1)").arg(exitCode));
+            proc->deleteLater();
+        });
+        connect(proc, &QProcess::errorOccurred,
+                this, [this, proc](QProcess::ProcessError) {
+            if (mActivePreviewProcess == proc)
+                mActivePreviewProcess.clear();
+            updateStatus(tr("Test Play process error: %1").arg(proc->errorString()));
+            proc->deleteLater();
+        });
+
+        mActivePreviewProcess = proc;
+        proc->start();
+        if (proc->waitForStarted(3000))
+            return;
+
+        if (mActivePreviewProcess == proc)
+            mActivePreviewProcess.clear();
+        proc->disconnect(this);
+        proc->deleteLater();
     }
 
     auto* playerWin = new GamePlayerWindow(this);
@@ -2667,7 +3060,6 @@ void MainWindow::on_actionTestPlay_triggered()
     playerWin->resize(1280, 720);
 
     QString loadErr;
-    const QString startCell = activeCellEditorId();
     if (!playerWin->startFromPlugin(launchPluginPath, dataDir, startCell, retailFallback, &loadErr))
     {
         delete playerWin;
@@ -2965,7 +3357,9 @@ void MainWindow::openAssetBrowser()
     if (!assetBrowserWidget)
     {
         assetBrowserWidget = new AssetBrowserWidget(this);
-        if (mData && !mData->getPaths().dataDir.path().isEmpty()) {
+        if (mHasActiveProject && !mActiveProjectPath.isEmpty()) {
+            assetBrowserWidget->setProjectRoot(QFileInfo(mActiveProjectPath).absolutePath());
+        } else if (mData && !mData->getPaths().dataDir.path().isEmpty()) {
             assetBrowserWidget->setDataDirectories({mData->getPaths().dataDir.absolutePath()});
         }
         auto* dockWidget = new ads::CDockWidget(tr("Asset Browser"));
@@ -3632,6 +4026,10 @@ void MainWindow::updateWindowTitle()
     {
         title += QStringLiteral(" - %1").arg(mCurrentPluginName);
     }
+    else if (mHasActiveProject && !mActiveProject.title.isEmpty())
+    {
+        title += QStringLiteral(" - %1").arg(mActiveProject.title);
+    }
     if (mUndoStack && !mUndoStack->isClean())
     {
         title += QStringLiteral(" *");
@@ -3671,6 +4069,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
         if (res == QMessageBox::Save)
         {
             emit actionSave_triggered();
+            stopActivePreview();
             saveUiState();
             event->accept();
             return;
@@ -3683,6 +4082,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
         // Discard: proceed with closing
     }
 
+    stopActivePreview();
     saveUiState();
     event->accept();
 }

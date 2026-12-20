@@ -55,6 +55,7 @@
 #include <QActionGroup>
 #include <QSpinBox>
 #include <QDoubleSpinBox>
+#include <QSignalBlocker>
 #include <QMimeData>
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
@@ -62,6 +63,7 @@
 #include <QMenu>
 #include <QToolButton>
 #include <algorithm>
+#include <limits>
 #include <vector>
 #include <QWidgetAction>
 #include <QFormLayout>
@@ -804,11 +806,17 @@ NifViewportWidget::NifViewportWidget(QWidget* parent) :
 
     mActionSnapGrid = snapMenu->addAction(tr("Snap to Grid"));
     mActionSnapGrid->setCheckable(true);
-    connect(mActionSnapGrid, &QAction::toggled, this, [this](bool on) { mSnapToGrid = on; });
+    connect(mActionSnapGrid, &QAction::toggled, this, [this](bool on) {
+        mSnapToGrid = on;
+        updateHintOverlay();
+    });
 
     mActionSnapAngle = snapMenu->addAction(tr("Snap to Angle"));
     mActionSnapAngle->setCheckable(true);
-    connect(mActionSnapAngle, &QAction::toggled, this, [this](bool on) { mSnapToAngle = on; });
+    connect(mActionSnapAngle, &QAction::toggled, this, [this](bool on) {
+        mSnapToAngle = on;
+        updateHintOverlay();
+    });
 
     snapMenu->addSeparator();
     auto* snapWidget = new QWidget(snapMenu);
@@ -827,7 +835,10 @@ NifViewportWidget::NifViewportWidget(QWidget* parent) :
     mSnapAngleSpin->setValue(mSnapAngleIncrement);
     mSnapAngleSpin->setSuffix(QStringLiteral("\u00b0"));
     connect(mSnapAngleSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
-        [this](int v) { mSnapAngleIncrement = v; });
+        [this](int v) {
+            mSnapAngleIncrement = v;
+            mSnapAngleDegrees = static_cast<float>(v);
+        });
     snapForm->addRow(tr("Angle Step:"), mSnapAngleSpin);
 
     auto* snapWidgetAct = new QWidgetAction(snapMenu);
@@ -997,6 +1008,20 @@ NifViewportWidget::NifViewportWidget(QWidget* parent) :
     m_emptyHintLabel->setWordWrap(true);
     m_emptyHintLabel->setAttribute(Qt::WA_TransparentForMouseEvents, true);
     m_emptyHintLabel->setStyleSheet(QStringLiteral("color: rgba(224, 230, 238, 220); background: transparent; padding: 24px;"));
+
+    m_hintOverlayLabel = new QLabel(this);
+    m_hintOverlayLabel->setObjectName(QStringLiteral("viewportHintOverlay"));
+    m_hintOverlayLabel->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    m_hintOverlayLabel->setStyleSheet(QStringLiteral(
+        "QLabel {"
+        "  color: rgba(232, 237, 245, 225);"
+        "  background-color: rgba(24, 28, 36, 175);"
+        "  border: 1px solid rgba(255, 255, 255, 35);"
+        "  border-radius: 4px;"
+        "  padding: 4px 8px;"
+        "  font-size: 11px;"
+        "}"));
+    m_hintOverlayLabel->setVisible(false);
 
     mainSplitter->addWidget(glWidget);
 
@@ -3751,6 +3776,7 @@ void NifViewportWidget::paintGlScene()
         if (showHint)
             m_emptyHintLabel->raise();
     }
+    updateHintOverlay();
     // Overlay text was drawn above, so keep the context current until it is done.
     glWidget->doneCurrent();
 
@@ -3761,6 +3787,7 @@ void NifViewportWidget::resizeEvent(QResizeEvent* event)
     QWidget::resizeEvent(event);
     glWidget->resize(event->size());
     updateCamera();
+    updateHintOverlay();
 }
 
 void NifViewportWidget::setEditMode(EditMode mode)
@@ -4498,8 +4525,12 @@ void NifViewportWidget::keyPressEvent(QKeyEvent* event)
             mainSplitter->widget(1)->setVisible(hierarchyVisible);
         }
         break;
+    case Qt::Key_G: // Toggle grid snap
+        setGridSnap(!mSnapToGrid, static_cast<float>(mSnapGridSize));
+        break;
     case Qt::Key_F: // Drop selection to ground (parity.md §4.4)
-        emit dropSelectionToGroundRequested();
+        if (!m_firstPersonMode && mSelectedRefIndex >= 0 && mSelectedRefIndex < cellReferences.size())
+            dropSelectedToGround();
         break;
     case Qt::Key_Delete:
         emit deleteSelectionRequested();
@@ -4573,7 +4604,7 @@ bool NifViewportWidget::eventFilter(QObject* obj, QEvent* event)
                 }
                 return QWidget::eventFilter(obj, event);
             }
-            if (ke->key() == Qt::Key_F || ke->key() == Qt::Key_Delete ||
+            if (ke->key() == Qt::Key_F || ke->key() == Qt::Key_G || ke->key() == Qt::Key_Delete ||
                 ke->key() == Qt::Key_Return || ke->key() == Qt::Key_Enter) {
                 keyPressEvent(ke);
                 return true;
@@ -5667,6 +5698,7 @@ void NifViewportWidget::setViewportMode(ViewportMode mode)
     if (m_snapMenuAction) m_snapMenuAction->setVisible(isEditor);
     if (m_meshMenuAction) m_meshMenuAction->setVisible(isEditor);
     if (m_coordLabel) m_coordLabel->setVisible(isEditor);
+    updateHintOverlay();
 }
 
 void NifViewportWidget::setSnapToGrid(bool enabled)
@@ -5674,6 +5706,7 @@ void NifViewportWidget::setSnapToGrid(bool enabled)
     mSnapToGrid = enabled;
     if (mActionSnapGrid && mActionSnapGrid->isChecked() != enabled)
         mActionSnapGrid->setChecked(enabled);
+    updateHintOverlay();
 }
 
 void NifViewportWidget::setSnapToAngle(bool enabled)
@@ -5681,6 +5714,165 @@ void NifViewportWidget::setSnapToAngle(bool enabled)
     mSnapToAngle = enabled;
     if (mActionSnapAngle && mActionSnapAngle->isChecked() != enabled)
         mActionSnapAngle->setChecked(enabled);
+    updateHintOverlay();
+}
+
+void NifViewportWidget::setGridSnap(bool enabled, float step)
+{
+    mSnapToGrid = enabled;
+    if (step > 0.0f && std::isfinite(step)) {
+        mSnapGridSize = static_cast<double>(step);
+        if (mSnapGridSpin) {
+            const QSignalBlocker blocker(mSnapGridSpin);
+            mSnapGridSpin->setValue(qBound(mSnapGridSpin->minimum(), mSnapGridSize, mSnapGridSpin->maximum()));
+        }
+    }
+    if (mActionSnapGrid) {
+        const QSignalBlocker blocker(mActionSnapGrid);
+        mActionSnapGrid->setChecked(enabled);
+    }
+    updateHintOverlay();
+    if (glWidget)
+        glWidget->update();
+    emit viewportHintMessage(enabled
+        ? tr("Grid snap: ON (%1)").arg(mSnapGridSize, 0, 'g', 4)
+        : tr("Grid snap: OFF"));
+}
+
+void NifViewportWidget::setAngleSnap(bool enabled, float degrees)
+{
+    mSnapToAngle = enabled;
+    if (degrees > 0.0f && std::isfinite(degrees)) {
+        mSnapAngleDegrees = degrees;
+        mSnapAngleIncrement = qBound(1, qRound(degrees), 180);
+        if (mSnapAngleSpin) {
+            const QSignalBlocker blocker(mSnapAngleSpin);
+            mSnapAngleSpin->setValue(mSnapAngleIncrement);
+        }
+    }
+    if (mActionSnapAngle) {
+        const QSignalBlocker blocker(mActionSnapAngle);
+        mActionSnapAngle->setChecked(enabled);
+    }
+    updateHintOverlay();
+    if (glWidget)
+        glWidget->update();
+    emit viewportHintMessage(enabled
+        ? tr("Angle snap: ON (%1\u00b0)").arg(mSnapAngleDegrees, 0, 'g', 4)
+        : tr("Angle snap: OFF"));
+}
+
+bool NifViewportWidget::dropSelectedToGround()
+{
+    if (m_firstPersonMode || mSelectedRefIndex < 0 || mSelectedRefIndex >= cellReferences.size())
+        return false;
+
+    ViewportCellRef& ref = cellReferences[mSelectedRefIndex];
+    QVector3D selMin;
+    QVector3D selMax;
+    if (!computeRefWorldBounds(mSelectedRefIndex, selMin, selMax))
+        return false;
+
+    const float bottomOffset = ref.position.z() - selMin.z();
+    const float supportEpsilon = 1e-2f;
+    bool foundSupport = false;
+    float bestGroundZ = 0.0f;
+
+    auto considerGround = [&](float z) {
+        if (!std::isfinite(z) || z > selMin.z() + supportEpsilon)
+            return;
+        if (!foundSupport || z > bestGroundZ) {
+            bestGroundZ = z;
+            foundSupport = true;
+        }
+    };
+
+    for (int i = 0; i < cellReferences.size(); ++i) {
+        if (i == mSelectedRefIndex || !cellReferences[i].enabled)
+            continue;
+        QVector3D otherMin;
+        QVector3D otherMax;
+        if (!computeRefWorldBounds(i, otherMin, otherMax))
+            continue;
+        const bool overlapsXY = (otherMax.x() >= selMin.x() && otherMin.x() <= selMax.x()
+                              && otherMax.y() >= selMin.y() && otherMin.y() <= selMax.y());
+        if (!overlapsXY)
+            continue;
+        considerGround(otherMax.z());
+    }
+
+    const float terrainZ = m_terrain.hasTerrain
+        ? terrainHeightAt(ref.position.x(), ref.position.y(), std::numeric_limits<float>::quiet_NaN())
+        : std::numeric_limits<float>::quiet_NaN();
+    if (std::isfinite(terrainZ))
+        considerGround(terrainZ);
+    considerGround(mGridHeight);
+
+    const float targetGroundZ = foundSupport
+        ? bestGroundZ
+        : (std::isfinite(terrainZ) ? terrainZ : mGridHeight);
+    const float newZ = targetGroundZ + bottomOffset;
+    if (!std::isfinite(newZ))
+        return false;
+
+    const float oldZ = ref.position.z();
+    const bool changed = std::abs(newZ - oldZ) > 1e-4f;
+    if (changed) {
+        ref.position.setZ(newZ);
+        m_cellRefVBO.dirty = true;
+        m_cellRefSolidVBO.dirty = true;
+        rebuildPivot();
+        updatePivotInfo();
+        updateCoordinateReadout();
+        if (glWidget)
+            glWidget->update();
+        emit refTransformCommitted(ref.dataIndex, ref.position,
+                                   QVector3D(ref.rotX, ref.rotY, ref.rotZ), ref.scale);
+    }
+
+    emit viewportHintMessage(tr("Dropped to ground (Z=%1)").arg(newZ, 0, 'f', 1));
+    return true;
+}
+
+void NifViewportWidget::setViewportHintOverlayEnabled(bool enabled)
+{
+    m_viewportHintOverlayEnabled = enabled;
+    updateHintOverlay();
+}
+
+void NifViewportWidget::updateHintOverlay()
+{
+    if (!m_hintOverlayLabel)
+        return;
+    const bool showBadge = m_viewportHintOverlayEnabled
+        && !m_firstPersonMode
+        && m_viewportMode == ViewportMode::SceneEditor;
+    if (!showBadge) {
+        if (m_hintOverlayLabel->isVisible())
+            m_hintOverlayLabel->setVisible(false);
+        return;
+    }
+    const QString text = tr("WASD/RMB Fly \u2022 G Grid%1 \u2022 A Angle%2 \u2022 F Ground")
+        .arg(mSnapToGrid ? tr(" [ON]") : QString(),
+             mSnapToAngle ? tr(" [ON]") : QString());
+    if (m_hintOverlayLabel->text() != text) {
+        m_hintOverlayLabel->setText(text);
+        m_hintOverlayLabel->adjustSize();
+    }
+    if (glWidget) {
+        const QPoint glOrigin = glWidget->mapTo(this, QPoint(0, 0));
+        const int margin = 10;
+        const QPoint targetPos(
+            glOrigin.x() + margin,
+            glOrigin.y() + qMax(margin, glWidget->height() - m_hintOverlayLabel->height() - margin));
+        if (m_hintOverlayLabel->pos() != targetPos)
+            m_hintOverlayLabel->move(targetPos);
+    }
+    const bool wasHidden = !m_hintOverlayLabel->isVisible();
+    if (wasHidden)
+        m_hintOverlayLabel->setVisible(true);
+    if (wasHidden || (m_emptyHintLabel && m_emptyHintLabel->isVisible()))
+        m_hintOverlayLabel->raise();
 }
 
 void NifViewportWidget::setFirstPersonCameraEnabled(bool enabled)
@@ -5699,6 +5891,7 @@ void NifViewportWidget::setFirstPersonCameraEnabled(bool enabled)
         if (m_viewportBar) m_viewportBar->setVisible(false);
         if (m_coordLabel) m_coordLabel->setVisible(false);
         if (m_emptyHintLabel) m_emptyHintLabel->setVisible(false);
+        if (m_hintOverlayLabel) m_hintOverlayLabel->setVisible(false);
         if (animToolbar) animToolbar->setVisible(false);
         if (animBlendToolbar) animBlendToolbar->setVisible(false);
         if (m_particleToolbar) m_particleToolbar->setVisible(false);
@@ -5717,6 +5910,7 @@ void NifViewportWidget::setFirstPersonCameraEnabled(bool enabled)
         if (animToolbar) animToolbar->setVisible(m_savedAnimToolbarVisible);
         if (animBlendToolbar) animBlendToolbar->setVisible(m_savedAnimBlendToolbarVisible);
         if (m_particleToolbar) m_particleToolbar->setVisible(m_savedParticleToolbarVisible);
+        updateHintOverlay();
     }
 
     if (glWidget)

@@ -33,6 +33,8 @@ private:
 class LineNumberWidget;
 class PapyrusCompiler;
 class QCompleter;
+class QLabel;
+class QMenu;
 struct CompilerError;
 
 class ScriptEditorWidget : public QWidget
@@ -64,6 +66,7 @@ public:
     void clearConsole();
 
     void checkSpelling();
+    bool validateCurrentScript(bool focusEditor = false);
 
     static const int FoldMarkerWidth = 14;
 
@@ -81,6 +84,11 @@ private:
     void setupCompleter();
     void setupReferenceBrowser();
     void setupConsole();
+    void setupToolbar(class QVBoxLayout* outerLayout);
+    void populateRecipesMenu();
+    void insertRecipeSnippet(const QString& name, const QString& source);
+    void clearErrorHighlights();
+    void jumpToSourceLine(int oneBasedLine, const QString& message, bool focusEditor);
     void performCompletion();
     void updateLineNumberWidth(int blockCount);
     void updateLineNumber(const QRect& rect, int dy);
@@ -119,6 +127,11 @@ private:
     QSplitter* m_splitter;
     QPushButton* m_toggleConsoleBtn;
     QWidget* m_consoleContainer;
+
+    QPushButton* m_validateBtn;
+    QPushButton* m_recipesBtn;
+    QMenu* m_recipesMenu;
+    QLabel* m_diagStatusLabel;
 
     class PapyrusTypeChecker* m_typeChecker;
     class QToolTip* m_toolTipHelper;

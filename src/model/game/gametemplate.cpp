@@ -61,15 +61,97 @@ QString slugifyTitle(const QString& title)
     return out;
 }
 
-Nif::TriShape makeBoxShape(const QString& name,
-                           float minX, float minY, float minZ,
-                           float maxX, float maxY, float maxZ,
-                           const Nif::Color4& color)
+Nif::Color4 shadeColor(const Nif::Color4& c, float factor)
 {
-    Nif::TriShape shape;
-    shape.name = name;
-    shape.baseColor = color;
+    auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
+    return { clamp01(c.r * factor), clamp01(c.g * factor), clamp01(c.b * factor), c.a };
+}
 
+Nif::Vector3 normalizeVec(const Nif::Vector3& v)
+{
+    const float len = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+    if (len < 1e-6f)
+        return { 0.0f, 0.0f, 1.0f };
+    return { v.x / len, v.y / len, v.z / len };
+}
+
+Nif::Vector3 crossVec(const Nif::Vector3& a, const Nif::Vector3& b)
+{
+    return {
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x
+    };
+}
+
+void appendTri(Nif::TriShape& shape,
+               const Nif::Vector3& p0,
+               const Nif::Vector3& p1,
+               const Nif::Vector3& p2,
+               const Nif::Vector2& uv0,
+               const Nif::Vector2& uv1,
+               const Nif::Vector2& uv2,
+               const Nif::Color4& color)
+{
+    const Nif::Vector3 e1{ p1.x - p0.x, p1.y - p0.y, p1.z - p0.z };
+    const Nif::Vector3 e2{ p2.x - p0.x, p2.y - p0.y, p2.z - p0.z };
+    const Nif::Vector3 n = normalizeVec(crossVec(e1, e2));
+
+    const unsigned int base = static_cast<unsigned int>(shape.vertices.size());
+    shape.vertices.append(p0);
+    shape.vertices.append(p1);
+    shape.vertices.append(p2);
+    shape.uvs.append(uv0);
+    shape.uvs.append(uv1);
+    shape.uvs.append(uv2);
+    for (int i = 0; i < 3; ++i)
+    {
+        shape.normals.append(n);
+        shape.colors.append(color);
+    }
+    shape.indices.append(base + 0);
+    shape.indices.append(base + 1);
+    shape.indices.append(base + 2);
+}
+
+void appendQuad(Nif::TriShape& shape,
+                const Nif::Vector3& p0,
+                const Nif::Vector3& p1,
+                const Nif::Vector3& p2,
+                const Nif::Vector3& p3,
+                const Nif::Color4& color)
+{
+    const Nif::Vector3 e1{ p1.x - p0.x, p1.y - p0.y, p1.z - p0.z };
+    const Nif::Vector3 e2{ p2.x - p0.x, p2.y - p0.y, p2.z - p0.z };
+    const Nif::Vector3 n = normalizeVec(crossVec(e1, e2));
+
+    const unsigned int base = static_cast<unsigned int>(shape.vertices.size());
+    shape.vertices.append(p0);
+    shape.vertices.append(p1);
+    shape.vertices.append(p2);
+    shape.vertices.append(p3);
+    shape.uvs.append({ 0.0f, 0.0f });
+    shape.uvs.append({ 1.0f, 0.0f });
+    shape.uvs.append({ 1.0f, 1.0f });
+    shape.uvs.append({ 0.0f, 1.0f });
+    for (int i = 0; i < 4; ++i)
+    {
+        shape.normals.append(n);
+        shape.colors.append(color);
+    }
+    shape.indices.append(base + 0);
+    shape.indices.append(base + 1);
+    shape.indices.append(base + 2);
+    shape.indices.append(base + 0);
+    shape.indices.append(base + 2);
+    shape.indices.append(base + 3);
+}
+
+void appendBoxToShape(Nif::TriShape& shape,
+                      float minX, float minY, float minZ,
+                      float maxX, float maxY, float maxZ,
+                      const Nif::Color4& color)
+{
     struct FaceDef
     {
         Nif::Vector3 corners[4];
@@ -77,17 +159,11 @@ Nif::TriShape makeBoxShape(const QString& name,
     };
 
     const FaceDef faces[6] = {
-        // Top (+Z)
         { { {minX, minY, maxZ}, {maxX, minY, maxZ}, {maxX, maxY, maxZ}, {minX, maxY, maxZ} }, {0, 0, 1} },
-        // Bottom (-Z)
         { { {minX, maxY, minZ}, {maxX, maxY, minZ}, {maxX, minY, minZ}, {minX, minY, minZ} }, {0, 0, -1} },
-        // Front (+Y)
         { { {maxX, maxY, minZ}, {minX, maxY, minZ}, {minX, maxY, maxZ}, {maxX, maxY, maxZ} }, {0, 1, 0} },
-        // Back (-Y)
         { { {minX, minY, minZ}, {maxX, minY, minZ}, {maxX, minY, maxZ}, {minX, minY, maxZ} }, {0, -1, 0} },
-        // Right (+X)
         { { {maxX, minY, minZ}, {maxX, maxY, minZ}, {maxX, maxY, maxZ}, {maxX, minY, maxZ} }, {1, 0, 0} },
-        // Left (-X)
         { { {minX, maxY, minZ}, {minX, minY, minZ}, {minX, minY, maxZ}, {minX, maxY, maxZ} }, {-1, 0, 0} },
     };
 
@@ -110,7 +186,308 @@ Nif::TriShape makeBoxShape(const QString& name,
         shape.indices.append(base + 2);
         shape.indices.append(base + 3);
     }
+}
 
+void appendStrutToShape(Nif::TriShape& shape,
+                        const Nif::Vector3& p0,
+                        const Nif::Vector3& p1,
+                        float halfW,
+                        float halfH,
+                        const Nif::Color4& color,
+                        const Nif::Vector3& upHint = { 0.0f, 0.0f, 1.0f })
+{
+    const Nif::Vector3 dir = normalizeVec({ p1.x - p0.x, p1.y - p0.y, p1.z - p0.z });
+    const float dotUp = std::fabs(dir.x * upHint.x + dir.y * upHint.y + dir.z * upHint.z);
+    const Nif::Vector3 refUp = (dotUp > 0.92f) ? Nif::Vector3{ 1.0f, 0.0f, 0.0f } : upHint;
+    const Nif::Vector3 side = normalizeVec(crossVec(dir, refUp));
+    const Nif::Vector3 up = normalizeVec(crossVec(side, dir));
+
+    auto off = [&](const Nif::Vector3& p, float s, float u) -> Nif::Vector3 {
+        return {
+            p.x + side.x * s + up.x * u,
+            p.y + side.y * s + up.y * u,
+            p.z + side.z * s + up.z * u
+        };
+    };
+
+    const Nif::Vector3 a0 = off(p0, -halfW, -halfH);
+    const Nif::Vector3 a1 = off(p0,  halfW, -halfH);
+    const Nif::Vector3 a2 = off(p0,  halfW,  halfH);
+    const Nif::Vector3 a3 = off(p0, -halfW,  halfH);
+    const Nif::Vector3 b0 = off(p1, -halfW, -halfH);
+    const Nif::Vector3 b1 = off(p1,  halfW, -halfH);
+    const Nif::Vector3 b2 = off(p1,  halfW,  halfH);
+    const Nif::Vector3 b3 = off(p1, -halfW,  halfH);
+
+    appendQuad(shape, a1, a0, b0, b1, color); // -up
+    appendQuad(shape, a1, b1, b2, a2, color); // +side
+    appendQuad(shape, a2, b2, b3, a3, color); // +up
+    appendQuad(shape, a3, b3, b0, a0, color); // -side
+    appendQuad(shape, a0, a1, a2, a3, color); // start (-dir)
+    appendQuad(shape, b0, b3, b2, b1, color); // end (+dir)
+}
+
+Nif::TriShape makeBoxShape(const QString& name,
+                           float minX, float minY, float minZ,
+                           float maxX, float maxY, float maxZ,
+                           const Nif::Color4& color)
+{
+    Nif::TriShape shape;
+    shape.name = name;
+    shape.baseColor = color;
+    appendBoxToShape(shape, minX, minY, minZ, maxX, maxY, maxZ, color);
+    return shape;
+}
+
+void appendFrustumToShape(Nif::TriShape& shape,
+                          float cx, float cy, float z0, float z1,
+                          float r0, float r1, int sides,
+                          const Nif::Color4& color,
+                          float phaseRad = 0.0f)
+{
+    const float dz = z1 - z0;
+    const float dr = r0 - r1;
+
+    for (int i = 0; i < sides; ++i)
+    {
+        const float a0 = phaseRad + (2.0f * kPi * i) / sides;
+        const float a1 = phaseRad + (2.0f * kPi * (i + 1)) / sides;
+        const float amid = (a0 + a1) * 0.5f;
+
+        const Nif::Vector3 p00{ cx + r0 * std::cos(a0), cy + r0 * std::sin(a0), z0 };
+        const Nif::Vector3 p10{ cx + r0 * std::cos(a1), cy + r0 * std::sin(a1), z0 };
+        const Nif::Vector3 p11{ cx + r1 * std::cos(a1), cy + r1 * std::sin(a1), z1 };
+        const Nif::Vector3 p01{ cx + r1 * std::cos(a0), cy + r1 * std::sin(a0), z1 };
+
+        const Nif::Vector3 n = normalizeVec({ dz * std::cos(amid), dz * std::sin(amid), dr });
+        if (r1 <= 1e-4f)
+        {
+            appendTri(shape, p00, p10, { cx, cy, z1 }, { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 0.5f, 1.0f }, color);
+            const int sz = shape.normals.size();
+            shape.normals[sz - 3] = n;
+            shape.normals[sz - 2] = n;
+            shape.normals[sz - 1] = n;
+        }
+        else if (r0 <= 1e-4f)
+        {
+            appendTri(shape, { cx, cy, z0 }, p11, p01, { 0.5f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f }, color);
+            const int sz = shape.normals.size();
+            shape.normals[sz - 3] = n;
+            shape.normals[sz - 2] = n;
+            shape.normals[sz - 1] = n;
+        }
+        else
+        {
+            const unsigned int base = static_cast<unsigned int>(shape.vertices.size());
+            shape.vertices.append(p00);
+            shape.vertices.append(p10);
+            shape.vertices.append(p11);
+            shape.vertices.append(p01);
+            for (int k = 0; k < 4; ++k)
+            {
+                shape.normals.append(n);
+                shape.colors.append(color);
+            }
+            shape.uvs.append({ 0.0f, 0.0f });
+            shape.uvs.append({ 1.0f, 0.0f });
+            shape.uvs.append({ 1.0f, 1.0f });
+            shape.uvs.append({ 0.0f, 1.0f });
+            shape.indices.append(base + 0);
+            shape.indices.append(base + 1);
+            shape.indices.append(base + 2);
+            shape.indices.append(base + 0);
+            shape.indices.append(base + 2);
+            shape.indices.append(base + 3);
+        }
+    }
+
+    if (r1 > 1e-4f)
+    {
+        const Nif::Vector3 topCenter{ cx, cy, z1 };
+        for (int i = 0; i < sides; ++i)
+        {
+            const float a0 = phaseRad + (2.0f * kPi * i) / sides;
+            const float a1 = phaseRad + (2.0f * kPi * (i + 1)) / sides;
+            appendTri(shape,
+                      topCenter,
+                      { cx + r1 * std::cos(a0), cy + r1 * std::sin(a0), z1 },
+                      { cx + r1 * std::cos(a1), cy + r1 * std::sin(a1), z1 },
+                      { 0.5f, 0.5f },
+                      { 0.5f + 0.5f * std::cos(a0), 0.5f + 0.5f * std::sin(a0) },
+                      { 0.5f + 0.5f * std::cos(a1), 0.5f + 0.5f * std::sin(a1) },
+                      color);
+        }
+    }
+
+    if (r0 > 1e-4f)
+    {
+        const Nif::Vector3 botCenter{ cx, cy, z0 };
+        for (int i = 0; i < sides; ++i)
+        {
+            const float a0 = phaseRad + (2.0f * kPi * i) / sides;
+            const float a1 = phaseRad + (2.0f * kPi * (i + 1)) / sides;
+            appendTri(shape,
+                      botCenter,
+                      { cx + r0 * std::cos(a1), cy + r0 * std::sin(a1), z0 },
+                      { cx + r0 * std::cos(a0), cy + r0 * std::sin(a0), z0 },
+                      { 0.5f, 0.5f },
+                      { 0.5f + 0.5f * std::cos(a1), 0.5f + 0.5f * std::sin(a1) },
+                      { 0.5f + 0.5f * std::cos(a0), 0.5f + 0.5f * std::sin(a0) },
+                      color);
+        }
+    }
+}
+
+Nif::TriShape makeFrustumShape(const QString& name,
+                               float cx, float cy, float z0, float z1,
+                               float r0, float r1, int sides,
+                               const Nif::Color4& color,
+                               float phaseRad = 0.0f)
+{
+    Nif::TriShape shape;
+    shape.name = name;
+    shape.baseColor = color;
+    appendFrustumToShape(shape, cx, cy, z0, z1, r0, r1, sides, color, phaseRad);
+    return shape;
+}
+
+Nif::TriShape makeYCylinderShape(const QString& name,
+                                 float cx, float y0, float y1, float cz,
+                                 float radius, int sides,
+                                 const Nif::Color4& color)
+{
+    Nif::TriShape shape;
+    shape.name = name;
+    shape.baseColor = color;
+
+    for (int i = 0; i < sides; ++i)
+    {
+        const float a0 = (2.0f * kPi * i) / sides;
+        const float a1 = (2.0f * kPi * (i + 1)) / sides;
+        const Nif::Vector3 p0{ cx + radius * std::cos(a1), y0, cz + radius * std::sin(a1) };
+        const Nif::Vector3 p1{ cx + radius * std::cos(a0), y0, cz + radius * std::sin(a0) };
+        const Nif::Vector3 p2{ cx + radius * std::cos(a0), y1, cz + radius * std::sin(a0) };
+        const Nif::Vector3 p3{ cx + radius * std::cos(a1), y1, cz + radius * std::sin(a1) };
+        appendQuad(shape, p0, p1, p2, p3, color);
+    }
+
+    const Nif::Vector3 frontCenter{ cx, y1, cz };
+    const Nif::Vector3 backCenter{ cx, y0, cz };
+    for (int i = 0; i < sides; ++i)
+    {
+        const float a0 = (2.0f * kPi * i) / sides;
+        const float a1 = (2.0f * kPi * (i + 1)) / sides;
+        appendTri(shape,
+                  frontCenter,
+                  { cx + radius * std::cos(a1), y1, cz + radius * std::sin(a1) },
+                  { cx + radius * std::cos(a0), y1, cz + radius * std::sin(a0) },
+                  { 0.5f, 0.5f },
+                  { 0.5f + 0.5f * std::cos(a1), 0.5f + 0.5f * std::sin(a1) },
+                  { 0.5f + 0.5f * std::cos(a0), 0.5f + 0.5f * std::sin(a0) },
+                  color);
+        appendTri(shape,
+                  backCenter,
+                  { cx + radius * std::cos(a0), y0, cz + radius * std::sin(a0) },
+                  { cx + radius * std::cos(a1), y0, cz + radius * std::sin(a1) },
+                  { 0.5f, 0.5f },
+                  { 0.5f + 0.5f * std::cos(a0), 0.5f + 0.5f * std::sin(a0) },
+                  { 0.5f + 0.5f * std::cos(a1), 0.5f + 0.5f * std::sin(a1) },
+                  color);
+    }
+    return shape;
+}
+
+Nif::TriShape makeCrystalShape(const QString& name,
+                               float cx, float cy,
+                               float zBottom, float zMid, float zTop,
+                               float radius, int sides,
+                               const Nif::Color4& color)
+{
+    Nif::TriShape shape;
+    shape.name = name;
+    shape.baseColor = color;
+    appendFrustumToShape(shape, cx, cy, zBottom, zMid, 0.0f, radius, sides, shadeColor(color, 0.90f));
+    appendFrustumToShape(shape, cx, cy, zMid, zTop, radius, 0.0f, sides, color);
+    return shape;
+}
+
+Nif::TriShape makeBeveledBladeShape(const QString& name,
+                                    float baseHW, float baseHT,
+                                    float midHW, float midHT,
+                                    float zBase, float zMid, float zTip,
+                                    const Nif::Color4& color)
+{
+    Nif::TriShape shape;
+    shape.name = name;
+    shape.baseColor = color;
+
+    const Nif::Color4 edgeCol = shadeColor(color, 1.08f);
+    const Nif::Color4 bevelCol = shadeColor(color, 0.88f);
+
+    const Nif::Vector3 bL{ -baseHW, 0.0f, zBase };
+    const Nif::Vector3 bR{  baseHW, 0.0f, zBase };
+    const Nif::Vector3 bF{ 0.0f,  baseHT, zBase };
+    const Nif::Vector3 bB{ 0.0f, -baseHT, zBase };
+
+    const Nif::Vector3 mL{ -midHW, 0.0f, zMid };
+    const Nif::Vector3 mR{  midHW, 0.0f, zMid };
+    const Nif::Vector3 mF{ 0.0f,  midHT, zMid };
+    const Nif::Vector3 mB{ 0.0f, -midHT, zMid };
+
+    const Nif::Vector3 tip{ 0.0f, 0.0f, zTip };
+
+    // Base to mid bevel quads (CCW outward winding)
+    appendQuad(shape, bR, bF, mF, mR, edgeCol);
+    appendQuad(shape, bF, bL, mL, mF, bevelCol);
+    appendQuad(shape, bL, bB, mB, mL, edgeCol);
+    appendQuad(shape, bB, bR, mR, mB, bevelCol);
+
+    // Mid to sharp tip triangles (CCW outward winding)
+    appendTri(shape, mR, mF, tip, { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 0.5f, 1.0f }, edgeCol);
+    appendTri(shape, mF, mL, tip, { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 0.5f, 1.0f }, bevelCol);
+    appendTri(shape, mL, mB, tip, { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 0.5f, 1.0f }, edgeCol);
+    appendTri(shape, mB, mR, tip, { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 0.5f, 1.0f }, bevelCol);
+
+    // Base cap
+    appendTri(shape, bR, bB, bL, { 1.0f, 0.5f }, { 0.5f, 0.0f }, { 0.0f, 0.5f }, bevelCol);
+    appendTri(shape, bR, bL, bF, { 1.0f, 0.5f }, { 0.0f, 0.5f }, { 0.5f, 1.0f }, bevelCol);
+
+    return shape;
+}
+
+Nif::TriShape makeHollowRingShape(const QString& name,
+                                  float cx, float cy,
+                                  float z0, float z1,
+                                  float innerR, float outerR,
+                                  int sides,
+                                  const Nif::Color4& color)
+{
+    Nif::TriShape shape;
+    shape.name = name;
+    shape.baseColor = color;
+
+    for (int i = 0; i < sides; ++i)
+    {
+        const float a0 = (2.0f * kPi * i) / sides;
+        const float a1 = (2.0f * kPi * (i + 1)) / sides;
+        const float c0 = std::cos(a0), s0 = std::sin(a0);
+        const float c1 = std::cos(a1), s1 = std::sin(a1);
+
+        const Nif::Vector3 o00{ cx + outerR * c0, cy + outerR * s0, z0 };
+        const Nif::Vector3 o10{ cx + outerR * c1, cy + outerR * s1, z0 };
+        const Nif::Vector3 o11{ cx + outerR * c1, cy + outerR * s1, z1 };
+        const Nif::Vector3 o01{ cx + outerR * c0, cy + outerR * s0, z1 };
+
+        const Nif::Vector3 i00{ cx + innerR * c0, cy + innerR * s0, z0 };
+        const Nif::Vector3 i10{ cx + innerR * c1, cy + innerR * s1, z0 };
+        const Nif::Vector3 i11{ cx + innerR * c1, cy + innerR * s1, z1 };
+        const Nif::Vector3 i01{ cx + innerR * c0, cy + innerR * s0, z1 };
+
+        appendQuad(shape, o00, o10, o11, o01, color);                  // outer
+        appendQuad(shape, i10, i00, i01, i11, shadeColor(color, 0.9f)); // inner
+        appendQuad(shape, i01, o01, o11, i11, color);                  // top
+        appendQuad(shape, o00, i00, i10, o10, shadeColor(color, 0.85f)); // bottom
+    }
     return shape;
 }
 
@@ -827,172 +1204,641 @@ QStringList GameTemplate::ensureStarterMeshes(const QString& dataDir,
         return true;
     };
 
-    // Shared / structural meshes
-    if (!emitMesh(QStringLiteral("keep_floor.nif"), {
-            makeBoxShape(QStringLiteral("FloorSlab"), -600.0f, -600.0f, -20.0f, 600.0f, 600.0f, 0.0f,
-                         {0.42f, 0.44f, 0.48f, 1.0f})
-        }))
-        return {};
+    const bool isSciFi = (kind == GameTemplateKind::SciFiShooterStarter);
 
-    if (!emitMesh(QStringLiteral("keep_wall.nif"), {
-            makeBoxShape(QStringLiteral("WallPanel"), -600.0f, -20.0f, 0.0f, 600.0f, 20.0f, 360.0f,
-                         {0.52f, 0.50f, 0.47f, 1.0f})
-        }))
-        return {};
+    // Cohesive theme palettes (exact filenames & paths preserved across all templates)
+    const Nif::Color4 floorBaseCol  = isSciFi ? Nif::Color4{0.20f, 0.24f, 0.29f, 1.0f} : Nif::Color4{0.31f, 0.30f, 0.29f, 1.0f};
+    const Nif::Color4 floorTileA    = isSciFi ? Nif::Color4{0.32f, 0.37f, 0.43f, 1.0f} : Nif::Color4{0.46f, 0.45f, 0.42f, 1.0f};
+    const Nif::Color4 floorTileB    = isSciFi ? Nif::Color4{0.28f, 0.33f, 0.39f, 1.0f} : Nif::Color4{0.41f, 0.40f, 0.38f, 1.0f};
+    const Nif::Color4 floorTrimCol  = isSciFi ? Nif::Color4{0.18f, 0.62f, 0.76f, 1.0f} : Nif::Color4{0.56f, 0.49f, 0.36f, 1.0f};
 
-    if (!emitMesh(QStringLiteral("pillar.nif"), {
-            makeBoxShape(QStringLiteral("Plinth"), -48.0f, -48.0f, 0.0f, 48.0f, 48.0f, 24.0f,
-                         {0.40f, 0.40f, 0.44f, 1.0f}),
-            makeCylinderShape(QStringLiteral("Shaft"), 0.0f, 0.0f, 24.0f, 336.0f, 30.0f, 8,
-                              {0.56f, 0.55f, 0.52f, 1.0f}),
-            makeBoxShape(QStringLiteral("Capital"), -48.0f, -48.0f, 336.0f, 48.0f, 48.0f, 360.0f,
-                         {0.40f, 0.40f, 0.44f, 1.0f})
-        }))
-        return {};
+    const Nif::Color4 wallCoreCol   = isSciFi ? Nif::Color4{0.33f, 0.37f, 0.43f, 1.0f} : Nif::Color4{0.53f, 0.50f, 0.46f, 1.0f};
+    const Nif::Color4 wallTrimCol   = isSciFi ? Nif::Color4{0.22f, 0.26f, 0.32f, 1.0f} : Nif::Color4{0.37f, 0.35f, 0.33f, 1.0f};
+    const Nif::Color4 wallAccentCol = isSciFi ? Nif::Color4{0.18f, 0.78f, 0.94f, 1.0f} : Nif::Color4{0.62f, 0.52f, 0.34f, 1.0f};
 
-    if (!emitMesh(QStringLiteral("door_arch.nif"), {
-            makeBoxShape(QStringLiteral("LeftJamb"), -88.0f, -18.0f, 0.0f, -64.0f, 18.0f, 220.0f,
-                         {0.36f, 0.38f, 0.42f, 1.0f}),
-            makeBoxShape(QStringLiteral("RightJamb"), 64.0f, -18.0f, 0.0f, 88.0f, 18.0f, 220.0f,
-                         {0.36f, 0.38f, 0.42f, 1.0f}),
-            makeBoxShape(QStringLiteral("Lintel"), -92.0f, -20.0f, 220.0f, 92.0f, 20.0f, 250.0f,
-                         {0.36f, 0.38f, 0.42f, 1.0f}),
-            makeBoxShape(QStringLiteral("DoorLeaf"), -64.0f, -8.0f, 0.0f, 64.0f, 8.0f, 220.0f,
-                         {0.58f, 0.36f, 0.18f, 1.0f})
-        }))
-        return {};
+    const Nif::Color4 pillarStone   = isSciFi ? Nif::Color4{0.38f, 0.43f, 0.49f, 1.0f} : Nif::Color4{0.58f, 0.55f, 0.50f, 1.0f};
+    const Nif::Color4 pillarTrim    = isSciFi ? Nif::Color4{0.22f, 0.26f, 0.32f, 1.0f} : Nif::Color4{0.38f, 0.36f, 0.34f, 1.0f};
+    const Nif::Color4 pillarFlute   = isSciFi ? Nif::Color4{0.26f, 0.31f, 0.38f, 1.0f} : Nif::Color4{0.46f, 0.44f, 0.41f, 1.0f};
+    const Nif::Color4 pillarAccent  = isSciFi ? Nif::Color4{0.20f, 0.80f, 0.95f, 1.0f} : Nif::Color4{0.76f, 0.60f, 0.28f, 1.0f};
 
-    if (!emitMesh(QStringLiteral("crate.nif"), {
-            makeBoxShape(QStringLiteral("ChestBody"), -44.0f, -26.0f, 0.0f, 44.0f, 26.0f, 38.0f,
-                         {0.46f, 0.30f, 0.16f, 1.0f}),
-            makeBoxShape(QStringLiteral("ChestLid"), -46.0f, -28.0f, 38.0f, 46.0f, 28.0f, 52.0f,
-                         {0.72f, 0.56f, 0.22f, 1.0f})
-        }))
-        return {};
-
-    if (!emitMesh(QStringLiteral("npc_humanoid.nif"), {
-            makeBoxShape(QStringLiteral("LeftLeg"), -16.0f, -9.0f, 0.0f, -3.0f, 9.0f, 80.0f,
-                         {0.24f, 0.26f, 0.34f, 1.0f}),
-            makeBoxShape(QStringLiteral("RightLeg"), 3.0f, -9.0f, 0.0f, 16.0f, 9.0f, 80.0f,
-                         {0.24f, 0.26f, 0.34f, 1.0f}),
-            makeBoxShape(QStringLiteral("Torso"), -22.0f, -12.0f, 80.0f, 22.0f, 12.0f, 142.0f,
-                         {0.32f, 0.44f, 0.62f, 1.0f}),
-            makeBoxShape(QStringLiteral("LeftArm"), -34.0f, -8.0f, 86.0f, -22.0f, 8.0f, 140.0f,
-                         {0.32f, 0.44f, 0.62f, 1.0f}),
-            makeBoxShape(QStringLiteral("RightArm"), 22.0f, -8.0f, 86.0f, 34.0f, 8.0f, 140.0f,
-                         {0.32f, 0.44f, 0.62f, 1.0f}),
-            makeCylinderShape(QStringLiteral("Head"), 0.0f, 0.0f, 142.0f, 172.0f, 13.0f, 8,
-                              {0.82f, 0.68f, 0.56f, 1.0f})
-        }))
-        return {};
-
-    if (kind == GameTemplateKind::FantasyRpgStarter)
+    // 1. keep_floor.nif (tiled floor slab with recessed border trim)
     {
-        if (!emitMesh(QStringLiteral("hero_blade.nif"), {
-                makeBoxShape(QStringLiteral("Grip"), -3.0f, -3.0f, -18.0f, 3.0f, 3.0f, 0.0f,
-                             {0.35f, 0.20f, 0.10f, 1.0f}),
-                makeBoxShape(QStringLiteral("Crossguard"), -14.0f, -4.0f, 0.0f, 14.0f, 4.0f, 5.0f,
-                             {0.85f, 0.68f, 0.24f, 1.0f}),
-                makeBoxShape(QStringLiteral("Blade"), -4.0f, -1.5f, 5.0f, 4.0f, 1.5f, 78.0f,
-                             {0.82f, 0.86f, 0.92f, 1.0f})
-            }))
-            return {};
+        Nif::TriShape floorTiles;
+        floorTiles.name = QStringLiteral("FloorTiles");
+        floorTiles.baseColor = floorTileA;
+        constexpr int kTilesPerAxis = 4;
+        constexpr float kSpan = 1120.0f;
+        constexpr float kStart = -kSpan * 0.5f;
+        constexpr float kCell = kSpan / kTilesPerAxis;
+        constexpr float kGap = 8.0f;
+        for (int ix = 0; ix < kTilesPerAxis; ++ix)
+        {
+            for (int iy = 0; iy < kTilesPerAxis; ++iy)
+            {
+                const float x0 = kStart + ix * kCell + kGap;
+                const float x1 = kStart + (ix + 1) * kCell - kGap;
+                const float y0 = kStart + iy * kCell + kGap;
+                const float y1 = kStart + (iy + 1) * kCell - kGap;
+                const Nif::Color4 col = ((ix + iy) % 2 == 0) ? floorTileA : floorTileB;
+                appendBoxToShape(floorTiles, x0, y0, -2.5f, x1, y1, 0.0f, col);
+            }
+        }
 
-        if (!emitMesh(QStringLiteral("arbalest.nif"), {
-                makeBoxShape(QStringLiteral("Stock"), -4.0f, -32.0f, -4.0f, 4.0f, 24.0f, 4.0f,
-                             {0.44f, 0.26f, 0.14f, 1.0f}),
-                makeBoxShape(QStringLiteral("Prod"), -32.0f, 18.0f, -2.0f, 32.0f, 26.0f, 3.0f,
-                             {0.62f, 0.66f, 0.72f, 1.0f})
-            }))
-            return {};
+        Nif::TriShape borderTrim;
+        borderTrim.name = QStringLiteral("BorderTrim");
+        borderTrim.baseColor = wallTrimCol;
+        appendBoxToShape(borderTrim, -600.0f,  560.0f, -4.0f,  600.0f,  600.0f, 0.0f, wallTrimCol);
+        appendBoxToShape(borderTrim, -600.0f, -600.0f, -4.0f,  600.0f, -560.0f, 0.0f, wallTrimCol);
+        appendBoxToShape(borderTrim,  560.0f, -560.0f, -4.0f,  600.0f,  560.0f, 0.0f, wallTrimCol);
+        appendBoxToShape(borderTrim, -600.0f, -560.0f, -4.0f, -560.0f,  560.0f, 0.0f, wallTrimCol);
 
-        if (!emitMesh(QStringLiteral("silver_bolt.nif"), {
-                makeCylinderShape(QStringLiteral("Shaft"), 0.0f, 0.0f, -12.0f, 12.0f, 1.2f, 6,
-                                  {0.84f, 0.86f, 0.90f, 1.0f}),
-                makeBoxShape(QStringLiteral("Tip"), -2.2f, -2.2f, 12.0f, 2.2f, 2.2f, 18.0f,
-                             {0.92f, 0.94f, 1.0f, 1.0f})
-            }))
-            return {};
+        Nif::TriShape inlayStrip;
+        inlayStrip.name = QStringLiteral("RecessedInlayTrim");
+        inlayStrip.baseColor = floorTrimCol;
+        appendBoxToShape(inlayStrip, -560.0f,  548.0f, -1.8f,  560.0f,  560.0f, -0.4f, floorTrimCol);
+        appendBoxToShape(inlayStrip, -560.0f, -560.0f, -1.8f,  560.0f, -548.0f, -0.4f, floorTrimCol);
+        appendBoxToShape(inlayStrip,  548.0f, -548.0f, -1.8f,  560.0f,  548.0f, -0.4f, floorTrimCol);
+        appendBoxToShape(inlayStrip, -560.0f, -548.0f, -1.8f, -548.0f,  548.0f, -0.4f, floorTrimCol);
 
-        if (!emitMesh(QStringLiteral("sunward_cuirass.nif"), {
-                makeBoxShape(QStringLiteral("Breastplate"), -22.0f, -14.0f, 0.0f, 22.0f, 14.0f, 48.0f,
-                             {0.76f, 0.62f, 0.26f, 1.0f}),
-                makeBoxShape(QStringLiteral("LeftPauldron"), -32.0f, -12.0f, 36.0f, -20.0f, 12.0f, 52.0f,
-                             {0.68f, 0.54f, 0.22f, 1.0f}),
-                makeBoxShape(QStringLiteral("RightPauldron"), 20.0f, -12.0f, 36.0f, 32.0f, 12.0f, 52.0f,
-                             {0.68f, 0.54f, 0.22f, 1.0f})
-            }))
-            return {};
-
-        if (!emitMesh(QStringLiteral("potion_vial.nif"), {
-                makeCylinderShape(QStringLiteral("Flask"), 0.0f, 0.0f, 0.0f, 16.0f, 7.0f, 8,
-                                  {0.85f, 0.20f, 0.24f, 1.0f}),
-                makeCylinderShape(QStringLiteral("Neck"), 0.0f, 0.0f, 16.0f, 22.0f, 3.0f, 8,
-                                  {0.75f, 0.85f, 0.92f, 1.0f})
-            }))
-            return {};
-
-        if (!emitMesh(QStringLiteral("sunforge_beacon.nif"), {
-                makeBoxShape(QStringLiteral("Pedestal"), -36.0f, -36.0f, 0.0f, 36.0f, 36.0f, 80.0f,
-                             {0.34f, 0.34f, 0.38f, 1.0f}),
-                makeCylinderShape(QStringLiteral("BeaconCore"), 0.0f, 0.0f, 80.0f, 160.0f, 18.0f, 6,
-                                  {1.0f, 0.72f, 0.20f, 1.0f})
+        if (!emitMesh(QStringLiteral("keep_floor.nif"), {
+                makeBoxShape(QStringLiteral("FloorSlab"), -600.0f, -600.0f, -20.0f, 600.0f, 600.0f, -2.5f, floorBaseCol),
+                floorTiles,
+                borderTrim,
+                inlayStrip
             }))
             return {};
     }
+
+    // 2. keep_wall.nif (wall with baseboard, cornice, belt trim, and vertical ribs)
+    {
+        Nif::TriShape ribs;
+        ribs.name = QStringLiteral("VerticalRibs");
+        ribs.baseColor = wallTrimCol;
+        const float ribXs[5] = { -480.0f, -240.0f, 0.0f, 240.0f, 480.0f };
+        for (float rx : ribXs)
+        {
+            appendBoxToShape(ribs, rx - 18.0f, -22.0f, 34.0f, rx + 18.0f, 22.0f, 326.0f, wallTrimCol);
+            appendBoxToShape(ribs, rx - 23.0f, -25.0f, 34.0f, rx + 23.0f, 25.0f, 52.0f, shadeColor(wallTrimCol, 0.90f));
+            appendBoxToShape(ribs, rx - 23.0f, -25.0f, 308.0f, rx + 23.0f, 25.0f, 326.0f, shadeColor(wallTrimCol, 0.90f));
+        }
+
+        if (!emitMesh(QStringLiteral("keep_wall.nif"), {
+                makeBoxShape(QStringLiteral("WallPanel"), -600.0f, -16.0f, 0.0f, 600.0f, 16.0f, 360.0f, wallCoreCol),
+                makeBoxShape(QStringLiteral("Baseboard"), -600.0f, -23.0f, 0.0f, 600.0f, 23.0f, 30.0f, wallTrimCol),
+                makeBoxShape(QStringLiteral("BaseboardLip"), -600.0f, -19.5f, 30.0f, 600.0f, 19.5f, 40.0f, shadeColor(wallTrimCol, 1.10f)),
+                makeBoxShape(QStringLiteral("MidBeltTrim"), -600.0f, -19.0f, 128.0f, 600.0f, 19.0f, 138.0f, wallAccentCol),
+                makeBoxShape(QStringLiteral("CorniceLower"), -600.0f, -20.5f, 322.0f, 600.0f, 20.5f, 336.0f, shadeColor(wallTrimCol, 1.08f)),
+                makeBoxShape(QStringLiteral("CorniceTop"), -600.0f, -26.0f, 336.0f, 600.0f, 26.0f, 360.0f, wallTrimCol),
+                ribs
+            }))
+            return {};
+    }
+
+    // 3. pillar.nif (stepped plinth, fluted/tapered shaft, mid-collar, and capital)
+    {
+        Nif::TriShape flutes;
+        flutes.name = QStringLiteral("ShaftFlutes");
+        flutes.baseColor = pillarFlute;
+        constexpr int kFluteCount = 8;
+        for (int i = 0; i < kFluteCount; ++i)
+        {
+            const float a = (2.0f * kPi * i) / kFluteCount;
+            const Nif::Vector3 p0{ 28.5f * std::cos(a), 28.5f * std::sin(a), 44.0f };
+            const Nif::Vector3 p1{ 23.5f * std::cos(a), 23.5f * std::sin(a), 314.0f };
+            appendStrutToShape(flutes, p0, p1, 3.2f, 3.2f, pillarFlute, { 0.0f, 0.0f, 1.0f });
+        }
+
+        if (!emitMesh(QStringLiteral("pillar.nif"), {
+                makeBoxShape(QStringLiteral("PlinthBottom"), -54.0f, -54.0f, 0.0f, 54.0f, 54.0f, 14.0f, pillarTrim),
+                makeBoxShape(QStringLiteral("PlinthUpper"), -44.0f, -44.0f, 14.0f, 44.0f, 44.0f, 28.0f, shadeColor(pillarTrim, 1.12f)),
+                makeFrustumShape(QStringLiteral("PlinthCollar"), 0.0f, 0.0f, 28.0f, 44.0f, 37.0f, 29.0f, 8, pillarAccent, kPi / 8.0f),
+                makeFrustumShape(QStringLiteral("Shaft"), 0.0f, 0.0f, 44.0f, 316.0f, 28.0f, 23.0f, 12, pillarStone),
+                flutes,
+                makeCylinderShape(QStringLiteral("ShaftBandMid"), 0.0f, 0.0f, 172.0f, 186.0f, 30.5f, 12, pillarAccent),
+                makeFrustumShape(QStringLiteral("CapitalNeck"), 0.0f, 0.0f, 316.0f, 336.0f, 24.0f, 38.0f, 8, pillarAccent, kPi / 8.0f),
+                makeBoxShape(QStringLiteral("CapitalLower"), -44.0f, -44.0f, 336.0f, 44.0f, 44.0f, 348.0f, shadeColor(pillarTrim, 1.12f)),
+                makeBoxShape(QStringLiteral("CapitalTop"), -54.0f, -54.0f, 348.0f, 54.0f, 54.0f, 360.0f, pillarTrim)
+            }))
+            return {};
+    }
+
+    // 4. door_arch.nif (threshold, twin jamb posts, stepped arched lintel, paneled leaf + straps)
+    {
+        const Nif::Color4 leafCol  = isSciFi ? Nif::Color4{0.34f, 0.39f, 0.46f, 1.0f} : Nif::Color4{0.49f, 0.31f, 0.16f, 1.0f};
+        const Nif::Color4 strapCol = isSciFi ? Nif::Color4{0.18f, 0.78f, 0.94f, 1.0f} : Nif::Color4{0.26f, 0.25f, 0.24f, 1.0f};
+
+        Nif::TriShape arch;
+        arch.name = QStringLiteral("ArchLintel");
+        arch.baseColor = wallTrimCol;
+        appendBoxToShape(arch, -94.0f, -21.0f, 212.0f,  94.0f, 21.0f, 228.0f, wallTrimCol);
+        appendBoxToShape(arch, -82.0f, -23.0f, 228.0f,  82.0f, 23.0f, 242.0f, shadeColor(wallTrimCol, 1.10f));
+        appendBoxToShape(arch, -56.0f, -24.0f, 242.0f,  56.0f, 24.0f, 252.0f, shadeColor(wallTrimCol, 1.16f));
+        // Keystone
+        appendBoxToShape(arch, -16.0f, -27.0f, 220.0f,  16.0f, 27.0f, 258.0f, pillarAccent);
+
+        Nif::TriShape hardware;
+        hardware.name = QStringLiteral("DoorHardware");
+        hardware.baseColor = strapCol;
+        appendBoxToShape(hardware, -62.0f, -10.5f,  46.0f, 62.0f, 10.5f,  56.0f, strapCol);
+        appendBoxToShape(hardware, -62.0f, -10.5f, 160.0f, 62.0f, 10.5f, 170.0f, strapCol);
+        appendBoxToShape(hardware,  -5.0f, -11.0f,  10.0f,  5.0f, 11.0f, 212.0f, shadeColor(wallTrimCol, 0.90f));
+        // Dual handles
+        appendBoxToShape(hardware,  22.0f, -14.5f,  96.0f, 34.0f, 14.5f, 120.0f, pillarAccent);
+
+        if (!emitMesh(QStringLiteral("door_arch.nif"), {
+                makeBoxShape(QStringLiteral("Threshold"), -98.0f, -26.0f, 0.0f, 98.0f, 26.0f, 10.0f, wallTrimCol),
+                makeBoxShape(QStringLiteral("LeftJambBase"), -94.0f, -24.0f, 10.0f, -60.0f, 24.0f, 28.0f, shadeColor(wallTrimCol, 0.90f)),
+                makeBoxShape(QStringLiteral("RightJambBase"), 60.0f, -24.0f, 10.0f, 94.0f, 24.0f, 28.0f, shadeColor(wallTrimCol, 0.90f)),
+                makeBoxShape(QStringLiteral("LeftJamb"), -90.0f, -19.0f, 28.0f, -62.0f, 19.0f, 212.0f, pillarStone),
+                makeBoxShape(QStringLiteral("RightJamb"), 62.0f, -19.0f, 28.0f, 90.0f, 19.0f, 212.0f, pillarStone),
+                arch,
+                makeBoxShape(QStringLiteral("DoorLeaf"), -62.0f, -8.0f, 10.0f, 62.0f, 8.0f, 212.0f, leafCol),
+                hardware
+            }))
+            return {};
+    }
+
+    // 5. crate.nif (body box with raised corner/edge frame straps, stepped lid, and clasp)
+    {
+        const Nif::Color4 bodyCol  = isSciFi ? Nif::Color4{0.28f, 0.33f, 0.39f, 1.0f} : Nif::Color4{0.46f, 0.30f, 0.16f, 1.0f};
+        const Nif::Color4 lidCol   = isSciFi ? Nif::Color4{0.34f, 0.40f, 0.47f, 1.0f} : Nif::Color4{0.52f, 0.35f, 0.19f, 1.0f};
+        const Nif::Color4 strapCol = isSciFi ? Nif::Color4{0.18f, 0.22f, 0.27f, 1.0f} : Nif::Color4{0.28f, 0.26f, 0.24f, 1.0f};
+        const Nif::Color4 claspCol = isSciFi ? Nif::Color4{0.20f, 0.85f, 1.00f, 1.0f} : Nif::Color4{0.82f, 0.65f, 0.24f, 1.0f};
+
+        Nif::TriShape frameStraps;
+        frameStraps.name = QStringLiteral("CornerFrameStraps");
+        frameStraps.baseColor = strapCol;
+        // Vertical corner braces
+        const float cx[2] = { -43.0f, 37.0f };
+        const float cy[2] = { -25.0f, 19.0f };
+        for (float x : cx)
+        {
+            for (float y : cy)
+                appendBoxToShape(frameStraps, x, y, 0.0f, x + 6.0f, y + 6.0f, 39.0f, strapCol);
+        }
+        // Bottom and top body horizontal edge bands
+        appendBoxToShape(frameStraps, -45.5f, -27.5f, 0.0f, 45.5f, 27.5f, 4.5f, strapCol);
+        appendBoxToShape(frameStraps, -45.5f, -27.5f, 33.5f, 45.5f, 27.5f, 38.0f, strapCol);
+        // Crossing lid straps
+        appendBoxToShape(frameStraps, -28.0f, -29.0f, 38.0f, -20.0f, 29.0f, 54.0f, shadeColor(strapCol, 1.15f));
+        appendBoxToShape(frameStraps,  20.0f, -29.0f, 38.0f,  28.0f, 29.0f, 54.0f, shadeColor(strapCol, 1.15f));
+
+        Nif::TriShape clasps;
+        clasps.name = QStringLiteral("LockClasp");
+        clasps.baseColor = claspCol;
+        appendBoxToShape(clasps, -7.0f,  25.5f, 28.0f, 7.0f,  30.0f, 43.0f, claspCol);
+        appendBoxToShape(clasps, -7.0f, -30.0f, 28.0f, 7.0f, -25.5f, 43.0f, claspCol);
+
+        if (!emitMesh(QStringLiteral("crate.nif"), {
+                makeBoxShape(QStringLiteral("ChestBody"), -43.0f, -25.0f, 0.0f, 43.0f, 25.0f, 38.0f, bodyCol),
+                makeBoxShape(QStringLiteral("ChestLid"), -46.0f, -28.0f, 38.0f, 46.0f, 28.0f, 46.0f, lidCol),
+                makeBoxShape(QStringLiteral("ChestLidCrown"), -40.0f, -22.0f, 46.0f, 40.0f, 22.0f, 52.5f, shadeColor(lidCol, 1.08f)),
+                frameStraps,
+                clasps
+            }))
+            return {};
+    }
+
+    // 6. npc_humanoid.nif (boots, legs, belt, tunic/torso, pauldrons, arms, neck, head, helm/hair accent)
+    {
+        const Nif::Color4 bootCol    = isSciFi ? Nif::Color4{0.18f, 0.21f, 0.26f, 1.0f} : Nif::Color4{0.27f, 0.19f, 0.12f, 1.0f};
+        const Nif::Color4 legCol     = isSciFi ? Nif::Color4{0.28f, 0.34f, 0.41f, 1.0f} : Nif::Color4{0.24f, 0.26f, 0.34f, 1.0f};
+        const Nif::Color4 tunicCol   = isSciFi ? Nif::Color4{0.34f, 0.43f, 0.54f, 1.0f} : Nif::Color4{0.30f, 0.42f, 0.62f, 1.0f};
+        const Nif::Color4 pauldCol   = isSciFi ? Nif::Color4{0.22f, 0.72f, 0.88f, 1.0f} : Nif::Color4{0.72f, 0.58f, 0.26f, 1.0f};
+        const Nif::Color4 skinCol    = isSciFi ? Nif::Color4{0.68f, 0.74f, 0.80f, 1.0f} : Nif::Color4{0.84f, 0.69f, 0.56f, 1.0f};
+        const Nif::Color4 helmCol    = isSciFi ? Nif::Color4{0.20f, 0.84f, 0.98f, 1.0f} : Nif::Color4{0.42f, 0.29f, 0.18f, 1.0f};
+
+        Nif::TriShape boots;
+        boots.name = QStringLiteral("Boots");
+        boots.baseColor = bootCol;
+        appendBoxToShape(boots, -17.0f, -9.0f, 0.0f, -3.0f, 15.0f, 18.0f, bootCol);
+        appendBoxToShape(boots,   3.0f, -9.0f, 0.0f, 17.0f, 15.0f, 18.0f, bootCol);
+
+        Nif::TriShape legs;
+        legs.name = QStringLiteral("Legs");
+        legs.baseColor = legCol;
+        appendFrustumToShape(legs, -10.0f, 0.0f, 18.0f, 78.0f, 7.5f, 9.2f, 8, legCol);
+        appendFrustumToShape(legs,  10.0f, 0.0f, 18.0f, 78.0f, 7.5f, 9.2f, 8, legCol);
+
+        Nif::TriShape belt;
+        belt.name = QStringLiteral("Belt");
+        belt.baseColor = bootCol;
+        appendBoxToShape(belt, -21.0f, -13.0f, 76.0f, 21.0f, 13.0f, 86.0f, bootCol);
+        appendBoxToShape(belt,  -5.5f,  11.5f, 77.5f, 5.5f, 15.0f, 84.5f, pauldCol); // buckle
+
+        Nif::TriShape torso;
+        torso.name = QStringLiteral("TorsoTunic");
+        torso.baseColor = tunicCol;
+        appendBoxToShape(torso, -19.0f, -12.0f, 58.0f, 19.0f, 12.0f, 76.0f, shadeColor(tunicCol, 0.85f)); // tunic skirt
+        appendBoxToShape(torso, -22.0f, -13.0f, 86.0f, 22.0f, 13.0f, 140.0f, tunicCol);
+        appendBoxToShape(torso,  -9.0f,  12.0f, 92.0f,  9.0f, 15.0f, 134.0f, shadeColor(tunicCol, 1.12f)); // front tabard
+
+        Nif::TriShape pauldrons;
+        pauldrons.name = QStringLiteral("Pauldrons");
+        pauldrons.baseColor = pauldCol;
+        appendBoxToShape(pauldrons, -35.0f, -12.0f, 124.0f, -20.0f, 12.0f, 143.0f, pauldCol);
+        appendBoxToShape(pauldrons,  20.0f, -12.0f, 124.0f,  35.0f, 12.0f, 143.0f, pauldCol);
+
+        Nif::TriShape arms;
+        arms.name = QStringLiteral("Arms");
+        arms.baseColor = tunicCol;
+        appendBoxToShape(arms, -33.0f, -7.5f, 94.0f, -22.0f, 7.5f, 126.0f, shadeColor(tunicCol, 0.94f));
+        appendBoxToShape(arms,  22.0f, -7.5f, 94.0f,  33.0f, 7.5f, 126.0f, shadeColor(tunicCol, 0.94f));
+        // Gauntlets / hands
+        appendBoxToShape(arms, -32.5f, -6.5f, 80.0f, -22.5f, 6.5f, 94.0f, bootCol);
+        appendBoxToShape(arms,  22.5f, -6.5f, 80.0f,  32.5f, 6.5f, 94.0f, bootCol);
+
+        Nif::TriShape helmAccent;
+        helmAccent.name = QStringLiteral("HelmAccent");
+        helmAccent.baseColor = helmCol;
+        appendFrustumToShape(helmAccent, 0.0f, -1.0f, 158.0f, 176.0f, 14.5f, 11.5f, 10, helmCol);
+        // Forward visor / brow crest facing +Y
+        appendBoxToShape(helmAccent, -10.5f, 9.5f, 155.0f, 10.5f, 15.0f, 161.5f, shadeColor(helmCol, isSciFi ? 1.0f : 0.85f));
+        appendBoxToShape(helmAccent,  -2.5f, -10.0f, 172.0f, 2.5f, 10.0f, 180.0f, pauldCol); // crest
+
+        if (!emitMesh(QStringLiteral("npc_humanoid.nif"), {
+                boots,
+                legs,
+                belt,
+                torso,
+                pauldrons,
+                arms,
+                makeCylinderShape(QStringLiteral("Neck"), 0.0f, 0.0f, 140.0f, 148.0f, 6.5f, 8, skinCol),
+                makeCylinderShape(QStringLiteral("Head"), 0.0f, 0.0f, 147.0f, 170.0f, 12.5f, 10, skinCol),
+                helmAccent
+            }))
+            return {};
+    }
+
+    if (kind == GameTemplateKind::FantasyRpgStarter)
+    {
+        // hero_blade.nif: pommel, grip with bands, winged crossguard, beveled diamond blade, fuller
+        {
+            Nif::TriShape guard;
+            guard.name = QStringLiteral("Crossguard");
+            guard.baseColor = { 0.85f, 0.68f, 0.24f, 1.0f };
+            appendBoxToShape(guard, -16.0f, -4.0f, 0.0f, 16.0f, 4.0f, 4.5f, { 0.85f, 0.68f, 0.24f, 1.0f });
+            appendStrutToShape(guard, { -15.5f, 0.0f, 2.2f }, { -20.0f, 0.0f, 5.5f }, 3.2f, 2.2f, { 0.78f, 0.60f, 0.20f, 1.0f });
+            appendStrutToShape(guard, {  15.5f, 0.0f, 2.2f }, {  20.0f, 0.0f, 5.5f }, 3.2f, 2.2f, { 0.78f, 0.60f, 0.20f, 1.0f });
+
+            Nif::TriShape fuller;
+            fuller.name = QStringLiteral("BladeFuller");
+            fuller.baseColor = { 0.45f, 0.50f, 0.58f, 1.0f };
+            appendBoxToShape(fuller, -5.0f, -2.2f, 4.5f, 5.0f, 2.2f, 10.5f, { 0.86f, 0.68f, 0.24f, 1.0f }); // ricasso collar
+            appendBoxToShape(fuller, -1.1f, -2.0f, 10.5f, 1.1f, 2.0f, 54.0f, { 0.45f, 0.50f, 0.58f, 1.0f });
+
+            if (!emitMesh(QStringLiteral("hero_blade.nif"), {
+                    makeCrystalShape(QStringLiteral("Pommel"), 0.0f, 0.0f, -25.0f, -21.0f, -17.0f, 5.2f, 8,
+                                     { 0.85f, 0.68f, 0.24f, 1.0f }),
+                    makeCylinderShape(QStringLiteral("Grip"), 0.0f, 0.0f, -17.0f, 0.0f, 2.8f, 8,
+                                      { 0.34f, 0.20f, 0.11f, 1.0f }),
+                    guard,
+                    makeBeveledBladeShape(QStringLiteral("Blade"), 4.8f, 1.9f, 3.2f, 1.3f, 4.5f, 58.0f, 82.0f,
+                                          { 0.84f, 0.88f, 0.94f, 1.0f }),
+                    fuller
+                }))
+                return {};
+        }
+
+        // arbalest.nif: sculpted wooden stock, steel rail, swept bow limbs, taut bowstring, stirrup
+        {
+            Nif::TriShape stock;
+            stock.name = QStringLiteral("Stock");
+            stock.baseColor = { 0.44f, 0.26f, 0.14f, 1.0f };
+            appendBoxToShape(stock, -3.5f, -34.0f, -5.0f, 3.5f, -18.0f, 3.5f, { 0.38f, 0.22f, 0.12f, 1.0f }); // buttstock
+            appendBoxToShape(stock, -4.0f, -18.0f, -3.5f, 4.0f,  22.0f, 4.0f, { 0.46f, 0.28f, 0.15f, 1.0f }); // tiller
+            appendStrutToShape(stock, { 0.0f, -10.0f, -3.5f }, { 0.0f, -14.0f, -12.0f }, 2.6f, 2.8f, { 0.35f, 0.20f, 0.10f, 1.0f });
+
+            Nif::TriShape limbs;
+            limbs.name = QStringLiteral("BowLimbs");
+            limbs.baseColor = { 0.62f, 0.66f, 0.72f, 1.0f };
+            appendBoxToShape(limbs, -6.0f, 18.0f, -2.5f, 6.0f, 25.0f, 4.5f, { 0.78f, 0.62f, 0.24f, 1.0f }); // mount
+            appendStrutToShape(limbs, { -5.0f, 21.0f, 1.0f }, { -34.0f,  8.0f, 1.0f }, 2.4f, 2.0f, { 0.62f, 0.66f, 0.72f, 1.0f });
+            appendStrutToShape(limbs, {  5.0f, 21.0f, 1.0f }, {  34.0f,  8.0f, 1.0f }, 2.4f, 2.0f, { 0.62f, 0.66f, 0.72f, 1.0f });
+
+            Nif::TriShape stringAndStirrup;
+            stringAndStirrup.name = QStringLiteral("StringAndStirrup");
+            stringAndStirrup.baseColor = { 0.85f, 0.82f, 0.74f, 1.0f };
+            appendStrutToShape(stringAndStirrup, { -33.0f, 8.0f, 2.0f }, { 0.0f, -4.0f, 2.0f }, 0.6f, 0.6f, { 0.88f, 0.85f, 0.76f, 1.0f });
+            appendStrutToShape(stringAndStirrup, {  33.0f, 8.0f, 2.0f }, { 0.0f, -4.0f, 2.0f }, 0.6f, 0.6f, { 0.88f, 0.85f, 0.76f, 1.0f });
+            // Front foot stirrup
+            appendStrutToShape(stringAndStirrup, { -6.0f, 22.0f, 0.0f }, { -6.0f, 30.0f, 0.0f }, 1.1f, 1.1f, { 0.45f, 0.48f, 0.54f, 1.0f });
+            appendStrutToShape(stringAndStirrup, {  6.0f, 22.0f, 0.0f }, {  6.0f, 30.0f, 0.0f }, 1.1f, 1.1f, { 0.45f, 0.48f, 0.54f, 1.0f });
+            appendStrutToShape(stringAndStirrup, { -6.0f, 30.0f, 0.0f }, {  6.0f, 30.0f, 0.0f }, 1.1f, 1.1f, { 0.45f, 0.48f, 0.54f, 1.0f });
+
+            if (!emitMesh(QStringLiteral("arbalest.nif"), {
+                    stock,
+                    makeBoxShape(QStringLiteral("FlightRail"), -2.2f, -14.0f, 4.0f, 2.2f, 23.0f, 5.8f,
+                                 { 0.70f, 0.74f, 0.80f, 1.0f }),
+                    limbs,
+                    stringAndStirrup
+                }))
+                return {};
+        }
+
+        // silver_bolt.nif: fletched shaft, brass collar, sharp broadhead tip
+        {
+            Nif::TriShape fletching;
+            fletching.name = QStringLiteral("Fletching");
+            fletching.baseColor = { 0.86f, 0.24f, 0.24f, 1.0f };
+            for (int i = 0; i < 3; ++i)
+            {
+                const float a = (2.0f * kPi * i) / 3.0f;
+                const float c = std::cos(a), s = std::sin(a);
+                appendStrutToShape(fletching,
+                                   { 1.4f * c, 1.4f * s, -11.5f },
+                                   { 3.6f * c, 3.6f * s, -6.5f },
+                                   0.35f, 2.2f, { 0.86f, 0.24f, 0.24f, 1.0f });
+            }
+
+            if (!emitMesh(QStringLiteral("silver_bolt.nif"), {
+                    makeCylinderShape(QStringLiteral("Shaft"), 0.0f, 0.0f, -12.0f, 10.5f, 1.25f, 8,
+                                      { 0.78f, 0.82f, 0.88f, 1.0f }),
+                    makeCylinderShape(QStringLiteral("HeadCollar"), 0.0f, 0.0f, 10.5f, 12.6f, 1.75f, 8,
+                                      { 0.85f, 0.68f, 0.24f, 1.0f }),
+                    makeFrustumShape(QStringLiteral("Broadhead"), 0.0f, 0.0f, 12.6f, 20.0f, 2.9f, 0.0f, 4,
+                                     { 0.94f, 0.96f, 1.0f, 1.0f }, kPi * 0.25f),
+                    fletching
+                }))
+                return {};
+        }
+
+        // sunward_cuirass.nif: waist fauld, breastplate with sunburst crest, gorget collar, layered pauldrons, straps
+        {
+            Nif::TriShape pauldrons;
+            pauldrons.name = QStringLiteral("LayeredPauldrons");
+            pauldrons.baseColor = { 0.70f, 0.56f, 0.22f, 1.0f };
+            appendBoxToShape(pauldrons, -34.0f, -12.5f, 34.0f, -20.0f, 12.5f, 48.0f, { 0.68f, 0.54f, 0.22f, 1.0f });
+            appendBoxToShape(pauldrons, -30.0f, -11.0f, 44.0f, -21.0f, 11.0f, 54.0f, { 0.82f, 0.66f, 0.26f, 1.0f });
+            appendBoxToShape(pauldrons,  20.0f, -12.5f, 34.0f,  34.0f, 12.5f, 48.0f, { 0.68f, 0.54f, 0.22f, 1.0f });
+            appendBoxToShape(pauldrons,  21.0f, -11.0f, 44.0f,  30.0f, 11.0f, 54.0f, { 0.82f, 0.66f, 0.26f, 1.0f });
+
+            Nif::TriShape crestAndTrim;
+            crestAndTrim.name = QStringLiteral("SunburstCrest");
+            crestAndTrim.baseColor = { 0.95f, 0.78f, 0.28f, 1.0f };
+            appendBoxToShape(crestAndTrim, -4.5f, 13.0f, 18.0f, 4.5f, 16.5f, 42.0f, { 0.95f, 0.78f, 0.28f, 1.0f });
+            appendBoxToShape(crestAndTrim, -12.0f, 13.0f, 29.0f, 12.0f, 16.0f, 35.0f, { 0.95f, 0.78f, 0.28f, 1.0f });
+            // Back leather straps
+            appendStrutToShape(crestAndTrim, { -14.0f, -14.5f, 4.0f }, { 14.0f, -14.5f, 44.0f }, 1.6f, 1.2f, { 0.34f, 0.20f, 0.11f, 1.0f });
+            appendStrutToShape(crestAndTrim, {  14.0f, -14.5f, 4.0f }, { -14.0f, -14.5f, 44.0f }, 1.6f, 1.2f, { 0.34f, 0.20f, 0.11f, 1.0f });
+
+            if (!emitMesh(QStringLiteral("sunward_cuirass.nif"), {
+                    makeBoxShape(QStringLiteral("WaistFauld"), -20.0f, -13.0f, 0.0f, 20.0f, 13.0f, 14.0f,
+                                 { 0.56f, 0.44f, 0.19f, 1.0f }),
+                    makeBoxShape(QStringLiteral("Breastplate"), -22.0f, -14.0f, 14.0f, 22.0f, 14.0f, 45.0f,
+                                 { 0.78f, 0.63f, 0.27f, 1.0f }),
+                    makeCylinderShape(QStringLiteral("CollarGorget"), 0.0f, 0.0f, 45.0f, 51.0f, 11.5f, 10,
+                                      { 0.66f, 0.54f, 0.24f, 1.0f }),
+                    pauldrons,
+                    crestAndTrim
+                }))
+                return {};
+        }
+
+        // potion_vial.nif: flared base, rounded bulbous flask, shoulder taper, neck lip, cork stopper
+        if (!emitMesh(QStringLiteral("potion_vial.nif"), {
+                makeFrustumShape(QStringLiteral("FlaskBase"), 0.0f, 0.0f, 0.0f, 4.0f, 6.4f, 8.4f, 10,
+                                 { 0.76f, 0.16f, 0.22f, 1.0f }),
+                makeCylinderShape(QStringLiteral("FlaskBody"), 0.0f, 0.0f, 4.0f, 11.0f, 8.4f, 10,
+                                  { 0.88f, 0.20f, 0.26f, 1.0f }),
+                makeFrustumShape(QStringLiteral("FlaskShoulder"), 0.0f, 0.0f, 11.0f, 16.5f, 8.4f, 3.2f, 10,
+                                 { 0.80f, 0.88f, 0.94f, 1.0f }),
+                makeCylinderShape(QStringLiteral("Neck"), 0.0f, 0.0f, 16.5f, 21.5f, 3.0f, 10,
+                                  { 0.76f, 0.86f, 0.94f, 1.0f }),
+                makeCylinderShape(QStringLiteral("NeckLip"), 0.0f, 0.0f, 21.0f, 22.8f, 4.0f, 10,
+                                  { 0.82f, 0.90f, 0.96f, 1.0f }),
+                makeFrustumShape(QStringLiteral("Cork"), 0.0f, 0.0f, 22.5f, 26.2f, 2.5f, 3.0f, 8,
+                                 { 0.62f, 0.44f, 0.24f, 1.0f })
+            }))
+            return {};
+
+        // sunforge_beacon.nif: stepped pedestal, containment ribs, brass halo ring, glowing core crystal
+        {
+            Nif::TriShape ribs;
+            ribs.name = QStringLiteral("ContainmentRibs");
+            ribs.baseColor = { 0.30f, 0.29f, 0.32f, 1.0f };
+            for (int i = 0; i < 4; ++i)
+            {
+                const float a = (kPi * 0.25f) + (kPi * 0.5f * i);
+                const float c = std::cos(a), s = std::sin(a);
+                appendStrutToShape(ribs,
+                                   { 40.0f * c, 40.0f * s, 16.0f },
+                                   { 27.0f * c, 27.0f * s, 146.0f },
+                                   4.2f, 5.2f, { 0.32f, 0.31f, 0.35f, 1.0f });
+                appendStrutToShape(ribs,
+                                   { 27.0f * c, 27.0f * s, 146.0f },
+                                   { 17.0f * c, 17.0f * s, 160.0f },
+                                   3.2f, 3.2f, { 0.82f, 0.64f, 0.24f, 1.0f });
+            }
+
+            if (!emitMesh(QStringLiteral("sunforge_beacon.nif"), {
+                    makeBoxShape(QStringLiteral("BaseStep1"), -48.0f, -48.0f, 0.0f, 48.0f, 48.0f, 16.0f,
+                                 { 0.30f, 0.30f, 0.34f, 1.0f }),
+                    makeBoxShape(QStringLiteral("BaseStep2"), -37.0f, -37.0f, 16.0f, 37.0f, 37.0f, 34.0f,
+                                 { 0.37f, 0.36f, 0.40f, 1.0f }),
+                    makeBoxShape(QStringLiteral("Pedestal"), -26.0f, -26.0f, 34.0f, 26.0f, 26.0f, 66.0f,
+                                 { 0.42f, 0.41f, 0.45f, 1.0f }),
+                    makeFrustumShape(QStringLiteral("BrazierCrown"), 0.0f, 0.0f, 66.0f, 80.0f, 22.0f, 33.0f, 8,
+                                     { 0.78f, 0.62f, 0.24f, 1.0f }, kPi / 8.0f),
+                    ribs,
+                    makeHollowRingShape(QStringLiteral("HaloRing"), 0.0f, 0.0f, 124.0f, 132.0f, 27.0f, 33.0f, 12,
+                                        { 0.90f, 0.72f, 0.26f, 1.0f }),
+                    makeCrystalShape(QStringLiteral("BeaconCore"), 0.0f, 0.0f, 86.0f, 128.0f, 174.0f, 19.5f, 8,
+                                     { 1.0f, 0.78f, 0.22f, 1.0f })
+                }))
+                return {};
+        }
+    }
     else if (kind == GameTemplateKind::SciFiShooterStarter)
     {
-        if (!emitMesh(QStringLiteral("pulse_carbine.nif"), {
-                makeBoxShape(QStringLiteral("Receiver"), -4.0f, -24.0f, -5.0f, 4.0f, 18.0f, 6.0f,
-                             {0.24f, 0.28f, 0.34f, 1.0f}),
-                makeCylinderShape(QStringLiteral("Barrel"), 0.0f, 26.0f, 0.0f, 4.0f, 2.5f, 8,
-                                  {0.20f, 0.78f, 0.95f, 1.0f}),
-                makeBoxShape(QStringLiteral("Magazine"), -3.0f, 2.0f, -18.0f, 3.0f, 10.0f, -5.0f,
-                             {0.35f, 0.40f, 0.46f, 1.0f})
-            }))
-            return {};
+        // pulse_carbine.nif: stock, pistol grip, receiver, handguard shroud, +Y barrel + muzzle, optic, magazine
+        {
+            Nif::TriShape stock;
+            stock.name = QStringLiteral("Stock");
+            stock.baseColor = { 0.20f, 0.23f, 0.28f, 1.0f };
+            appendBoxToShape(stock, -3.4f, -40.0f, -5.0f, 3.4f, -21.0f, 3.5f, { 0.22f, 0.26f, 0.31f, 1.0f });
+            appendBoxToShape(stock, -3.8f, -43.5f, -7.5f, 3.8f, -40.0f, 4.0f, { 0.14f, 0.16f, 0.20f, 1.0f }); // buttpad
+            appendStrutToShape(stock, { 0.0f, -15.0f, -4.5f }, { 0.0f, -18.5f, -15.5f }, 2.6f, 2.8f, { 0.18f, 0.20f, 0.25f, 1.0f });
 
-        if (!emitMesh(QStringLiteral("plasma_sidearm.nif"), {
-                makeBoxShape(QStringLiteral("Grip"), -2.5f, -10.0f, -12.0f, 2.5f, -2.0f, 0.0f,
-                             {0.20f, 0.22f, 0.26f, 1.0f}),
-                makeBoxShape(QStringLiteral("Slide"), -3.0f, -10.0f, 0.0f, 3.0f, 16.0f, 7.0f,
-                             {0.30f, 0.85f, 0.62f, 1.0f})
-            }))
-            return {};
+            Nif::TriShape optic;
+            optic.name = QStringLiteral("OpticSight");
+            optic.baseColor = { 0.22f, 0.26f, 0.32f, 1.0f };
+            appendBoxToShape(optic, -2.5f, -14.0f, 6.0f, 2.5f, 14.0f, 8.2f, { 0.30f, 0.34f, 0.40f, 1.0f }); // rail
+            appendBoxToShape(optic, -3.0f,  -5.0f, 8.2f, 3.0f,  8.0f, 13.5f, { 0.22f, 0.26f, 0.32f, 1.0f }); // optic body
+            appendBoxToShape(optic, -2.2f,   7.5f, 9.0f, 2.2f,  8.6f, 12.6f, { 0.20f, 0.85f, 1.0f, 1.0f }); // lens
 
-        if (!emitMesh(QStringLiteral("ammo_cell.nif"), {
-                makeCylinderShape(QStringLiteral("CellBody"), 0.0f, 0.0f, 0.0f, 14.0f, 5.0f, 8,
-                                  {0.18f, 0.82f, 0.92f, 1.0f}),
-                makeBoxShape(QStringLiteral("TopCap"), -5.0f, -5.0f, 14.0f, 5.0f, 5.0f, 17.0f,
-                             {0.32f, 0.34f, 0.38f, 1.0f})
-            }))
-            return {};
+            Nif::TriShape mag;
+            mag.name = QStringLiteral("Magazine");
+            mag.baseColor = { 0.34f, 0.39f, 0.46f, 1.0f };
+            appendBoxToShape(mag, -2.8f, 1.0f, -19.0f, 2.8f, 9.5f, -5.0f, { 0.34f, 0.39f, 0.46f, 1.0f });
+            appendBoxToShape(mag, -3.1f, 3.2f, -16.5f, 3.1f, 7.2f, -7.5f, { 0.20f, 0.82f, 0.96f, 1.0f }); // charge window
 
-        if (!emitMesh(QStringLiteral("exo_rig.nif"), {
-                makeBoxShape(QStringLiteral("ChestRig"), -22.0f, -14.0f, 0.0f, 22.0f, 14.0f, 48.0f,
-                             {0.34f, 0.42f, 0.50f, 1.0f}),
-                makeBoxShape(QStringLiteral("ThrusterPack"), -16.0f, -22.0f, 14.0f, 16.0f, -14.0f, 44.0f,
-                             {0.22f, 0.72f, 0.90f, 1.0f})
-            }))
-            return {};
+            if (!emitMesh(QStringLiteral("pulse_carbine.nif"), {
+                    stock,
+                    makeBoxShape(QStringLiteral("Receiver"), -4.2f, -21.0f, -5.0f, 4.2f, 17.0f, 6.0f,
+                                 { 0.28f, 0.33f, 0.39f, 1.0f }),
+                    makeBoxShape(QStringLiteral("BarrelShroud"), -3.6f, 17.0f, -2.5f, 3.6f, 32.0f, 5.2f,
+                                 { 0.22f, 0.26f, 0.32f, 1.0f }),
+                    makeYCylinderShape(QStringLiteral("Barrel"), 0.0f, 17.0f, 44.0f, 2.0f, 2.1f, 8,
+                                       { 0.20f, 0.80f, 0.96f, 1.0f }),
+                    makeYCylinderShape(QStringLiteral("MuzzleBrake"), 0.0f, 41.5f, 46.5f, 2.0f, 2.8f, 8,
+                                       { 0.36f, 0.40f, 0.46f, 1.0f }),
+                    optic,
+                    mag
+                }))
+                return {};
+        }
 
-        if (!emitMesh(QStringLiteral("med_injector.nif"), {
-                makeCylinderShape(QStringLiteral("Barrel"), 0.0f, 0.0f, 0.0f, 18.0f, 4.0f, 8,
-                                  {0.90f, 0.94f, 0.96f, 1.0f}),
-                makeBoxShape(QStringLiteral("MedStripe"), -4.5f, -4.5f, 6.0f, 4.5f, 4.5f, 12.0f,
-                             {0.20f, 0.88f, 0.45f, 1.0f})
-            }))
-            return {};
+        // plasma_sidearm.nif: ergonomic grip, trigger frame, beveled slide, plasma barrel, side rails, sights
+        {
+            Nif::TriShape frame;
+            frame.name = QStringLiteral("FrameAndGrip");
+            frame.baseColor = { 0.20f, 0.23f, 0.28f, 1.0f };
+            appendStrutToShape(frame, { 0.0f, -7.0f, -1.0f }, { 0.0f, -11.5f, -14.0f }, 2.6f, 3.4f, { 0.20f, 0.23f, 0.28f, 1.0f });
+            appendBoxToShape(frame, -2.8f, -10.5f, -2.5f, 2.8f, 14.0f, 2.0f, { 0.25f, 0.29f, 0.34f, 1.0f });
+            appendBoxToShape(frame, -1.4f, -3.5f, -6.0f, 1.4f, 3.5f, -2.5f, { 0.18f, 0.20f, 0.24f, 1.0f }); // trigger guard
 
-        if (!emitMesh(QStringLiteral("reactor_core.nif"), {
-                makeCylinderShape(QStringLiteral("BaseRing"), 0.0f, 0.0f, 0.0f, 30.0f, 70.0f, 12,
-                                  {0.28f, 0.30f, 0.36f, 1.0f}),
-                makeCylinderShape(QStringLiteral("EnergyColumn"), 0.0f, 0.0f, 30.0f, 220.0f, 32.0f, 12,
-                                  {0.20f, 0.85f, 1.0f, 1.0f}),
-                makeCylinderShape(QStringLiteral("TopRing"), 0.0f, 0.0f, 220.0f, 250.0f, 70.0f, 12,
-                                  {0.28f, 0.30f, 0.36f, 1.0f})
-            }))
-            return {};
+            Nif::TriShape glowRails;
+            glowRails.name = QStringLiteral("PlasmaRails");
+            glowRails.baseColor = { 0.28f, 0.90f, 0.66f, 1.0f };
+            appendBoxToShape(glowRails, -3.4f, -6.0f, 4.0f, 3.4f, 14.5f, 5.8f, { 0.28f, 0.90f, 0.66f, 1.0f });
+            appendBoxToShape(glowRails, -1.0f, 13.5f, 8.0f, 1.0f, 16.0f, 9.8f, { 0.28f, 0.90f, 0.66f, 1.0f }); // front sight
+            appendBoxToShape(glowRails, -1.8f, -9.8f, 8.0f, 1.8f, -7.5f, 9.6f, { 0.36f, 0.40f, 0.46f, 1.0f }); // rear sight
+
+            if (!emitMesh(QStringLiteral("plasma_sidearm.nif"), {
+                    frame,
+                    makeBoxShape(QStringLiteral("Slide"), -3.1f, -10.5f, 2.0f, 3.1f, 17.0f, 8.0f,
+                                 { 0.34f, 0.40f, 0.46f, 1.0f }),
+                    makeYCylinderShape(QStringLiteral("EmitterBarrel"), 0.0f, 16.0f, 22.5f, 5.0f, 1.8f, 8,
+                                       { 0.24f, 0.86f, 0.64f, 1.0f }),
+                    glowRails
+                }))
+                return {};
+        }
+
+        // ammo_cell.nif (preserved exact filename): armored base/top caps, glowing energy core, 4 cage ribs
+        {
+            Nif::TriShape cage;
+            cage.name = QStringLiteral("ArmorCage");
+            cage.baseColor = { 0.30f, 0.34f, 0.39f, 1.0f };
+            for (int i = 0; i < 4; ++i)
+            {
+                const float a = (kPi * 0.25f) + (kPi * 0.5f * i);
+                const float cx = 5.1f * std::cos(a);
+                const float cy = 5.1f * std::sin(a);
+                appendBoxToShape(cage, cx - 0.9f, cy - 0.9f, 2.4f, cx + 0.9f, cy + 0.9f, 14.6f, { 0.30f, 0.34f, 0.39f, 1.0f });
+            }
+
+            if (!emitMesh(QStringLiteral("ammo_cell.nif"), {
+                    makeCylinderShape(QStringLiteral("BaseCap"), 0.0f, 0.0f, 0.0f, 2.6f, 5.8f, 10,
+                                      { 0.28f, 0.32f, 0.38f, 1.0f }),
+                    makeCylinderShape(QStringLiteral("CellBody"), 0.0f, 0.0f, 2.6f, 14.4f, 4.4f, 10,
+                                      { 0.18f, 0.84f, 0.95f, 1.0f }),
+                    cage,
+                    makeCylinderShape(QStringLiteral("TopCap"), 0.0f, 0.0f, 14.4f, 17.2f, 5.8f, 10,
+                                      { 0.32f, 0.36f, 0.42f, 1.0f }),
+                    makeCylinderShape(QStringLiteral("ContactNub"), 0.0f, 0.0f, 17.2f, 18.8f, 2.4f, 8,
+                                      { 0.82f, 0.72f, 0.32f, 1.0f })
+                }))
+                return {};
+        }
+
+        // exo_rig.nif: titanium chassis, front pectoral plates + core pip, shoulder frames, dual thruster pods
+        {
+            Nif::TriShape plates;
+            plates.name = QStringLiteral("ArmorPlates");
+            plates.baseColor = { 0.42f, 0.50f, 0.58f, 1.0f };
+            appendBoxToShape(plates, -19.5f, 13.0f, 22.0f, -2.0f, 16.5f, 42.0f, { 0.44f, 0.52f, 0.60f, 1.0f });
+            appendBoxToShape(plates,   2.0f, 13.0f, 22.0f, 19.5f, 16.5f, 42.0f, { 0.44f, 0.52f, 0.60f, 1.0f });
+            appendBoxToShape(plates, -31.0f, -12.0f, 34.0f, -21.0f, 12.0f, 49.0f, { 0.38f, 0.46f, 0.54f, 1.0f });
+            appendBoxToShape(plates,  21.0f, -12.0f, 34.0f,  31.0f, 12.0f, 49.0f, { 0.38f, 0.46f, 0.54f, 1.0f });
+            appendBoxToShape(plates,  -4.0f,  15.5f, 28.0f,   4.0f, 17.8f, 36.0f, { 0.20f, 0.86f, 1.0f, 1.0f }); // core pip
+
+            Nif::TriShape thrusters;
+            thrusters.name = QStringLiteral("ThrusterPack");
+            thrusters.baseColor = { 0.24f, 0.30f, 0.36f, 1.0f };
+            appendBoxToShape(thrusters, -16.0f, -22.0f, 16.0f, 16.0f, -14.0f, 44.0f, { 0.26f, 0.32f, 0.38f, 1.0f });
+            appendFrustumToShape(thrusters, -10.0f, -20.0f, 8.0f, 16.0f, 5.5f, 4.0f, 8, { 0.20f, 0.78f, 0.96f, 1.0f });
+            appendFrustumToShape(thrusters,  10.0f, -20.0f, 8.0f, 16.0f, 5.5f, 4.0f, 8, { 0.20f, 0.78f, 0.96f, 1.0f });
+
+            if (!emitMesh(QStringLiteral("exo_rig.nif"), {
+                    makeBoxShape(QStringLiteral("BeltFrame"), -21.0f, -13.0f, 0.0f, 21.0f, 13.0f, 10.0f,
+                                 { 0.22f, 0.26f, 0.32f, 1.0f }),
+                    makeBoxShape(QStringLiteral("ChestRig"), -21.0f, -14.0f, 10.0f, 21.0f, 14.0f, 46.0f,
+                                 { 0.32f, 0.39f, 0.47f, 1.0f }),
+                    plates,
+                    thrusters
+                }))
+                return {};
+        }
+
+        // med_injector.nif (preserved exact filename): white canister, grip caps, emerald cross emblem, nozzle
+        {
+            Nif::TriShape emblem;
+            emblem.name = QStringLiteral("MedEmblem");
+            emblem.baseColor = { 0.18f, 0.88f, 0.46f, 1.0f };
+            // Emerald band + raised cross on +Y and -Y
+            appendBoxToShape(emblem, -5.2f, -1.3f, 6.5f, 5.2f, 1.3f, 11.5f, { 0.18f, 0.88f, 0.46f, 1.0f });
+            appendBoxToShape(emblem, -1.2f, -5.5f, 6.2f, 1.2f, 5.5f, 11.8f, { 0.18f, 0.88f, 0.46f, 1.0f });
+            appendBoxToShape(emblem, -2.8f, -5.5f, 7.8f, 2.8f, 5.5f, 10.2f, { 0.18f, 0.88f, 0.46f, 1.0f });
+
+            if (!emitMesh(QStringLiteral("med_injector.nif"), {
+                    makeCylinderShape(QStringLiteral("BaseCap"), 0.0f, 0.0f, 0.0f, 2.5f, 4.9f, 10,
+                                      { 0.24f, 0.28f, 0.34f, 1.0f }),
+                    makeCylinderShape(QStringLiteral("Barrel"), 0.0f, 0.0f, 2.5f, 16.5f, 4.6f, 10,
+                                      { 0.90f, 0.94f, 0.97f, 1.0f }),
+                    emblem,
+                    makeCylinderShape(QStringLiteral("TopCollar"), 0.0f, 0.0f, 16.5f, 19.0f, 5.0f, 10,
+                                      { 0.24f, 0.28f, 0.34f, 1.0f }),
+                    makeFrustumShape(QStringLiteral("Nozzle"), 0.0f, 0.0f, 19.0f, 23.2f, 2.4f, 0.6f, 8,
+                                     { 0.72f, 0.78f, 0.84f, 1.0f })
+                }))
+                return {};
+        }
+
+        // reactor_core.nif: stepped base, 6 containment pylon ribs, field emitter rings, glowing core crystal
+        {
+            Nif::TriShape ribs;
+            ribs.name = QStringLiteral("ContainmentRibs");
+            ribs.baseColor = { 0.30f, 0.34f, 0.40f, 1.0f };
+            for (int i = 0; i < 6; ++i)
+            {
+                const float a = (2.0f * kPi * i) / 6.0f;
+                const float c = std::cos(a), s = std::sin(a);
+                appendStrutToShape(ribs,
+                                   { 64.0f * c, 64.0f * s, 26.0f },
+                                   { 60.0f * c, 60.0f * s, 224.0f },
+                                   6.5f, 8.0f, { 0.30f, 0.34f, 0.40f, 1.0f });
+                // Horizontal brace arms connecting inward toward field rings
+                appendStrutToShape(ribs,
+                                   { 60.0f * c, 60.0f * s, 93.0f },
+                                   { 40.0f * c, 40.0f * s, 93.0f },
+                                   4.0f, 4.0f, { 0.22f, 0.72f, 0.88f, 1.0f });
+                appendStrutToShape(ribs,
+                                   { 60.0f * c, 60.0f * s, 157.0f },
+                                   { 40.0f * c, 40.0f * s, 157.0f },
+                                   4.0f, 4.0f, { 0.22f, 0.72f, 0.88f, 1.0f });
+            }
+
+            if (!emitMesh(QStringLiteral("reactor_core.nif"), {
+                    makeFrustumShape(QStringLiteral("BasePlinth"), 0.0f, 0.0f, 0.0f, 20.0f, 82.0f, 70.0f, 12,
+                                     { 0.24f, 0.27f, 0.33f, 1.0f }),
+                    makeCylinderShape(QStringLiteral("BaseRing"), 0.0f, 0.0f, 20.0f, 36.0f, 68.0f, 12,
+                                      { 0.30f, 0.34f, 0.40f, 1.0f }),
+                    makeCylinderShape(QStringLiteral("EnergyColumn"), 0.0f, 0.0f, 36.0f, 218.0f, 18.0f, 12,
+                                      { 0.18f, 0.80f, 0.98f, 1.0f }),
+                    makeCrystalShape(QStringLiteral("CoreCrystal"), 0.0f, 0.0f, 54.0f, 125.0f, 196.0f, 30.0f, 8,
+                                     { 0.32f, 0.92f, 1.0f, 1.0f }),
+                    makeHollowRingShape(QStringLiteral("FieldRingLower"), 0.0f, 0.0f, 88.0f, 98.0f, 38.0f, 48.0f, 12,
+                                        { 0.22f, 0.82f, 0.98f, 1.0f }),
+                    makeHollowRingShape(QStringLiteral("FieldRingUpper"), 0.0f, 0.0f, 152.0f, 162.0f, 38.0f, 48.0f, 12,
+                                        { 0.22f, 0.82f, 0.98f, 1.0f }),
+                    ribs,
+                    makeFrustumShape(QStringLiteral("TopRing"), 0.0f, 0.0f, 218.0f, 250.0f, 68.0f, 78.0f, 12,
+                                     { 0.26f, 0.29f, 0.35f, 1.0f })
+                }))
+                return {};
+        }
     }
 
     return created;

@@ -28,8 +28,12 @@
 #include "../../model/tools/papyrustypechecker.hpp"
 #include "../../model/tools/papyruslanguageserver.hpp"
 #include "../../model/tools/spellchecker.hpp"
+#include "../../model/game/papyrusvm.hpp"
+#include "../../model/game/obscriptvm.hpp"
 #include "logger.hpp"
 
+#include <QLabel>
+#include <QMenu>
 #include <QToolTip>
 #include <QCoreApplication>
 #include <QSettings>
@@ -227,6 +231,10 @@ ScriptEditorWidget::ScriptEditorWidget(QWidget* parent) :
     m_splitter(nullptr),
     m_toggleConsoleBtn(nullptr),
     m_consoleContainer(nullptr),
+    m_validateBtn(nullptr),
+    m_recipesBtn(nullptr),
+    m_recipesMenu(nullptr),
+    m_diagStatusLabel(nullptr),
     m_typeChecker(nullptr),
     m_toolTipHelper(nullptr),
     m_spellChecker(nullptr),
@@ -273,6 +281,8 @@ ScriptEditorWidget::ScriptEditorWidget(QWidget* parent) :
     QVBoxLayout* outerLayout = new QVBoxLayout(this);
     outerLayout->setContentsMargins(0, 0, 0, 0);
     outerLayout->setSpacing(0);
+
+    setupToolbar(outerLayout);
 
     m_splitter = new QSplitter(Qt::Vertical, this);
 
@@ -531,6 +541,7 @@ void ScriptEditorWidget::saveScript()
 
     modified = false;
     LOG_INFO("Script saved successfully");
+    validateCurrentScript(false);
 }
 
 bool ScriptEditorWidget::compile(const QString& outputPath)
@@ -985,6 +996,233 @@ void ScriptEditorWidget::setupReferenceBrowser()
     });
 
     m_referenceBrowser->expandAll();
+}
+
+void ScriptEditorWidget::setupToolbar(QVBoxLayout* outerLayout)
+{
+    QWidget* toolbar = new QWidget(this);
+    QHBoxLayout* barLayout = new QHBoxLayout(toolbar);
+    barLayout->setContentsMargins(4, 3, 6, 3);
+    barLayout->setSpacing(6);
+
+    m_validateBtn = new QPushButton(tr("Validate Script"), toolbar);
+    m_validateBtn->setObjectName(QStringLiteral("validateScriptBtn"));
+    m_validateBtn->setToolTip(tr("Validate Papyrus (Papyrus::VM) or ObScript (ObScript::VM) source and jump to the first error line"));
+    connect(m_validateBtn, &QPushButton::clicked, this, [this]() {
+        validateCurrentScript(true);
+    });
+    barLayout->addWidget(m_validateBtn);
+
+    m_recipesBtn = new QPushButton(tr("Recipes"), toolbar);
+    m_recipesBtn->setObjectName(QStringLiteral("scriptRecipesBtn"));
+    m_recipesBtn->setToolTip(tr("Insert starter Papyrus script recipes"));
+    m_recipesMenu = new QMenu(m_recipesBtn);
+    populateRecipesMenu();
+    m_recipesBtn->setMenu(m_recipesMenu);
+    barLayout->addWidget(m_recipesBtn);
+
+    barLayout->addStretch(1);
+
+    m_diagStatusLabel = new QLabel(tr("Ready"), toolbar);
+    m_diagStatusLabel->setObjectName(QStringLiteral("scriptDiagStatusLabel"));
+    barLayout->addWidget(m_diagStatusLabel);
+
+    outerLayout->addWidget(toolbar);
+}
+
+void ScriptEditorWidget::populateRecipesMenu()
+{
+    if (!m_recipesMenu)
+        return;
+
+    m_recipesMenu->clear();
+    const auto recipes = Papyrus::VM::starterRecipes();
+    for (const auto& pair : recipes) {
+        const QString name = pair.first;
+        const QString source = pair.second;
+        QAction* action = m_recipesMenu->addAction(name);
+        connect(action, &QAction::triggered, this, [this, name, source]() {
+            insertRecipeSnippet(name, source);
+        });
+    }
+}
+
+void ScriptEditorWidget::insertRecipeSnippet(const QString& name, const QString& source)
+{
+    if (!m_textEdit)
+        return;
+
+    QTextCursor cursor = m_textEdit->textCursor();
+    cursor.beginEditBlock();
+    if (m_textEdit->toPlainText().trimmed().isEmpty()) {
+        cursor.select(QTextCursor::Document);
+        cursor.insertText(source);
+    } else {
+        if (!cursor.atBlockStart() || !cursor.block().text().trimmed().isEmpty())
+            cursor.insertText(QStringLiteral("\n\n"));
+        cursor.insertText(source);
+    }
+    cursor.endEditBlock();
+    m_textEdit->setTextCursor(cursor);
+
+    updateFoldRegions();
+    refreshTypeSquiggles();
+    logToConsole(tr("Inserted starter recipe: %1").arg(name));
+    if (m_diagStatusLabel)
+        m_diagStatusLabel->setText(tr("Recipe inserted"));
+    m_textEdit->setFocus();
+}
+
+void ScriptEditorWidget::clearErrorHighlights()
+{
+    if (!m_textEdit)
+        return;
+
+    for (QTextBlock b = m_textEdit->document()->begin(); b.isValid(); b = b.next()) {
+        if (BlockData* data = dynamic_cast<BlockData*>(b.userData())) {
+            data->hasError = false;
+            data->errorMessage.clear();
+        }
+    }
+    refreshTypeSquiggles();
+}
+
+void ScriptEditorWidget::jumpToSourceLine(int oneBasedLine, const QString& message, bool focusEditor)
+{
+    if (!m_textEdit || oneBasedLine <= 0)
+        return;
+
+    const int targetLine = oneBasedLine - 1;
+    QTextBlock block = m_textEdit->document()->findBlockByNumber(targetLine);
+    if (!block.isValid())
+        return;
+
+    QTextCursor cursor = m_textEdit->textCursor();
+    cursor.setPosition(block.position());
+    m_textEdit->setTextCursor(cursor);
+    highlightErrorLine(targetLine);
+    if (BlockData* data = dynamic_cast<BlockData*>(block.userData())) {
+        data->errorMessage = message;
+    }
+    m_textEdit->ensureCursorVisible();
+    if (focusEditor)
+        m_textEdit->setFocus();
+}
+
+bool ScriptEditorWidget::validateCurrentScript(bool focusEditor)
+{
+    if (!m_textEdit)
+        return false;
+
+    if (m_consoleContainer && !m_consoleContainer->isVisible())
+        toggleConsole();
+
+    const QString source = m_textEdit->toPlainText();
+    if (source.trimmed().isEmpty()) {
+        clearErrorHighlights();
+        logErrorToConsole(tr("Script is empty — nothing to validate."));
+        if (m_diagStatusLabel)
+            m_diagStatusLabel->setText(tr("Empty"));
+        return false;
+    }
+
+    static const QRegularExpression papyrusRe(
+        QStringLiteral(R"(\bScriptName\s+|\bEvent\s+(?:OnInit|OnActivate|OnUpdate|OnDeath)\b)"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression obScriptRe(
+        QStringLiteral(R"(^\s*scn\s+|^\s*begin\s+)"),
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::MultilineOption);
+
+    const bool extObScript = currentFileName.endsWith(QStringLiteral(".obscript"), Qt::CaseInsensitive)
+        || currentFileName.endsWith(QStringLiteral(".pas"), Qt::CaseInsensitive);
+    const bool extPapyrus = currentFileName.endsWith(QStringLiteral(".psc"), Qt::CaseInsensitive);
+
+    const bool isPapyrus = papyrusRe.match(source).hasMatch() || (!obScriptRe.match(source).hasMatch() && extPapyrus);
+    const bool isObScript = !isPapyrus && (obScriptRe.match(source).hasMatch() || extObScript);
+
+    clearErrorHighlights();
+
+    if (isPapyrus) {
+        const Papyrus::CompiledScript compiled = Papyrus::VM::compileSource(source);
+        int errorCount = 0;
+        int warningCount = 0;
+        int firstErrorLine = 0;
+        QString firstErrorMsg;
+
+        for (const Papyrus::Diagnostic& diag : compiled.diagnostics) {
+            const bool isErr = (diag.severity.compare(QStringLiteral("error"), Qt::CaseInsensitive) == 0);
+            const QString sevLabel = diag.severity.isEmpty()
+                ? (isErr ? QStringLiteral("ERROR") : QStringLiteral("WARNING"))
+                : diag.severity.toUpper();
+            const QString lineText = (diag.line > 0)
+                ? tr("Line %1 [%2]: %3").arg(diag.line).arg(sevLabel, diag.message)
+                : tr("[%1]: %2").arg(sevLabel, diag.message);
+            if (isErr) {
+                ++errorCount;
+                logErrorToConsole(lineText);
+                if (firstErrorLine <= 0 && diag.line > 0) {
+                    firstErrorLine = diag.line;
+                    firstErrorMsg = diag.message;
+                }
+            } else {
+                ++warningCount;
+                logToConsole(lineText);
+            }
+        }
+
+        if (compiled.isValid() && errorCount == 0) {
+            logToConsole(tr("Papyrus OK: %1 (%2 event(s), %3 function(s), %4 propert(ies)%5)")
+                .arg(compiled.scriptName.isEmpty() ? tr("<unnamed>") : compiled.scriptName)
+                .arg(compiled.events.size())
+                .arg(compiled.functions.size())
+                .arg(compiled.properties.size())
+                .arg(warningCount > 0 ? tr(", %1 warning(s)").arg(warningCount) : QString()));
+            if (m_diagStatusLabel) {
+                m_diagStatusLabel->setText(warningCount > 0
+                    ? tr("Papyrus OK (%1 warning(s))").arg(warningCount)
+                    : tr("Papyrus OK"));
+            }
+            return true;
+        }
+
+        if (firstErrorLine > 0)
+            jumpToSourceLine(firstErrorLine, firstErrorMsg, focusEditor);
+        if (m_diagStatusLabel) {
+            m_diagStatusLabel->setText(tr("Papyrus: %1 error(s)").arg(qMax(1, errorCount)));
+        }
+        return false;
+    }
+
+    if (isObScript) {
+        const ObScript::CompiledUnit unit = ObScript::VM::compileSource(source, false);
+        if (unit.ok) {
+            logToConsole(tr("ObScript OK: %1 (%2 block(s), %3 local(s))")
+                .arg(unit.scriptName.isEmpty() ? tr("<unnamed>") : unit.scriptName)
+                .arg(unit.blockPrograms.size())
+                .arg(unit.defaultLocals.size()));
+            if (m_diagStatusLabel)
+                m_diagStatusLabel->setText(tr("ObScript OK"));
+            return true;
+        }
+
+        const QString errMsg = unit.error.isEmpty() ? tr("Unknown ObScript compile error.") : unit.error;
+        const QString lineText = (unit.errorLine > 0)
+            ? tr("Line %1 [ERROR]: %2").arg(unit.errorLine).arg(errMsg)
+            : tr("[ERROR]: %1").arg(errMsg);
+        logErrorToConsole(lineText);
+        if (unit.errorLine > 0)
+            jumpToSourceLine(unit.errorLine, errMsg, focusEditor);
+        if (m_diagStatusLabel)
+            m_diagStatusLabel->setText(unit.errorLine > 0
+                ? tr("ObScript error (line %1)").arg(unit.errorLine)
+                : tr("ObScript error"));
+        return false;
+    }
+
+    logErrorToConsole(tr("Unable to detect script language. Expected Papyrus ('ScriptName ...' / 'Event OnInit|OnActivate|OnUpdate|OnDeath') or ObScript ('scn ...' / 'begin ...')."));
+    if (m_diagStatusLabel)
+        m_diagStatusLabel->setText(tr("Unknown dialect"));
+    return false;
 }
 
 void ScriptEditorWidget::setupConsole()

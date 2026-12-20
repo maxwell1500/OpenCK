@@ -11,9 +11,12 @@
 #include <DockWidget.h>
 
 #include "../../../libs/files/filepaths.hpp"
+#include "../../model/game/gameproject.hpp"
 #include "../../model/world/ckid.hpp"
 
 class Data;
+class QListWidget;
+class QProcess;
 class UndoStack;
 class NifViewportWidget;
 class ScriptEditorWidget;
@@ -73,6 +76,7 @@ public:
     quint32 loadedCellFormId() const { return mLoadedCellFormId; }
     void editReferenceByDataIndex(int dataIndex);
     void onObjectDroppedIntoCell(quint32 baseFormId, const QString& baseEditorId, const QVector3D& worldPos);
+    bool openProjectManifest(const QString& projectJsonPath);
 signals:
     void actionData_triggered();
     void actionSave_triggered();
@@ -186,6 +190,8 @@ private:
     void setupCanonicalMenus();
     void setupOptionCChrome();
     void setupWelcomeWidget();
+    void refreshRecentProjectsList();
+    void stopActivePreview();
     void updateWarningsBadge(int count);
     void openCommandPalette();
     void ensureViewport();
@@ -209,7 +215,13 @@ private:
     bool writeTestPlaySnapshot(Data* data, const QString& destPath) const;
     quint32 mLoadedCellFormId = 0;
     QString mPendingStartCellEditorId;
+    GameProject mActiveProject;
+    bool mHasActiveProject = false;
+    QString mActiveProjectPath;
+    QPointer<QProcess> mActivePreviewProcess;
     QPointer<GamePlayerWindow> mTestPlayWindow;
+    QPointer<QListWidget> mRecentProjectsList;
+    QPointer<QLabel> mRecentProjectsEmptyLabel;
     bool mViewportDataConfigured = false;
     QString mCurrentPluginName;
     Ui::mainwindow *ui;

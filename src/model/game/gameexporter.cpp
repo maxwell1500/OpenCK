@@ -14,12 +14,28 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPainter>
 #include <QSet>
+#include <QVector>
 
+#include <cstring>
 #include <exception>
+#include <string>
+#include <utility>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace
 {
@@ -592,6 +608,297 @@ QStringList collectPluginAssetCandidates(const QString& pluginPath,
     return candidates;
 }
 
+#ifdef Q_OS_WIN
+
+#pragma pack(push, 1)
+struct IconDirHeader
+{
+    quint16 reserved;
+    quint16 type;
+    quint16 count;
+};
+
+struct IconDirEntryFile
+{
+    quint8 width;
+    quint8 height;
+    quint8 colorCount;
+    quint8 reserved;
+    quint16 planes;
+    quint16 bitCount;
+    quint32 bytesInRes;
+    quint32 imageOffset;
+};
+
+struct GrpIconDirEntry
+{
+    quint8 width;
+    quint8 height;
+    quint8 colorCount;
+    quint8 reserved;
+    quint16 planes;
+    quint16 bitCount;
+    quint32 bytesInRes;
+    quint16 id;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(IconDirHeader) == 6, "IconDirHeader must be 6 bytes");
+static_assert(sizeof(IconDirEntryFile) == 16, "IconDirEntryFile must be 16 bytes");
+static_assert(sizeof(GrpIconDirEntry) == 14, "GrpIconDirEntry must be 14 bytes");
+
+struct IconFrame
+{
+    quint8 width = 0;
+    quint8 height = 0;
+    quint8 colorCount = 0;
+    quint8 reserved = 0;
+    quint16 planes = 1;
+    quint16 bitCount = 32;
+    QByteArray data;
+};
+
+quint16 readLe16(const char* p)
+{
+    quint16 v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+quint32 readLe32(const char* p)
+{
+    quint32 v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+void writeLe16(QByteArray& out, quint16 v)
+{
+    out.append(reinterpret_cast<const char*>(&v), sizeof(v));
+}
+
+void writeLe32(QByteArray& out, quint32 v)
+{
+    out.append(reinterpret_cast<const char*>(&v), sizeof(v));
+}
+
+bool parseIcoFrames(const QString& iconPath, QVector<IconFrame>* framesOut, QString* warningOut)
+{
+    QFile file(iconPath);
+    if (!file.open(QIODevice::ReadOnly))
+    {
+        if (warningOut)
+            *warningOut = QStringLiteral("Failed to open icon file '%1' for embedding.").arg(iconPath);
+        return false;
+    }
+
+    constexpr qint64 kMaxIconBytes = 32LL * 1024 * 1024;
+    if (file.size() < static_cast<qint64>(sizeof(IconDirHeader)) || file.size() > kMaxIconBytes)
+    {
+        if (warningOut)
+            *warningOut = QStringLiteral("Icon file '%1' is empty, truncated, or exceeds size limit.").arg(iconPath);
+        return false;
+    }
+
+    const QByteArray bytes = file.readAll();
+    if (bytes.size() < static_cast<int>(sizeof(IconDirHeader)))
+    {
+        if (warningOut)
+            *warningOut = QStringLiteral("Icon file '%1' is truncated.").arg(iconPath);
+        return false;
+    }
+
+    IconDirHeader header{};
+    std::memcpy(&header, bytes.constData(), sizeof(header));
+    if (header.reserved != 0 || header.type != 1 || header.count == 0 || header.count > 64)
+    {
+        if (warningOut)
+            *warningOut = QStringLiteral("Icon file '%1' has an invalid ICO header.").arg(iconPath);
+        return false;
+    }
+
+    const quint64 dirTableEnd = static_cast<quint64>(sizeof(IconDirHeader))
+        + static_cast<quint64>(header.count) * static_cast<quint64>(sizeof(IconDirEntryFile));
+    if (dirTableEnd > static_cast<quint64>(bytes.size()))
+    {
+        if (warningOut)
+            *warningOut = QStringLiteral("Icon file '%1' directory table is truncated.").arg(iconPath);
+        return false;
+    }
+
+    static const QByteArray kPngSig("\x89PNG\r\n\x1a\n", 8);
+    QVector<IconFrame> frames;
+    frames.reserve(header.count);
+
+    for (quint16 i = 0; i < header.count; ++i)
+    {
+        IconDirEntryFile entry{};
+        const char* entryPtr = bytes.constData() + sizeof(IconDirHeader) + i * sizeof(IconDirEntryFile);
+        std::memcpy(&entry, entryPtr, sizeof(entry));
+
+        if (entry.bytesInRes == 0
+            || static_cast<quint64>(entry.imageOffset) < dirTableEnd
+            || static_cast<quint64>(entry.imageOffset) + static_cast<quint64>(entry.bytesInRes)
+                > static_cast<quint64>(bytes.size()))
+        {
+            if (warningOut)
+            {
+                *warningOut = QStringLiteral("Icon file '%1' contains an out-of-bounds image entry (#%2).")
+                                  .arg(iconPath)
+                                  .arg(i + 1);
+            }
+            return false;
+        }
+
+        IconFrame frame;
+        frame.width = entry.width;
+        frame.height = entry.height;
+        frame.colorCount = entry.colorCount;
+        frame.reserved = 0;
+        frame.planes = entry.planes;
+        frame.bitCount = entry.bitCount;
+        frame.data = bytes.mid(static_cast<int>(entry.imageOffset), static_cast<int>(entry.bytesInRes));
+
+        if (frame.data.startsWith(kPngSig))
+        {
+            if (frame.planes == 0)
+                frame.planes = 1;
+            if (frame.bitCount == 0)
+                frame.bitCount = 32;
+        }
+        else if (frame.data.size() >= 40)
+        {
+            const quint32 biSize = readLe32(frame.data.constData());
+            if (biSize < 40 || biSize > static_cast<quint32>(frame.data.size()))
+            {
+                if (warningOut)
+                {
+                    *warningOut = QStringLiteral("Icon file '%1' entry #%2 has a malformed DIB header.")
+                                      .arg(iconPath)
+                                      .arg(i + 1);
+                }
+                return false;
+            }
+            if (frame.planes == 0)
+            {
+                const quint16 biPlanes = readLe16(frame.data.constData() + 12);
+                frame.planes = biPlanes != 0 ? biPlanes : 1;
+            }
+            if (frame.bitCount == 0)
+            {
+                const quint16 biBits = readLe16(frame.data.constData() + 14);
+                frame.bitCount = biBits != 0 ? biBits : 32;
+            }
+        }
+        else
+        {
+            if (warningOut)
+            {
+                *warningOut = QStringLiteral("Icon file '%1' entry #%2 is neither a valid PNG nor a valid DIB.")
+                                  .arg(iconPath)
+                                  .arg(i + 1);
+            }
+            return false;
+        }
+
+        frames.append(std::move(frame));
+    }
+
+    *framesOut = std::move(frames);
+    return true;
+}
+
+bool buildDibFramesFromPng(const QString& iconPath, QVector<IconFrame>* framesOut, QString* warningOut)
+{
+    QImage src(iconPath);
+    if (src.isNull() || src.width() <= 0 || src.height() <= 0)
+    {
+        if (warningOut)
+            *warningOut = QStringLiteral("Failed to decode PNG icon '%1'.").arg(iconPath);
+        return false;
+    }
+
+    static const int kSizes[] = { 16, 32, 48, 256 };
+    QVector<IconFrame> frames;
+    frames.reserve(4);
+
+    for (int sz : kSizes)
+    {
+        QImage canvas(sz, sz, QImage::Format_ARGB32);
+        canvas.fill(Qt::transparent);
+
+        const QImage scaled = src.scaled(sz, sz, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        QPainter painter(&canvas);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        painter.drawImage((sz - scaled.width()) / 2, (sz - scaled.height()) / 2, scaled);
+        painter.end();
+
+        const int xorStride = sz * 4;
+        const int andStride = ((sz + 31) / 32) * 4;
+        const quint32 xorBytes = static_cast<quint32>(xorStride * sz);
+        const quint32 andBytes = static_cast<quint32>(andStride * sz);
+
+        QByteArray dib;
+        dib.reserve(40 + static_cast<int>(xorBytes + andBytes));
+
+        // BITMAPINFOHEADER (40 bytes)
+        writeLe32(dib, 40u);                            // biSize
+        writeLe32(dib, static_cast<quint32>(sz));       // biWidth
+        writeLe32(dib, static_cast<quint32>(sz * 2));   // biHeight (XOR + AND)
+        writeLe16(dib, 1u);                             // biPlanes
+        writeLe16(dib, 32u);                            // biBitCount
+        writeLe32(dib, 0u);                             // biCompression (BI_RGB)
+        writeLe32(dib, xorBytes + andBytes);            // biSizeImage
+        writeLe32(dib, 0u);                             // biXPelsPerMeter
+        writeLe32(dib, 0u);                             // biYPelsPerMeter
+        writeLe32(dib, 0u);                             // biClrUsed
+        writeLe32(dib, 0u);                             // biClrImportant
+
+        // Bottom-up 32-bit BGRA XOR mask
+        QByteArray andMask(static_cast<int>(andBytes), '\0');
+        for (int y = sz - 1; y >= 0; --y)
+        {
+            const int andRow = (sz - 1) - y;
+            const QRgb* scan = reinterpret_cast<const QRgb*>(canvas.constScanLine(y));
+            for (int x = 0; x < sz; ++x)
+            {
+                const QRgb px = scan[x];
+                const char bgra[4] = {
+                    static_cast<char>(qBlue(px)),
+                    static_cast<char>(qGreen(px)),
+                    static_cast<char>(qRed(px)),
+                    static_cast<char>(qAlpha(px))
+                };
+                dib.append(bgra, 4);
+
+                if (qAlpha(px) < 128)
+                {
+                    const int byteIdx = andRow * andStride + (x >> 3);
+                    andMask[byteIdx] = static_cast<char>(
+                        static_cast<unsigned char>(andMask[byteIdx]) | (0x80u >> (x & 7)));
+                }
+            }
+        }
+
+        dib.append(andMask);
+
+        IconFrame frame;
+        frame.width = (sz >= 256) ? 0 : static_cast<quint8>(sz);
+        frame.height = (sz >= 256) ? 0 : static_cast<quint8>(sz);
+        frame.colorCount = 0;
+        frame.reserved = 0;
+        frame.planes = 1;
+        frame.bitCount = 32;
+        frame.data = std::move(dib);
+        frames.append(std::move(frame));
+    }
+
+    *framesOut = std::move(frames);
+    return true;
+}
+
+#endif // Q_OS_WIN
+
 } // namespace
 
 QString GameExporter::slugify(const QString& title)
@@ -627,6 +934,143 @@ bool GameExporter::isBlockedRetailPackageFile(const QString& fileName)
     if (lower.endsWith(QStringLiteral(".bsa")) || lower.endsWith(QStringLiteral(".ba2")))
         return true;
     return GameOwnershipGuard::isReservedRetailMasterName(base);
+}
+
+bool GameExporter::embedWindowsExeIcon(const QString& exePath,
+                                       const QString& iconPath,
+                                       QString* warningOut)
+{
+    const QString trimmedExe = exePath.trimmed();
+    const QString trimmedIcon = iconPath.trimmed();
+    if (trimmedExe.isEmpty() || !QFileInfo::exists(trimmedExe))
+    {
+        if (warningOut)
+            *warningOut = QStringLiteral("Cannot embed icon: executable '%1' not found.").arg(trimmedExe);
+        return false;
+    }
+    if (trimmedIcon.isEmpty() || !QFileInfo::exists(trimmedIcon) || !QFileInfo(trimmedIcon).isFile())
+    {
+        if (warningOut)
+            *warningOut = QStringLiteral("Cannot embed icon: icon file '%1' not found.").arg(trimmedIcon);
+        return false;
+    }
+
+    const QString ext = QFileInfo(trimmedIcon).suffix().toLower();
+    if (ext != QLatin1String("ico") && ext != QLatin1String("png"))
+    {
+        if (warningOut)
+        {
+            *warningOut = QStringLiteral("Cannot embed icon: unsupported extension '.%1' (expected .ico or .png).")
+                              .arg(ext);
+        }
+        return false;
+    }
+
+#ifdef Q_OS_WIN
+    QVector<IconFrame> frames;
+    const bool parsed = (ext == QLatin1String("ico"))
+        ? parseIcoFrames(trimmedIcon, &frames, warningOut)
+        : buildDibFramesFromPng(trimmedIcon, &frames, warningOut);
+    if (!parsed || frames.isEmpty())
+        return false;
+
+    const std::wstring exeWide = QDir::toNativeSeparators(trimmedExe).toStdWString();
+    HANDLE hUpdate = BeginUpdateResourceW(exeWide.c_str(), FALSE);
+    if (!hUpdate)
+    {
+        if (warningOut)
+        {
+            *warningOut = QStringLiteral("Failed to open PE resources in '%1' for icon embedding (Win32 error %2).")
+                              .arg(trimmedExe)
+                              .arg(GetLastError());
+        }
+        return false;
+    }
+
+    const WORD langId = MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL);
+    QByteArray groupDir;
+    groupDir.reserve(static_cast<int>(sizeof(IconDirHeader) + frames.size() * sizeof(GrpIconDirEntry)));
+
+    IconDirHeader grpHeader{};
+    grpHeader.reserved = 0;
+    grpHeader.type = 1;
+    grpHeader.count = static_cast<quint16>(frames.size());
+    groupDir.append(reinterpret_cast<const char*>(&grpHeader), sizeof(grpHeader));
+
+    for (int i = 0; i < frames.size(); ++i)
+    {
+        const IconFrame& frame = frames.at(i);
+        const quint16 iconId = static_cast<quint16>(i + 1);
+        if (!UpdateResourceW(hUpdate,
+                             RT_ICON,
+                             MAKEINTRESOURCEW(iconId),
+                             langId,
+                             const_cast<char*>(frame.data.constData()),
+                             static_cast<DWORD>(frame.data.size())))
+        {
+            const DWORD err = GetLastError();
+            EndUpdateResourceW(hUpdate, TRUE);
+            if (warningOut)
+            {
+                *warningOut = QStringLiteral("Failed to write RT_ICON #%1 into '%2' (Win32 error %3).")
+                                  .arg(iconId)
+                                  .arg(trimmedExe)
+                                  .arg(err);
+            }
+            return false;
+        }
+
+        GrpIconDirEntry grpEntry{};
+        grpEntry.width = frame.width;
+        grpEntry.height = frame.height;
+        grpEntry.colorCount = frame.colorCount;
+        grpEntry.reserved = 0;
+        grpEntry.planes = frame.planes;
+        grpEntry.bitCount = frame.bitCount;
+        grpEntry.bytesInRes = static_cast<quint32>(frame.data.size());
+        grpEntry.id = iconId;
+        groupDir.append(reinterpret_cast<const char*>(&grpEntry), sizeof(grpEntry));
+    }
+
+    if (!UpdateResourceW(hUpdate,
+                         RT_GROUP_ICON,
+                         MAKEINTRESOURCEW(1),
+                         langId,
+                         groupDir.data(),
+                         static_cast<DWORD>(groupDir.size())))
+    {
+        const DWORD err = GetLastError();
+        EndUpdateResourceW(hUpdate, TRUE);
+        if (warningOut)
+        {
+            *warningOut = QStringLiteral("Failed to write RT_GROUP_ICON #1 into '%1' (Win32 error %2).")
+                              .arg(trimmedExe)
+                              .arg(err);
+        }
+        return false;
+    }
+
+    if (!EndUpdateResourceW(hUpdate, FALSE))
+    {
+        if (warningOut)
+        {
+            *warningOut = QStringLiteral("Failed to commit embedded icon resources to '%1' (Win32 error %2).")
+                              .arg(trimmedExe)
+                              .arg(GetLastError());
+        }
+        return false;
+    }
+
+    return true;
+#else
+    if (warningOut)
+    {
+        *warningOut = QStringLiteral(
+            "Windows PE icon embedding is only supported on Windows builds; copied game_icon.%1 alongside the executable.")
+                          .arg(ext);
+    }
+    return false;
+#endif
 }
 
 GameExportResult GameExporter::exportGame(const GameExportOptions& options,
@@ -827,6 +1271,15 @@ GameExportResult GameExporter::exportGame(const GameExportOptions& options,
         { QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("jpeg") },
         QStringLiteral("splash image"),
         result.warnings);
+    if (!iconFileName.isEmpty())
+    {
+        QString embedWarn;
+        if (!embedWindowsExeIcon(exeDest, QDir(outputDirPath).filePath(iconFileName), &embedWarn)
+            && !embedWarn.isEmpty())
+        {
+            result.warnings.append(embedWarn);
+        }
+    }
 
     // 4 & 5. Audit & bundle loose assets (if enabled), and detect game schema.
     GameFormat::Game detectedGame = GameFormat::Game::Unknown;

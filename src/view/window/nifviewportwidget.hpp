@@ -159,6 +159,7 @@ signals:
     void multiSelectionChanged(const QVector<int>& dataIndices);
     void openInBlenderRequested();
     void openInBlenderLiveSyncRequested();
+    void viewportHintMessage(const QString& message);
 public:
     void setSelectedRefIndex(int index);
     void setSelectedRefByDataIndex(int dataIndex);
@@ -263,6 +264,15 @@ public:
     bool isSnapToGrid() const { return mSnapToGrid; }
     void setSnapToAngle(bool enabled);
     bool isSnapToAngle() const { return mSnapToAngle; }
+    void setGridSnap(bool enabled, float step = 16.0f);
+    bool gridSnapEnabled() const { return mSnapToGrid; }
+    float gridSnapStep() const { return static_cast<float>(mSnapGridSize); }
+    void setAngleSnap(bool enabled, float degrees = 15.0f);
+    bool angleSnapEnabled() const { return mSnapToAngle; }
+    float angleSnapDegrees() const { return mSnapAngleDegrees; }
+    bool dropSelectedToGround();
+    void setViewportHintOverlayEnabled(bool enabled);
+    bool isViewportHintOverlayEnabled() const { return m_viewportHintOverlayEnabled; }
 
     void setWireframeMode(bool enabled);
     bool isWireframeMode() const { return wireframeMode; }
@@ -584,6 +594,8 @@ private:
     QAction* mActionMove = nullptr;
     QLabel* m_coordLabel = nullptr;
     QLabel* m_emptyHintLabel = nullptr;
+    QLabel* m_hintOverlayLabel = nullptr;
+    bool m_viewportHintOverlayEnabled = false;
     QAction* mActionRotate = nullptr;
     QAction* mActionScale = nullptr;
     QAction* mActionSnapGrid = nullptr;
@@ -593,7 +605,9 @@ private:
     bool mSnapToGrid = false;
     bool mSnapToAngle = false;
     int mSnapAngleIncrement = 15;
+    float mSnapAngleDegrees = 15.0f;
     double mSnapGridSize = 1.0;
+    void updateHintOverlay();
 
     int mSelectedRefIndex = -1;
     // Multi-selection: Shift+Click toggles membership; drag with no hit starts

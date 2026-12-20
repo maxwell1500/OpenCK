@@ -68,6 +68,7 @@ private:
     };
 
     void setupUi();
+    void applyGenreAtmosphere();
     void syncViewportFromCell();
     void syncHud();
     void layoutOverlays();

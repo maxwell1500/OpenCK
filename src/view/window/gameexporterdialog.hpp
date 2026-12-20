@@ -13,6 +13,8 @@ class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
+class QListWidget;
+class QListWidgetItem;
 class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
@@ -44,6 +46,12 @@ private slots:
     void browseSplash();
     void onTitleChanged(const QString& title);
     void onSlugEdited();
+    void addModPlugin();
+    void removeSelectedModPlugin();
+    void moveModPluginUp();
+    void moveModPluginDown();
+    void updateModButtons();
+    void saveSettingsToProject();
     void refreshOwnershipStatus();
     void runExport();
     void openOutputFolder();
@@ -53,9 +61,19 @@ private:
     void setupUi();
     void populateCellsFromData();
     void updateActionButtons();
+    void tryLoadProjectManifest();
+    bool saveSettingsToProjectInternal(bool interactive);
+    void setModPlugins(const QStringList& modPaths);
+    QStringList modPluginPaths() const;
+    void addModPluginEntry(const QString& modPath);
+    bool updateModPluginItemStatus(QListWidgetItem* item);
+    void refreshModPluginsStatus();
 
     Data* mLoadedData = nullptr;
+    bool mInitializing = false;
     bool mSlugManuallyEdited = false;
+    bool mHasBlockedModPlugin = false;
+    QString mProjectJsonPath;
     GameExportResult mLastResult;
 
     QLineEdit* mPluginEdit = nullptr;
@@ -72,7 +90,15 @@ private:
     QLineEdit* mSplashEdit = nullptr;
     QCheckBox* mBundleAssetsCheck = nullptr;
     QCheckBox* mPortableZipCheck = nullptr;
+    QCheckBox* mSaveProjectCheck = nullptr;
 
+    QListWidget* mModPluginsList = nullptr;
+    QPushButton* mAddModBtn = nullptr;
+    QPushButton* mRemoveModBtn = nullptr;
+    QPushButton* mMoveModUpBtn = nullptr;
+    QPushButton* mMoveModDownBtn = nullptr;
+
+    QLabel* mProjectManifestLabel = nullptr;
     QLabel* mOwnershipBadge = nullptr;
     QLabel* mScriptingRuntimeLabel = nullptr;
     QLabel* mAuditSummaryLabel = nullptr;
@@ -80,6 +106,7 @@ private:
     QPlainTextEdit* mLogEdit = nullptr;
 
     QPushButton* mExportBtn = nullptr;
+    QPushButton* mSaveProjectBtn = nullptr;
     QPushButton* mOpenFolderBtn = nullptr;
     QPushButton* mLaunchBtn = nullptr;
     QPushButton* mCloseBtn = nullptr;

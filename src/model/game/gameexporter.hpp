@@ -48,6 +48,9 @@ class GameExporter
 public:
     static QString slugify(const QString& title);
     static bool isBlockedRetailPackageFile(const QString& fileName);
+    static bool embedWindowsExeIcon(const QString& exePath,
+                                    const QString& iconPath,
+                                    QString* warningOut = nullptr);
 
     static GameExportResult exportGame(const GameExportOptions& options,
                                        const GameOwnershipGuard::InstallScannerFn& customScanner = {});

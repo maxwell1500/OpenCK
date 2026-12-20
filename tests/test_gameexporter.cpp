@@ -1028,8 +1028,9 @@ void TestGameExporter::testStandaloneExeAndGuardCli()
         QCOMPARE(proc.exitStatus(), QProcess::NormalExit);
         QCOMPARE(proc.exitCode(), 0);
         const QString stdOut = QString::fromUtf8(proc.readAllStandardOutput());
-        QVERIFY2(stdOut.contains(QStringLiteral("openck_player 2.0.0")),
-                 qPrintable(QStringLiteral("Unexpected --version output: %1").arg(stdOut)));
+        const QString expectedVersion = QStringLiteral("openck_player ") + QStringLiteral(OPENCK_VERSION);
+        QVERIFY2(stdOut.contains(expectedVersion),
+                 qPrintable(QStringLiteral("Unexpected --version output: %1 (expected %2)").arg(stdOut, expectedVersion)));
     }
 
     // 3. Launch <GameSlug>.exe on exported game.json with restricted PATH and confirm clean startup

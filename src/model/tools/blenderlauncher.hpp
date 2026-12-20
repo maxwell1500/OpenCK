@@ -87,6 +87,11 @@ public:
     /// \param version Version string to check
     /// \return true if version >= 4.4 (NIF addon compatible)
     static bool isNifCompatibleVersion(const QString& version);
+
+    /// \brief Build clear, actionable creator guidance for a detected Blender + NIF addon setup
+    /// \param info Result from findBlender() (or synthetic info for UI status checks)
+    /// \return Human-readable status and recommendation string
+    static QString addonGuidanceSummary(const BlenderInfo& info);
     
     /// \brief Open file in Blender GUI
     /// \param filePath Path to NIF or other supported file

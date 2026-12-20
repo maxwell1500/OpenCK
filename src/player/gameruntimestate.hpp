@@ -3,6 +3,7 @@
 
 #include "../model/game/gameownershipguard.hpp"
 #include "../model/game/obscriptvm.hpp"
+#include "../model/game/papyrusvm.hpp"
 #include "../../libs/files/esm/gameformat.hpp"
 
 #include <QHash>
@@ -133,6 +134,11 @@ public:
         QVector<QVector3D> pathWaypoints;
         int pathIndex = 0;
         float navRepathTimer = 0.0f;
+        float animPhase = 0.0f;
+        float animSpeed = 0.0f;
+        float attackAnimTimer = 0.0f;
+        float deathAnimProgress = 0.0f;
+        bool movingThisTick = false;
     };
 
     struct WorldAabb
@@ -283,6 +289,7 @@ public:
     QVector<QuestView> quests() const;
     QuestView activeQuest() const;
     QVector<HudNotification> hudNotifications() const { return m_notifications; }
+    QStringList scriptDiagnostics() const { return m_scriptDiagnostics; }
     QVector<AudioCue> takePendingAudioCues();
 
     bool isInDialogue() const { return m_dialogueNpcIndex >= 0 && m_dialogueNpcIndex < m_liveNpcs.size(); }
@@ -400,8 +407,20 @@ private:
     {
         QString editorId;
         QString source;
+        bool isPapyrus = false;
         ObScript::CompiledUnit unit;
         QHash<QString, ObScript::Value> locals;
+        Papyrus::CompiledScript papyrusScript;
+        QHash<QString, Papyrus::VM::InstanceState> papyrusInstances;
+        bool papyrusOk = false;
+        QString selfRefId;
+    };
+
+    struct PapyrusFragmentCacheEntry
+    {
+        QString source;
+        Papyrus::CompiledScript script;
+        bool ok = false;
     };
 
     struct PersistedNpcState
@@ -449,15 +468,27 @@ private:
 
     bool evaluateSingleCtda(const CtdaCondition& cond, quint32 speakerBaseFormId) const;
     bool evaluateCtdaConditions(const QVector<CtdaCondition>& conditions, quint32 speakerBaseFormId) const;
+    void registerScriptRecord(const QString& editorId, const QString& source);
+    void recordPapyrusDiagnostics(const QString& scriptLabel,
+                                  const QVector<Papyrus::Diagnostic>& diags,
+                                  bool isCompile);
+    bool runPapyrusEvent(ScriptRuntime& script,
+                         const QString& eventName,
+                         const QString& instanceKey,
+                         const QString& selfRefId,
+                         const QString& selfEditorId,
+                         const QVector<ObScript::Value>& args = {});
     void executeFragment(const QString& cacheKey, const QString& source, const QString& selfRefId, const QString& selfEditorId);
 
     QVector3D resolvePlayerMovement(const QVector3D& desiredDelta);
     QVector<QVector3D> computeNavPath(const QVector3D& start, const QVector3D& goal) const;
     void updateNpcAi(float dt);
+    void updateNpcProceduralAnimation(float dt);
     void applyDamageToNpc(int npcIdx, float amount);
 
     std::unique_ptr<Data> m_data;
     ObScript::VM m_vm;
+    Papyrus::VM m_papyrusVm;
     GameOwnershipGuard::OwnershipCheckResult m_ownershipCheck;
 
     bool m_loaded = false;
@@ -487,6 +518,11 @@ private:
     QHash<quint32, int> m_questIdxByFormId;
     QVector<ScriptRuntime> m_scripts;
     QHash<QString, ObScript::Value> m_fragmentLocals;
+    QHash<QString, PapyrusFragmentCacheEntry> m_papyrusFragments;
+    QHash<QString, Papyrus::VM::InstanceState> m_papyrusFragmentStates;
+    QStringList m_scriptDiagnostics;
+    QSet<QString> m_seenRuntimeDiagnostics;
+    float m_papyrusUpdateAccum = 0.0f;
 
     QString m_currentCellEditorId;
     QString m_currentCellName;
