@@ -712,8 +712,8 @@ endif()
 # Expose bundled Blender version/platform to C++ code so BlenderLauncher
 # can locate the bundled binary at runtime. Only Windows is currently
 # supported for bundling; other platforms fall back to system installation.
-if(WIN32)
-    target_compile_definitions(openck_files PRIVATE
+if(WIN32 AND OPENCK_BUNDLE_BLENDER)
+    target_compile_definitions(openck_files PUBLIC
         OPENCK_BUNDLED_BLENDER_VERSION="${OPENCK_BLENDER_VERSION}"
         OPENCK_BUNDLED_BLENDER_PLATFORM="${OPENCK_BLENDER_PLATFORM}"
     )
@@ -1635,6 +1635,7 @@ if(EXISTS "${CMAKE_BINARY_DIR}/blender")
     install(DIRECTORY "${CMAKE_BINARY_DIR}/blender"
         DESTINATION bin
         PATTERN "*.tmp" EXCLUDE
+        PATTERN "*.pdb" EXCLUDE
     )
     install(DIRECTORY "${CMAKE_BINARY_DIR}/blender/blender-${OPENCK_BLENDER_VERSION}-${OPENCK_BLENDER_PLATFORM}/license"
         DESTINATION bin/blender/blender-${OPENCK_BLENDER_VERSION}-${OPENCK_BLENDER_PLATFORM}

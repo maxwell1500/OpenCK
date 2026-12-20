@@ -30,14 +30,16 @@ QStringList BlenderLauncher::getCommonBlenderPaths()
 #endif
         relCandidates << flatBlender;
 #if defined(OPENCK_BUNDLED_BLENDER_VERSION) && defined(OPENCK_BUNDLED_BLENDER_PLATFORM)
-        const QString versionedBlender = QStringLiteral("blender/blender-") OPENCK_BUNDLED_BLENDER_VERSION
-            QStringLiteral("-") OPENCK_BUNDLED_BLENDER_PLATFORM
+        const QString versionedBlender = QStringLiteral("blender/blender-")
+            + QStringLiteral(OPENCK_BUNDLED_BLENDER_VERSION)
+            + QStringLiteral("-")
+            + QStringLiteral(OPENCK_BUNDLED_BLENDER_PLATFORM)
 #ifdef Q_OS_WIN
-            QStringLiteral("/blender.exe");
+            + QStringLiteral("/blender.exe");
 #elif defined(Q_OS_MAC)
-            QStringLiteral("/Blender.app/Contents/MacOS/Blender");
+            + QStringLiteral("/Blender.app/Contents/MacOS/Blender");
 #else
-            QStringLiteral("/blender");
+            + QStringLiteral("/blender");
 #endif
         relCandidates << versionedBlender
                       << (QStringLiteral("openck/external/") + versionedBlender);

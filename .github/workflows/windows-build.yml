@@ -46,6 +46,7 @@ jobs:
         for ($i = 1; $i -le 3 -and -not $configured; $i++) {
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
             -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR" `
+            -DOPENCK_BUNDLE_BLENDER=ON `
             -DCMAKE_CXX_FLAGS="/MP"
           if ($LASTEXITCODE -eq 0) { $configured = $true }
           else { Start-Sleep -Seconds 15 }
@@ -88,6 +89,23 @@ jobs:
           Write-Error "Missing build/portable/bin/openck_player.exe in staged portable bundle"
           exit 1
         }
+        $blenderExe = Get-ChildItem -Path "build/portable/bin/blender" -Filter "blender.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $blenderExe) {
+          Write-Error "Missing bundled blender.exe in build/portable/bin/blender/"
+          exit 1
+        }
+        $nifInit = Get-ChildItem -Path "build/portable/bin/blender" -Filter "__init__.py" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "io_scene_niftools\\__init__\.py$" } | Select-Object -First 1
+        if (-not $nifInit) {
+          Write-Error "Missing bundled io_scene_niftools/__init__.py in build/portable/bin/blender/"
+          exit 1
+        }
+        $groupsPy = Join-Path $nifInit.DirectoryName "modules\nif_import\geometry\vertex\groups.py"
+        if (-not (Test-Path -LiteralPath $groupsPy) -or -not (Select-String -Path $groupsPy -Pattern "hasattr\(b_obj, 'face_maps'\)" -Quiet)) {
+          Write-Error "Bundled io_scene_niftools does not appear to be patched for Blender 4.x ($groupsPy)"
+          exit 1
+        }
+        Write-Host "Verified bundled Blender: $($blenderExe.FullName)"
+        Write-Host "Verified patched NifTools addon: $($nifInit.FullName)"
 
     - name: Upload artifact
       uses: actions/upload-artifact@v4
