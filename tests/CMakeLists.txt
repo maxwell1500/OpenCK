@@ -1227,6 +1227,12 @@ target_link_libraries(test_papyrusvm PRIVATE openck_model openck_esm openck_file
 target_include_directories(test_papyrusvm PRIVATE ${TEST_INCLUDE_DIRS})
 openck_add_test(test_papyrusvm)
 
+# Skyrim SE Papyrus PEX 3.2 writer & fragment compiler
+add_executable(test_pexwriter test_pexwriter.cpp)
+target_link_libraries(test_pexwriter PRIVATE openck_esm test_stubs Qt6::Test Qt6::Core)
+target_include_directories(test_pexwriter PRIVATE ${TEST_INCLUDE_DIRS})
+openck_add_test(test_pexwriter)
+
 # Convenience target that builds every test executable.
 #
 # The list of dependencies is derived from the tests CTest will actually run

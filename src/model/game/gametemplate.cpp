@@ -2303,9 +2303,52 @@ GameTemplateResult GameTemplate::populateData(Data& data,
             const QString scriptName = QStringLiteral("TIF__") + infoEdid;
             const QString fragFuncName = QStringLiteral("Fragment_0");
             const quint16 pexGameId = (config.schemaFormat == GameFormat::Game::Fallout4) ? 2 : 1;
-            const VmadData fragVmad = Papyrus::PexWriter::buildTopicInfoFragmentVmad(
-                scriptName, fragFuncName, 5, 2);
-            info.rawSubRecords.append(RawSubRecord{ NAME('VMAD'), VmadData::pack(fragVmad) });
+
+            QVector<Papyrus::FragmentBinding> bindings;
+            bindings.append({ questEdid, questEdid, QStringLiteral("Quest"), questId });
+            bindings.append({
+                isFantasy ? QStringLiteral("Starter_SunsteelBlade") : QStringLiteral("Starter_PulseCarbine"),
+                isFantasy ? QStringLiteral("Starter_SunsteelBlade") : QStringLiteral("Starter_PulseCarbine"),
+                QStringLiteral("Form"),
+                weap1Id
+            });
+            bindings.append({
+                isFantasy ? QStringLiteral("Starter_RuneboltArbalest") : QStringLiteral("Starter_PlasmaSidearm"),
+                isFantasy ? QStringLiteral("Starter_RuneboltArbalest") : QStringLiteral("Starter_PlasmaSidearm"),
+                QStringLiteral("Form"),
+                weap2Id
+            });
+            bindings.append({
+                isFantasy ? QStringLiteral("Starter_SilverBolt") : QStringLiteral("Starter_FusionCell"),
+                isFantasy ? QStringLiteral("Starter_SilverBolt") : QStringLiteral("Starter_FusionCell"),
+                QStringLiteral("Form"),
+                ammoId
+            });
+            bindings.append({
+                isFantasy ? QStringLiteral("Starter_SunwardCuirass") : QStringLiteral("Starter_ExoRig"),
+                isFantasy ? QStringLiteral("Starter_SunwardCuirass") : QStringLiteral("Starter_ExoRig"),
+                QStringLiteral("Form"),
+                armorId
+            });
+            bindings.append({
+                isFantasy ? QStringLiteral("Starter_VitalityDraught") : QStringLiteral("Starter_NanoMedkit"),
+                isFantasy ? QStringLiteral("Starter_VitalityDraught") : QStringLiteral("Starter_NanoMedkit"),
+                QStringLiteral("Form"),
+                alch1Id
+            });
+
+            const Papyrus::CompiledFragmentResult compiled = Papyrus::PexWriter::compileTopicInfoFragment(
+                scriptName,
+                fragFuncName,
+                fragment,
+                bindings,
+                pexGameId,
+                config.author.isEmpty() ? QStringLiteral("OpenCK Creator") : config.author);
+
+            for (const QString& w : compiled.warnings)
+                result.warnings.append(QStringLiteral("%1: %2").arg(scriptName, w));
+
+            info.rawSubRecords.append(RawSubRecord{ NAME('VMAD'), VmadData::pack(compiled.vmad) });
 
             if (!config.outputDataDir.isEmpty())
             {
@@ -2316,45 +2359,10 @@ GameTemplateResult GameTemplate::populateData(Data& data,
                 QDir().mkpath(QFileInfo(pscPath).absolutePath());
                 QFile pscFile(pscPath);
                 if (pscFile.open(QIODevice::WriteOnly | QIODevice::Truncate))
-                {
-                    const QString pscText = QStringLiteral(
-                        "Scriptname %1 Extends TopicInfo Hidden\n\n"
-                        "Function %2(ObjectReference akSpeakerRef)\n"
-                        ";BEGIN CODE\n%3\n;END CODE\n"
-                        "EndFunction\n").arg(scriptName, fragFuncName, fragment);
-                    pscFile.write(pscText.toUtf8());
-                }
-
-                Papyrus::PexScriptSpec spec;
-                spec.gameId = pexGameId;
-                spec.scriptName = scriptName;
-                spec.parentClass = QStringLiteral("TopicInfo");
-                spec.sourceFileName = scriptName + QStringLiteral(".psc");
-                spec.author = config.author.isEmpty() ? QStringLiteral("OpenCK Creator") : config.author;
-                spec.machine = QStringLiteral("OpenCK");
-
-                Papyrus::PexFunction fn;
-                fn.name = fragFuncName;
-                fn.returnType = QStringLiteral("None");
-                fn.params.append({ QStringLiteral("akSpeakerRef"), QStringLiteral("ObjectReference") });
-                Papyrus::PexInstr callInstr;
-                callInstr.opcode = Papyrus::PexWriter::opcodeCallStatic();
-                Papyrus::PexArg cArg; cArg.type = Papyrus::PexArg::Ident; cArg.strVal = QStringLiteral("Debug");
-                Papyrus::PexArg mArg; mArg.type = Papyrus::PexArg::Ident; mArg.strVal = QStringLiteral("Notification");
-                Papyrus::PexArg dArg; dArg.type = Papyrus::PexArg::Ident; dArg.strVal = QStringLiteral("::nonevar");
-                Papyrus::PexArg nArg; nArg.type = Papyrus::PexArg::Int;   nArg.intVal = 1;
-                Papyrus::PexArg sArg; sArg.type = Papyrus::PexArg::String; sArg.strVal = fragment;
-                callInstr.args = { cArg, mArg, dArg, nArg, sArg };
-                fn.instructions.append(callInstr);
-                Papyrus::PexInstr retInstr;
-                retInstr.opcode = Papyrus::PexWriter::opcodeReturn();
-                Papyrus::PexArg nullArg; nullArg.type = Papyrus::PexArg::Null;
-                retInstr.args = { nullArg };
-                fn.instructions.append(retInstr);
-                spec.functions.append(fn);
+                    pscFile.write(compiled.pscSource.toUtf8());
 
                 QString pexErr;
-                if (!Papyrus::PexWriter::savePexFile(pexPath, spec, &pexErr))
+                if (!Papyrus::PexWriter::savePexFile(pexPath, compiled.pexSpec, &pexErr))
                     result.warnings.append(QStringLiteral("Failed to write PEX '%1': %2").arg(pexPath, pexErr));
             }
         }
