@@ -14,6 +14,7 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSet>
@@ -22,6 +23,55 @@
 
 namespace
 {
+
+bool copyFileOverwrite(const QString& src, const QString& dst, QString* errorOut = nullptr);
+
+QString normalizeGenre(const QString& rawGenre)
+{
+    const QString lower = rawGenre.trimmed().toLower();
+    if (lower == QLatin1String("shooter"))
+        return QStringLiteral("shooter");
+    if (lower == QLatin1String("hybrid"))
+        return QStringLiteral("hybrid");
+    return QStringLiteral("rpg");
+}
+
+QString copyOptionalBrandingFile(const QString& srcPath,
+                                 const QString& outputDirPath,
+                                 const QString& baseName,
+                                 const QStringList& allowedExts,
+                                 const QString& label,
+                                 QStringList& warnings)
+{
+    const QString trimmed = srcPath.trimmed();
+    if (trimmed.isEmpty())
+        return QString();
+
+    const QFileInfo fi(trimmed);
+    if (!fi.exists() || !fi.isFile())
+    {
+        warnings.append(QStringLiteral("Optional %1 not found at '%2'; skipping.").arg(label, trimmed));
+        return QString();
+    }
+
+    const QString ext = fi.suffix().toLower();
+    if (!allowedExts.contains(ext))
+    {
+        warnings.append(QStringLiteral("Unsupported %1 extension '.%2' (expected %3); skipping.")
+                            .arg(label, ext, allowedExts.join(QStringLiteral(", "))));
+        return QString();
+    }
+
+    const QString destName = QStringLiteral("%1.%2").arg(baseName, ext);
+    const QString destPath = QDir(outputDirPath).filePath(destName);
+    QString copyErr;
+    if (!copyFileOverwrite(fi.absoluteFilePath(), destPath, &copyErr))
+    {
+        warnings.append(QStringLiteral("Failed to copy %1: %2").arg(label, copyErr));
+        return QString();
+    }
+    return destName;
+}
 
 QString extractBaseName(const QString& path)
 {
@@ -58,7 +108,7 @@ QString sanitizeExplicitSlug(const QString& raw)
     return out;
 }
 
-bool copyFileOverwrite(const QString& src, const QString& dst, QString* errorOut = nullptr)
+bool copyFileOverwrite(const QString& src, const QString& dst, QString* errorOut)
 {
     if (!QDir().mkpath(QFileInfo(dst).absolutePath()))
     {
@@ -691,6 +741,93 @@ GameExportResult GameExporter::exportGame(const GameExportOptions& options,
         result.pluginDestPath = pluginDest;
     }
 
+    // 3b. Copy optional creator-owned extra .esp/.esm mod plugins into <outputDir>/Data/.
+    QStringList bundledMods;
+    if (!options.modPlugins.isEmpty())
+    {
+        QSet<QString> seenModsLower;
+        seenModsLower.insert(pluginFileName.toLower());
+
+        for (const QString& rawModPath : options.modPlugins)
+        {
+            const QString modPath = rawModPath.trimmed();
+            if (modPath.isEmpty())
+                continue;
+
+            const QFileInfo modFi(modPath);
+            const QString modFileName = modFi.fileName();
+            const QString modExt = modFi.suffix().toLower();
+
+            if (!modFi.exists() || !modFi.isFile())
+            {
+                result.warnings.append(
+                    QStringLiteral("Optional mod plugin not found at '%1'; skipping.").arg(modPath));
+                continue;
+            }
+            if (modExt != QLatin1String("esp") && modExt != QLatin1String("esm"))
+            {
+                result.warnings.append(
+                    QStringLiteral("Skipping unsupported mod plugin '%1' (expected .esp or .esm).").arg(modFileName));
+                continue;
+            }
+
+            const bool modIsReservedRetail =
+                isBlockedRetailPackageFile(modFileName)
+                || (!modFi.symLinkTarget().isEmpty()
+                    && isBlockedRetailPackageFile(QFileInfo(modFi.symLinkTarget()).fileName()))
+                || (!modFi.canonicalFilePath().isEmpty()
+                    && isBlockedRetailPackageFile(QFileInfo(modFi.canonicalFilePath()).fileName()));
+            if (modIsReservedRetail)
+            {
+                recordBlocked(modFileName);
+                result.warnings.append(QStringLiteral(
+                    "Reserved retail master '%1' was blocked and not bundled as a mod plugin.")
+                                           .arg(modFileName));
+                continue;
+            }
+
+            const QString modKey = modFileName.toLower();
+            if (seenModsLower.contains(modKey))
+                continue;
+
+            const GameOwnershipGuard::OwnershipCheckResult modCheck =
+                GameOwnershipGuard::verifyExecutionAllowed(modPath, customScanner);
+            if (!modCheck.allowed)
+            {
+                result.ok = false;
+                result.error = QStringLiteral("Mod plugin '%1' blocked by ownership guard: %2")
+                                   .arg(modFileName, modCheck.reason);
+                return result;
+            }
+
+            const QString modDest = QDir(outputDataDirPath).filePath(modFileName);
+            if (!copyFileOverwrite(modFi.absoluteFilePath(), modDest, &result.error))
+            {
+                result.ok = false;
+                return result;
+            }
+
+            seenModsLower.insert(modKey);
+            bundledMods.append(modFileName);
+        }
+    }
+
+    // 3c. Copy optional branding assets (icon & splash image) into <outputDir>/.
+    const QString iconFileName = copyOptionalBrandingFile(
+        options.iconPath,
+        outputDirPath,
+        QStringLiteral("game_icon"),
+        { QStringLiteral("ico"), QStringLiteral("png") },
+        QStringLiteral("custom icon"),
+        result.warnings);
+    const QString splashFileName = copyOptionalBrandingFile(
+        options.splashPath,
+        outputDirPath,
+        QStringLiteral("splash"),
+        { QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("jpeg") },
+        QStringLiteral("splash image"),
+        result.warnings);
+
     // 4 & 5. Audit & bundle loose assets (if enabled), and detect game schema.
     GameFormat::Game detectedGame = GameFormat::Game::Unknown;
     const GameOwnershipGuard::PluginInspection headerInfo =
@@ -823,6 +960,13 @@ GameExportResult GameExporter::exportGame(const GameExportOptions& options,
                    requiresRetail ? result.ownershipCheck.matchedRetailMaster : QString());
     jsonObj.insert(QStringLiteral("windowWidth"), 1280);
     jsonObj.insert(QStringLiteral("windowHeight"), 720);
+    jsonObj.insert(QStringLiteral("genre"), normalizeGenre(options.genre));
+    if (!iconFileName.isEmpty())
+        jsonObj.insert(QStringLiteral("icon"), iconFileName);
+    if (!splashFileName.isEmpty())
+        jsonObj.insert(QStringLiteral("splash"), splashFileName);
+    if (!bundledMods.isEmpty())
+        jsonObj.insert(QStringLiteral("mods"), QJsonArray::fromStringList(bundledMods));
 
     const QString gameJsonPath = QDir(outputDirPath).filePath(QStringLiteral("game.json"));
     {

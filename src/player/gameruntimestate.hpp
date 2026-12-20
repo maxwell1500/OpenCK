@@ -32,6 +32,8 @@ public:
         float stamina = 100.0f;
         float maxStamina = 100.0f;
         int level = 1;
+        int xp = 0;
+        int xpToNextLevel = 100;
         float armorRating = 0.0f;
         bool dead = false;
     };
@@ -121,6 +123,13 @@ public:
         float attackCooldown = 0.0f;
         float moveSpeed = 140.0f;
         float damage = 12.0f;
+        bool ranged = false;
+        QVector3D homePos;
+        float wanderTimer = 2.5f;
+        QVector3D wanderTarget;
+        int wanderStep = 0;
+        float strafeDir = 1.0f;
+        float strafeFlipTimer = 2.2f;
         QVector<QVector3D> pathWaypoints;
         int pathIndex = 0;
         float navRepathTimer = 0.0f;
@@ -209,6 +218,24 @@ public:
     ActionResult activateNearest(float maxRange = 220.0f);
     ActionResult attackPrimary();
     ActionResult castEquippedSpell();
+    bool startReload();
+    void gainXp(int amount);
+
+    void setGenreMode(const QString& genre);
+    QString genreMode() const { return m_genreMode; }
+
+    // ─── Shooter State Accessors ─────────────────────────────────────────────
+    int ammoInMagazine() const { return m_ammoInMagazine; }
+    int magazineSize() const { return m_magazineSize; }
+    bool isReloading() const { return m_reloading; }
+    float reloadProgress() const;
+    float recoilPitchOffset() const { return m_recoilPitchOffset; }
+    float hitMarkerRemaining() const { return m_hitMarkerRemaining; }
+    float muzzleFlashRemaining() const { return m_muzzleFlashRemaining; }
+
+    // ─── RPG Progression Accessors ───────────────────────────────────────────
+    int playerXp() const { return m_playerStats.xp; }
+    int xpToNextLevel() const { return m_playerStats.xpToNextLevel; }
 
     bool equipItem(const QString& editorIdOrName);
     bool useItem(const QString& editorIdOrName);
@@ -505,6 +532,17 @@ private:
     QVector<RuntimeTracerBeam> m_tracerBeams;
     QVector<HudNotification> m_notifications;
     QVector<AudioCue> m_pendingAudioCues;
+
+    // Genre & shooter combat state
+    QString m_genreMode = QStringLiteral("rpg");
+    int m_magazineSize = 12;
+    int m_ammoInMagazine = 12;
+    bool m_reloading = false;
+    float m_reloadTimer = 0.0f;
+    float m_reloadDuration = 1.25f;
+    float m_recoilPitchOffset = 0.0f;
+    float m_hitMarkerRemaining = 0.0f;
+    float m_muzzleFlashRemaining = 0.0f;
 };
 
 #endif // GAMERUNTIMESTATE_HPP

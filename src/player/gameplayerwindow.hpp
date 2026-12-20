@@ -15,6 +15,7 @@ class QProgressBar;
 class QPushButton;
 class QResizeEvent;
 class QShowEvent;
+class QSlider;
 class QTabWidget;
 class QTimer;
 class NifViewportWidget;
@@ -94,6 +95,9 @@ private:
     bool m_ignoringWarpMove = false;
     QPoint m_lastCenterGlobal;
     QSet<int> m_pressedKeys;
+    float m_mouseSensitivity = 0.16f;
+    float m_volume = 0.8f;
+    QString m_splashPath;
 
     // HUD widgets (mouse-transparent)
     QWidget* m_hudOverlay = nullptr;
@@ -105,15 +109,24 @@ private:
     QLabel* m_notifLabel = nullptr;
     QLabel* m_crosshairLabel = nullptr;
     QLabel* m_promptLabel = nullptr;
+    QLabel* m_genreStatusLabel = nullptr;
+    QLabel* m_controlsHintLabel = nullptr;
 
     // Title screen overlay
     QWidget* m_titleOverlay = nullptr;
+    QLabel* m_titleSplashLabel = nullptr;
     QLabel* m_titleHeading = nullptr;
     QLabel* m_titleSubheading = nullptr;
     QPushButton* m_titleContinueBtn = nullptr;
 
     // Pause menu overlay
     QWidget* m_pauseOverlay = nullptr;
+    QWidget* m_settingsPanel = nullptr;
+    QSlider* m_sensitivitySlider = nullptr;
+    QLabel* m_sensitivityValueLabel = nullptr;
+    QSlider* m_volumeSlider = nullptr;
+    QLabel* m_volumeValueLabel = nullptr;
+    QPushButton* m_fullscreenToggleBtn = nullptr;
 
     // Dialogue overlay
     QWidget* m_dialogueOverlay = nullptr;

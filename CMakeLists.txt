@@ -760,6 +760,8 @@ set(MODEL_SOURCES
     src/model/tools/materialpropertygraph.cpp
     src/model/tools/meshlodconfig.cpp
     src/model/game/obscriptvm.cpp
+    src/model/game/papyrusvm.cpp
+    src/model/game/gameproject.cpp
     src/model/game/gameownershipguard.cpp
     src/model/game/gametemplate.cpp
     src/model/game/gameexporter.cpp
@@ -850,6 +852,8 @@ set(MODEL_SOURCES
 
 set(MODEL_HEADERS
     src/model/game/obscriptvm.hpp
+    src/model/game/papyrusvm.hpp
+    src/model/game/gameproject.hpp
     src/model/game/gameownershipguard.hpp
     src/model/game/gametemplate.hpp
     src/model/game/gameexporter.hpp

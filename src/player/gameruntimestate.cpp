@@ -312,12 +312,18 @@ bool GameRuntimeState::loadFromGameJson(const QString& gameJsonPath,
     }
 
     const QJsonObject root = doc.object();
+
+    if (root.contains(QStringLiteral("genreMode")))
+        setGenreMode(root.value(QStringLiteral("genreMode")).toString());
     const QDir manifestDir = QFileInfo(gameJsonPath).absoluteDir();
 
     const QString title = root.value(QStringLiteral("title")).toString();
+    const QString genre = root.value(QStringLiteral("genre")).toString(QStringLiteral("rpg"));
     const QString pluginRel = root.value(QStringLiteral("plugin")).toString();
     const QString dataDirRel = root.value(QStringLiteral("dataDir")).toString(QStringLiteral("Data"));
     const QString startCell = root.value(QStringLiteral("startCell")).toString();
+
+    setGenreMode(genre);
 
     if (pluginRel.trimmed().isEmpty())
     {
@@ -478,6 +484,13 @@ bool GameRuntimeState::loadPluginInternal(const QString& pluginPath,
     m_tracerBeams.clear();
     m_notifications.clear();
     m_pendingAudioCues.clear();
+
+    m_ammoInMagazine = m_magazineSize;
+    m_reloading = false;
+    m_reloadTimer = 0.0f;
+    m_recoilPitchOffset = 0.0f;
+    m_hitMarkerRemaining = 0.0f;
+    m_muzzleFlashRemaining = 0.0f;
 
     // Resolve master file paths (checking dataDir first, then retailFallbackDataDir)
     struct LoadFileEntry
@@ -1349,6 +1362,19 @@ void GameRuntimeState::enterTes3Cell(const QString& cellEditorId, const QVector3
             npc.maxHealth = n.health;
             npc.hostile = n.hostile;
             npc.damage = n.damage;
+            npc.homePos = cur.position;
+            npc.wanderTarget = cur.position;
+            npc.wanderTimer = 2.0f + float((npc.refFormId % 5u)) * 0.6f;
+            npc.strafeDir = (npc.refFormId & 1u) ? 1.0f : -1.0f;
+            npc.ranged = (m_genreMode == QLatin1String("shooter"));
+            for (const QString& itemName : n.itemNames)
+            {
+                if (isRangedWeaponName(itemName))
+                {
+                    npc.ranged = true;
+                    break;
+                }
+            }
 
             if (m_npcStateByRefFormId.contains(npc.refFormId))
             {
@@ -1531,6 +1557,20 @@ void GameRuntimeState::enterTes4Cell(quint32 cellFormId, const QVector3D* spawnP
             npc.maxHealth = n.health;
             npc.hostile = n.hostile;
             npc.damage = n.damage;
+            npc.homePos = ref.position;
+            npc.wanderTarget = ref.position;
+            npc.wanderTimer = 2.0f + float((npc.refFormId % 5u)) * 0.6f;
+            npc.strafeDir = (npc.refFormId & 1u) ? 1.0f : -1.0f;
+            npc.ranged = (m_genreMode == QLatin1String("shooter"));
+            for (quint32 itemFid : n.itemIds)
+            {
+                const auto it = m_itemByFormId.constFind(itemFid);
+                if (it != m_itemByFormId.constEnd() && it.value().ranged)
+                {
+                    npc.ranged = true;
+                    break;
+                }
+            }
 
             if (m_npcStateByRefFormId.contains(npc.refFormId))
             {
@@ -1879,6 +1919,32 @@ QVector<QVector3D> GameRuntimeState::computeNavPath(const QVector3D& start, cons
 
 void GameRuntimeState::updateNpcAi(float dt)
 {
+    auto tryMoveNpc = [&](LiveNpc& npc, const QVector3D& nextPos) -> bool {
+        const QVector3D nMin(nextPos.x() - 20.0f, nextPos.y() - 20.0f, nextPos.z() + kPlayerStepHeight);
+        const QVector3D nMax(nextPos.x() + 20.0f, nextPos.y() + 20.0f, nextPos.z() + 160.0f);
+        for (const WorldAabb& box : m_worldAabbs)
+        {
+            if (nMin.x() < box.max.x() && nMax.x() > box.min.x()
+                && nMin.y() < box.max.y() && nMax.y() > box.min.y()
+                && nMin.z() < box.max.z() && nMax.z() > box.min.z())
+            {
+                return false;
+            }
+        }
+        npc.position = nextPos;
+        for (CellWorldRef& cr : m_cellRefs)
+        {
+            if (cr.formId == npc.refFormId)
+            {
+                cr.position = npc.position;
+                cr.rotation = npc.rotation;
+                break;
+            }
+        }
+        emit refTransformChanged(npc.refFormId, npc.position, npc.rotation);
+        return true;
+    };
+
     for (int i = 0; i < m_liveNpcs.size(); ++i)
     {
         LiveNpc& npc = m_liveNpcs[i];
@@ -1889,7 +1955,36 @@ void GameRuntimeState::updateNpcAi(float dt)
             npc.attackCooldown = std::max(0.0f, npc.attackCooldown - dt);
 
         if (!npc.hostile)
+        {
+            // Friendly/neutral ambient wander around homePos (paused while in dialogue with this NPC)
+            if (m_dialogueNpcIndex == i)
+                continue;
+
+            npc.wanderTimer -= dt;
+            if (npc.wanderTimer <= 0.0f)
+            {
+                ++npc.wanderStep;
+                const quint32 h = npc.refFormId * 2654435761u + static_cast<quint32>(npc.wanderStep) * 40503u;
+                const float angle = (float(h & 0xFFFFu) / 65535.0f) * (2.0f * kPi);
+                const float radius = 35.0f + (float((h >> 16) & 0xFFu) / 255.0f) * 85.0f;
+                npc.wanderTarget = npc.homePos + QVector3D(std::cos(angle) * radius, std::sin(angle) * radius, 0.0f);
+                npc.wanderTimer = 3.0f + float((h >> 24) & 0x03u) * 0.8f;
+            }
+
+            QVector3D toTarget = npc.wanderTarget - npc.position;
+            toTarget.setZ(0.0f);
+            const float targetDist = toTarget.length();
+            if (targetDist > 12.0f)
+            {
+                toTarget /= targetDist;
+                npc.rotation.setZ(std::atan2(-toTarget.x(), toTarget.y()));
+                const float wanderSpeed = std::min(55.0f, npc.moveSpeed * 0.4f);
+                const QVector3D nextPos = npc.position + toTarget * (wanderSpeed * dt);
+                if (!tryMoveNpc(npc, nextPos))
+                    npc.wanderTarget = npc.homePos;
+            }
             continue;
+        }
 
         const QVector3D toPlayer = m_playerPos - npc.position;
         const float distXY = std::hypot(toPlayer.x(), toPlayer.y());
@@ -1899,6 +1994,65 @@ void GameRuntimeState::updateNpcAi(float dt)
         // Face player
         if (distXY > 1e-3f)
             npc.rotation.setZ(std::atan2(-toPlayer.x(), toPlayer.y()));
+
+        const bool useRangedBehavior = npc.ranged || (m_genreMode == QLatin1String("shooter") && distXY > 160.0f);
+        if (useRangedBehavior)
+        {
+            const QVector3D dirToPlayer = distXY > 1e-3f
+                ? QVector3D(toPlayer.x() / distXY, toPlayer.y() / distXY, 0.0f)
+                : QVector3D(0.0f, 1.0f, 0.0f);
+            const QVector3D lateral(-dirToPlayer.y(), dirToPlayer.x(), 0.0f);
+
+            npc.strafeFlipTimer -= dt;
+            if (npc.strafeFlipTimer <= 0.0f)
+            {
+                npc.strafeDir = -npc.strafeDir;
+                npc.strafeFlipTimer = 1.8f + float((npc.refFormId + static_cast<quint32>(i)) % 3u) * 0.6f;
+            }
+
+            QVector3D moveDir;
+            if (distXY > 560.0f)
+                moveDir = dirToPlayer;
+            else if (distXY < 260.0f)
+                moveDir = -dirToPlayer + lateral * (0.4f * npc.strafeDir);
+            else
+                moveDir = lateral * npc.strafeDir;
+
+            if (moveDir.lengthSquared() > 1e-4f)
+            {
+                moveDir.normalize();
+                const QVector3D nextPos = npc.position + moveDir * (npc.moveSpeed * 0.85f * dt);
+                if (!tryMoveNpc(npc, nextPos))
+                    npc.strafeDir = -npc.strafeDir;
+            }
+
+            if (npc.attackCooldown <= 0.0f && !m_playerStats.dead && distXY <= 900.0f)
+            {
+                npc.attackCooldown = 1.45f;
+                const QVector3D npcEye = npc.position + QVector3D(0.0f, 0.0f, 130.0f);
+                const QVector3D playerCenter = m_playerPos + QVector3D(0.0f, 0.0f, 110.0f);
+                RuntimeTracerBeam beam;
+                beam.start = npcEye;
+                beam.end = playerCenter;
+                beam.color = QVector3D(1.0f, 0.35f, 0.25f);
+                beam.ttl = 0.14f;
+                m_tracerBeams.append(beam);
+
+                const float mitigation = 100.0f / (100.0f + std::max(0.0f, m_playerStats.armorRating));
+                const float dmg = npc.damage * mitigation;
+                m_playerStats.health = std::max(0.0f, m_playerStats.health - dmg);
+                if (m_playerStats.health <= 0.0f)
+                {
+                    m_playerStats.dead = true;
+                    showMessage(QStringLiteral("You have fallen!"));
+                }
+                else
+                {
+                    showMessage(QStringLiteral("%1 fires for %2 damage!").arg(npc.name).arg(qRound(dmg)));
+                }
+            }
+            continue;
+        }
 
         if (distXY > 115.0f)
         {
@@ -1933,34 +2087,7 @@ void GameRuntimeState::updateNpcAi(float dt)
                 dir.normalize();
                 const float step = npc.moveSpeed * dt;
                 const QVector3D nextPos = npc.position + dir * step;
-                // Simple AABB avoidance against static solids
-                bool blocked = false;
-                const QVector3D nMin(nextPos.x() - 20.0f, nextPos.y() - 20.0f, nextPos.z() + kPlayerStepHeight);
-                const QVector3D nMax(nextPos.x() + 20.0f, nextPos.y() + 20.0f, nextPos.z() + 160.0f);
-                for (const WorldAabb& box : m_worldAabbs)
-                {
-                    if (nMin.x() < box.max.x() && nMax.x() > box.min.x()
-                        && nMin.y() < box.max.y() && nMax.y() > box.min.y()
-                        && nMin.z() < box.max.z() && nMax.z() > box.min.z())
-                    {
-                        blocked = true;
-                        break;
-                    }
-                }
-                if (!blocked)
-                {
-                    npc.position = nextPos;
-                    for (CellWorldRef& cr : m_cellRefs)
-                    {
-                        if (cr.formId == npc.refFormId)
-                        {
-                            cr.position = npc.position;
-                            cr.rotation = npc.rotation;
-                            break;
-                        }
-                    }
-                    emit refTransformChanged(npc.refFormId, npc.position, npc.rotation);
-                }
+                tryMoveNpc(npc, nextPos);
             }
         }
         else if (npc.attackCooldown <= 0.0f && !m_playerStats.dead)
@@ -1982,6 +2109,55 @@ void GameRuntimeState::updateNpcAi(float dt)
     }
 }
 
+void GameRuntimeState::setGenreMode(const QString& genre)
+{
+    const QString norm = genre.trimmed().toLower();
+    if (norm == QLatin1String("shooter") || norm == QLatin1String("hybrid"))
+        m_genreMode = norm;
+    else
+        m_genreMode = QStringLiteral("rpg");
+}
+
+float GameRuntimeState::reloadProgress() const
+{
+    if (!m_reloading || m_reloadDuration <= 1e-4f)
+        return 0.0f;
+    return qBound(0.0f, 1.0f - (m_reloadTimer / m_reloadDuration), 1.0f);
+}
+
+bool GameRuntimeState::startReload()
+{
+    if (!m_loaded || m_playerStats.dead || m_reloading)
+        return false;
+    if (m_ammoInMagazine >= m_magazineSize)
+        return false;
+
+    m_reloading = true;
+    m_reloadTimer = m_reloadDuration;
+    showMessage(QStringLiteral("Reloading..."));
+    return true;
+}
+
+void GameRuntimeState::gainXp(int amount)
+{
+    if (amount <= 0)
+        return;
+    m_playerStats.xp += amount;
+    while (m_playerStats.xp >= m_playerStats.xpToNextLevel)
+    {
+        m_playerStats.xp -= m_playerStats.xpToNextLevel;
+        ++m_playerStats.level;
+        m_playerStats.xpToNextLevel = std::max(100, qRound(m_playerStats.xpToNextLevel * 1.35f));
+        m_playerStats.maxHealth += 15.0f;
+        m_playerStats.maxMagicka += 10.0f;
+        m_playerStats.maxStamina += 10.0f;
+        m_playerStats.health = m_playerStats.maxHealth;
+        m_playerStats.magicka = m_playerStats.maxMagicka;
+        m_playerStats.stamina = m_playerStats.maxStamina;
+        showMessage(QStringLiteral("Level Up! You reached Level %1!").arg(m_playerStats.level));
+    }
+}
+
 void GameRuntimeState::tick(float dtSeconds)
 {
     if (!m_loaded)
@@ -1990,6 +2166,26 @@ void GameRuntimeState::tick(float dtSeconds)
     const float dt = qBound(0.0f, dtSeconds, 0.1f);
     if (m_attackCooldown > 0.0f)
         m_attackCooldown = std::max(0.0f, m_attackCooldown - dt);
+
+    // Decay shooter feedback timers
+    if (m_recoilPitchOffset > 0.0f)
+        m_recoilPitchOffset = std::max(0.0f, m_recoilPitchOffset - dt * 12.0f);
+    if (m_hitMarkerRemaining > 0.0f)
+        m_hitMarkerRemaining = std::max(0.0f, m_hitMarkerRemaining - dt);
+    if (m_muzzleFlashRemaining > 0.0f)
+        m_muzzleFlashRemaining = std::max(0.0f, m_muzzleFlashRemaining - dt);
+
+    if (m_reloading)
+    {
+        m_reloadTimer -= dt;
+        if (m_reloadTimer <= 0.0f)
+        {
+            m_reloading = false;
+            m_reloadTimer = 0.0f;
+            m_ammoInMagazine = m_magazineSize;
+            showMessage(QStringLiteral("Reloaded."));
+        }
+    }
 
     // 1. Player movement & Z gravity (paused while dead or in dialogue)
     if (!m_playerStats.dead && !isInDialogue())
@@ -2370,6 +2566,7 @@ void GameRuntimeState::applyDamageToNpc(int npcIdx, float amount)
             }
         }
         showMessage(QStringLiteral("Defeated %1!").arg(npc.name));
+        gainXp(std::max(25, qRound(npc.maxHealth * 0.5f)));
     }
     else
     {
@@ -2409,6 +2606,23 @@ GameRuntimeState::ActionResult GameRuntimeState::attackPrimary()
         }
     }
 
+    if (ranged)
+    {
+        if (m_reloading)
+        {
+            res.ok = false;
+            res.message = QStringLiteral("Reloading...");
+            return res;
+        }
+        if (m_ammoInMagazine <= 0)
+        {
+            startReload();
+            res.ok = false;
+            res.message = QStringLiteral("Magazine empty — reloading!");
+            return res;
+        }
+    }
+
     if (ranged && m_gameFormat != GameFormat::Game::Morrowind)
     {
         // Consume 1 matching AMMO (or any AMMO in inventory)
@@ -2436,6 +2650,13 @@ GameRuntimeState::ActionResult GameRuntimeState::attackPrimary()
             return res;
         }
         removeItem(ammoToConsume, 1);
+    }
+
+    if (ranged)
+    {
+        m_ammoInMagazine = std::max(0, m_ammoInMagazine - 1);
+        m_recoilPitchOffset = std::min(8.0f, m_recoilPitchOffset + 1.8f);
+        m_muzzleFlashRemaining = 0.08f;
     }
 
     m_attackCooldown = ranged ? 0.25f : 0.32f;
@@ -2488,6 +2709,7 @@ GameRuntimeState::ActionResult GameRuntimeState::attackPrimary()
         res.ok = true;
         if (hitNpcIdx >= 0)
         {
+            m_hitMarkerRemaining = 0.18f;
             res.targetFormId = m_liveNpcs[hitNpcIdx].refFormId;
             res.targetEditorId = m_liveNpcs[hitNpcIdx].editorId;
             res.message = QStringLiteral("Shot %1 with %2").arg(m_liveNpcs[hitNpcIdx].name, weaponName);
@@ -2534,6 +2756,7 @@ GameRuntimeState::ActionResult GameRuntimeState::attackPrimary()
     res.ok = true;
     if (hitNpcIdx >= 0)
     {
+        m_hitMarkerRemaining = 0.18f;
         res.targetFormId = m_liveNpcs[hitNpcIdx].refFormId;
         res.targetEditorId = m_liveNpcs[hitNpcIdx].editorId;
         res.message = QStringLiteral("Struck %1 with %2").arg(m_liveNpcs[hitNpcIdx].name, weaponName);
@@ -3738,6 +3961,9 @@ void GameRuntimeState::spawnActor(const QString& npcId, double x, double y, doub
     npc.maxHealth = def.health;
     npc.hostile = def.hostile;
     npc.damage = def.damage;
+    npc.homePos = pos;
+    npc.wanderTarget = pos;
+    npc.ranged = (m_genreMode == QLatin1String("shooter"));
     m_liveNpcs.append(npc);
 }
 
@@ -3779,6 +4005,7 @@ bool GameRuntimeState::saveToJson(const QString& filePath, QString* errorOut) co
     QJsonObject root;
     root.insert(QStringLiteral("formatVersion"), 1);
     root.insert(QStringLiteral("gameTitle"), m_gameTitle);
+    root.insert(QStringLiteral("genreMode"), m_genreMode);
     root.insert(QStringLiteral("pluginPath"), m_pluginPath);
     root.insert(QStringLiteral("currentCellEditorId"), m_currentCellEditorId);
     root.insert(QStringLiteral("currentCellFormId"), static_cast<qint64>(m_currentCellFormId));
@@ -3796,6 +4023,8 @@ bool GameRuntimeState::saveToJson(const QString& filePath, QString* errorOut) co
     statsObj.insert(QStringLiteral("stamina"), m_playerStats.stamina);
     statsObj.insert(QStringLiteral("maxStamina"), m_playerStats.maxStamina);
     statsObj.insert(QStringLiteral("level"), m_playerStats.level);
+    statsObj.insert(QStringLiteral("xp"), m_playerStats.xp);
+    statsObj.insert(QStringLiteral("xpToNextLevel"), m_playerStats.xpToNextLevel);
     statsObj.insert(QStringLiteral("armorRating"), m_playerStats.armorRating);
     statsObj.insert(QStringLiteral("dead"), m_playerStats.dead);
     root.insert(QStringLiteral("playerStats"), statsObj);
@@ -3956,6 +4185,9 @@ bool GameRuntimeState::loadFromJson(const QString& filePath, QString* errorOut)
 
     const QJsonObject root = doc.object();
 
+    if (root.contains(QStringLiteral("genreMode")))
+        setGenreMode(root.value(QStringLiteral("genreMode")).toString());
+
     // Restore disabled / looted / unlocked refs first so enterCell() reflects them
     m_disabledRefs.clear();
     for (const QJsonValue& v : root.value(QStringLiteral("disabledRefs")).toArray())
@@ -4020,6 +4252,8 @@ bool GameRuntimeState::loadFromJson(const QString& filePath, QString* errorOut)
         m_playerStats.stamina = static_cast<float>(statsObj.value(QStringLiteral("stamina")).toDouble(100.0));
         m_playerStats.maxStamina = static_cast<float>(statsObj.value(QStringLiteral("maxStamina")).toDouble(100.0));
         m_playerStats.level = statsObj.value(QStringLiteral("level")).toInt(1);
+        m_playerStats.xp = statsObj.value(QStringLiteral("xp")).toInt(0);
+        m_playerStats.xpToNextLevel = std::max(1, statsObj.value(QStringLiteral("xpToNextLevel")).toInt(100));
         m_playerStats.armorRating = static_cast<float>(statsObj.value(QStringLiteral("armorRating")).toDouble(0.0));
         m_playerStats.dead = statsObj.value(QStringLiteral("dead")).toBool(false);
     }

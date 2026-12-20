@@ -40,6 +40,8 @@ private slots:
     void browsePlugin();
     void browseSourceDataDir();
     void browseOutputDir();
+    void browseIcon();
+    void browseSplash();
     void onTitleChanged(const QString& title);
     void onSlugEdited();
     void refreshOwnershipStatus();
@@ -64,11 +66,15 @@ private:
     QLineEdit* mAuthorEdit = nullptr;
     QLineEdit* mVersionEdit = nullptr;
     QComboBox* mSchemaCombo = nullptr;
+    QComboBox* mGenreCombo = nullptr;
     QComboBox* mStartCellCombo = nullptr;
+    QLineEdit* mIconEdit = nullptr;
+    QLineEdit* mSplashEdit = nullptr;
     QCheckBox* mBundleAssetsCheck = nullptr;
     QCheckBox* mPortableZipCheck = nullptr;
 
     QLabel* mOwnershipBadge = nullptr;
+    QLabel* mScriptingRuntimeLabel = nullptr;
     QLabel* mAuditSummaryLabel = nullptr;
     QProgressBar* mProgressBar = nullptr;
     QPlainTextEdit* mLogEdit = nullptr;

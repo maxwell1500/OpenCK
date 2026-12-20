@@ -165,11 +165,37 @@ void GameExporterDialog::setupUi()
     mSchemaCombo->setCurrentIndex(2); // Skyrim default
     metaForm->addRow(tr("Game Schema:"), mSchemaCombo);
 
+    mGenreCombo = new QComboBox(this);
+    mGenreCombo->setObjectName(QStringLiteral("genreCombo"));
+    mGenreCombo->addItem(tr("RPG"), QStringLiteral("rpg"));
+    mGenreCombo->addItem(tr("Shooter"), QStringLiteral("shooter"));
+    mGenreCombo->addItem(tr("Hybrid"), QStringLiteral("hybrid"));
+    mGenreCombo->setCurrentIndex(0);
+    metaForm->addRow(tr("Genre:"), mGenreCombo);
+
     mStartCellCombo = new QComboBox(this);
     mStartCellCombo->setObjectName(QStringLiteral("startCellCombo"));
     mStartCellCombo->setEditable(true);
     mStartCellCombo->setInsertPolicy(QComboBox::NoInsert);
     metaForm->addRow(tr("Start Cell:"), mStartCellCombo);
+
+    auto* iconRow = new QHBoxLayout();
+    mIconEdit = new QLineEdit(this);
+    mIconEdit->setObjectName(QStringLiteral("iconPathEdit"));
+    mIconEdit->setPlaceholderText(tr("Optional custom icon (.ico or .png)"));
+    auto* browseIconBtn = new QPushButton(tr("Browse..."), this);
+    iconRow->addWidget(mIconEdit, 1);
+    iconRow->addWidget(browseIconBtn);
+    metaForm->addRow(tr("Custom Icon:"), iconRow);
+
+    auto* splashRow = new QHBoxLayout();
+    mSplashEdit = new QLineEdit(this);
+    mSplashEdit->setObjectName(QStringLiteral("splashPathEdit"));
+    mSplashEdit->setPlaceholderText(tr("Optional splash image (.png or .jpg)"));
+    auto* browseSplashBtn = new QPushButton(tr("Browse..."), this);
+    splashRow->addWidget(mSplashEdit, 1);
+    splashRow->addWidget(browseSplashBtn);
+    metaForm->addRow(tr("Splash Image:"), splashRow);
 
     auto* optRow = new QHBoxLayout();
     mBundleAssetsCheck = new QCheckBox(tr("Bundle loose non-retail assets"), this);
@@ -183,6 +209,16 @@ void GameExporterDialog::setupUi()
     metaForm->addRow(tr("Packaging:"), optRow);
 
     mainLayout->addWidget(metaGroup);
+
+    mScriptingRuntimeLabel = new QLabel(
+        tr("Scripting Runtime: ObScript::VM is live for runtime scripts and dialogue conditions; "
+           "Papyrus::VM handles core Papyrus scripts."),
+        this);
+    mScriptingRuntimeLabel->setObjectName(QStringLiteral("scriptingRuntimeLabel"));
+    mScriptingRuntimeLabel->setWordWrap(true);
+    mScriptingRuntimeLabel->setStyleSheet(QStringLiteral(
+        "QLabel { color: #8b949e; font-size: 11px; padding: 2px 4px; }"));
+    mainLayout->addWidget(mScriptingRuntimeLabel);
 
     // Audit & Output Log
     mAuditSummaryLabel = new QLabel(tr("Ready to export."), this);
@@ -227,6 +263,8 @@ void GameExporterDialog::setupUi()
     connect(browsePluginBtn, &QPushButton::clicked, this, &GameExporterDialog::browsePlugin);
     connect(browseDataBtn, &QPushButton::clicked, this, &GameExporterDialog::browseSourceDataDir);
     connect(browseOutBtn, &QPushButton::clicked, this, &GameExporterDialog::browseOutputDir);
+    connect(browseIconBtn, &QPushButton::clicked, this, &GameExporterDialog::browseIcon);
+    connect(browseSplashBtn, &QPushButton::clicked, this, &GameExporterDialog::browseSplash);
     connect(mPluginEdit, &QLineEdit::textChanged, this, &GameExporterDialog::refreshOwnershipStatus);
     connect(mTitleEdit, &QLineEdit::textChanged, this, &GameExporterDialog::onTitleChanged);
     connect(mSlugEdit, &QLineEdit::textEdited, this, &GameExporterDialog::onSlugEdited);
@@ -343,6 +381,28 @@ void GameExporterDialog::browseOutputDir()
         mOutputDirEdit->setText(QDir::toNativeSeparators(dir));
 }
 
+void GameExporterDialog::browseIcon()
+{
+    const QString path = QFileDialog::getOpenFileName(
+        this,
+        tr("Select Custom Game Icon"),
+        mIconEdit->text().trimmed(),
+        tr("Image Files (*.ico *.png);;All Files (*)"));
+    if (!path.isEmpty())
+        mIconEdit->setText(QDir::toNativeSeparators(path));
+}
+
+void GameExporterDialog::browseSplash()
+{
+    const QString path = QFileDialog::getOpenFileName(
+        this,
+        tr("Select Splash Image"),
+        mSplashEdit->text().trimmed(),
+        tr("Image Files (*.png *.jpg *.jpeg);;All Files (*)"));
+    if (!path.isEmpty())
+        mSplashEdit->setText(QDir::toNativeSeparators(path));
+}
+
 void GameExporterDialog::onTitleChanged(const QString& title)
 {
     if (!mSlugManuallyEdited)
@@ -415,6 +475,9 @@ void GameExporterDialog::runExport()
     opts.version = mVersionEdit->text().trimmed();
     opts.startCell = mStartCellCombo->currentText().trimmed();
     opts.schemaName = mSchemaCombo->currentText().trimmed();
+    opts.genre = mGenreCombo->currentData().toString();
+    opts.iconPath = QDir::fromNativeSeparators(mIconEdit->text().trimmed());
+    opts.splashPath = QDir::fromNativeSeparators(mSplashEdit->text().trimmed());
     opts.bundleAssets = mBundleAssetsCheck->isChecked();
     opts.createPortableZip = mPortableZipCheck->isChecked();
 

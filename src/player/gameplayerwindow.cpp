@@ -13,15 +13,19 @@
 #include <QFileInfo>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QListWidget>
 #include <QMouseEvent>
 #include <QOpenGLWidget>
+#include <QPixmap>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QShowEvent>
+#include <QSlider>
 #include <QTabWidget>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -272,21 +276,29 @@ void GamePlayerWindow::setupUi()
     m_equipLabel->setStyleSheet(QStringLiteral("color: #cfd8e3; font-size: 11px;"));
     barsLayout->addWidget(m_equipLabel);
 
+    m_genreStatusLabel = new QLabel(barsBox);
+    m_genreStatusLabel->setStyleSheet(QStringLiteral("color: #f6d57a; font-size: 12px; font-weight: 600;"));
+    barsLayout->addWidget(m_genreStatusLabel);
+
     bottomRow->addWidget(barsBox, 0, Qt::AlignLeft | Qt::AlignBottom);
     bottomRow->addStretch(1);
 
-    auto* controlsHint = new QLabel(
+    m_controlsHintLabel = new QLabel(
         tr("WASD Move | Shift Sprint | Space Jump | LMB Attack | RMB/Q Spell | E Interact | Tab Inv/Journal | F5/F9 Save/Load | Esc Pause"),
         m_hudOverlay);
-    controlsHint->setStyleSheet(QStringLiteral(
+    m_controlsHintLabel->setStyleSheet(QStringLiteral(
         "color: rgba(220, 228, 240, 200); background: rgba(12, 14, 18, 130); padding: 4px 8px; border-radius: 4px; font-size: 11px;"));
-    bottomRow->addWidget(controlsHint, 0, Qt::AlignRight | Qt::AlignBottom);
+    bottomRow->addWidget(m_controlsHintLabel, 0, Qt::AlignRight | Qt::AlignBottom);
 
     hudLayout->addLayout(bottomRow);
 
     // 2. Title Screen Overlay
     m_titleOverlay = new QWidget(m_viewport);
     m_titleOverlay->setStyleSheet(QStringLiteral("background-color: rgba(10, 14, 20, 210);"));
+    m_titleSplashLabel = new QLabel(m_titleOverlay);
+    m_titleSplashLabel->setScaledContents(true);
+    m_titleSplashLabel->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    m_titleSplashLabel->setVisible(false);
     auto* titleOuter = new QVBoxLayout(m_titleOverlay);
     titleOuter->addStretch(1);
     auto* titleCard = new QFrame(m_titleOverlay);
@@ -372,6 +384,67 @@ void GamePlayerWindow::setupUi()
         setOverlayMode(OverlayMode::InventoryJournal);
     });
     pauseLayout->addWidget(invBtn);
+
+    auto* settingsBtn = new QPushButton(tr("Settings"), pauseCard);
+    connect(settingsBtn, &QPushButton::clicked, this, [this]() {
+        if (m_settingsPanel)
+            m_settingsPanel->setVisible(!m_settingsPanel->isVisible());
+    });
+    pauseLayout->addWidget(settingsBtn);
+
+    // Collapsible Settings panel inside pause card (applies live immediately)
+    m_settingsPanel = new QWidget(pauseCard);
+    auto* settingsLayout = new QVBoxLayout(m_settingsPanel);
+    settingsLayout->setContentsMargins(6, 6, 6, 6);
+    settingsLayout->setSpacing(6);
+
+    auto* sensHeader = new QHBoxLayout();
+    sensHeader->addWidget(new QLabel(tr("Mouse Sensitivity"), m_settingsPanel));
+    m_sensitivityValueLabel = new QLabel(QString::number(m_mouseSensitivity, 'f', 2), m_settingsPanel);
+    sensHeader->addStretch(1);
+    sensHeader->addWidget(m_sensitivityValueLabel);
+    settingsLayout->addLayout(sensHeader);
+
+    m_sensitivitySlider = new QSlider(Qt::Horizontal, m_settingsPanel);
+    m_sensitivitySlider->setRange(2, 60);
+    m_sensitivitySlider->setValue(qBound(2, qRound(m_mouseSensitivity * 100.0f), 60));
+    connect(m_sensitivitySlider, &QSlider::valueChanged, this, [this](int val) {
+        m_mouseSensitivity = static_cast<float>(val) / 100.0f;
+        if (m_sensitivityValueLabel)
+            m_sensitivityValueLabel->setText(QString::number(m_mouseSensitivity, 'f', 2));
+    });
+    settingsLayout->addWidget(m_sensitivitySlider);
+
+    auto* volHeader = new QHBoxLayout();
+    volHeader->addWidget(new QLabel(tr("Master Volume"), m_settingsPanel));
+    m_volumeValueLabel = new QLabel(QStringLiteral("%1%").arg(qRound(m_volume * 100.0f)), m_settingsPanel);
+    volHeader->addStretch(1);
+    volHeader->addWidget(m_volumeValueLabel);
+    settingsLayout->addLayout(volHeader);
+
+    m_volumeSlider = new QSlider(Qt::Horizontal, m_settingsPanel);
+    m_volumeSlider->setRange(0, 100);
+    m_volumeSlider->setValue(qBound(0, qRound(m_volume * 100.0f), 100));
+    connect(m_volumeSlider, &QSlider::valueChanged, this, [this](int val) {
+        m_volume = static_cast<float>(val) / 100.0f;
+        if (m_volumeValueLabel)
+            m_volumeValueLabel->setText(QStringLiteral("%1%").arg(val));
+    });
+    settingsLayout->addWidget(m_volumeSlider);
+
+    m_fullscreenToggleBtn = new QPushButton(tr("Toggle Fullscreen / Windowed"), m_settingsPanel);
+    connect(m_fullscreenToggleBtn, &QPushButton::clicked, this, [this]() {
+        if (isFullScreen())
+            showNormal();
+        else
+            showFullScreen();
+        if (m_fullscreenToggleBtn)
+            m_fullscreenToggleBtn->setText(isFullScreen() ? tr("Switch to Windowed") : tr("Switch to Fullscreen"));
+    });
+    settingsLayout->addWidget(m_fullscreenToggleBtn);
+
+    m_settingsPanel->setVisible(false);
+    pauseLayout->addWidget(m_settingsPanel);
 
     auto* quitBtn = new QPushButton(tr("Quit"), pauseCard);
     connect(quitBtn, &QPushButton::clicked, this, &QWidget::close);
@@ -512,9 +585,79 @@ bool GamePlayerWindow::startFromGameJson(const QString& gameJsonPath,
     if (!m_runtime->loadFromGameJson(gameJsonPath, errorOut, customScanner))
         return false;
 
+    // Read optional presentation & control defaults from game.json
+    m_splashPath.clear();
+    QFile f(gameJsonPath);
+    if (f.open(QIODevice::ReadOnly))
+    {
+        QJsonParseError err{};
+        const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
+        if (err.error == QJsonParseError::NoError && doc.isObject())
+        {
+            const QJsonObject root = doc.object();
+            if (root.contains(QStringLiteral("genre")))
+                m_runtime->setGenreMode(root.value(QStringLiteral("genre")).toString());
+
+            if (root.contains(QStringLiteral("mouseSensitivity")))
+            {
+                m_mouseSensitivity = qBound(0.02f,
+                    static_cast<float>(root.value(QStringLiteral("mouseSensitivity")).toDouble(0.16)),
+                    0.60f);
+                if (m_sensitivitySlider)
+                    m_sensitivitySlider->setValue(qRound(m_mouseSensitivity * 100.0f));
+                if (m_sensitivityValueLabel)
+                    m_sensitivityValueLabel->setText(QString::number(m_mouseSensitivity, 'f', 2));
+            }
+            if (root.contains(QStringLiteral("volume")))
+            {
+                m_volume = qBound(0.0f,
+                    static_cast<float>(root.value(QStringLiteral("volume")).toDouble(0.8)),
+                    1.0f);
+                if (m_volumeSlider)
+                    m_volumeSlider->setValue(qRound(m_volume * 100.0f));
+                if (m_volumeValueLabel)
+                    m_volumeValueLabel->setText(QStringLiteral("%1%").arg(qRound(m_volume * 100.0f)));
+            }
+
+            const QString splashRel = root.value(QStringLiteral("splash")).toString().trimmed();
+            if (!splashRel.isEmpty())
+            {
+                const QDir baseDir = QFileInfo(gameJsonPath).absoluteDir();
+                const QString resolved = QFileInfo(splashRel).isAbsolute()
+                    ? splashRel
+                    : baseDir.filePath(splashRel);
+                if (QFileInfo::exists(resolved))
+                    m_splashPath = resolved;
+            }
+        }
+    }
+
+    if (m_titleSplashLabel)
+    {
+        if (!m_splashPath.isEmpty())
+        {
+            QPixmap px(m_splashPath);
+            if (!px.isNull())
+            {
+                m_titleSplashLabel->setPixmap(px);
+                m_titleSplashLabel->setVisible(true);
+                m_titleSplashLabel->lower();
+            }
+            else
+            {
+                m_titleSplashLabel->setVisible(false);
+            }
+        }
+        else
+        {
+            m_titleSplashLabel->setVisible(false);
+        }
+    }
+
     setWindowTitle(m_runtime->gameTitle());
     m_titleHeading->setText(m_runtime->gameTitle());
-    m_titleSubheading->setText(QStringLiteral("Cell: %1").arg(m_runtime->currentCellName()));
+    const QString genreTag = m_runtime->genreMode().toUpper();
+    m_titleSubheading->setText(QStringLiteral("[%1] Cell: %2").arg(genreTag, m_runtime->currentCellName()));
     m_titleContinueBtn->setEnabled(QFileInfo::exists(quickSavePath()));
 
     syncViewportFromCell();
@@ -577,7 +720,7 @@ void GamePlayerWindow::syncViewportFromCell()
     m_viewport->setCellReferences(refs);
     m_viewport->setFirstPersonPose(m_runtime->playerEyePosition(),
                                    m_runtime->playerYaw(),
-                                   m_runtime->playerPitch());
+                                   qBound(-89.0f, m_runtime->playerPitch() + m_runtime->recoilPitchOffset(), 89.0f));
 }
 
 void GamePlayerWindow::onCellChanged(const QString& cellEditorId)
@@ -610,7 +753,7 @@ void GamePlayerWindow::onSimulationTick()
 
     m_viewport->setFirstPersonPose(m_runtime->playerEyePosition(),
                                    m_runtime->playerYaw(),
-                                   m_runtime->playerPitch());
+                                   qBound(-89.0f, m_runtime->playerPitch() + m_runtime->recoilPitchOffset(), 89.0f));
 
     QVector<NifViewportWidget::TracerBeam> beams;
     const auto& rtBeams = m_runtime->activeTracerBeams();
@@ -648,6 +791,56 @@ void GamePlayerWindow::syncHud()
     m_equipLabel->setText(QStringLiteral("Weapon: %1 | Spell: %2 | Armor: %3")
                               .arg(weapText, spellText)
                               .arg(qRound(st.armorRating)));
+
+    const QString genre = m_runtime->genreMode();
+    const bool isShooterHud = (genre == QLatin1String("shooter") || genre == QLatin1String("hybrid"));
+
+    if (isShooterHud)
+    {
+        if (m_runtime->isReloading())
+        {
+            const int pct = qRound(m_runtime->reloadProgress() * 100.0f);
+            m_genreStatusLabel->setText(QStringLiteral("RELOADING... %1%").arg(pct));
+        }
+        else
+        {
+            m_genreStatusLabel->setText(QStringLiteral("AMMO %1 / %2  [R] Reload")
+                                            .arg(m_runtime->ammoInMagazine())
+                                            .arg(m_runtime->magazineSize()));
+        }
+
+        if (m_runtime->hitMarkerRemaining() > 0.0f)
+        {
+            m_crosshairLabel->setText(QStringLiteral("X"));
+            m_crosshairLabel->setStyleSheet(QStringLiteral("color: #ff4b4b; font-size: 22px; font-weight: bold;"));
+        }
+        else
+        {
+            m_crosshairLabel->setText(QStringLiteral("+"));
+            m_crosshairLabel->setStyleSheet(QStringLiteral("color: rgba(255, 255, 255, 230); font-size: 22px; font-weight: bold;"));
+        }
+
+        if (m_controlsHintLabel)
+        {
+            m_controlsHintLabel->setText(
+                tr("WASD Move | Shift Sprint | Space Jump | LMB Fire | R Reload | E Interact | Tab Inv | F5/F9 Save/Load | Esc Pause"));
+        }
+    }
+    else
+    {
+        m_genreStatusLabel->setText(QStringLiteral("Lv %1 | XP %2 / %3")
+                                        .arg(st.level)
+                                        .arg(m_runtime->playerXp())
+                                        .arg(m_runtime->xpToNextLevel()));
+        m_crosshairLabel->setText(QStringLiteral("\u00B7"));
+        m_crosshairLabel->setStyleSheet(QStringLiteral("color: rgba(246, 213, 122, 200); font-size: 24px; font-weight: bold;"));
+
+        if (m_controlsHintLabel)
+        {
+            m_controlsHintLabel->setText(
+                tr("WASD Move | Shift Sprint | Space Jump | LMB Attack | RMB/Q Spell | E Interact | Tab Inv/Journal | F5/F9 Save/Load | Esc Pause"));
+        }
+    }
 
     const GameRuntimeState::QuestView aq = m_runtime->activeQuest();
     if (!aq.name.isEmpty())
@@ -709,6 +902,8 @@ void GamePlayerWindow::layoutOverlays()
     const QRect r = m_viewport->rect();
     m_hudOverlay->setGeometry(r);
     m_titleOverlay->setGeometry(r);
+    if (m_titleSplashLabel)
+        m_titleSplashLabel->setGeometry(r);
     m_pauseOverlay->setGeometry(r);
     m_dialogueOverlay->setGeometry(r);
     m_invJournalOverlay->setGeometry(r);
@@ -853,9 +1048,8 @@ bool GamePlayerWindow::handleViewportEvent(QEvent* event)
         const QPoint delta = gp - m_lastCenterGlobal;
         if (delta.x() != 0 || delta.y() != 0)
         {
-            constexpr float kMouseSensitivity = 0.16f;
-            m_runtime->addLookDelta(static_cast<float>(delta.x()) * kMouseSensitivity,
-                                    -static_cast<float>(delta.y()) * kMouseSensitivity);
+            m_runtime->addLookDelta(static_cast<float>(delta.x()) * m_mouseSensitivity,
+                                    -static_cast<float>(delta.y()) * m_mouseSensitivity);
             QWidget* target = m_viewport->viewportChild()
                 ? static_cast<QWidget*>(m_viewport->viewportChild())
                 : static_cast<QWidget*>(m_viewport);
@@ -909,6 +1103,11 @@ bool GamePlayerWindow::handleViewportEvent(QEvent* event)
         if (key == Qt::Key_Q)
         {
             m_runtime->castEquippedSpell();
+            return true;
+        }
+        if (key == Qt::Key_R)
+        {
+            m_runtime->startReload();
             return true;
         }
         if (key == Qt::Key_F5)
@@ -1049,10 +1248,17 @@ void GamePlayerWindow::playWaveFile(const QString& wavPath)
 {
     if (!m_wavePlayer || !m_wavePlayer->isAvailable() || wavPath.isEmpty() || !QFileInfo::exists(wavPath))
         return;
+    if (m_volume <= 0.001f)
+        return;
     QVector<float> samples;
     int sampleRate = 0;
     if (decodeWavFile(wavPath, samples, sampleRate))
     {
+        if (m_volume < 0.999f)
+        {
+            for (float& s : samples)
+                s *= m_volume;
+        }
         if (m_wavePlayer->load(samples, sampleRate))
             m_wavePlayer->play();
     }

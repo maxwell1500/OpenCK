@@ -1211,6 +1211,21 @@ if(WIN32)
 endif()
 openck_add_test(test_gameexporter)
 
+# Phase 1: GameProject, RecentProjectsStore & GameProjectValidator
+add_executable(test_gameproject test_gameproject.cpp)
+target_link_libraries(test_gameproject PRIVATE openck_model openck_esm openck_files test_stubs Qt6::Test Qt6::Core)
+target_include_directories(test_gameproject PRIVATE ${TEST_INCLUDE_DIRS})
+if(WIN32)
+    target_compile_definitions(test_gameproject PRIVATE NOMINMAX)
+endif()
+openck_add_test(test_gameproject)
+
+# Phase 3: Papyrus Runtime VM (unified ScriptHostInterface)
+add_executable(test_papyrusvm test_papyrusvm.cpp)
+target_link_libraries(test_papyrusvm PRIVATE openck_model openck_esm openck_files test_stubs Qt6::Test Qt6::Core)
+target_include_directories(test_papyrusvm PRIVATE ${TEST_INCLUDE_DIRS})
+openck_add_test(test_papyrusvm)
+
 # Convenience target that builds every test executable.
 #
 # The list of dependencies is derived from the tests CTest will actually run

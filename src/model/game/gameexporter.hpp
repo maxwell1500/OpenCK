@@ -17,6 +17,10 @@ struct GameExportOptions
     QString version = QStringLiteral("1.0.0");
     QString startCell;
     QString schemaName;
+    QString genre = QStringLiteral("rpg"); // "rpg", "shooter", "hybrid"
+    QString iconPath;                      // Optional custom .ico / .png -> game_icon.<ext>
+    QString splashPath;                    // Optional custom .png / .jpg -> splash.<ext>
+    QStringList modPlugins;                // Optional creator-owned extra .esp/.esm plugins
     bool bundleAssets = true;
     bool createPortableZip = false;
     QString playerBinaryOverride; // Optional test/custom path to openck_player.exe
