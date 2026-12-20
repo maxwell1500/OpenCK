@@ -5,6 +5,7 @@
 #include "conditionrecord.hpp"
 #include "vmad.hpp"
 #include "../../components/formcomponents.hpp"
+#include <QByteArray>
 #include <QString>
 #include <QVariant>
 #include <QVector>
@@ -48,6 +49,8 @@ struct InfoRecord {
     bool hasCnam = false;
     bool hasTloi = false;
     bool hasVmap = false;
+    bool hasSctx = false;
+    QByteArray sctxRaw;
     // Verbatim round-trip (see src/model/world/verbatimrecord.hpp).
     QByteArray verbatimBody;
     quint32 verbatimFlags = 0;

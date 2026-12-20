@@ -1196,6 +1196,21 @@ add_executable(make_testplugin make_testplugin.cpp)
 target_link_libraries(make_testplugin PRIVATE openck_esm test_stubs Qt6::Core)
 target_include_directories(make_testplugin PRIVATE ${TEST_INCLUDE_DIRS})
 
+# ObScript VM bytecode interpreter + InfoRecord SCTX round-trip
+add_executable(test_obscriptvm test_obscriptvm.cpp)
+target_link_libraries(test_obscriptvm PRIVATE openck_model openck_esm openck_files test_stubs Qt6::Test Qt6::Core)
+target_include_directories(test_obscriptvm PRIVATE ${TEST_INCLUDE_DIRS})
+openck_add_test(test_obscriptvm)
+
+# Standalone Game Exporter, GameOwnershipGuard, GameTemplate & GameRuntimeState
+add_executable(test_gameexporter test_gameexporter.cpp)
+target_link_libraries(test_gameexporter PRIVATE openck_model openck_esm openck_files test_stubs Qt6::Test Qt6::Core Qt6::Gui)
+target_include_directories(test_gameexporter PRIVATE ${TEST_INCLUDE_DIRS})
+if(WIN32)
+    target_compile_definitions(test_gameexporter PRIVATE NOMINMAX)
+endif()
+openck_add_test(test_gameexporter)
+
 # Convenience target that builds every test executable.
 #
 # The list of dependencies is derived from the tests CTest will actually run

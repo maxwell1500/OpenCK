@@ -59,6 +59,9 @@ void ShortcutManager::init()
     registerShortcut("LandscapeEditing", "World", CKShortcuts::LandscapeEditing);
     registerShortcut("ObjectPalette",    "World", CKShortcuts::ObjectPalette);
 
+    // Gameplay Menu
+    registerShortcut("TestPlay",         "Gameplay", CKShortcuts::TestPlay);
+
     // Plugins Menu
     registerShortcut("LoadOrder",          "Plugins", CKShortcuts::LoadOrder);
     registerShortcut("MasterFiles",        "Plugins", CKShortcuts::MasterFiles);

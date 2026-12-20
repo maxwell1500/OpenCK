@@ -6,6 +6,7 @@
 #include <QOpenGLFunctions>
 #include <QMouseEvent>
 #include <QKeyEvent>
+#include <QFocusEvent>
 #include <QGuiApplication>
 #include <QWheelEvent>
 #include <QResizeEvent>
@@ -1918,6 +1919,8 @@ void NifViewportWidget::clear()
         m_terrainSolidVBO.stage(QVector<OverlayVertex>(), GL_TRIANGLES);
         m_terrainWireVBO.stage(QVector<OverlayVertex>(), GL_LINES);
         m_waterSolidVBO.stage(QVector<OverlayVertex>(), GL_TRIANGLES);
+        m_tracerBeams.clear();
+        m_tracerVBO.stage(QVector<OverlayVertex>(), GL_LINES);
         clearTextures();
 
     hierarchyTree->clear();
@@ -3110,6 +3113,7 @@ void NifViewportWidget::paintGlScene()
     takePending(m_terrainSolidVBO);
     takePending(m_terrainWireVBO);
     takePending(m_waterSolidVBO);
+    takePending(m_tracerVBO);
 
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
@@ -3686,7 +3690,7 @@ void NifViewportWidget::paintGlScene()
     }
 
     // Transform gizmo for the selected reference
-    if (mSelectedRefIndex >= 0 && mSelectedRefIndex < cellReferences.size()
+    if (!m_firstPersonMode && mSelectedRefIndex >= 0 && mSelectedRefIndex < cellReferences.size()
         && mEditMode != EditMode::Select)
     {
         const ViewportCellRef& ref = cellReferences[mSelectedRefIndex];
@@ -3699,6 +3703,13 @@ void NifViewportWidget::paintGlScene()
         else if (mEditMode == EditMode::Scale){ buildScaleGizmo(len, ref.position, mHoverAxis);     m_scaleGizmoVBO.draw(m_overlayShader, mvp); }
         glLineWidth(1.0f);
         glEnable(GL_DEPTH_TEST);
+    }
+
+    if (m_tracerVBO.vertexCount > 0) {
+        glEnable(GL_DEPTH_TEST);
+        glLineWidth(2.5f);
+        m_tracerVBO.draw(m_overlayShader, mvp);
+        glLineWidth(1.0f);
     }
 
     if (m_particleSystem && m_particleRenderer) {
@@ -3730,7 +3741,8 @@ void NifViewportWidget::paintGlScene()
         label(zScreen, "Z", QColor(50, 50, 255));
     }
     if (m_emptyHintLabel) {
-        const bool showHint = (!nifParser && cellReferences.isEmpty() && !m_terrain.hasTerrain && !isShowingPreviewPrimitive());
+        const bool showHint = !m_firstPersonMode
+            && (!nifParser && cellReferences.isEmpty() && !m_terrain.hasTerrain && !isShowingPreviewPrimitive());
         const QRect gRect(glWidget->mapTo(this, QPoint(0, 0)), glWidget->size());
         if (m_emptyHintLabel->geometry() != gRect)
             m_emptyHintLabel->setGeometry(gRect);
@@ -3773,6 +3785,21 @@ gizmo::ViewTransform NifViewportWidget::currentViewTransform() const
     QMatrix4x4 model;
     QMatrix4x4 view;
     QMatrix4x4 proj;
+
+    if (m_firstPersonMode)
+    {
+        const float yawRad = m_fpsYawDeg * 3.14159265f / 180.0f;
+        const float pitchRad = qBound(-89.0f, m_fpsPitchDeg, 89.0f) * 3.14159265f / 180.0f;
+        const float cp = std::cos(pitchRad);
+        const QVector3D forward(
+            std::sin(yawRad) * cp,
+            std::cos(yawRad) * cp,
+            std::sin(pitchRad));
+        const QVector3D worldUp(0.0f, 0.0f, 1.0f);
+        view.lookAt(m_fpsEyePos, m_fpsEyePos + forward, worldUp);
+        proj.perspective(70.0f, aspect, 4.0f, 250000.0f);
+        return { view, model, proj, glWidget ? glWidget->size() : QSize(800, 600) };
+    }
 
     if (isCellMode)
     {
@@ -4135,6 +4162,14 @@ void NifViewportWidget::commitGizmoDrag()
 
 void NifViewportWidget::mousePressEvent(QMouseEvent* event)
 {
+    if (tryRuntimeEventFilter(event)) {
+        event->accept();
+        return;
+    }
+    if (m_firstPersonMode) {
+        QWidget::mousePressEvent(event);
+        return;
+    }
     if (event->button() == Qt::LeftButton) {
         const gizmo::ViewTransform t = currentViewTransform();
         if (mSelectedRefIndex >= 0 && mSelectedRefIndex < cellReferences.size()
@@ -4188,6 +4223,14 @@ void NifViewportWidget::mousePressEvent(QMouseEvent* event)
 }
 void NifViewportWidget::mouseMoveEvent(QMouseEvent* event)
 {
+    if (tryRuntimeEventFilter(event)) {
+        event->accept();
+        return;
+    }
+    if (m_firstPersonMode) {
+        QWidget::mouseMoveEvent(event);
+        return;
+    }
     if (mGizmoDragging && mGizmoAxis >= 0) {
         applyGizmoDrag(event->pos());
         return;
@@ -4239,6 +4282,14 @@ void NifViewportWidget::mouseMoveEvent(QMouseEvent* event)
 
 void NifViewportWidget::mouseReleaseEvent(QMouseEvent* event)
 {
+    if (tryRuntimeEventFilter(event)) {
+        event->accept();
+        return;
+    }
+    if (m_firstPersonMode) {
+        QWidget::mouseReleaseEvent(event);
+        return;
+    }
     if (event->button() == Qt::LeftButton) {
         if (mGizmoDragging) {
             commitGizmoDrag();
@@ -4345,6 +4396,14 @@ void NifViewportWidget::mouseReleaseEvent(QMouseEvent* event)
 }
 void NifViewportWidget::wheelEvent(QWheelEvent* event)
 {
+    if (tryRuntimeEventFilter(event)) {
+        event->accept();
+        return;
+    }
+    if (m_firstPersonMode) {
+        QWidget::wheelEvent(event);
+        return;
+    }
     zoom *= (event->angleDelta().y() > 0) ? 1.1f : 0.9f;
     zoom = qBound(0.1f, zoom, 10.0f);
     updateCamera();
@@ -4352,6 +4411,14 @@ void NifViewportWidget::wheelEvent(QWheelEvent* event)
 
 void NifViewportWidget::keyPressEvent(QKeyEvent* event)
 {
+    if (tryRuntimeEventFilter(event)) {
+        event->accept();
+        return;
+    }
+    if (m_firstPersonMode) {
+        QWidget::keyPressEvent(event);
+        return;
+    }
     const bool isCellMode = (!cellReferences.isEmpty() || m_terrain.hasTerrain);
     float moveSpeed = (isCellMode ? 64.0f : 0.5f / zoom) * m_cameraSpeedMultiplier;
     float rotXRad = rotationX * 3.14159265f / 180.0f;
@@ -4447,9 +4514,56 @@ void NifViewportWidget::keyPressEvent(QKeyEvent* event)
     updateCamera();
 }
 
+void NifViewportWidget::keyReleaseEvent(QKeyEvent* event)
+{
+    if (tryRuntimeEventFilter(event)) {
+        event->accept();
+        return;
+    }
+    QWidget::keyReleaseEvent(event);
+}
+
+void NifViewportWidget::focusOutEvent(QFocusEvent* event)
+{
+    if (tryRuntimeEventFilter(event)) {
+        return;
+    }
+    QWidget::focusOutEvent(event);
+}
+
+bool NifViewportWidget::tryRuntimeEventFilter(QEvent* event)
+{
+    if (!m_runtimeEventFilter || !event)
+        return false;
+    if (event == m_declinedRuntimeEvent) {
+        m_declinedRuntimeEvent = nullptr;
+        return false;
+    }
+    if (m_runtimeEventFilter(event))
+        return true;
+    return false;
+}
+
 bool NifViewportWidget::eventFilter(QObject* obj, QEvent* event)
 {
-    if (obj == glWidget) {
+    if (obj == glWidget && event) {
+        if (m_runtimeEventFilter) {
+            const QEvent::Type t = event->type();
+            if (t == QEvent::KeyPress || t == QEvent::KeyRelease
+                || t == QEvent::MouseButtonPress || t == QEvent::MouseButtonRelease
+                || t == QEvent::MouseButtonDblClick || t == QEvent::MouseMove
+                || t == QEvent::Wheel || t == QEvent::FocusIn || t == QEvent::FocusOut)
+            {
+                if (m_runtimeEventFilter(event)) {
+                    m_declinedRuntimeEvent = nullptr;
+                    return true;
+                }
+                m_declinedRuntimeEvent = event;
+            }
+        }
+        if (m_firstPersonMode) {
+            return QWidget::eventFilter(obj, event);
+        }
         if (event->type() == QEvent::KeyPress) {
             QKeyEvent* ke = static_cast<QKeyEvent*>(event);
             if (ke->modifiers() & Qt::ControlModifier) {
@@ -5567,4 +5681,135 @@ void NifViewportWidget::setSnapToAngle(bool enabled)
     mSnapToAngle = enabled;
     if (mActionSnapAngle && mActionSnapAngle->isChecked() != enabled)
         mActionSnapAngle->setChecked(enabled);
+}
+
+void NifViewportWidget::setFirstPersonCameraEnabled(bool enabled)
+{
+    if (m_firstPersonMode == enabled)
+        return;
+    m_firstPersonMode = enabled;
+
+    if (enabled) {
+        m_savedViewportBarVisible = m_viewportBar ? m_viewportBar->isVisible() : true;
+        m_savedCoordLabelVisible = m_coordLabel ? m_coordLabel->isVisible() : true;
+        m_savedAnimToolbarVisible = animToolbar ? animToolbar->isVisible() : false;
+        m_savedAnimBlendToolbarVisible = animBlendToolbar ? animBlendToolbar->isVisible() : false;
+        m_savedParticleToolbarVisible = m_particleToolbar ? m_particleToolbar->isVisible() : false;
+
+        if (m_viewportBar) m_viewportBar->setVisible(false);
+        if (m_coordLabel) m_coordLabel->setVisible(false);
+        if (m_emptyHintLabel) m_emptyHintLabel->setVisible(false);
+        if (animToolbar) animToolbar->setVisible(false);
+        if (animBlendToolbar) animBlendToolbar->setVisible(false);
+        if (m_particleToolbar) m_particleToolbar->setVisible(false);
+
+        mSelectedRefIndex = -1;
+        mSelectedRefIndices.clear();
+        mHoverRefIndex = -1;
+        mGizmoDragging = false;
+        mMarqueeSelecting = false;
+        dragging = false;
+        m_cellRefVBO.dirty = true;
+        m_cellRefSolidVBO.dirty = true;
+    } else {
+        if (m_viewportBar) m_viewportBar->setVisible(m_savedViewportBarVisible);
+        if (m_coordLabel) m_coordLabel->setVisible(m_savedCoordLabelVisible);
+        if (animToolbar) animToolbar->setVisible(m_savedAnimToolbarVisible);
+        if (animBlendToolbar) animBlendToolbar->setVisible(m_savedAnimBlendToolbarVisible);
+        if (m_particleToolbar) m_particleToolbar->setVisible(m_savedParticleToolbarVisible);
+    }
+
+    if (glWidget)
+        glWidget->update();
+}
+
+void NifViewportWidget::setFirstPersonPose(const QVector3D& eyePos, float yawDeg, float pitchDeg)
+{
+    m_fpsEyePos = eyePos;
+    m_fpsYawDeg = yawDeg;
+    m_fpsPitchDeg = qBound(-89.0f, pitchDeg, 89.0f);
+    if (glWidget)
+        glWidget->update();
+}
+
+bool NifViewportWidget::computeRefWorldBounds(int refIndex, QVector3D& minOut, QVector3D& maxOut) const
+{
+    if (refIndex < 0 || refIndex >= cellReferences.size())
+        return false;
+    const ViewportCellRef& ref = cellReferences[refIndex];
+    const QPair<QVector3D, QVector3D> obb = refObb(ref);
+    const QMatrix4x4 rot = refRotationMatrix(ref);
+    const QVector3D ax = rot.mapVector(QVector3D(obb.second.x(), 0.0f, 0.0f));
+    const QVector3D ay = rot.mapVector(QVector3D(0.0f, obb.second.y(), 0.0f));
+    const QVector3D az = rot.mapVector(QVector3D(0.0f, 0.0f, obb.second.z()));
+    const QVector3D halfExtents(
+        std::abs(ax.x()) + std::abs(ay.x()) + std::abs(az.x()),
+        std::abs(ax.y()) + std::abs(ay.y()) + std::abs(az.y()),
+        std::abs(ax.z()) + std::abs(ay.z()) + std::abs(az.z()));
+    minOut = obb.first - halfExtents;
+    maxOut = obb.first + halfExtents;
+    return true;
+}
+
+bool NifViewportWidget::setCellRefVisible(quint32 formId, bool visible)
+{
+    if (formId == 0)
+        return false;
+    bool updated = false;
+    for (ViewportCellRef& ref : cellReferences) {
+        if (ref.formId == formId) {
+            ref.enabled = visible;
+            updated = true;
+        }
+    }
+    if (updated) {
+        m_cellRefVBO.dirty = true;
+        m_cellRefSolidVBO.dirty = true;
+        if (glWidget)
+            glWidget->update();
+    }
+    return updated;
+}
+
+bool NifViewportWidget::setCellRefTransform(quint32 formId, const QVector3D& pos, const QVector3D& rot)
+{
+    if (formId == 0)
+        return false;
+    bool updated = false;
+    for (ViewportCellRef& ref : cellReferences) {
+        if (ref.formId == formId) {
+            ref.position = pos;
+            ref.rotX = rot.x();
+            ref.rotY = rot.y();
+            ref.rotZ = rot.z();
+            updated = true;
+        }
+    }
+    if (updated) {
+        m_cellRefVBO.dirty = true;
+        m_cellRefSolidVBO.dirty = true;
+        if (glWidget)
+            glWidget->update();
+    }
+    return updated;
+}
+
+void NifViewportWidget::setTracerBeams(const QVector<TracerBeam>& beams)
+{
+    m_tracerBeams = beams;
+    QVector<OverlayVertex> verts;
+    verts.reserve(beams.size() * 2);
+    for (const TracerBeam& b : beams) {
+        verts.append({ b.start, b.color });
+        verts.append({ b.end, b.color });
+    }
+    m_tracerVBO.stage(verts, GL_LINES);
+    if (glWidget)
+        glWidget->update();
+}
+
+void NifViewportWidget::setRuntimeEventFilter(RuntimeEventFilter filter)
+{
+    m_runtimeEventFilter = std::move(filter);
+    m_declinedRuntimeEvent = nullptr;
 }

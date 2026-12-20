@@ -34,6 +34,8 @@ public:
             color = dark ? QColor(0xf4, 0x87, 0x71) : QColor(0xc4, 0x2b, 0x1c);
         else if (m_name == QLatin1String("validate") && mode != QIcon::Disabled)
             color = dark ? QColor(0x4e, 0xc9, 0xb0) : QColor(0x10, 0x7c, 0x10);
+        else if (m_name == QLatin1String("play") && mode != QIcon::Disabled)
+            color = dark ? QColor(0x4e, 0xc9, 0xb0) : QColor(0x10, 0x7c, 0x10);
 
         const qreal s = qMin(rect.width(), rect.height());
         const qreal ox = rect.x() + (rect.width() - s) * 0.5;
@@ -245,6 +247,16 @@ private:
             p->drawEllipse(QPointF(12, 12), 9, 9);
             p->drawLine(8, 12.5, 11, 15.5);
             p->drawLine(11, 15.5, 16.5, 9.5);
+        }
+        else if (m_name == QLatin1String("play"))
+        {
+            QPainterPath tri;
+            tri.moveTo(7, 4.5);
+            tri.lineTo(19, 12);
+            tri.lineTo(7, 19.5);
+            tri.closeSubpath();
+            p->setBrush(color);
+            p->drawPath(tri);
         }
         else if (m_name == QLatin1String("checkout"))
         {

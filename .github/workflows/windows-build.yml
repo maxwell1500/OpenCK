@@ -56,7 +56,7 @@ jobs:
       shell: pwsh
       run: |
         cd build
-        cmake --build . --config Release --target openck --parallel
+        cmake --build . --config Release --target openck openck_player --parallel
 
     - name: Build tests
       shell: pwsh
@@ -84,6 +84,10 @@ jobs:
       shell: pwsh
       run: |
         cmake --install build --config Release --prefix build/portable
+        if (-not (Test-Path -LiteralPath "build/portable/bin/openck_player.exe")) {
+          Write-Error "Missing build/portable/bin/openck_player.exe in staged portable bundle"
+          exit 1
+        }
 
     - name: Upload artifact
       uses: actions/upload-artifact@v4

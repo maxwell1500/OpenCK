@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(openck
-    VERSION 1.2.0
+    VERSION 2.0.0
     LANGUAGES C CXX
 )
 
@@ -759,6 +759,11 @@ set(MODEL_SOURCES
     src/model/tools/assettoolcli.cpp
     src/model/tools/materialpropertygraph.cpp
     src/model/tools/meshlodconfig.cpp
+    src/model/game/obscriptvm.cpp
+    src/model/game/gameownershipguard.cpp
+    src/model/game/gametemplate.cpp
+    src/model/game/gameexporter.cpp
+    src/player/gameruntimestate.cpp
     src/model/doc/document.cpp
     src/model/doc/documentmediator.cpp
     src/model/doc/loader.cpp
@@ -844,6 +849,11 @@ set(MODEL_SOURCES
 )
 
 set(MODEL_HEADERS
+    src/model/game/obscriptvm.hpp
+    src/model/game/gameownershipguard.hpp
+    src/model/game/gametemplate.hpp
+    src/model/game/gameexporter.hpp
+    src/player/gameruntimestate.hpp
     src/model/doc/document.hpp
     src/model/doc/documentmediator.hpp
     src/model/doc/documentstate.hpp
@@ -1152,6 +1162,9 @@ src/view/window/scriptmanagerdialog.cpp
     src/view/window/nifcomparisondialog.cpp
     src/view/window/shortcuteditordialog.cpp
     src/view/window/toolbarcustomizationdialog.cpp
+    src/view/window/gameexporterdialog.cpp
+    src/player/gameplayerwindow.cpp
+    ui/mainwindow.ui
 )
 
 set(VIEW_HEADERS
@@ -1292,6 +1305,8 @@ set(VIEW_HEADERS
     src/view/window/nifcomparisondialog.hpp
     src/view/window/shortcuteditordialog.hpp
     src/view/window/toolbarcustomizationdialog.hpp
+    src/view/window/gameexporterdialog.hpp
+    src/player/gameplayerwindow.hpp
 )
 
 add_library(openck_view STATIC
@@ -1305,6 +1320,10 @@ target_include_directories(openck_view PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/files/esm
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/files/data
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/files/log
+)
+
+set_target_properties(openck_view PROPERTIES
+    AUTOUIC_SEARCH_PATHS "${CMAKE_CURRENT_SOURCE_DIR}/ui"
 )
 
 target_link_libraries(openck_view PUBLIC
@@ -1341,7 +1360,6 @@ endif()
 # ─── Main executable ────────────────────────────────────────────────────────
 set(RESOURCES_DIR ${CMAKE_CURRENT_SOURCE_DIR}/data)
 
-target_compile_definitions(openck_view PUBLIC OPENCK_VERSION="${PROJECT_VERSION}")
 if(WIN32)
     set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} /MANIFEST:NO")
     if(MSVC)
@@ -1370,11 +1388,9 @@ add_executable(openck
     ui/datadialog.ui
     ui/gmstdialog.ui
     ui/loaderdialog.ui
-    ui/mainwindow.ui
     ${RESOURCES_DIR}/resources.qrc
 )
 
-target_compile_definitions(openck_view PUBLIC OPENCK_VERSION="${PROJECT_VERSION}")
 if(WIN32)
     target_sources(openck PRIVATE
         data/manifest/openck.rc
@@ -1432,8 +1448,40 @@ add_custom_command(
     COMMENT "Copying editor.ini, docs/, and scripts/blender/ next to openck.exe"
 )
 
-# Deploy Qt6 runtime DLLs to output directory
-target_compile_definitions(openck_view PUBLIC OPENCK_VERSION="${PROJECT_VERSION}")
+# ─── Standalone Game Player executable ──────────────────────────────────────
+add_executable(openck_player WIN32
+    src/player/main.cpp
+)
+
+if(WIN32)
+    target_compile_definitions(openck_player PRIVATE NOMINMAX)
+endif()
+
+target_include_directories(openck_player PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/files
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/files/esm
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/files/data
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/files/log
+)
+
+target_link_libraries(openck_player PRIVATE
+    openck_view
+    Qt6::Widgets
+    Qt6::3DCore
+    Qt6::3DRender
+    Qt6::3DExtras
+    Qt6::3DInput
+    Qt6::OpenGLWidgets
+    Qt6::Xml
+    OpenGL32
+    ads::qtadvanceddocking-qt6
+)
+
+# Deploy Qt6 runtime DLLs to output directory (executed once on `openck` so
+# parallel `-j` builds never run overlapping windeployqt commands against the
+# shared bin/<Config> directory; openck_player lives beside openck.exe and
+# shares the identical openck_view / Qt6 runtime dependency closure).
 if(WIN32)
     get_target_property(_qt6_loc Qt6::qmake IMPORTED_LOCATION)
     get_filename_component(QT6_INSTALL_PREFIX "${_qt6_loc}/../../.." ABSOLUTE)
@@ -1491,7 +1539,7 @@ if(WIN32)
 endif()
 
 # Install targets for `cmake --install`
-install(TARGETS openck
+install(TARGETS openck openck_player
     RUNTIME DESTINATION bin
     BUNDLE DESTINATION .
 )
@@ -1520,7 +1568,6 @@ endif()
 # windeployqt copies these to the build dir but `cmake --install` doesn't
 # pick them up automatically. Without this, a user installing the build
 # output would get a non-functional binary.
-target_compile_definitions(openck_view PUBLIC OPENCK_VERSION="${PROJECT_VERSION}")
 if(WIN32)
     # windeployqt writes the Qt DLLs *and* the platform/style/imageformat
     # plugin trees next to the executable. The NSIS package is built from

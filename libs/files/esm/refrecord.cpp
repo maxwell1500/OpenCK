@@ -85,6 +85,8 @@ void RefrRecord::save(ESMWriter& esm) const
             esm.writeSubZString('EDID', editorId);
         if (comp)
             comp->save(esm);
+        for (const auto& raw : rawSubRecords)
+            esm.writeRawSubRecord(raw);
         return;
     }
 

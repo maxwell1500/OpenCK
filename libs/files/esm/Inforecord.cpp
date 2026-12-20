@@ -17,6 +17,8 @@ void InfoRecord::load(ESMReader& esm, bool)
     initComponents();
     loadOrder.clear();
     conditionOrder.clear();
+    hasSctx = false;
+    sctxRaw.clear();
     while (esm.isRecLeft())
     {
         NAME sub = esm.readNSubHeader();
@@ -82,6 +84,15 @@ void InfoRecord::load(ESMReader& esm, bool)
                 voiceFile = esm.readZString();
                 hasVmap = true;
                 break;
+            case 'SCTX':
+            {
+                hasSctx = true;
+                esm.readRawSubData(sctxRaw);
+                int len = sctxRaw.indexOf('\0');
+                if (len < 0) len = sctxRaw.size();
+                scriptFragment = QString::fromUtf8(sctxRaw.constData(), len);
+                break;
+            }
             case 'VMAD':
                 hasVmad = vmad.load(esm);
                 break;
@@ -141,6 +152,25 @@ void InfoRecord::save(ESMWriter& esm) const
         return false;
     };
 
+    const auto writeSctx = [&]()
+    {
+        if (hasSctx)
+        {
+            int len = sctxRaw.indexOf('\0');
+            if (len < 0) len = sctxRaw.size();
+            const QString original = QString::fromUtf8(sctxRaw.constData(), len);
+            if (original == scriptFragment)
+            {
+                RawSubRecord raw;
+                raw.name = NAME('SCTX');
+                raw.data = sctxRaw;
+                esm.writeRawSubRecord(raw);
+                return;
+            }
+        }
+        esm.writeSubZString('SCTX', scriptFragment);
+    };
+
     if (loadOrder.isEmpty())
     {
         // Assembled record (no on-disk order): emit the standard fields.
@@ -151,6 +181,8 @@ void InfoRecord::save(ESMWriter& esm) const
             esm.writeSubData<quint32>('TLOI', targetId);
         if (hasVmap || !voiceFile.isEmpty())
             esm.writeSubZString('VMAP', voiceFile);
+        if (hasSctx || !scriptFragment.isEmpty())
+            writeSctx();
         if (hasVmad)
             vmad.save(esm);
         for (const CtdaCondition& condition : conditions)
@@ -167,6 +199,7 @@ void InfoRecord::save(ESMWriter& esm) const
 
     int parsedIdx = 0;
     int ctdaSeen = 0;
+    bool wroteSctx = false;
     for (NAME sub : loadOrder)
     {
         switch (sub)
@@ -186,6 +219,13 @@ void InfoRecord::save(ESMWriter& esm) const
         case 'VMAP':
             if (hasVmap || !voiceFile.isEmpty())
                 esm.writeSubZString('VMAP', voiceFile);
+            break;
+        case 'SCTX':
+            if (!wroteSctx && (hasSctx || !scriptFragment.isEmpty()))
+            {
+                writeSctx();
+                wroteSctx = true;
+            }
             break;
         case 'VMAD':
             if (hasVmad)
@@ -211,6 +251,8 @@ void InfoRecord::save(ESMWriter& esm) const
         esm.writeSubData<quint32>('TLOI', targetId);
     if (!hasVmap && !voiceFile.isEmpty())
         esm.writeSubZString('VMAP', voiceFile);
+    if (!wroteSctx && (hasSctx || !scriptFragment.isEmpty()))
+        writeSctx();
     for (int i = 0; i < conditions.size(); ++i)
     {
         if (i < parsedIdx)
@@ -237,9 +279,13 @@ void InfoRecord::blank()
     rawSubRecords.clear();
     loadOrder.clear();
     conditionOrder.clear();
+    hasSctx = false;
+    sctxRaw.clear();
     hasCnam = false;
     hasTloi = false;
     hasVmap = false;
+    hasSctx = false;
+    sctxRaw.clear();
     hasVmad = false;
     vmad.clear();
     verbatimBody.clear();

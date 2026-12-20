@@ -26,6 +26,7 @@ public:
 public slots:
     void showDataDialog();
     void dataDialogAccepted(const QStringList& files, const QString& path, bool isNew, GameId gameId, const QString& dataDir, const QString& programDir);
+    void openStarterPlugin(const QStringList& files, const QString& path, bool isNew, GameId gameId, const QString& dataDir, const QString& programDir);
     void showSaveDialog();
     void showNewPluginDialog();
     void showSaveAsDialog();

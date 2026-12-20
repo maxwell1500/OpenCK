@@ -1235,8 +1235,75 @@ Data::Data(const QStringList& files, const FilePaths& paths)
     addModel(new IdTable(&metaData), CkId::Type_LoadingLog);
 }
 
+namespace {
+
+struct FormIdIndexCache
+{
+    int lastSize = -1;
+    QHash<quint32, int> byFormId;
+};
+
+QHash<const Data*, FormIdIndexCache>& dialIndexCaches()
+{
+    static QHash<const Data*, FormIdIndexCache> caches;
+    return caches;
+}
+
+QHash<const Data*, FormIdIndexCache>& infoIndexCaches()
+{
+    static QHash<const Data*, FormIdIndexCache> caches;
+    return caches;
+}
+
+int findDialIndex(const Data* self, const IdCollection<DialRecord>& dials, quint32 dialFormId)
+{
+    auto& cache = dialIndexCaches()[self];
+    if (cache.lastSize != dials.size())
+    {
+        cache.byFormId.clear();
+        cache.byFormId.reserve(dials.size());
+        for (int i = 0; i < dials.size(); ++i)
+            cache.byFormId.insert(dials.getRecord(i).get().formId, i);
+        cache.lastSize = dials.size();
+    }
+    int idx = cache.byFormId.value(dialFormId, -1);
+    if (idx >= 0 && idx < dials.size() && dials.getRecord(idx).get().formId == dialFormId)
+        return idx;
+    cache.byFormId.clear();
+    for (int i = 0; i < dials.size(); ++i)
+        cache.byFormId.insert(dials.getRecord(i).get().formId, i);
+    cache.lastSize = dials.size();
+    return cache.byFormId.value(dialFormId, -1);
+}
+
+int findInfoIndex(const Data* self, const IdCollection<InfoRecord>& infos, quint32 infoFormId)
+{
+    auto& cache = infoIndexCaches()[self];
+    if (cache.lastSize != infos.size())
+    {
+        cache.byFormId.clear();
+        cache.byFormId.reserve(infos.size());
+        for (int i = 0; i < infos.size(); ++i)
+            cache.byFormId.insert(infos.getRecord(i).get().formId, i);
+        cache.lastSize = infos.size();
+    }
+    int idx = cache.byFormId.value(infoFormId, -1);
+    if (idx >= 0 && idx < infos.size() && infos.getRecord(idx).get().formId == infoFormId)
+        return idx;
+    cache.byFormId.clear();
+    for (int i = 0; i < infos.size(); ++i)
+        cache.byFormId.insert(infos.getRecord(i).get().formId, i);
+    cache.lastSize = infos.size();
+    return cache.byFormId.value(infoFormId, -1);
+}
+
+} // namespace
+
 Data::~Data()
 {
+    dialIndexCaches().remove(this);
+    infoIndexCaches().remove(this);
+
     for (auto* model : models)
     {
         delete model;
@@ -2079,6 +2146,8 @@ int Data::preload(const QString& filename, bool base_)
         }
         m_currentGame = GameFormat::detectGame(QFileInfo(fullPath).fileName(),
                                                masterNames, header.flags.val);
+        if (reader->tes3())
+            m_currentGame = GameFormat::Game::Morrowind;
         LOG_INFO(QString("Data::preload: detected game '%1' for %2")
             .arg(GameFormat::gameName(m_currentGame)).arg(filename));
     }
@@ -2224,14 +2293,26 @@ bool Data::continueLoading(Messages& messages)
             case 'QUST': questCollection.load(*reader, base); break;
             case 'DIAL': dialCollection.load(*reader, base);
                 if (dialCollection.size() > 0)
-                    m_lastDialFormId =
-                        dialCollection.getRecord(dialCollection.size() - 1).get().formId;
+                {
+                    const auto& dial = dialCollection.getRecord(dialCollection.size() - 1).get();
+                    m_lastDialFormId = dial.formId;
+                    for (quint32 infoFid : dial.responseIds)
+                    {
+                        if (infoFid != 0)
+                            setInfoParentDial(infoFid, dial.formId, -1);
+                    }
+                }
                 break;
             case 'INFO': infoCollection.load(*reader, base);
                 if (infoCollection.size() > 0)
                 {
-                    const quint32 fid = infoCollection.getRecord(infoCollection.size() - 1).get().formId;
-                    setInfoParentDial(fid, m_lastDialFormId, infoCollection.size() - 1);
+                    const int idx = infoCollection.size() - 1;
+                    const quint32 fid = infoCollection.getRecord(idx).get().formId;
+                    const quint32 existingParent = m_infoParentDial.value(fid, 0);
+                    if (existingParent != 0)
+                        appendInfoChild(existingParent, fid, idx);
+                    else
+                        setInfoParentDial(fid, m_lastDialFormId, idx);
                 }
                 break;
             case 'GLOB': globCollection.load(*reader, base);   break;
@@ -3186,29 +3267,65 @@ QVector<quint32> Data::infosUnderDial(quint32 dialFormId)
     QVector<quint32> out;
     if (dialFormId == 0)
         return out;
+    const auto& infos = infoCollection;
+    const int dialIdx = findDialIndex(this, dialCollection, dialFormId);
+    const DialRecord* dialRec = (dialIdx >= 0 && !dialCollection.getRecord(dialIdx).isDeleted())
+        ? &dialCollection.getRecord(dialIdx).get()
+        : nullptr;
+
+    auto collectFromInam = [&]() {
+        if (!dialRec || dialRec->responseIds.isEmpty())
+            return;
+        for (quint32 fid : dialRec->responseIds)
+        {
+            if (fid == 0)
+                continue;
+            const int idx = findInfoIndex(this, infos, fid);
+            if (idx < 0)
+                continue;
+            if (infos.getRecord(idx).isDeleted())
+                continue;
+            if (!out.contains(fid))
+                out.append(fid);
+        }
+    };
+
     auto it = m_dialInfoChildren.find(dialFormId);
     if (it == m_dialInfoChildren.end())
+    {
+        collectFromInam();
         return out;
-    const auto& infos = infoCollection;
+    }
+
     auto& vec = it.value();
+    if (dialRec && !dialRec->responseIds.isEmpty())
+    {
+        bool misattributed = false;
+        for (const auto& entry : vec)
+        {
+            if (!dialRec->responseIds.contains(entry.first))
+            {
+                misattributed = true;
+                break;
+            }
+        }
+        if (misattributed)
+        {
+            collectFromInam();
+            return out;
+        }
+    }
+
     for (int k = 0; k < vec.size(); ++k)
     {
         const quint32 fid = vec[k].first;
         int idx = vec[k].second;
         // The stored collection index goes stale when the info collection
-        // is edited (or was never known); validate and repair with a scan.
+        // is edited (or was never known); validate and repair with the index.
         if (idx < 0 || idx >= infos.size()
             || infos.getRecord(idx).get().formId != fid)
         {
-            idx = -1;
-            for (int i = 0; i < infos.size(); ++i)
-            {
-                if (infos.getRecord(i).get().formId == fid)
-                {
-                    idx = i;
-                    break;
-                }
-            }
+            idx = findInfoIndex(this, infos, fid);
             vec[k].second = idx;
         }
         if (idx < 0)

@@ -1,6 +1,6 @@
 #include "mainwindow.hpp"
 
-#include "../../../ui/ui_mainwindow.h"
+#include "ui_mainwindow.h"
 
 #include "../../model/tools/searchalgorithm.hpp"
 #include "../../model/tools/npcvalidator.hpp"
@@ -145,7 +145,13 @@
 
 #include "../../../libs/files/esm/refrecord.hpp"
 #include "../../../libs/files/esm/cellrecord.hpp"
+#include "../../../libs/files/esm/esmwriter.hpp"
+#include "../../../libs/files/esm/gameformat.hpp"
 #include "../../model/world/idcollection.hpp"
+#include "../../model/game/gameownershipguard.hpp"
+#include "../../model/game/gametemplate.hpp"
+#include "../../player/gameplayerwindow.hpp"
+#include "gameexporterdialog.hpp"
 
 MainWindow::MainWindow(QWidget *parent) :
     QMainWindow(parent),
@@ -461,6 +467,7 @@ void MainWindow::setData(Data* data)
                     r.dataIndex = i;
                     r.rotX = rec.rotX; r.rotY = rec.rotY; r.rotZ = rec.rotZ;
                     r.scale = rec.scale;
+                    r.formId = rec.formId;
                     r.baseFormId = rec.baseId;
                     r.modelPath = mData->getModelPathForFormId(rec.baseId);
                     refs.append(r);
@@ -862,6 +869,41 @@ void MainWindow::setData(Data* data)
         updateStatus("Data loaded");
 
         WindowLayout::applyDefaultLayout(this);
+
+        if (!mPendingStartCellEditorId.isEmpty())
+        {
+            const QString targetCell = mPendingStartCellEditorId;
+            mPendingStartCellEditorId.clear();
+            quint32 targetFormId = 0;
+            if (mData->currentGame() == GameFormat::Game::Morrowind)
+            {
+                if (const auto* cells = mData->tes3CollectionFor(NAME('CELL')))
+                {
+                    for (int i = 0; i < cells->size(); ++i)
+                    {
+                        if (cells->getRecord(i).get().editorId.compare(targetCell, Qt::CaseInsensitive) == 0)
+                        {
+                            targetFormId = cells->getFormId(i);
+                            break;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                const auto& cells = mData->getCellCollection();
+                for (int i = 0; i < cells.size(); ++i)
+                {
+                    if (cells.getRecord(i).get().editorId.compare(targetCell, Qt::CaseInsensitive) == 0)
+                    {
+                        targetFormId = cells.getFormId(i);
+                        break;
+                    }
+                }
+            }
+            if (targetFormId != 0)
+                loadCellIntoViewport(targetFormId);
+        }
     }
     else
     {
@@ -1706,6 +1748,7 @@ void MainWindow::setupOptionCChrome()
     ui->actionValidate->setIcon(IconHelper::icon(QStringLiteral("validate")));
     ui->actionCheckOut->setIcon(IconHelper::icon(QStringLiteral("checkout")));
     ui->actionCheckIn->setIcon(IconHelper::icon(QStringLiteral("checkin")));
+    ui->actionTestPlay->setIcon(IconHelper::icon(QStringLiteral("play")));
 
     // Group 1: File & Preferences
     ui->mainToolBar->addAction(ui->actionNewPlugin);
@@ -1789,6 +1832,8 @@ void MainWindow::setupOptionCChrome()
     ui->mainToolBar->addAction(ui->actionValidate);
     ui->mainToolBar->addAction(ui->actionCheckOut);
     ui->mainToolBar->addAction(ui->actionCheckIn);
+    ui->mainToolBar->addSeparator();
+    ui->mainToolBar->addAction(ui->actionTestPlay);
 }
 
 void MainWindow::setupWelcomeWidget()
@@ -1996,9 +2041,13 @@ void MainWindow::applyShortcuts()
     ui->actionSaveLayout->setToolTip(tr("Save the current window layout to a file"));
     ui->actionLoadLayout->setToolTip(tr("Load a saved window layout from a file"));
     
-    // Refresh (F5)
+    // Refresh (Shift+F5)
     ui->actionRefreshViewport->setShortcut(mgr.get("Refresh"));
     ui->actionRefreshViewport->setToolTip(tr("Refresh Viewport (%1)").arg(mgr.get("Refresh").toString()));
+
+    // Gameplay Menu (Test Play F5)
+    ui->actionTestPlay->setShortcut(mgr.get("TestPlay"));
+    ui->actionTestPlay->setToolTip(tr("Test Play (%1)").arg(mgr.get("TestPlay").toString()));
     
     // ========================================================================
     // WORLD MENU SHORTCUTS
@@ -2491,6 +2540,243 @@ void MainWindow::on_actionOpenButton_triggered()
 void MainWindow::on_actionNewPlugin_triggered()
 {
     emit actionNewPlugin_triggered();
+}
+
+void MainWindow::on_actionNewStarterGameProject_triggered()
+{
+    NewGameTemplateDialog dialog(this);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+
+    const GameTemplateResult& res = dialog.result();
+    if (!res.ok || res.pluginPath.isEmpty())
+        return;
+
+    const GameTemplateConfig cfg = dialog.config();
+    GameId gameId = Game_None;
+    switch (cfg.schemaFormat)
+    {
+    case GameFormat::Game::Morrowind: gameId = Game_Morrowind; break;
+    case GameFormat::Game::Oblivion:  gameId = Game_Oblivion; break;
+    case GameFormat::Game::Skyrim:    gameId = Game_Skyrim; break;
+    case GameFormat::Game::Fallout4:  gameId = Game_Fallout4; break;
+    case GameFormat::Game::Starfield: gameId = Game_Starfield; break;
+    default:                          gameId = Game_None; break;
+    }
+
+    const QFileInfo fi(res.pluginPath);
+    const QString dataDir = fi.absolutePath();
+    const QString programDir = QFileInfo(dataDir).dir().absolutePath();
+
+    mPendingStartCellEditorId = res.startCellEditorId;
+    emit openStarterPluginRequested(QStringList{ fi.fileName() },
+                                    res.pluginPath,
+                                    false,
+                                    gameId,
+                                    dataDir,
+                                    programDir);
+    updateStatus(tr("Created starter game project: %1").arg(fi.fileName()));
+}
+
+void MainWindow::on_actionBuildGameExecutable_triggered()
+{
+    const QString dataDir = mData ? mData->getPaths().dataDir.absolutePath() : QString();
+    const QString pluginPath = resolveCurrentPluginPath();
+    const QString startCell = activeCellEditorId();
+
+    GameExporterDialog dialog(pluginPath, dataDir, mData, startCell, this);
+    dialog.exec();
+}
+
+void MainWindow::on_actionTestPlay_triggered()
+{
+    if (!mData)
+    {
+        QMessageBox::information(this, tr("Test Play"),
+            tr("No plugin is currently loaded.\n\n"
+               "Open a plugin file via File > Data or create one via File > New Starter Game Project..."));
+        return;
+    }
+
+    QString dataDir = mData->getPaths().dataDir.absolutePath();
+    if (dataDir.isEmpty())
+        dataDir = QDir::tempPath();
+
+    QString pluginPath = resolveCurrentPluginPath();
+    const bool hasUnsavedChanges = (mUndoStack && !mUndoStack->isClean());
+    const bool isReservedRetail = !pluginPath.isEmpty()
+        && GameOwnershipGuard::isReservedRetailMasterName(QFileInfo(pluginPath).fileName());
+
+    QString launchPluginPath = pluginPath;
+    if (launchPluginPath.isEmpty() || !QFileInfo::exists(launchPluginPath) || hasUnsavedChanges)
+    {
+        if (mDocument && !isReservedRetail && !mDocument->isNewFile() && !pluginPath.isEmpty())
+        {
+            mDocument->save(pluginPath);
+            updateUndoRedoActions();
+            launchPluginPath = pluginPath;
+        }
+        else
+        {
+            const QString tempRoot = QDir::tempPath();
+            const QString snapName = isReservedRetail
+                ? QStringLiteral("openck_testplay_retail_override.esp")
+                : QStringLiteral("openck_testplay_snapshot.esp");
+            const QString snapPath = QDir(tempRoot).filePath(snapName);
+
+            if (mDocument && !isReservedRetail)
+            {
+                mDocument->save(snapPath);
+                launchPluginPath = snapPath;
+            }
+            else if (writeTestPlaySnapshot(mData, snapPath))
+            {
+                launchPluginPath = snapPath;
+            }
+            else if (!QFileInfo::exists(launchPluginPath))
+            {
+                QMessageBox::warning(this, tr("Test Play"),
+                    tr("Unable to stage a playable plugin snapshot on disk."));
+                return;
+            }
+        }
+    }
+
+    const GameOwnershipGuard::OwnershipCheckResult ownership =
+        GameOwnershipGuard::verifyExecutionAllowed(launchPluginPath);
+    if (!ownership.allowed)
+    {
+        QMessageBox::critical(this, tr("Test Play Blocked — Ownership Verification"),
+                              ownership.reason);
+        return;
+    }
+
+    QString retailFallback;
+    if (ownership.requirement == GameOwnershipGuard::OwnershipRequirement::RetailBaseRequired)
+        retailFallback = ownership.matchedInstallPath;
+
+    if (mTestPlayWindow)
+    {
+        mTestPlayWindow->close();
+        mTestPlayWindow.clear();
+    }
+
+    auto* playerWin = new GamePlayerWindow(this);
+    playerWin->setAttribute(Qt::WA_DeleteOnClose, true);
+    playerWin->setShowTitleScreenOnStart(false);
+    playerWin->resize(1280, 720);
+
+    QString loadErr;
+    const QString startCell = activeCellEditorId();
+    if (!playerWin->startFromPlugin(launchPluginPath, dataDir, startCell, retailFallback, &loadErr))
+    {
+        delete playerWin;
+        QMessageBox::critical(this, tr("Test Play Failed"),
+            loadErr.isEmpty() ? tr("Failed to start Test Play runtime.") : loadErr);
+        return;
+    }
+
+    mTestPlayWindow = playerWin;
+    playerWin->show();
+    playerWin->raise();
+    playerWin->activateWindow();
+}
+
+QString MainWindow::activeCellEditorId() const
+{
+    if (!mData || mLoadedCellFormId == 0)
+        return QString();
+
+    if (mData->currentGame() == GameFormat::Game::Morrowind)
+    {
+        if (const auto* cells = mData->tes3CollectionFor(NAME('CELL')))
+        {
+            for (int i = 0; i < cells->size(); ++i)
+            {
+                if (cells->getFormId(i) == mLoadedCellFormId)
+                    return cells->getRecord(i).get().editorId;
+            }
+        }
+        return QString();
+    }
+
+    if (const CellRecord* cell = mData->cellByFormId(mLoadedCellFormId))
+        return cell->editorId;
+    return QString();
+}
+
+QString MainWindow::resolveCurrentPluginPath() const
+{
+    const QString dataDir = mData ? mData->getPaths().dataDir.absolutePath() : QString();
+    if (mDocument && !mDocument->getSavePath().isEmpty())
+    {
+        const QString sp = mDocument->getSavePath();
+        if (QFileInfo(sp).isRelative() && !dataDir.isEmpty())
+            return QDir(dataDir).filePath(sp);
+        return sp;
+    }
+    if (mData && !mData->getContentFiles().isEmpty())
+    {
+        const QString last = mData->getContentFiles().last();
+        if (QFileInfo(last).isRelative() && !dataDir.isEmpty())
+            return QDir(dataDir).filePath(last);
+        return last;
+    }
+    return QString();
+}
+
+bool MainWindow::writeTestPlaySnapshot(Data* data, const QString& destPath) const
+{
+    if (!data || destPath.isEmpty())
+        return false;
+
+    QFile out(destPath);
+    if (!out.open(QIODevice::WriteOnly))
+        return false;
+
+    ESMWriter writer;
+    const Header& hdr = data->getReaderHeader();
+    writer.setVersion(hdr.version > 0.0f ? hdr.version : 1.7f);
+    if (!hdr.author.isEmpty())
+        writer.setAuthor(hdr.author);
+    if (!hdr.description.isEmpty())
+        writer.setDescription(hdr.description);
+    writer.setNextObjectId(hdr.nextObjectID);
+    for (const MasterData& master : hdr.masters)
+        writer.addMaster(master.name, master.size);
+
+    for (const QString& contentFile : data->getContentFiles())
+    {
+        const QString base = QFileInfo(contentFile).fileName();
+        if (GameOwnershipGuard::isReservedRetailMasterName(base))
+        {
+            bool alreadyListed = false;
+            for (const MasterData& master : hdr.masters)
+            {
+                if (master.name.compare(base, Qt::CaseInsensitive) == 0)
+                {
+                    alreadyListed = true;
+                    break;
+                }
+            }
+            if (!alreadyListed)
+                writer.addMaster(base, 0);
+        }
+    }
+
+    if (data->currentGame() == GameFormat::Game::Morrowind)
+    {
+        writer.setTes3(true);
+        writer.setTes3FileType(hdr.tes3FileType);
+        writer.save(out);
+        data->saveTes3Records(writer);
+    }
+    else
+    {
+        writer.save(out);
+    }
+    writer.close();
+    return QFile::exists(destPath);
 }
 
 void MainWindow::on_actionSaveAs_triggered()
@@ -4916,6 +5202,7 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
             r.dataIndex = i;
             r.rotX = rec.rotX; r.rotY = rec.rotY; r.rotZ = rec.rotZ;
             r.scale = rec.scale;
+            r.formId = rec.formId;
             r.baseFormId = rec.baseId;
             r.modelPath = mp;
             if (isPrimary)
@@ -4978,6 +5265,7 @@ void MainWindow::loadCellIntoViewport(quint32 cellFormId)
             r.dataIndex = -2 - i;
             r.rotX = rec.rotX; r.rotY = rec.rotY; r.rotZ = rec.rotZ;
             r.scale = rec.scale;
+            r.formId = rec.formId;
             r.baseFormId = rec.baseId;
             r.modelPath = mData->getModelPathForFormId(rec.baseId);
             cellRefs.append(r);

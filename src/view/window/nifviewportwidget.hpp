@@ -6,6 +6,7 @@
 #include <QMap>
 #include <QMatrix4x4>
 #include <QVector3D>
+#include <functional>
 
 #include "gizmomath.hpp"
 #include "../../model/tools/primitivemeshgenerator.hpp"
@@ -46,6 +47,7 @@ struct ViewportCellRef {
     int dataIndex = -1;                              // index into Data refrCollection, -1 if not backed
     float rotX = 0.0f, rotY = 0.0f, rotZ = 0.0f;     // radians (matches RefrRecord on-disk)
     float scale = 1.0f;
+    quint32 formId = 0;                              // Placed reference form ID (0 if unset)
     quint32 baseFormId = 0;                          // Base record form ID (STAT, FURN, DOOR, etc.)
     QString modelPath;                               // Relative NIF mesh path
 };
@@ -175,6 +177,8 @@ protected:
     void mouseReleaseEvent(QMouseEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
+    void keyReleaseEvent(QKeyEvent* event) override;
+    void focusOutEvent(QFocusEvent* event) override;
     void mouseDoubleClickEvent(QMouseEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
     void dragMoveEvent(QDragMoveEvent* event) override;
@@ -298,6 +302,28 @@ public:
 
     /// Live camera / selected-reference position shown in the render toolbar.
     QString coordinateReadout() const;
+
+    // ─── Playable First-Person Runtime Hooks ─────────────────────────────────
+    struct TracerBeam {
+        QVector3D start;
+        QVector3D end;
+        QVector3D color = QVector3D(1.0f, 0.7f, 0.2f);
+    };
+
+    void setFirstPersonCameraEnabled(bool enabled);
+    bool isFirstPersonCameraEnabled() const { return m_firstPersonMode; }
+    void setFirstPersonPose(const QVector3D& eyePos, float yawDeg, float pitchDeg);
+    QVector3D firstPersonPosition() const { return m_fpsEyePos; }
+    float firstPersonYaw() const { return m_fpsYawDeg; }
+    float firstPersonPitch() const { return m_fpsPitchDeg; }
+
+    bool computeRefWorldBounds(int refIndex, QVector3D& minOut, QVector3D& maxOut) const;
+    bool setCellRefVisible(quint32 formId, bool visible);
+    bool setCellRefTransform(quint32 formId, const QVector3D& pos, const QVector3D& rot);
+    void setTracerBeams(const QVector<TracerBeam>& beams);
+
+    using RuntimeEventFilter = std::function<bool(QEvent*)>;
+    void setRuntimeEventFilter(RuntimeEventFilter filter);
 
 private:
     void setupOpenGL();
@@ -606,6 +632,22 @@ private:
     QString mDataDir;
     void commitGizmoDrag();
     gizmo::ViewTransform currentViewTransform() const;
+
+    // First-person runtime state
+    bool m_firstPersonMode = false;
+    QVector3D m_fpsEyePos{0.0f, 0.0f, 148.0f};
+    float m_fpsYawDeg = 0.0f;
+    float m_fpsPitchDeg = 0.0f;
+    bool m_savedViewportBarVisible = true;
+    bool m_savedCoordLabelVisible = true;
+    bool m_savedAnimToolbarVisible = false;
+    bool m_savedAnimBlendToolbarVisible = false;
+    bool m_savedParticleToolbarVisible = false;
+    QVector<TracerBeam> m_tracerBeams;
+    OverlayVBO m_tracerVBO;
+    RuntimeEventFilter m_runtimeEventFilter;
+    const QEvent* m_declinedRuntimeEvent = nullptr;
+    bool tryRuntimeEventFilter(QEvent* event);
 };
 
 #endif // NIFVIEWPORTWIDGET_HPP

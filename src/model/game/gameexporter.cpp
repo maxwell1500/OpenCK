@@ -1,0 +1,900 @@
+#include "gameexporter.hpp"
+
+#include "../doc/messages.hpp"
+#include "../tools/assetdependencyscanner.hpp"
+#include "../world/data.hpp"
+#include "../../../libs/components/tier1_components.hpp"
+#include "../../../libs/files/data/zipwriter.hpp"
+#include "../../../libs/files/esm/gameformat.hpp"
+#include "../../../libs/files/filepaths.hpp"
+#include "../../../libs/files/log/logger.hpp"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSet>
+
+#include <exception>
+
+namespace
+{
+
+QString extractBaseName(const QString& path)
+{
+    QString norm = path;
+    norm.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    const int idx = norm.lastIndexOf(QLatin1Char('/'));
+    if (idx >= 0)
+        norm = norm.mid(idx + 1);
+    return norm.trimmed();
+}
+
+QString sanitizeExplicitSlug(const QString& raw)
+{
+    QString s = raw.trimmed();
+    static const QString badChars = QStringLiteral("/\\:*?\"<>|");
+    QString out;
+    out.reserve(s.size());
+    for (QChar ch : s)
+    {
+        if (badChars.contains(ch) || ch.isSpace())
+        {
+            if (!out.isEmpty() && out.back() != QLatin1Char('_'))
+                out.append(QLatin1Char('_'));
+        }
+        else
+        {
+            out.append(ch);
+        }
+    }
+    while (out.endsWith(QLatin1Char('_')))
+        out.chop(1);
+    if (out == QLatin1String(".") || out == QLatin1String(".."))
+        return QStringLiteral("openck_game");
+    return out;
+}
+
+bool copyFileOverwrite(const QString& src, const QString& dst, QString* errorOut = nullptr)
+{
+    if (!QDir().mkpath(QFileInfo(dst).absolutePath()))
+    {
+        if (errorOut)
+            *errorOut = QStringLiteral("Failed to create directory for '%1'.").arg(dst);
+        return false;
+    }
+    if (QFile::exists(dst))
+    {
+        if (!QFile::remove(dst))
+        {
+            if (errorOut)
+                *errorOut = QStringLiteral("Failed to overwrite existing file '%1'.").arg(dst);
+            return false;
+        }
+    }
+    if (!QFile::copy(src, dst))
+    {
+        if (errorOut)
+            *errorOut = QStringLiteral("Failed to copy '%1' to '%2'.").arg(src, dst);
+        return false;
+    }
+    return true;
+}
+
+bool isDebugPlayerBinary(const QString& exePath)
+{
+    QFile f(exePath);
+    if (!f.open(QIODevice::ReadOnly))
+        return false;
+    const QByteArray head = f.peek(2);
+    if (head.size() < 2 || head[0] != 'M' || head[1] != 'Z')
+        return false;
+
+    // Scan executable binary strings for debug vs release CRT / QtCore imports.
+    constexpr qint64 kMaxScanBytes = 32LL * 1024 * 1024;
+    const QByteArray bytes = f.read(qMin(f.size(), kMaxScanBytes)).toLower();
+    const bool hasQtDebug = bytes.contains("qt6cored.dll");
+    const bool hasQtRelease = bytes.contains("qt6core.dll");
+    const bool hasCrtDebug = bytes.contains("vcruntime140d.dll") || bytes.contains("vcruntime140_1d.dll");
+    const bool hasCrtRelease = bytes.contains("vcruntime140.dll");
+
+    if (hasQtDebug && !hasQtRelease)
+        return true;
+    if (hasCrtDebug && !hasCrtRelease)
+        return true;
+    return false;
+}
+
+bool isAllowedRuntimeDllName(const QString& fileName)
+{
+    const QString lower = fileName.toLower();
+    if (!lower.endsWith(QStringLiteral(".dll")))
+        return false;
+    if (lower.startsWith(QStringLiteral("qt6test")))
+        return false;
+
+    static const QStringList kPrefixes = {
+        QStringLiteral("qt6core"),
+        QStringLiteral("qt6gui"),
+        QStringLiteral("qt6widgets"),
+        QStringLiteral("qt6opengl"),
+        QStringLiteral("qt6openglwidgets"),
+        QStringLiteral("qt6network"),
+        QStringLiteral("qt6xml"),
+        QStringLiteral("qt6svg"),
+        QStringLiteral("qt63d"),
+        QStringLiteral("qt6multimedia"),
+        QStringLiteral("qt6gamepad"),
+        QStringLiteral("qt6concurrent"),
+        QStringLiteral("qt6shadertools"),
+        QStringLiteral("qtadvanceddocking"),
+        QStringLiteral("vcruntime140"),
+        QStringLiteral("msvcp140"),
+        QStringLiteral("concrt140"),
+        QStringLiteral("d3dcompiler_"),
+    };
+    for (const QString& p : kPrefixes)
+    {
+        if (lower.startsWith(p))
+            return true;
+    }
+    if (lower == QLatin1String("opengl32sw.dll"))
+        return true;
+    return false;
+}
+
+bool isDebugDllForReleaseBundle(const QFileInfo& fi, bool isQtPlugin)
+{
+    const QString base = fi.completeBaseName();
+    if (base.isEmpty())
+        return false;
+
+    const QString lower = base.toLower();
+    if (lower.startsWith(QStringLiteral("qt6test")))
+        return true;
+
+    // If a non-'d' sibling exists in the same directory and this ends with lowercase 'd',
+    // this file is unambiguously the debug counterpart (handles Qt63DCored, Qt6Gamepadd,
+    // qtadvanceddocking-qt6d, qopensslbackendd, vcruntime140d, etc.).
+    if (base.endsWith(QLatin1Char('d')))
+    {
+        const QString releaseSibling = fi.dir().filePath(base.chopped(1) + QStringLiteral(".dll"));
+        if (QFileInfo::exists(releaseSibling))
+            return true;
+    }
+
+    if (isQtPlugin)
+    {
+        if (lower.endsWith(QStringLiteral("backendd")))
+            return true;
+        // Release backend plugins end in "backend", direct2d ends in "2d".
+        if (base.endsWith(QLatin1Char('d'))
+            && !lower.endsWith(QStringLiteral("backend"))
+            && lower != QLatin1String("qdirect2d"))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    // Top-level runtime DLLs without a release sibling present:
+    if (lower.startsWith(QStringLiteral("qt6")))
+    {
+        // Note: Qt63DQuickScene2D ends with uppercase 'D', Qt6Gamepad ends with "d".
+        if (base.endsWith(QLatin1Char('d')) && lower != QLatin1String("qt6gamepad"))
+            return true;
+        return false;
+    }
+    if (lower.startsWith(QStringLiteral("qtadvanceddocking")))
+        return base.endsWith(QLatin1Char('d'));
+
+    if (lower.startsWith(QStringLiteral("vcruntime140"))
+        || lower.startsWith(QStringLiteral("msvcp140"))
+        || lower.startsWith(QStringLiteral("concrt140"))
+        || lower.startsWith(QStringLiteral("ucrtbase")))
+    {
+        return lower.endsWith(QLatin1Char('d'));
+    }
+
+    return false;
+}
+
+bool copyRuntimeDependencies(const QString& playerDirPath,
+                             const QString& outputDirPath,
+                             bool isDebugPlayer,
+                             QStringList& warnings)
+{
+    const QDir playerDir(playerDirPath);
+    if (!playerDir.exists())
+        return true;
+
+    const QFileInfoList dlls = playerDir.entryInfoList({ QStringLiteral("*.dll") }, QDir::Files | QDir::NoDotAndDotDot);
+    for (const QFileInfo& fi : dlls)
+    {
+        const QString name = fi.fileName();
+        if (!isAllowedRuntimeDllName(name))
+            continue;
+        if (!isDebugPlayer && isDebugDllForReleaseBundle(fi, /*isQtPlugin=*/false))
+            continue;
+
+        const QString dest = QDir(outputDirPath).filePath(name);
+        QString err;
+        if (!copyFileOverwrite(fi.absoluteFilePath(), dest, &err))
+            warnings.append(err);
+    }
+
+    static const QStringList kPluginDirs = {
+        QStringLiteral("platforms"),
+        QStringLiteral("styles"),
+        QStringLiteral("imageformats"),
+        QStringLiteral("iconengines"),
+        QStringLiteral("tls"),
+        QStringLiteral("renderers"),
+        QStringLiteral("sceneparsers"),
+        QStringLiteral("geometryloaders"),
+        QStringLiteral("multimedia"),
+        QStringLiteral("networkinformation"),
+        QStringLiteral("generic")
+    };
+
+    for (const QString& sub : kPluginDirs)
+    {
+        const QDir srcSub(playerDir.filePath(sub));
+        if (!srcSub.exists())
+            continue;
+
+        const QDir dstSub(QDir(outputDirPath).filePath(sub));
+        const QFileInfoList pluginFiles = srcSub.entryInfoList({ QStringLiteral("*.dll") }, QDir::Files | QDir::NoDotAndDotDot);
+        for (const QFileInfo& pfi : pluginFiles)
+        {
+            if (!isDebugPlayer && isDebugDllForReleaseBundle(pfi, /*isQtPlugin=*/true))
+                continue;
+
+            QString err;
+            if (!copyFileOverwrite(pfi.absoluteFilePath(), dstSub.filePath(pfi.fileName()), &err))
+                warnings.append(err);
+        }
+    }
+
+    return true;
+}
+
+QString readZString(const QByteArray& raw)
+{
+    int nul = raw.indexOf('\0');
+    const QByteArray trimmed = (nul >= 0) ? raw.left(nul) : raw;
+    return QString::fromUtf8(trimmed).trimmed();
+}
+
+QString normalizeRelativeAssetPath(const QString& rawPath)
+{
+    QString s = rawPath.trimmed();
+    s.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    while (s.startsWith(QLatin1String("./")))
+        s.remove(0, 2);
+    while (s.startsWith(QLatin1Char('/')))
+        s.remove(0, 1);
+    return s;
+}
+
+bool isSafeRelativeSubPath(const QString& relPath)
+{
+    if (relPath.isEmpty())
+        return false;
+    if (relPath.contains(QLatin1Char(':')))
+        return false;
+    if (QDir::isAbsolutePath(relPath))
+        return false;
+    const QStringList parts = relPath.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    for (const QString& part : parts)
+    {
+        if (part == QLatin1String("..") || part == QLatin1String("."))
+            return false;
+    }
+    return !parts.isEmpty();
+}
+
+QString resolveCanonicalOrCleanPath(const QString& path)
+{
+    const QFileInfo fi(path);
+    if (fi.exists())
+    {
+        const QString canon = fi.canonicalFilePath();
+        if (!canon.isEmpty())
+            return canon;
+    }
+    if (fi.isSymLink())
+    {
+        const QString target = fi.symLinkTarget();
+        if (!target.isEmpty())
+            return QDir::cleanPath(target);
+    }
+    QString cur = QDir::cleanPath(fi.absoluteFilePath());
+    QStringList tail;
+    while (!cur.isEmpty())
+    {
+        const QFileInfo curFi(cur);
+        if (curFi.exists())
+        {
+            const QString canon = curFi.canonicalFilePath();
+            if (!canon.isEmpty())
+            {
+                if (tail.isEmpty())
+                    return canon;
+                return QDir::cleanPath(canon + QLatin1Char('/') + tail.join(QLatin1Char('/')));
+            }
+            break;
+        }
+        const int slash = cur.lastIndexOf(QLatin1Char('/'));
+        if (slash <= 0)
+            break;
+        if (slash == 2 && cur.at(1) == QLatin1Char(':'))
+            break;
+        tail.prepend(cur.mid(slash + 1));
+        cur = cur.left(slash);
+    }
+    return QDir::cleanPath(path);
+}
+
+bool isInsideDirectory(const QString& rootDir, const QString& candidatePath)
+{
+    QString cleanRoot = resolveCanonicalOrCleanPath(QDir(rootDir).absolutePath());
+    QString cleanCand = resolveCanonicalOrCleanPath(candidatePath);
+#ifdef _WIN32
+    cleanRoot = cleanRoot.toLower();
+    cleanCand = cleanCand.toLower();
+#endif
+    if (!cleanRoot.endsWith(QLatin1Char('/')))
+        cleanRoot.append(QLatin1Char('/'));
+    return cleanCand.startsWith(cleanRoot);
+}
+
+QStringList collectPluginAssetCandidates(const QString& pluginPath,
+                                         const QString& sourceDataDir,
+                                         GameFormat::Game* detectedGameOut,
+                                         QStringList& warnings)
+{
+    QStringList candidates;
+    const QFileInfo pluginFi(pluginPath);
+    const QString pluginDir = pluginFi.absolutePath();
+    const QString pluginFileName = pluginFi.fileName();
+
+    FilePaths paths(QStringLiteral("openck"));
+    paths.dataDir.setPath(pluginDir);
+
+    Data data(QStringList{ pluginFileName }, paths);
+    try
+    {
+        data.preload(pluginFileName, /*base=*/false);
+        if (detectedGameOut)
+            *detectedGameOut = data.currentGame();
+
+        Messages msgs(Message::Info);
+        if (!data.loadAllParallel(msgs))
+        {
+            int guard = 0;
+            constexpr int kMaxRecords = 2000000;
+            while (!data.continueLoading(msgs) && guard < kMaxRecords)
+                ++guard;
+        }
+
+        // Standard collection walk via AssetDependencyScanner (STAT, WEAP, ARMO, BOOK, MISC, INGR, ALCH, CONT, ACTI, TREE)
+        const QVector<AssetReference> baseRefs = AssetDependencyScanner::collectReferences(data);
+        for (const AssetReference& ref : baseRefs)
+        {
+            if (!ref.assetPath.isEmpty())
+                candidates.append(ref.assetPath);
+        }
+
+        auto addModelAndIconComponents = [&candidates](const openck::FormComponents& comps) {
+            if (const auto* mdl = static_cast<const tescomponents::TESModel_Component*>(
+                    comps.findByName(QStringLiteral("TESModel"))))
+            {
+                if (!mdl->modelPath.isEmpty())
+                    candidates.append(mdl->modelPath);
+                if (!mdl->lodModelPath.isEmpty())
+                    candidates.append(mdl->lodModelPath);
+            }
+            if (const auto* tex = static_cast<const tescomponents::TESTexture_Component*>(
+                    comps.findByName(QStringLiteral("TESTexture"))))
+            {
+                if (!tex->iconPath.isEmpty())
+                    candidates.append(tex->iconPath);
+                if (!tex->smallIconPath.isEmpty())
+                    candidates.append(tex->smallIconPath);
+            }
+        };
+
+        // DOOR
+        const auto& doors = data.getDoorCollection();
+        for (int i = 0; i < doors.size(); ++i)
+        {
+            const auto& rec = doors.getRecord(i).get();
+            if (!rec.modelPath.isEmpty())
+                candidates.append(rec.modelPath);
+            addModelAndIconComponents(rec.components);
+        }
+
+        // NPC_
+        const auto& npcs = data.getNpcCollection();
+        for (int i = 0; i < npcs.size(); ++i)
+        {
+            const auto& rec = npcs.getRecord(i).get();
+            addModelAndIconComponents(rec.components);
+            for (const RawSubRecord& sub : rec.rawSubRecords)
+            {
+                if (sub.name == NAME('MODL'))
+                {
+                    const QString p = readZString(sub.data);
+                    if (!p.isEmpty())
+                        candidates.append(p);
+                }
+            }
+        }
+
+        // AMMO
+        const auto& ammos = data.getAmmoCollection();
+        for (int i = 0; i < ammos.size(); ++i)
+        {
+            const auto& rec = ammos.getRecord(i).get();
+            if (!rec.modelPath.isEmpty())
+                candidates.append(rec.modelPath);
+            if (!rec.iconPath.isEmpty())
+                candidates.append(rec.iconPath);
+            addModelAndIconComponents(rec.components);
+        }
+
+        // CREA
+        const auto& creatures = data.getCreatureCollection();
+        for (int i = 0; i < creatures.size(); ++i)
+        {
+            const auto& rec = creatures.getRecord(i).get();
+            if (!rec.modelPath.isEmpty())
+                candidates.append(rec.modelPath);
+            addModelAndIconComponents(rec.components);
+        }
+
+        // LIGH
+        const auto& lights = data.getLighCollection();
+        for (int i = 0; i < lights.size(); ++i)
+        {
+            const auto& rec = lights.getRecord(i).get();
+            if (!rec.modelPath.isEmpty())
+                candidates.append(rec.modelPath);
+            if (!rec.iconPath.isEmpty())
+                candidates.append(rec.iconPath);
+            addModelAndIconComponents(rec.components);
+        }
+
+        // MSTT
+        const auto& mstts = data.getMsttCollection();
+        for (int i = 0; i < mstts.size(); ++i)
+        {
+            const auto& rec = mstts.getRecord(i).get();
+            if (!rec.modelPath.isEmpty())
+                candidates.append(rec.modelPath);
+            addModelAndIconComponents(rec.components);
+        }
+
+        // SOUN
+        const auto& sounds = data.getSounCollection();
+        for (int i = 0; i < sounds.size(); ++i)
+        {
+            const auto& rec = sounds.getRecord(i).get();
+            if (!rec.soundFile.isEmpty())
+                candidates.append(rec.soundFile);
+            for (const RawSubRecord& sub : rec.rawSubRecords)
+            {
+                if (sub.name == NAME('FNAM'))
+                {
+                    const QString p = readZString(sub.data);
+                    if (!p.isEmpty())
+                        candidates.append(p);
+                }
+            }
+        }
+
+        // TES3 generic records
+        const QVector<NAME> tes3Codes = data.tes3CollectionCodes();
+        for (NAME code : tes3Codes)
+        {
+            const auto* coll = data.tes3CollectionFor(code);
+            if (!coll)
+                continue;
+            for (int i = 0; i < coll->size(); ++i)
+            {
+                const Tes3Record& rec = coll->getRecord(i).get();
+                addModelAndIconComponents(rec.components);
+                for (const RawSubRecord& sub : rec.rawSubRecords)
+                {
+                    if (sub.name == NAME('MODL') || sub.name == NAME('ICON')
+                        || (rec.code == NAME('SOUN') && sub.name == NAME('FNAM')))
+                    {
+                        const QString p = readZString(sub.data);
+                        if (!p.isEmpty())
+                            candidates.append(p);
+                    }
+                }
+            }
+        }
+    }
+    catch (const std::exception& e)
+    {
+        warnings.append(QStringLiteral("Asset dependency scan warning: %1").arg(QString::fromUtf8(e.what())));
+    }
+
+    // Supplement with starter meshes directory if present in sourceDataDir.
+    const QDir srcDir(sourceDataDir);
+    const QString starterMeshesDir = srcDir.filePath(QStringLiteral("meshes/openck_starter"));
+    if (QDir(starterMeshesDir).exists())
+    {
+        QDirIterator it(starterMeshesDir, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+        while (it.hasNext())
+        {
+            it.next();
+            candidates.append(srcDir.relativeFilePath(it.filePath()));
+        }
+    }
+
+    return candidates;
+}
+
+} // namespace
+
+QString GameExporter::slugify(const QString& title)
+{
+    QString out;
+    bool prevUnderscore = false;
+    for (QChar ch : title.toLower())
+    {
+        if (ch.isLetterOrNumber())
+        {
+            out.append(ch);
+            prevUnderscore = false;
+        }
+        else if (!prevUnderscore && !out.isEmpty())
+        {
+            out.append(QLatin1Char('_'));
+            prevUnderscore = true;
+        }
+    }
+    while (out.endsWith(QLatin1Char('_')))
+        out.chop(1);
+    if (out.isEmpty())
+        out = QStringLiteral("openck_game");
+    return out;
+}
+
+bool GameExporter::isBlockedRetailPackageFile(const QString& fileName)
+{
+    const QString base = extractBaseName(fileName);
+    if (base.isEmpty())
+        return false;
+    const QString lower = base.toLower();
+    if (lower.endsWith(QStringLiteral(".bsa")) || lower.endsWith(QStringLiteral(".ba2")))
+        return true;
+    return GameOwnershipGuard::isReservedRetailMasterName(base);
+}
+
+GameExportResult GameExporter::exportGame(const GameExportOptions& options,
+                                          const GameOwnershipGuard::InstallScannerFn& customScanner)
+{
+    GameExportResult result;
+
+    // 1. Verify ownership FIRST before copying or loading any game assets.
+    result.ownershipCheck = GameOwnershipGuard::verifyExecutionAllowed(options.pluginPath, customScanner);
+    if (!result.ownershipCheck.allowed)
+    {
+        result.ok = false;
+        result.error = result.ownershipCheck.reason;
+        return result;
+    }
+
+    if (options.outputDir.trimmed().isEmpty())
+    {
+        result.ok = false;
+        result.error = QStringLiteral("Output directory is empty.");
+        return result;
+    }
+
+    const QFileInfo pluginFi(options.pluginPath);
+    const QString pluginFileName = pluginFi.fileName();
+    const QString sourceDataDir = !options.sourceDataDir.trimmed().isEmpty()
+        ? QDir::cleanPath(options.sourceDataDir.trimmed())
+        : pluginFi.absolutePath();
+
+    const QString gameTitle = options.gameTitle.trimmed().isEmpty()
+        ? pluginFi.completeBaseName()
+        : options.gameTitle.trimmed();
+
+    QString gameSlug = sanitizeExplicitSlug(options.gameSlug);
+    if (gameSlug.isEmpty())
+        gameSlug = slugify(gameTitle);
+
+    // 2. Locate openck_player.exe.
+    QString playerSrc = options.playerBinaryOverride.trimmed();
+    if (playerSrc.isEmpty())
+        playerSrc = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("openck_player.exe"));
+
+    const QFileInfo playerFi(playerSrc);
+    if (!playerFi.exists() || !playerFi.isFile())
+    {
+        result.ok = false;
+        result.error = QStringLiteral("Standalone player binary not found at '%1'.").arg(playerSrc);
+        return result;
+    }
+
+    const QString outputDirPath = QDir::cleanPath(options.outputDir.trimmed());
+    const QString outputDataDirPath = QDir(outputDirPath).filePath(QStringLiteral("Data"));
+    const QString outputSavesDirPath = QDir(outputDataDirPath).filePath(QStringLiteral("Saves"));
+
+    if (!QDir().mkpath(outputDataDirPath) || !QDir().mkpath(outputSavesDirPath))
+    {
+        result.ok = false;
+        result.error = QStringLiteral("Failed to create export directories under '%1'.").arg(outputDirPath);
+        return result;
+    }
+    result.outputDir = outputDirPath;
+
+    // Copy player executable -> <outputDir>/<GameSlug>.exe
+    const QString exeDest = QDir(outputDirPath).filePath(gameSlug + QStringLiteral(".exe"));
+    if (!copyFileOverwrite(playerFi.absoluteFilePath(), exeDest, &result.error))
+    {
+        result.ok = false;
+        return result;
+    }
+    result.exePath = exeDest;
+
+    // Copy required runtime DLLs and Qt plugins (excluding Qt6Test* and mismatched debug DLLs).
+    const bool isDebugPlayer = isDebugPlayerBinary(playerFi.absoluteFilePath());
+    copyRuntimeDependencies(playerFi.absolutePath(), outputDirPath, isDebugPlayer, result.warnings);
+
+    QSet<QString> blockedSeenLower;
+    auto recordBlocked = [&](const QString& rawName) {
+        const QString base = extractBaseName(rawName);
+        if (base.isEmpty())
+            return;
+        const QString key = base.toLower();
+        if (!blockedSeenLower.contains(key))
+        {
+            blockedSeenLower.insert(key);
+            result.blockedFiles.append(base);
+            ++result.retailFilesBlocked;
+        }
+    };
+
+    // 3. Copy plugin -> <outputDir>/Data/<pluginFileName> unless it is itself a reserved retail master.
+    const bool pluginIsReservedRetail =
+        GameOwnershipGuard::isReservedRetailMasterName(pluginFileName)
+        || (!pluginFi.symLinkTarget().isEmpty()
+            && GameOwnershipGuard::isReservedRetailMasterName(QFileInfo(pluginFi.symLinkTarget()).fileName()))
+        || (!pluginFi.canonicalFilePath().isEmpty()
+            && GameOwnershipGuard::isReservedRetailMasterName(QFileInfo(pluginFi.canonicalFilePath()).fileName()));
+    if (pluginIsReservedRetail)
+    {
+        recordBlocked(pluginFileName);
+        result.warnings.append(QStringLiteral(
+            "Reserved retail master '%1' was not bundled; runtime will resolve it from the licensed local install.")
+                                   .arg(pluginFileName));
+    }
+    else
+    {
+        const QString pluginDest = QDir(outputDataDirPath).filePath(pluginFileName);
+        if (!copyFileOverwrite(pluginFi.absoluteFilePath(), pluginDest, &result.error))
+        {
+            result.ok = false;
+            return result;
+        }
+        result.pluginDestPath = pluginDest;
+    }
+
+    // 4 & 5. Audit & bundle loose assets (if enabled), and detect game schema.
+    GameFormat::Game detectedGame = GameFormat::Game::Unknown;
+    const GameOwnershipGuard::PluginInspection headerInfo =
+        GameOwnershipGuard::inspectPluginDependencies(options.pluginPath);
+    if (headerInfo.readable)
+        detectedGame = headerInfo.detectedFormat;
+
+    if (options.bundleAssets)
+    {
+        // Audit top-level files in sourceDataDir first.
+        const QDir srcDir(sourceDataDir);
+        if (srcDir.exists())
+        {
+            const QFileInfoList topFiles = srcDir.entryInfoList(QDir::Files | QDir::NoDotAndDotDot);
+            for (const QFileInfo& fi : topFiles)
+            {
+                if (isBlockedRetailPackageFile(fi.fileName()))
+                    recordBlocked(fi.fileName());
+            }
+        }
+
+        const QStringList candidates = collectPluginAssetCandidates(
+            options.pluginPath, sourceDataDir, &detectedGame, result.warnings);
+
+        QSet<QString> copiedLower;
+        QSet<QString> missingLower;
+
+        for (const QString& rawCandidate : candidates)
+        {
+            const QString relPath = normalizeRelativeAssetPath(rawCandidate);
+            if (relPath.isEmpty())
+                continue;
+
+            if (isBlockedRetailPackageFile(relPath))
+            {
+                recordBlocked(relPath);
+                continue;
+            }
+
+            if (!isSafeRelativeSubPath(relPath))
+            {
+                result.warnings.append(QStringLiteral("Rejected unsafe asset path '%1'.").arg(rawCandidate));
+                continue;
+            }
+
+            const QString srcAsset = QDir(sourceDataDir).absoluteFilePath(relPath);
+            if (!isInsideDirectory(sourceDataDir, srcAsset))
+            {
+                result.warnings.append(QStringLiteral("Rejected out-of-root asset path '%1'.").arg(rawCandidate));
+                continue;
+            }
+
+            const QString key = relPath.toLower();
+            if (copiedLower.contains(key))
+                continue;
+
+            const QFileInfo srcFi(srcAsset);
+            if (!srcFi.exists() || !srcFi.isFile())
+            {
+                if (!missingLower.contains(key))
+                {
+                    missingLower.insert(key);
+                    result.missingAssets.append(relPath);
+                }
+                continue;
+            }
+
+            const QString dstAsset = QDir(outputDataDirPath).absoluteFilePath(relPath);
+            if (!isInsideDirectory(outputDataDirPath, dstAsset))
+            {
+                result.warnings.append(QStringLiteral("Rejected unsafe destination asset path '%1'.").arg(relPath));
+                continue;
+            }
+
+            QString copyErr;
+            if (!copyFileOverwrite(srcAsset, dstAsset, &copyErr))
+            {
+                result.warnings.append(copyErr);
+                continue;
+            }
+
+            copiedLower.insert(key);
+            ++result.assetsCopied;
+        }
+    }
+
+    // Post-copy verification: guarantee 0 .bsa, 0 .ba2, and 0 reserved retail masters exist in <outputDir>/Data/.
+    {
+        QDirIterator verifyIt(outputDataDirPath, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+        while (verifyIt.hasNext())
+        {
+            verifyIt.next();
+            const QString fname = verifyIt.fileName();
+            if (isBlockedRetailPackageFile(fname))
+            {
+                QFile::remove(verifyIt.filePath());
+                result.ok = false;
+                result.error = QStringLiteral(
+                    "Post-export verification failed: prohibited retail package '%1' found in exported Data directory.")
+                                   .arg(fname);
+                return result;
+            }
+        }
+    }
+
+    // 4. Write <outputDir>/game.json
+    const bool requiresRetail =
+        (result.ownershipCheck.requirement == GameOwnershipGuard::OwnershipRequirement::RetailBaseRequired);
+    QString schemaName = options.schemaName.trimmed();
+    if (schemaName.isEmpty())
+    {
+        schemaName = (detectedGame != GameFormat::Game::Unknown)
+            ? GameFormat::gameName(detectedGame)
+            : QStringLiteral("Skyrim");
+    }
+
+    QJsonObject jsonObj;
+    jsonObj.insert(QStringLiteral("formatVersion"), 1);
+    jsonObj.insert(QStringLiteral("title"), gameTitle);
+    jsonObj.insert(QStringLiteral("slug"), gameSlug);
+    jsonObj.insert(QStringLiteral("author"), options.author.trimmed());
+    jsonObj.insert(QStringLiteral("version"),
+                   options.version.trimmed().isEmpty() ? QStringLiteral("1.0.0") : options.version.trimmed());
+    jsonObj.insert(QStringLiteral("plugin"), pluginFileName);
+    jsonObj.insert(QStringLiteral("dataDir"), QStringLiteral("Data"));
+    jsonObj.insert(QStringLiteral("startCell"), options.startCell.trimmed());
+    jsonObj.insert(QStringLiteral("schema"), schemaName);
+    jsonObj.insert(QStringLiteral("requiresRetailOwnership"), requiresRetail);
+    jsonObj.insert(QStringLiteral("requiredRetailMaster"),
+                   requiresRetail ? result.ownershipCheck.matchedRetailMaster : QString());
+    jsonObj.insert(QStringLiteral("windowWidth"), 1280);
+    jsonObj.insert(QStringLiteral("windowHeight"), 720);
+
+    const QString gameJsonPath = QDir(outputDirPath).filePath(QStringLiteral("game.json"));
+    {
+        QFile jf(gameJsonPath);
+        if (!jf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+        {
+            result.ok = false;
+            result.error = QStringLiteral("Failed to write '%1'.").arg(gameJsonPath);
+            return result;
+        }
+        const QByteArray jsonBytes = QJsonDocument(jsonObj).toJson(QJsonDocument::Indented);
+        if (jf.write(jsonBytes) != jsonBytes.size())
+        {
+            result.ok = false;
+            result.error = QStringLiteral("Incomplete write to '%1'.").arg(gameJsonPath);
+            return result;
+        }
+    }
+    result.gameJsonPath = gameJsonPath;
+
+    // 6. Optional portable ZIP archive.
+    if (options.createPortableZip)
+    {
+        const QString zipPath = QDir(outputDirPath).filePath(gameSlug + QStringLiteral("_portable.zip"));
+        if (QFile::exists(zipPath))
+            QFile::remove(zipPath);
+
+        ZipWriter zip;
+        if (!zip.open(zipPath))
+        {
+            result.ok = false;
+            result.error = QStringLiteral("Failed to create portable zip '%1'.").arg(zipPath);
+            return result;
+        }
+
+        QString cleanZip = QDir::cleanPath(QFileInfo(zipPath).absoluteFilePath());
+#ifdef _WIN32
+        cleanZip = cleanZip.toLower();
+#endif
+        const QDir outRoot(outputDirPath);
+        QDirIterator zipIt(outputDirPath, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+        while (zipIt.hasNext())
+        {
+            zipIt.next();
+            QString cleanEntry = QDir::cleanPath(zipIt.fileInfo().absoluteFilePath());
+#ifdef _WIN32
+            cleanEntry = cleanEntry.toLower();
+#endif
+            if (cleanEntry == cleanZip)
+                continue;
+            if (isBlockedRetailPackageFile(zipIt.fileName()))
+                continue;
+
+            QString rel = outRoot.relativeFilePath(zipIt.filePath());
+            rel.replace(QLatin1Char('\\'), QLatin1Char('/'));
+            if (!zip.addFileFromDisk(zipIt.filePath(), rel))
+            {
+                zip.close();
+                result.ok = false;
+                result.error = QStringLiteral("Failed to add '%1' to portable zip.").arg(rel);
+                return result;
+            }
+        }
+        zip.close();
+        result.portableZipPath = zipPath;
+    }
+
+    LOG_INFO(QStringLiteral("GameExporter: exported '%1' to '%2' (assetsCopied=%3, retailBlocked=%4)")
+                 .arg(gameTitle, outputDirPath)
+                 .arg(result.assetsCopied)
+                 .arg(result.retailFilesBlocked));
+
+    result.ok = true;
+    return result;
+}

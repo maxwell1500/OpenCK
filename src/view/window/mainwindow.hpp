@@ -4,11 +4,13 @@
 #include <QAction>
 #include <QMainWindow>
 #include <QLabel>
+#include <QPointer>
 #include <QProgressBar>
 
 #include <DockManager.h>
 #include <DockWidget.h>
 
+#include "../../../libs/files/filepaths.hpp"
 #include "../../model/world/ckid.hpp"
 
 class Data;
@@ -38,6 +40,7 @@ class InspectorWidget;
 class WarningsDockWidget;
 class PreviewWindowDock;
 class Document;
+class GamePlayerWindow;
 struct CellRecord;
 
 namespace Ui {
@@ -78,6 +81,8 @@ signals:
     void actionClosePlugin_triggered();
     void actionSettings_triggered();
     void actionObjectWindow_triggered();
+    void openStarterPluginRequested(const QStringList& files, const QString& savePath, bool isNew,
+                                    GameId gameId, const QString& dataDir, const QString& programDir);
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -88,6 +93,9 @@ private slots:
     void on_actionLoadLayout_triggered();
     void on_actionData_triggered();
     void on_actionNewPlugin_triggered();
+    void on_actionNewStarterGameProject_triggered();
+    void on_actionBuildGameExecutable_triggered();
+    void on_actionTestPlay_triggered();
     void on_actionSaveAs_triggered();
     void on_actionClosePlugin_triggered();
     void on_actionOpenButton_triggered();
@@ -196,7 +204,12 @@ private:
     QString resolveNifFilePath(const QString& relPath) const;
     void configureViewportData();
     void ensurePreviewWindowDock();
+    QString activeCellEditorId() const;
+    QString resolveCurrentPluginPath() const;
+    bool writeTestPlaySnapshot(Data* data, const QString& destPath) const;
     quint32 mLoadedCellFormId = 0;
+    QString mPendingStartCellEditorId;
+    QPointer<GamePlayerWindow> mTestPlayWindow;
     bool mViewportDataConfigured = false;
     QString mCurrentPluginName;
     Ui::mainwindow *ui;

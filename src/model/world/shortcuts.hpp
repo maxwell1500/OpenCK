@@ -84,7 +84,12 @@ const QKeySequence CellTransitions = QKeySequence("Ctrl+F12");
 const QKeySequence MaterialEditor = QKeySequence("Ctrl+Alt+M");
 const QKeySequence PapyrusDebugger = QKeySequence("Ctrl+Alt+D");
 const QKeySequence FormIdEditor = QKeySequence("Ctrl+Alt+F");
-const QKeySequence Refresh = QKeySequence("F5");           // Refresh viewport/data
+const QKeySequence Refresh = QKeySequence("Shift+F5");     // Refresh viewport/data
+
+// ============================================================================
+// GAMEPLAY MENU
+// ============================================================================
+const QKeySequence TestPlay = QKeySequence("F5");          // Launch Test Play in standalone player
 
 // ============================================================================
 // WORLD MENU

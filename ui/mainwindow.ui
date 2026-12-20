@@ -39,12 +39,14 @@
       <addaction name="actionExportTextures"/>
      </widget>
      <addaction name="actionNewPlugin"/>
+     <addaction name="actionNewStarterGameProject"/>
      <addaction name="actionData"/>
      <addaction name="actionSave"/>
      <addaction name="actionSaveAs"/>
       <addaction name="actionClosePlugin"/>
       <addaction name="separator"/>
       <addaction name="menuExport"/>
+      <addaction name="actionBuildGameExecutable"/>
       <addaction name="separator"/>
       <addaction name="actionCreateArchive"/>
       <addaction name="actionCompilePapyrusScripts"/>
@@ -165,6 +167,8 @@
      <property name="title">
       <string>Gameplay</string>
      </property>
+     <addaction name="actionTestPlay"/>
+     <addaction name="separator"/>
      <addaction name="actionQuestGraph"/>
      <addaction name="actionAIPackages"/>
      <addaction name="actionCombatStyles"/>
@@ -310,6 +314,33 @@
     </property>
     <property name="shortcut">
      <string>Ctrl+N</string>
+    </property>
+   </action>
+   <action name="actionNewStarterGameProject">
+    <property name="text">
+     <string>New Starter Game Project...</string>
+    </property>
+    <property name="toolTip">
+     <string>Create a standalone starter game project (.esm + procedural .nif assets)</string>
+    </property>
+   </action>
+   <action name="actionBuildGameExecutable">
+    <property name="text">
+     <string>Build Game Executable (.exe)...</string>
+    </property>
+    <property name="toolTip">
+     <string>Package the current plugin into a standalone .exe game</string>
+    </property>
+   </action>
+   <action name="actionTestPlay">
+    <property name="text">
+     <string>Test Play</string>
+    </property>
+    <property name="toolTip">
+     <string>Launch playable runtime for the active plugin (F5)</string>
+    </property>
+    <property name="shortcut">
+     <string>F5</string>
     </property>
    </action>
    <action name="actionSaveAs">

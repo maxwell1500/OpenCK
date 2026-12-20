@@ -138,6 +138,7 @@ ViewMediator::ViewMediator(DocumentMediator& docMed) :
     connect(w.get(), &MainWindow::actionSaveAs_triggered, this, &ViewMediator::showSaveAsDialog);
     connect(w.get(), &MainWindow::actionClosePlugin_triggered, this, &ViewMediator::closeCurrentPlugin);
     connect(w.get(), &MainWindow::actionSettings_triggered, this, &ViewMediator::showGmstDialog);
+    connect(w.get(), &MainWindow::openStarterPluginRequested, this, &ViewMediator::openStarterPlugin);
 
     connect(&docMed, &DocumentMediator::loadRequest, 
         &loader, &LoaderView::add);
@@ -224,6 +225,14 @@ void ViewMediator::dataDialogAccepted(const QStringList& files, const QString& s
                                       GameId gameId, const QString& dataDir, const QString& programDir)
 {
     emit addDocument(files, savePath, isNew, gameId, dataDir, programDir);
+}
+
+void ViewMediator::openStarterPlugin(const QStringList& files, const QString& savePath, bool isNew,
+                                     GameId gameId, const QString& dataDir, const QString& programDir)
+{
+    if (!dataDir.isEmpty())
+        dataPath = dataDir;
+    dataDialogAccepted(files, savePath, isNew, gameId, dataDir, programDir);
 }
 
 void ViewMediator::showSaveDialog()
