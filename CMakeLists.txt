@@ -1661,6 +1661,11 @@ if(BUILD_TESTS)
     add_subdirectory(tests)
 endif()
 
+option(OPENCK_BUILD_ENGINE "Build clean-room non-Qt v3.0 engine runtime" ON)
+if(OPENCK_BUILD_ENGINE)
+    add_subdirectory(engine)
+endif()
+
 # Localization: lupdate/lrelease .ts -> .qm build steps (optional)
 include(cmake/i18n.cmake)
 

@@ -53,7 +53,7 @@
 
 ### v3.0 Milestone Tracker
 
-- [ ] **M0 — Engine Skeleton & Vendored Deps** *(NEXT — prompt below)*
+- [x] **M0 — Engine Skeleton & Vendored Deps** *(DONE 2026-12-20 — notes below)*
   - `openck/engine/` with **Jolt Physics** (MIT), **SDL2** (zlib), **Dear ImGui** (MIT)
     via pinned FetchContent/vendored tags; `OPENCK_BUILD_ENGINE` option in `CMakeLists.txt`.
   - Gate: `openck_engine.exe --version`, `--headless-ticks 180`, `test_engine_m0.exe`,
@@ -96,48 +96,70 @@
     preserve `GameOwnershipGuard` anti-piracy blocking (`exit 2`), bump `VERSION 3.0.0`,
     pass CI + isolated `C:\Windows\System32` PATH launch, tag `v3.0.0`.
 
-### Active Paste-Ready Worker Prompt — Milestone `M0`
+### Active Paste-Ready Worker Prompt — Milestone `M1`
 
 When starting a fresh session or handing work to a cheaper model, paste the block
 below. After it finishes, have a reviewer session verify the diff, build, tests,
-and `dumpbin /dependents`, check off `M0` above, and replace this block with `M1`.
+and `dumpbin /dependents`, check off `M1` above, and replace this block with `M2`.
 
 ```text
-TASK: OpenCK v3.0 Milestone M0 — Non-Qt `openck_engine` Skeleton + Vendored Jolt Physics & SDL2
+TASK: OpenCK v3.0 Milestone M1 — Jolt Physics Core & `CharacterVirtual`
 
 Repo root: C:\Users\max\Projects\OpenCK\openck
 Build dir: C:\Users\max\Projects\OpenCK\build
 
 STRICT ANTI-FAKE RULES:
 1. Do NOT link ANY Qt6 library (Qt6Core, Qt6Gui, Qt6Widgets, Qt6OpenGL, etc.) into `openck_engine` or its tests.
-2. Do NOT write stubs pretending Jolt/SDL2 exist. Use real FetchContent or vendored source under `openck/external/` (prefer pinned git tags / CMake FetchContent with documented commit/tag so builds are reproducible).
-3. Do NOT modify existing `openck`, `openck_player`, `openck_esm`, `openck_files`, `openck_model`, or `openck_view` code except minimal opt-in `add_subdirectory(engine)` guarded by `option(OPENCK_BUILD_ENGINE "Build clean-room non-Qt v3.0 engine runtime" ON)` in `openck/CMakeLists.txt`.
+2. Do NOT write stubs pretending Jolt/SDL2 exist. Use the pinned FetchContent deps already wired in `openck/engine/CMakeLists.txt` (Jolt Physics v5.2.0, SDL2 release-2.30.11, Dear ImGui v1.91.5).
+3. Keep scope to `openck/engine/physics/` (new), `openck/engine/tests/test_physics_jolt.cpp` (new), `openck/engine/CMakeLists.txt`, and `openck/engine/src/main.cpp` only if wiring requires it. Do not touch the Qt editor sources.
 4. Do NOT commit or push git changes.
 5. Report every failure, warning, or skipped check honestly.
 
 DELIVERABLES:
-1. Create `openck/engine/` with:
-   - `openck/engine/CMakeLists.txt` fetching/configuring (all MIT/zlib, pinned tags):
-     - Jolt Physics (`jrouwe/JoltPhysics`, tag `v5.2.0` or latest stable v5.x; enable `DOUBLE_PRECISION=OFF`, `FLOATING_POINT_EXCEPTIONS_ENABLED=OFF`, `USE_SSE4_2=ON` or safe x64 default, `TARGET_UNIT_TESTS=OFF`, `TARGET_HELLO_WORLD=OFF`, `TARGET_PERFORMANCE_TEST=OFF`, `TARGET_SAMPLES=OFF`, `TARGET_VIEWER=OFF`)
-     - SDL2 (`libsdl-org/SDL`, tag `release-2.30.11` or compatible stable 2.30.x, static or DLL copied post-build)
-     - Dear ImGui (`ocornut/imgui`, tag `v1.91.5`, compiled with `imgui_impl_sdl2` + `imgui_impl_opengl3`)
-     - Note: defer OpenAL Soft and Recast/Detour to M5 to keep M0 fast and minimal.
-   - `openck/engine/src/main.cpp`:
-     - Pure C++17 (zero Qt headers).
-     - CLI flags: `--version` (prints `openck_engine 3.0.0-m0` and exits 0), `--headless-ticks <N>` (initializes Jolt PhysicsSystem, spawns a static floor box + dynamic falling box at y=10, steps N ticks at 1/60s, prints final box Y position, verifies it fell and stopped on floor, exits 0 without opening a window!).
-     - Default GUI mode: opens SDL2 OpenGL 3.3+ core window (`OpenCK Engine 3.0 (M0)`), initializes Jolt + ImGui, renders clear background + falling physics cube stats in an ImGui overlay window, exits cleanly on Escape or window close.
-   - `openck/engine/tests/test_engine_m0.cpp`:
-     - Pure C++17 standalone test executable (NO QtTest!) verifying Jolt `PhysicsSystem` gravity drop matches kinematic expectation within tolerance and rests on static floor (`exit 0` on pass, non-zero on fail), registered via `add_test(...)`.
-2. Wire `add_subdirectory(engine)` in `openck/CMakeLists.txt` behind `OPENCK_BUILD_ENGINE` (default `ON`, Windows/MSVC x64 clean).
-3. Build `openck_engine` and `test_engine_m0` in `C:\Users\max\Projects\OpenCK\build` (`RelWithDebInfo`).
+1. `openck/engine/physics/PhysicsWorld.{hpp,cpp}` (pure C++17, Jolt only, zero Qt/SDL/ImGui):
+   - Object/broad-phase layers, fixed 1/60 s timestep with accumulator, gravity (0, -9.81, 0).
+   - Rigid bodies: box, sphere, capsule, convex hull, triangle mesh, heightfield; static + dynamic.
+   - `CastRay` and `CastShape` queries returning hit point, normal, and body.
+   - Constraints: hinge (with angular limits), fixed, swing-twist.
+   - `CharacterVirtual` controller: walk, stair step-up, slope limit, jump, crouch.
+   - Reuse it from `openck_engine` and the tests; keep `test_engine_m0` passing.
+2. `openck/engine/tests/test_physics_jolt.cpp`: standalone executable (NO QtTest) registered via `add_test(...)`, exits 0 on pass and non-zero on fail:
+   - gravity drop kinematics (g = -9.81) within tolerance; box/sphere/capsule/convex/mesh/heightfield body creation sanity.
+   - CharacterVirtual walks up a slope, is blocked by a wall, jumps, crouches, climbs stairs.
+   - CastRay against a triangle returns the expected hit point and face normal.
+   - hinged door rotates and stops at its angular limit.
+   - fixed and swing-twist constraints hold their anchors/axes.
+3. Wire into `openck/engine/CMakeLists.txt`; build `openck_engine`, `test_engine_m0`, and `test_physics_jolt` in `C:\Users\max\Projects\OpenCK\build` (`RelWithDebInfo`).
 
 REQUIRED VERIFICATION (run and paste exact stdout):
-1. `.\build\bin\RelWithDebInfo\openck_engine.exe --version`
-2. `.\build\bin\RelWithDebInfo\openck_engine.exe --headless-ticks 180`
-3. `.\build\bin\RelWithDebInfo\test_engine_m0.exe`
+1. `.\build\bin\RelWithDebInfo\test_physics_jolt.exe`
+2. `.\build\bin\RelWithDebInfo\test_engine_m0.exe`
+3. `.\build\bin\RelWithDebInfo\openck_engine.exe --headless-ticks 180`
 4. `dumpbin /dependents .\build\bin\RelWithDebInfo\openck_engine.exe` (must show ZERO `Qt6*.dll` dependencies!)
 5. `git -C openck status --short`
 ```
+
+### 2026-12-20 — M0 complete: non-Qt `openck_engine` skeleton
+
+- `openck/engine/CMakeLists.txt` fetches pinned Jolt Physics `v5.2.0` (MIT,
+  `SOURCE_SUBDIR Build`), SDL2 `release-2.30.11` (zlib, static `SDL2::SDL2-static`),
+  and Dear ImGui `v1.91.5` (MIT, `imgui_impl_sdl2` + `imgui_impl_opengl3` compiled
+  into the exe). `OPENCK_BUILD_ENGINE` (default `ON`) wired in `openck/CMakeLists.txt`.
+- `openck/engine/src/main.cpp`: `--version` prints `openck_engine 3.0.0-m0`;
+  `--headless-ticks N` steps a static floor box + dynamic box from y=10 at 1/60 s
+  and verifies it fell and rests at y=0.5; GUI mode opens an SDL2 OpenGL 3.3 core
+  window `OpenCK Engine 3.0 (M0)` with a Jolt + ImGui overlay.
+- `openck/engine/tests/test_engine_m0.cpp` (standalone, no QtTest) registered as
+  CTest `test_engine_m0`.
+- Verified 2026-12-20 (RelWithDebInfo, VS 2022 BuildTools 14.44, CMake 4.4.3):
+  `--version` exit 0; `--headless-ticks 180` -> `final box Y: 0.5000`,
+  `final box velocity Y: 0.0000`, PASS exit 0; `test_engine_m0.exe` free-fall
+  y=5.01325 vs semi-implicit expectation 5.01325 (diff 0.00000), floor rest
+  y=0.49999, vy=0.00000, PASS exit 0; `ctest -C RelWithDebInfo -R test_engine_m0`
+  passed; `dumpbin /dependents` on both `openck_engine.exe` and `test_engine_m0.exe`
+  shows zero `Qt6*.dll` (and no SDL DLL, static link); GUI smoke test: window and
+  event loop ran 3 s and closed cleanly on WM_CLOSE (exit 0). GUI rendered frame
+  was not visually inspected.
 
 ### 2026-10-31 — Five-game untouched round-trip is clean
 
