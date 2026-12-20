@@ -1,15 +1,4 @@
-#include <Jolt/Jolt.h>
-#include <Jolt/RegisterTypes.h>
-#include <Jolt/Core/Factory.h>
-#include <Jolt/Core/JobSystemThreadPool.h>
-#include <Jolt/Core/TempAllocator.h>
-#include <Jolt/Physics/Body/BodyCreationSettings.h>
-#include <Jolt/Physics/Body/BodyInterface.h>
-#include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
-#include <Jolt/Physics/Collision/ObjectLayer.h>
-#include <Jolt/Physics/Collision/Shape/BoxShape.h>
-#include <Jolt/Physics/PhysicsSettings.h>
-#include <Jolt/Physics/PhysicsSystem.h>
+#include "PhysicsWorld.hpp"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -21,123 +10,47 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <string>
-#include <thread>
 
 namespace {
 
-constexpr float kTickSeconds = 1.0f / 60.0f;
-constexpr float kGravity = -9.81f;
+constexpr float kGravity = openck::PhysicsWorld::Gravity;
 constexpr float kFloorHalfHeight = 1.0f;
 constexpr float kBoxHalfExtent = 0.5f;
 constexpr float kBoxStartY = 10.0f;
 constexpr float kBoxRestY = kBoxHalfExtent; // floor top is y=0, box centre rests half an extent above it
 
-constexpr JPH::ObjectLayer kLayerStatic = 0;
-constexpr JPH::ObjectLayer kLayerMoving = 1;
-constexpr JPH::uint kNumObjectLayers = 2;
+struct DemoWorld {
+    openck::PhysicsWorld world;
+    openck::BodyId box;
 
-namespace BroadPhaseLayers {
-const JPH::BroadPhaseLayer kStatic(0);
-const JPH::BroadPhaseLayer kMoving(1);
-constexpr JPH::uint kCount = 2;
-}
+    DemoWorld() {
+        openck::BodySettings floorSettings;
+        floorSettings.position = {0.0f, -kFloorHalfHeight, 0.0f};
+        openck::BodyId floor = world.AddBox({50.0f, kFloorHalfHeight, 50.0f}, floorSettings);
+        openck::BodySettings boxSettings;
+        boxSettings.dynamic = true;
+        boxSettings.position = {0.0f, kBoxStartY, 0.0f};
+        box = world.AddBox({kBoxHalfExtent, kBoxHalfExtent, kBoxHalfExtent}, boxSettings);
+        ok = floor.IsValid() && box.IsValid();
+    }
 
-class BroadPhaseLayerInterfaceImpl final : public JPH::BroadPhaseLayerInterface {
-public:
-    JPH::uint GetNumBroadPhaseLayers() const override { return BroadPhaseLayers::kCount; }
-    JPH::BroadPhaseLayer GetBroadPhaseLayer(JPH::ObjectLayer inLayer) const override {
-        return inLayer == kLayerStatic ? BroadPhaseLayers::kStatic : BroadPhaseLayers::kMoving;
-    }
-#if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
-    const char *GetBroadPhaseLayerName(JPH::BroadPhaseLayer inLayer) const override {
-        return inLayer == BroadPhaseLayers::kStatic ? "STATIC" : "MOVING";
-    }
-#endif
+    bool ok = false;
 };
-
-class ObjectVsBroadPhaseLayerFilterImpl final : public JPH::ObjectVsBroadPhaseLayerFilter {
-public:
-    bool ShouldCollide(JPH::ObjectLayer inLayer1, JPH::BroadPhaseLayer inLayer2) const override {
-        return inLayer1 == kLayerMoving || inLayer2 == BroadPhaseLayers::kMoving;
-    }
-};
-
-class ObjectLayerPairFilterImpl final : public JPH::ObjectLayerPairFilter {
-public:
-    bool ShouldCollide(JPH::ObjectLayer inLayer1, JPH::ObjectLayer inLayer2) const override {
-        return inLayer1 == kLayerMoving || inLayer2 == kLayerMoving;
-    }
-};
-
-struct PhysicsWorld {
-    JPH::TempAllocatorImpl tempAllocator{16 * 1024 * 1024};
-    JPH::JobSystemThreadPool jobSystem;
-    BroadPhaseLayerInterfaceImpl broadPhaseLayers;
-    ObjectVsBroadPhaseLayerFilterImpl objectVsBroadPhase;
-    ObjectLayerPairFilterImpl objectPairs;
-    JPH::PhysicsSystem system;
-    JPH::BodyID box;
-    std::string error;
-
-    PhysicsWorld()
-        : jobSystem(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers,
-                    std::thread::hardware_concurrency() > 1 ? int(std::thread::hardware_concurrency()) - 1 : 1) {
-        system.Init(1024, 0, 1024, 1024, broadPhaseLayers, objectVsBroadPhase, objectPairs);
-        system.SetGravity(JPH::Vec3(0.0f, kGravity, 0.0f));
-
-        JPH::ShapeSettings::ShapeResult floorShape =
-            JPH::BoxShapeSettings(JPH::Vec3(50.0f, kFloorHalfHeight, 50.0f)).Create();
-        if (floorShape.HasError()) {
-            error = floorShape.GetError();
-            return;
-        }
-        JPH::ShapeSettings::ShapeResult boxShape =
-            JPH::BoxShapeSettings(JPH::Vec3(kBoxHalfExtent, kBoxHalfExtent, kBoxHalfExtent)).Create();
-        if (boxShape.HasError()) {
-            error = boxShape.GetError();
-            return;
-        }
-
-        JPH::BodyInterface &bodies = system.GetBodyInterface();
-        JPH::BodyCreationSettings floorSettings(floorShape.Get(), JPH::RVec3(0.0f, -kFloorHalfHeight, 0.0f),
-                                                JPH::Quat::sIdentity(), JPH::EMotionType::Static, kLayerStatic);
-        bodies.CreateAndAddBody(floorSettings, JPH::EActivation::DontActivate);
-        JPH::BodyCreationSettings boxSettings(boxShape.Get(), JPH::RVec3(0.0f, kBoxStartY, 0.0f),
-                                              JPH::Quat::sIdentity(), JPH::EMotionType::Dynamic, kLayerMoving);
-        box = bodies.CreateAndAddBody(boxSettings, JPH::EActivation::Activate);
-        system.OptimizeBroadPhase();
-    }
-
-    void Step() { system.Update(kTickSeconds, 1, &tempAllocator, &jobSystem); }
-    JPH::RVec3 BoxPosition() const { return system.GetBodyInterface().GetPosition(box); }
-    JPH::Vec3 BoxVelocity() const { return system.GetBodyInterface().GetLinearVelocity(box); }
-};
-
-void InitJolt() {
-    JPH::RegisterDefaultAllocator();
-    JPH::Factory::sInstance = new JPH::Factory();
-    JPH::RegisterTypes();
-}
-
-void ShutdownJolt() {
-    JPH::UnregisterTypes();
-    delete JPH::Factory::sInstance;
-    JPH::Factory::sInstance = nullptr;
-}
 
 int RunHeadless(int ticks) {
-    InitJolt();
+    openck::PhysicsWorld::InitializeJolt();
     int exitCode = 0;
     {
-        PhysicsWorld world;
-        if (!world.error.empty()) {
-            std::fprintf(stderr, "openck_engine: physics init failed: %s\n", world.error.c_str());
+        DemoWorld demo;
+        if (!demo.ok) {
+            std::fprintf(stderr, "openck_engine: physics init failed: %s\n", demo.world.GetLastError().c_str());
             exitCode = 1;
         } else {
-            for (int i = 0; i < ticks; ++i) world.Step();
-            const double y = world.BoxPosition().GetY();
-            const double vy = world.BoxVelocity().GetY();
+            for (int i = 0; i < ticks; ++i) demo.world.StepFixed();
+            const openck::Vec3 position = demo.world.GetPosition(demo.box);
+            const openck::Vec3 velocity = demo.world.GetLinearVelocity(demo.box);
+            const double y = position.y;
+            const double vy = velocity.y;
             const bool fell = y < kBoxStartY - 1.0;
             const bool restsOnFloor = std::fabs(y - kBoxRestY) < 0.02;
             const bool stopped = std::fabs(vy) < 0.05;
@@ -152,7 +65,7 @@ int RunHeadless(int ticks) {
             }
         }
     }
-    ShutdownJolt();
+    openck::PhysicsWorld::ShutdownJolt();
     return exitCode;
 }
 
@@ -194,12 +107,12 @@ int RunGui() {
     ImGui_ImplSDL2_InitForOpenGL(window, glContext);
     ImGui_ImplOpenGL3_Init("#version 330 core");
 
-    InitJolt();
+    openck::PhysicsWorld::InitializeJolt();
     int exitCode = 0;
     {
-        PhysicsWorld world;
-        if (!world.error.empty()) {
-            std::fprintf(stderr, "openck_engine: physics init failed: %s\n", world.error.c_str());
+        DemoWorld demo;
+        if (!demo.ok) {
+            std::fprintf(stderr, "openck_engine: physics init failed: %s\n", demo.world.GetLastError().c_str());
             exitCode = 1;
         } else {
             bool running = true;
@@ -217,7 +130,7 @@ int RunGui() {
                     }
                 }
 
-                world.Step();
+                demo.world.StepFixed();
                 ++tick;
 
                 int width = 0, height = 0;
@@ -231,13 +144,12 @@ int RunGui() {
                 ImGui::NewFrame();
                 ImGui::SetNextWindowPos(ImVec2(20.0f, 20.0f), ImGuiCond_FirstUseEver);
                 ImGui::Begin("OpenCK Engine 3.0 (M0)");
-                const JPH::RVec3 position = world.BoxPosition();
-                const JPH::Vec3 velocity = world.BoxVelocity();
+                const openck::Vec3 position = demo.world.GetPosition(demo.box);
+                const openck::Vec3 velocity = demo.world.GetLinearVelocity(demo.box);
                 ImGui::Text("Tick: %llu (dt = 1/60 s)", tick);
                 ImGui::Text("Jolt gravity: %.2f m/s^2", kGravity);
-                ImGui::Text("Falling box Y: %.3f (start %.1f, rest %.2f)", (double)position.GetY(), kBoxStartY,
-                            kBoxRestY);
-                ImGui::Text("Falling box velocity Y: %.3f m/s", (double)velocity.GetY());
+                ImGui::Text("Falling box Y: %.3f (start %.1f, rest %.2f)", position.y, kBoxStartY, kBoxRestY);
+                ImGui::Text("Falling box velocity Y: %.3f m/s", velocity.y);
                 ImGui::End();
                 ImGui::Render();
                 ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
@@ -246,7 +158,7 @@ int RunGui() {
             }
         }
     }
-    ShutdownJolt();
+    openck::PhysicsWorld::ShutdownJolt();
 
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplSDL2_Shutdown();

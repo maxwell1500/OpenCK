@@ -1,0 +1,147 @@
+// OpenCK v3.0 physics core: Jolt-only, no Qt/SDL/ImGui. Public header is plain C++17.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace openck {
+
+struct Vec3 {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+};
+
+struct Quat {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float w = 1.0f;
+
+    static Quat FromAxisAngle(Vec3 axis, float radians);
+};
+
+struct BodyId {
+    uint32_t value = 0xffffffffu;
+    bool IsValid() const { return value != 0xffffffffu; }
+};
+
+struct CharacterId {
+    uint32_t value = 0xffffffffu;
+    bool IsValid() const { return value != 0xffffffffu; }
+};
+
+struct BodySettings {
+    bool dynamic = false;
+    Vec3 position{};
+    Quat rotation{};
+    float friction = 0.5f;
+    float restitution = 0.0f;
+    float linearDamping = 0.0f;
+    float angularDamping = 0.0f;
+};
+
+struct RayHit {
+    bool hit = false;
+    Vec3 point{};
+    Vec3 normal{};
+    BodyId body{};
+    float fraction = 1.0f;
+};
+
+struct ShapeCastHit {
+    bool hit = false;
+    Vec3 point{};
+    Vec3 normal{};
+    BodyId body{};
+    float fraction = 1.0f;
+};
+
+struct CharacterSettings {
+    Vec3 position{}; // feet; character stands on the plane y = position.y
+    float radius = 0.3f;
+    float standingHeight = 1.35f; // capsule cylinder height; total height = height + 2 * radius
+    float crouchHeight = 0.8f;
+    float maxSlopeAngleDegrees = 50.0f;
+    float maxStepHeight = 0.4f;
+    float jumpSpeed = 5.0f;
+    float mass = 70.0f;
+};
+
+struct CharacterInput {
+    Vec3 velocity{}; // desired horizontal velocity (m/s); y is ignored
+    bool jump = false; // consumed on the next fixed step
+    bool crouch = false;
+};
+
+struct CharacterState {
+    Vec3 position{}; // feet
+    Vec3 velocity{};
+    bool onGround = false;
+    bool crouching = false;
+};
+
+class PhysicsWorld {
+public:
+    static constexpr float FixedDeltaSeconds = 1.0f / 60.0f;
+    static constexpr float Gravity = -9.81f;
+
+    // Process-wide Jolt setup; call once before creating worlds and shutdown after destroying them.
+    static void InitializeJolt();
+    static void ShutdownJolt();
+
+    PhysicsWorld();
+    ~PhysicsWorld();
+    PhysicsWorld(const PhysicsWorld &) = delete;
+    PhysicsWorld &operator=(const PhysicsWorld &) = delete;
+
+    // Rigid bodies. Triangle mesh and height field bodies are static-only (Jolt MustBeStatic).
+    BodyId AddBox(Vec3 halfExtents, const BodySettings &settings = {});
+    BodyId AddSphere(float radius, const BodySettings &settings = {});
+    BodyId AddCapsule(float halfHeight, float radius, const BodySettings &settings = {});
+    BodyId AddConvexHull(const std::vector<Vec3> &points, const BodySettings &settings = {});
+    BodyId AddTriangleMesh(const std::vector<Vec3> &vertices, const std::vector<uint32_t> &indices,
+                           const BodySettings &settings = {});
+    BodyId AddHeightField(const std::vector<float> &samples, uint32_t sampleCount, Vec3 offset, Vec3 scale,
+                          const BodySettings &settings = {});
+
+    Vec3 GetPosition(BodyId body) const;
+    Quat GetRotation(BodyId body) const;
+    Vec3 GetLinearVelocity(BodyId body) const;
+    Vec3 GetAngularVelocity(BodyId body) const;
+    void SetLinearVelocity(BodyId body, Vec3 velocity);
+    void SetAngularVelocity(BodyId body, Vec3 velocity);
+
+    // Queries. direction is direction * max distance.
+    RayHit CastRay(Vec3 origin, Vec3 direction) const;
+    // Sweeps a sphere of the given radius along direction.
+    ShapeCastHit CastShape(float radius, Vec3 origin, Vec3 direction) const;
+
+    // Constraints. Axes must be non-zero; hinge normal is perpendicular to hingeAxis; swing-twist
+    // planeAxis is perpendicular to twistAxis. Angles are radians.
+    bool AddHinge(BodyId body1, BodyId body2, Vec3 anchor, Vec3 hingeAxis, Vec3 normalAxis, float limitsMin,
+                  float limitsMax);
+    bool AddFixed(BodyId body1, BodyId body2, Vec3 anchor);
+    bool AddSwingTwist(BodyId body1, BodyId body2, Vec3 anchor, Vec3 twistAxis, Vec3 planeAxis,
+                       float swingConeAngle, float twistMin, float twistMax);
+
+    CharacterId AddCharacter(const CharacterSettings &settings = {});
+    void SetCharacterInput(CharacterId character, const CharacterInput &input);
+    CharacterState GetCharacterState(CharacterId character) const;
+
+    void StepFixed();
+    // Feeds a variable frame delta into the fixed 1/60 s accumulator.
+    // shortcut: accumulator is uncapped; clamp delta when frame hitches matter.
+    void Advance(float deltaSeconds);
+
+    const std::string &GetLastError() const;
+
+    struct Impl;
+
+private:
+    std::unique_ptr<Impl> mImpl;
+};
+
+} // namespace openck

@@ -1,0 +1,571 @@
+#include "PhysicsWorld.hpp"
+
+#include <Jolt/Jolt.h>
+#include <Jolt/RegisterTypes.h>
+#include <Jolt/Core/Factory.h>
+#include <Jolt/Core/JobSystemThreadPool.h>
+#include <Jolt/Core/TempAllocator.h>
+#include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Body/BodyInterface.h>
+#include <Jolt/Physics/Body/BodyLock.h>
+#include <Jolt/Physics/Character/CharacterVirtual.h>
+#include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/CollisionCollector.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/ObjectLayer.h>
+#include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Constraints/FixedConstraint.h>
+#include <Jolt/Physics/Constraints/HingeConstraint.h>
+#include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
+#include <Jolt/Physics/PhysicsSettings.h>
+#include <Jolt/Physics/PhysicsSystem.h>
+
+#include <algorithm>
+#include <cmath>
+#include <thread>
+
+namespace openck {
+
+namespace {
+
+constexpr JPH::ObjectLayer kLayerStatic = 0;
+constexpr JPH::ObjectLayer kLayerMoving = 1;
+// Double-precision step keeps Advance(1.0f) at exactly 60 ticks; float 1/60 rounds up.
+constexpr double kFixedDelta = 1.0 / 60.0;
+
+namespace BroadPhaseLayers {
+const JPH::BroadPhaseLayer kStatic(0);
+const JPH::BroadPhaseLayer kMoving(1);
+constexpr JPH::uint kCount = 2;
+} // namespace BroadPhaseLayers
+
+class BroadPhaseLayerInterfaceImpl final : public JPH::BroadPhaseLayerInterface {
+public:
+    JPH::uint GetNumBroadPhaseLayers() const override { return BroadPhaseLayers::kCount; }
+    JPH::BroadPhaseLayer GetBroadPhaseLayer(JPH::ObjectLayer inLayer) const override {
+        return inLayer == kLayerStatic ? BroadPhaseLayers::kStatic : BroadPhaseLayers::kMoving;
+    }
+#if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
+    const char *GetBroadPhaseLayerName(JPH::BroadPhaseLayer inLayer) const override {
+        return inLayer == BroadPhaseLayers::kStatic ? "STATIC" : "MOVING";
+    }
+#endif
+};
+
+class ObjectVsBroadPhaseLayerFilterImpl final : public JPH::ObjectVsBroadPhaseLayerFilter {
+public:
+    bool ShouldCollide(JPH::ObjectLayer inLayer1, JPH::BroadPhaseLayer inLayer2) const override {
+        return inLayer1 == kLayerMoving || inLayer2 == BroadPhaseLayers::kMoving;
+    }
+};
+
+class ObjectLayerPairFilterImpl final : public JPH::ObjectLayerPairFilter {
+public:
+    bool ShouldCollide(JPH::ObjectLayer inLayer1, JPH::ObjectLayer inLayer2) const override {
+        return inLayer1 == kLayerMoving || inLayer2 == kLayerMoving;
+    }
+};
+
+JPH::Vec3 ToJolt(Vec3 v) { return JPH::Vec3(v.x, v.y, v.z); }
+JPH::RVec3 ToJoltR(Vec3 v) { return JPH::RVec3(v.x, v.y, v.z); }
+template <class JoltVec> Vec3 FromJolt(const JoltVec &v) {
+    return {float(v.GetX()), float(v.GetY()), float(v.GetZ())};
+}
+JPH::Quat ToJolt(Quat q) {
+    JPH::Quat jq(q.x, q.y, q.z, q.w);
+    return jq.LengthSq() > 1.0e-8f ? jq.Normalized() : JPH::Quat::sIdentity();
+}
+Quat FromJolt(JPH::Quat q) { return {q.GetX(), q.GetY(), q.GetZ(), q.GetW()}; }
+
+bool IsNonZero(Vec3 v) { return v.x * v.x + v.y * v.y + v.z * v.z > 1.0e-8f; }
+bool IsPerpendicular(Vec3 a, Vec3 b) {
+    const float dot = a.x * b.x + a.y * b.y + a.z * b.z;
+    const float la = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+    const float lb = std::sqrt(b.x * b.x + b.y * b.y + b.z * b.z);
+    return std::fabs(dot) <= 1.0e-3f * la * lb;
+}
+
+struct CharacterEntry {
+    JPH::RefConst<JPH::Shape> standingShape;
+    JPH::RefConst<JPH::Shape> crouchShape;
+    JPH::Ref<JPH::CharacterVirtual> character;
+    CharacterSettings settings;
+    CharacterInput input;
+    bool crouching = false;
+};
+
+} // namespace
+
+struct PhysicsWorld::Impl {
+    JPH::TempAllocatorImpl tempAllocator{16 * 1024 * 1024};
+    JPH::JobSystemThreadPool jobSystem;
+    BroadPhaseLayerInterfaceImpl broadPhaseLayers;
+    ObjectVsBroadPhaseLayerFilterImpl objectVsBroadPhase;
+    ObjectLayerPairFilterImpl objectPairs;
+    JPH::PhysicsSystem system;
+    std::vector<std::unique_ptr<CharacterEntry>> characters;
+    double accumulator = 0.0;
+    std::string lastError;
+
+    Impl()
+        : jobSystem(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers,
+                    std::thread::hardware_concurrency() > 1 ? int(std::thread::hardware_concurrency()) - 1 : 1) {
+        system.Init(1024, 0, 1024, 1024, broadPhaseLayers, objectVsBroadPhase, objectPairs);
+        system.SetGravity(JPH::Vec3(0.0f, PhysicsWorld::Gravity, 0.0f));
+    }
+};
+
+namespace {
+
+BodyId AddShape(PhysicsWorld::Impl &impl, const JPH::ShapeSettings &shapeSettings, const BodySettings &settings,
+                bool staticOnly) {
+    if (settings.dynamic && staticOnly) {
+        impl.lastError = "this shape only supports static bodies";
+        return {};
+    }
+    JPH::ShapeSettings::ShapeResult shape = shapeSettings.Create();
+    if (shape.HasError()) {
+        impl.lastError = shape.GetError();
+        return {};
+    }
+    const bool dynamic = settings.dynamic;
+    JPH::BodyCreationSettings body(shape.Get(), ToJoltR(settings.position), ToJolt(settings.rotation),
+                                   dynamic ? JPH::EMotionType::Dynamic : JPH::EMotionType::Static,
+                                   dynamic ? kLayerMoving : kLayerStatic);
+    body.mFriction = settings.friction;
+    body.mRestitution = settings.restitution;
+    body.mLinearDamping = settings.linearDamping;
+    body.mAngularDamping = settings.angularDamping;
+    const JPH::BodyID id = impl.system.GetBodyInterface().CreateAndAddBody(
+        body, dynamic ? JPH::EActivation::Activate : JPH::EActivation::DontActivate);
+    if (id.IsInvalid()) {
+        impl.lastError = "failed to create body";
+        return {};
+    }
+    return {id.GetIndexAndSequenceNumber()};
+}
+
+bool IsAdded(const PhysicsWorld::Impl &impl, BodyId body) {
+    return body.IsValid() && impl.system.GetBodyInterface().IsAdded(JPH::BodyID(body.value));
+}
+
+bool CheckBodyPair(PhysicsWorld::Impl &impl, BodyId a, BodyId b) {
+    if (!IsAdded(impl, a) || !IsAdded(impl, b) || a.value == b.value) {
+        impl.lastError = "constraint requires two distinct live bodies";
+        return false;
+    }
+    return true;
+}
+
+void StepCharacter(PhysicsWorld::Impl &impl, CharacterEntry &entry) {
+    JPH::CharacterVirtual &character = *entry.character;
+    const CharacterSettings &settings = entry.settings;
+    const CharacterInput &input = entry.input;
+    JPH::TempAllocator &allocator = impl.tempAllocator;
+    const auto broadPhaseFilter = impl.system.GetDefaultBroadPhaseLayerFilter(kLayerMoving);
+    const auto objectFilter = impl.system.GetDefaultLayerFilter(kLayerMoving);
+    const JPH::BodyFilter bodyFilter;
+    const JPH::ShapeFilter shapeFilter;
+
+    if (input.crouch != entry.crouching) {
+        const JPH::Shape *target = input.crouch ? entry.crouchShape.GetPtr() : entry.standingShape.GetPtr();
+        const float maxPenetration = 1.5f * impl.system.GetPhysicsSettings().mPenetrationSlop;
+        if (character.SetShape(target, maxPenetration, broadPhaseFilter, objectFilter, bodyFilter, shapeFilter,
+                               allocator)) {
+            entry.crouching = input.crouch;
+        }
+    }
+
+    const JPH::Vec3 up = character.GetUp();
+    const JPH::Vec3 currentVelocity = character.GetLinearVelocity();
+    const JPH::Vec3 groundVelocity = character.GetGroundVelocity();
+    const bool onGround = character.GetGroundState() == JPH::CharacterVirtual::EGroundState::OnGround &&
+                          !character.IsSlopeTooSteep(character.GetGroundNormal());
+    const JPH::Vec3 horizontal(input.velocity.x, 0.0f, input.velocity.z);
+    JPH::Vec3 velocity;
+    if (onGround) {
+        velocity = groundVelocity + horizontal;
+        if (input.jump) {
+            velocity += up * settings.jumpSpeed;
+        }
+    } else {
+        velocity = up * currentVelocity.Dot(up) + horizontal;
+    }
+    const JPH::Vec3 gravity(0.0f, PhysicsWorld::Gravity, 0.0f);
+    velocity += gravity * PhysicsWorld::FixedDeltaSeconds;
+    character.SetLinearVelocity(velocity);
+
+    JPH::CharacterVirtual::ExtendedUpdateSettings updateSettings;
+    updateSettings.mStickToFloorStepDown = -up * 0.5f;
+    updateSettings.mWalkStairsStepUp = up * settings.maxStepHeight;
+    character.ExtendedUpdate(PhysicsWorld::FixedDeltaSeconds, gravity, updateSettings, broadPhaseFilter, objectFilter,
+                             bodyFilter, shapeFilter, allocator);
+
+    entry.input.jump = false;
+}
+
+} // namespace
+
+void PhysicsWorld::InitializeJolt() {
+    JPH::RegisterDefaultAllocator();
+    JPH::Factory::sInstance = new JPH::Factory();
+    JPH::RegisterTypes();
+}
+
+void PhysicsWorld::ShutdownJolt() {
+    JPH::UnregisterTypes();
+    delete JPH::Factory::sInstance;
+    JPH::Factory::sInstance = nullptr;
+}
+
+Quat Quat::FromAxisAngle(Vec3 axis, float radians) {
+    const float lengthSq = axis.x * axis.x + axis.y * axis.y + axis.z * axis.z;
+    if (lengthSq <= 1.0e-12f) {
+        return {};
+    }
+    const JPH::Quat q = JPH::Quat::sRotation(ToJolt(axis) / std::sqrt(lengthSq), radians);
+    return FromJolt(q);
+}
+
+PhysicsWorld::PhysicsWorld() : mImpl(std::make_unique<Impl>()) {}
+
+PhysicsWorld::~PhysicsWorld() = default;
+
+BodyId PhysicsWorld::AddBox(Vec3 halfExtents, const BodySettings &settings) {
+    if (halfExtents.x <= 0.0f || halfExtents.y <= 0.0f || halfExtents.z <= 0.0f) {
+        mImpl->lastError = "box half extents must be positive";
+        return {};
+    }
+    return AddShape(*mImpl, JPH::BoxShapeSettings(ToJolt(halfExtents)), settings, false);
+}
+
+BodyId PhysicsWorld::AddSphere(float radius, const BodySettings &settings) {
+    if (radius <= 0.0f) {
+        mImpl->lastError = "sphere radius must be positive";
+        return {};
+    }
+    return AddShape(*mImpl, JPH::SphereShapeSettings(radius), settings, false);
+}
+
+BodyId PhysicsWorld::AddCapsule(float halfHeight, float radius, const BodySettings &settings) {
+    if (radius <= 0.0f || halfHeight < 0.0f) {
+        mImpl->lastError = "capsule needs radius > 0 and half height >= 0";
+        return {};
+    }
+    return AddShape(*mImpl, JPH::CapsuleShapeSettings(halfHeight, radius), settings, false);
+}
+
+BodyId PhysicsWorld::AddConvexHull(const std::vector<Vec3> &points, const BodySettings &settings) {
+    if (points.size() < 4) {
+        mImpl->lastError = "convex hull needs at least 4 points";
+        return {};
+    }
+    JPH::Array<JPH::Vec3> joltPoints;
+    for (const Vec3 &point : points) {
+        joltPoints.push_back(ToJolt(point));
+    }
+    return AddShape(*mImpl, JPH::ConvexHullShapeSettings(joltPoints), settings, false);
+}
+
+BodyId PhysicsWorld::AddTriangleMesh(const std::vector<Vec3> &vertices, const std::vector<uint32_t> &indices,
+                                     const BodySettings &settings) {
+    if (vertices.empty() || indices.empty() || indices.size() % 3 != 0) {
+        mImpl->lastError = "triangle mesh needs vertices and a non-empty multiple of 3 indices";
+        return {};
+    }
+    JPH::VertexList joltVertices;
+    for (const Vec3 &vertex : vertices) {
+        joltVertices.push_back(JPH::Float3(vertex.x, vertex.y, vertex.z));
+    }
+    JPH::IndexedTriangleList joltTriangles;
+    for (size_t i = 0; i < indices.size(); i += 3) {
+        if (indices[i] >= vertices.size() || indices[i + 1] >= vertices.size() ||
+            indices[i + 2] >= vertices.size()) {
+            mImpl->lastError = "triangle mesh index out of range";
+            return {};
+        }
+        joltTriangles.push_back(JPH::IndexedTriangle(indices[i], indices[i + 1], indices[i + 2], 0));
+    }
+    // shortcut: mesh shapes are static-only (Jolt MustBeStatic); add decomposed dynamic proxies if destructible
+    // meshes are needed.
+    return AddShape(*mImpl, JPH::MeshShapeSettings(joltVertices, joltTriangles), settings, true);
+}
+
+BodyId PhysicsWorld::AddHeightField(const std::vector<float> &samples, uint32_t sampleCount, Vec3 offset, Vec3 scale,
+                                    const BodySettings &settings) {
+    if (sampleCount < 2 || samples.size() != size_t(sampleCount) * sampleCount) {
+        mImpl->lastError = "height field needs sampleCount >= 2 and sampleCount^2 samples";
+        return {};
+    }
+    // shortcut: height fields are static-only (Jolt MustBeStatic).
+    return AddShape(*mImpl, JPH::HeightFieldShapeSettings(samples.data(), ToJolt(offset), ToJolt(scale), sampleCount),
+                    settings, true);
+}
+
+Vec3 PhysicsWorld::GetPosition(BodyId body) const {
+    if (!body.IsValid()) {
+        return {};
+    }
+    return FromJolt(mImpl->system.GetBodyInterface().GetPosition(JPH::BodyID(body.value)));
+}
+
+Quat PhysicsWorld::GetRotation(BodyId body) const {
+    if (!body.IsValid()) {
+        return {};
+    }
+    return FromJolt(mImpl->system.GetBodyInterface().GetRotation(JPH::BodyID(body.value)));
+}
+
+Vec3 PhysicsWorld::GetLinearVelocity(BodyId body) const {
+    if (!body.IsValid()) {
+        return {};
+    }
+    return FromJolt(mImpl->system.GetBodyInterface().GetLinearVelocity(JPH::BodyID(body.value)));
+}
+
+Vec3 PhysicsWorld::GetAngularVelocity(BodyId body) const {
+    if (!body.IsValid()) {
+        return {};
+    }
+    return FromJolt(mImpl->system.GetBodyInterface().GetAngularVelocity(JPH::BodyID(body.value)));
+}
+
+void PhysicsWorld::SetLinearVelocity(BodyId body, Vec3 velocity) {
+    if (IsAdded(*mImpl, body)) {
+        JPH::BodyInterface &bodies = mImpl->system.GetBodyInterface();
+        bodies.SetLinearVelocity(JPH::BodyID(body.value), ToJolt(velocity));
+        bodies.ActivateBody(JPH::BodyID(body.value));
+    }
+}
+
+void PhysicsWorld::SetAngularVelocity(BodyId body, Vec3 velocity) {
+    if (IsAdded(*mImpl, body)) {
+        JPH::BodyInterface &bodies = mImpl->system.GetBodyInterface();
+        bodies.SetAngularVelocity(JPH::BodyID(body.value), ToJolt(velocity));
+        bodies.ActivateBody(JPH::BodyID(body.value));
+    }
+}
+
+RayHit PhysicsWorld::CastRay(Vec3 origin, Vec3 direction) const {
+    RayHit out;
+    if (!IsNonZero(direction)) {
+        return out;
+    }
+    const JPH::RRayCast ray(ToJoltR(origin), ToJolt(direction));
+    JPH::RayCastResult result;
+    if (!mImpl->system.GetNarrowPhaseQuery().CastRay(ray, result)) {
+        return out;
+    }
+    const JPH::RVec3 hitPosition = ray.GetPointOnRay(result.mFraction);
+    JPH::Vec3 normal = JPH::Vec3::sZero();
+    {
+        JPH::BodyLockRead lock(mImpl->system.GetBodyLockInterface(), result.mBodyID);
+        if (lock.Succeeded()) {
+            normal = lock.GetBody().GetWorldSpaceSurfaceNormal(result.mSubShapeID2, hitPosition);
+        }
+    }
+    out.hit = true;
+    out.point = FromJolt(hitPosition);
+    out.normal = FromJolt(normal);
+    out.body = {result.mBodyID.GetIndexAndSequenceNumber()};
+    out.fraction = result.mFraction;
+    return out;
+}
+
+ShapeCastHit PhysicsWorld::CastShape(float radius, Vec3 origin, Vec3 direction) const {
+    ShapeCastHit out;
+    if (radius <= 0.0f || !IsNonZero(direction)) {
+        return out;
+    }
+    JPH::ShapeSettings::ShapeResult shape = JPH::SphereShapeSettings(radius).Create();
+    if (shape.HasError()) {
+        mImpl->lastError = shape.GetError();
+        return out;
+    }
+    const JPH::RShapeCast cast(shape.Get(), JPH::Vec3::sReplicate(1.0f), JPH::RMat44::sTranslation(ToJoltR(origin)),
+                               ToJolt(direction));
+    JPH::ShapeCastSettings settings;
+    JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> collector;
+    mImpl->system.GetNarrowPhaseQuery().CastShape(cast, settings, JPH::RVec3::sZero(), collector);
+    if (!collector.HadHit()) {
+        return out;
+    }
+    const JPH::ShapeCastResult &hit = collector.mHit;
+    out.hit = true;
+    out.point = FromJolt(hit.mContactPointOn2);
+    out.normal = FromJolt(-hit.mPenetrationAxis.Normalized());
+    out.body = {hit.mBodyID2.GetIndexAndSequenceNumber()};
+    out.fraction = hit.mFraction;
+    return out;
+}
+
+bool PhysicsWorld::AddHinge(BodyId body1, BodyId body2, Vec3 anchor, Vec3 hingeAxis, Vec3 normalAxis, float limitsMin,
+                            float limitsMax) {
+    if (!CheckBodyPair(*mImpl, body1, body2)) {
+        return false;
+    }
+    if (!IsNonZero(hingeAxis) || !IsNonZero(normalAxis) || !IsPerpendicular(hingeAxis, normalAxis)) {
+        mImpl->lastError = "hinge axis and normal axis must be non-zero and perpendicular";
+        return false;
+    }
+    JPH::HingeConstraintSettings settings;
+    settings.mSpace = JPH::EConstraintSpace::WorldSpace;
+    settings.mPoint1 = settings.mPoint2 = ToJoltR(anchor);
+    settings.mHingeAxis1 = settings.mHingeAxis2 = ToJolt(hingeAxis).Normalized();
+    settings.mNormalAxis1 = settings.mNormalAxis2 = ToJolt(normalAxis).Normalized();
+    settings.mLimitsMin = std::clamp(limitsMin, -JPH::JPH_PI, 0.0f);
+    settings.mLimitsMax = std::clamp(limitsMax, 0.0f, JPH::JPH_PI);
+    JPH::BodyInterface &bodies = mImpl->system.GetBodyInterface();
+    JPH::TwoBodyConstraint *constraint =
+        bodies.CreateConstraint(&settings, JPH::BodyID(body1.value), JPH::BodyID(body2.value));
+    if (constraint == nullptr) {
+        mImpl->lastError = "failed to create hinge constraint";
+        return false;
+    }
+    mImpl->system.AddConstraint(constraint);
+    return true;
+}
+
+bool PhysicsWorld::AddFixed(BodyId body1, BodyId body2, Vec3 anchor) {
+    if (!CheckBodyPair(*mImpl, body1, body2)) {
+        return false;
+    }
+    JPH::FixedConstraintSettings settings;
+    settings.mSpace = JPH::EConstraintSpace::WorldSpace;
+    settings.mAutoDetectPoint = false;
+    settings.mPoint1 = settings.mPoint2 = ToJoltR(anchor);
+    settings.mAxisX1 = settings.mAxisX2 = JPH::Vec3::sAxisX();
+    settings.mAxisY1 = settings.mAxisY2 = JPH::Vec3::sAxisY();
+    JPH::BodyInterface &bodies = mImpl->system.GetBodyInterface();
+    JPH::TwoBodyConstraint *constraint =
+        bodies.CreateConstraint(&settings, JPH::BodyID(body1.value), JPH::BodyID(body2.value));
+    if (constraint == nullptr) {
+        mImpl->lastError = "failed to create fixed constraint";
+        return false;
+    }
+    mImpl->system.AddConstraint(constraint);
+    return true;
+}
+
+bool PhysicsWorld::AddSwingTwist(BodyId body1, BodyId body2, Vec3 anchor, Vec3 twistAxis, Vec3 planeAxis,
+                                 float swingConeAngle, float twistMin, float twistMax) {
+    if (!CheckBodyPair(*mImpl, body1, body2)) {
+        return false;
+    }
+    if (!IsNonZero(twistAxis) || !IsNonZero(planeAxis) || !IsPerpendicular(twistAxis, planeAxis)) {
+        mImpl->lastError = "swing-twist axis and plane axis must be non-zero and perpendicular";
+        return false;
+    }
+    JPH::SwingTwistConstraintSettings settings;
+    settings.mSpace = JPH::EConstraintSpace::WorldSpace;
+    settings.mPosition1 = settings.mPosition2 = ToJoltR(anchor);
+    settings.mTwistAxis1 = settings.mTwistAxis2 = ToJolt(twistAxis).Normalized();
+    settings.mPlaneAxis1 = settings.mPlaneAxis2 = ToJolt(planeAxis).Normalized();
+    settings.mSwingType = JPH::ESwingType::Cone;
+    const float cone = std::clamp(swingConeAngle, 0.0f, JPH::JPH_PI);
+    settings.mNormalHalfConeAngle = cone;
+    settings.mPlaneHalfConeAngle = cone;
+    settings.mTwistMinAngle = std::clamp(twistMin, -JPH::JPH_PI, 0.0f);
+    settings.mTwistMaxAngle = std::clamp(twistMax, 0.0f, JPH::JPH_PI);
+    JPH::BodyInterface &bodies = mImpl->system.GetBodyInterface();
+    JPH::TwoBodyConstraint *constraint =
+        bodies.CreateConstraint(&settings, JPH::BodyID(body1.value), JPH::BodyID(body2.value));
+    if (constraint == nullptr) {
+        mImpl->lastError = "failed to create swing-twist constraint";
+        return false;
+    }
+    mImpl->system.AddConstraint(constraint);
+    return true;
+}
+
+CharacterId PhysicsWorld::AddCharacter(const CharacterSettings &settings) {
+    if (settings.radius <= 0.0f || settings.standingHeight < 0.0f || settings.crouchHeight < 0.0f ||
+        settings.crouchHeight > settings.standingHeight || settings.maxSlopeAngleDegrees <= 0.0f ||
+        settings.maxSlopeAngleDegrees >= 90.0f || settings.maxStepHeight < 0.0f || settings.mass <= 0.0f) {
+        mImpl->lastError = "invalid character settings";
+        return {};
+    }
+    auto makeShape = [&](float cylinderHeight) -> JPH::RefConst<JPH::Shape> {
+        JPH::RotatedTranslatedShapeSettings shape(
+            JPH::Vec3(0.0f, 0.5f * cylinderHeight + settings.radius, 0.0f), JPH::Quat::sIdentity(),
+            new JPH::CapsuleShape(0.5f * cylinderHeight, settings.radius));
+        JPH::ShapeSettings::ShapeResult result = shape.Create();
+        if (result.HasError()) {
+            mImpl->lastError = result.GetError();
+            return nullptr;
+        }
+        return result.Get();
+    };
+    auto entry = std::make_unique<CharacterEntry>();
+    entry->standingShape = makeShape(settings.standingHeight);
+    entry->crouchShape = makeShape(settings.crouchHeight);
+    if (entry->standingShape == nullptr || entry->crouchShape == nullptr) {
+        return {};
+    }
+    JPH::CharacterVirtualSettings characterSettings;
+    characterSettings.mShape = entry->standingShape;
+    characterSettings.mSupportingVolume = JPH::Plane(JPH::Vec3::sAxisY(), -settings.radius);
+    characterSettings.mMaxSlopeAngle = settings.maxSlopeAngleDegrees * JPH::JPH_PI / 180.0f;
+    characterSettings.mMass = settings.mass;
+    entry->settings = settings;
+    entry->character = new JPH::CharacterVirtual(&characterSettings, ToJoltR(settings.position),
+                                                 JPH::Quat::sIdentity(), &mImpl->system);
+    mImpl->characters.push_back(std::move(entry));
+    return {uint32_t(mImpl->characters.size() - 1)};
+}
+
+void PhysicsWorld::SetCharacterInput(CharacterId character, const CharacterInput &input) {
+    if (!character.IsValid() || character.value >= mImpl->characters.size()) {
+        return;
+    }
+    CharacterEntry &entry = *mImpl->characters[character.value];
+    entry.input = input;
+    entry.input.velocity.y = 0.0f;
+}
+
+CharacterState PhysicsWorld::GetCharacterState(CharacterId character) const {
+    CharacterState state;
+    if (!character.IsValid() || character.value >= mImpl->characters.size()) {
+        return state;
+    }
+    const CharacterEntry &entry = *mImpl->characters[character.value];
+    const JPH::CharacterVirtual &virtualCharacter = *entry.character;
+    state.position = FromJolt(virtualCharacter.GetPosition());
+    state.velocity = FromJolt(virtualCharacter.GetLinearVelocity());
+    state.onGround = virtualCharacter.GetGroundState() == JPH::CharacterVirtual::EGroundState::OnGround &&
+                     !virtualCharacter.IsSlopeTooSteep(virtualCharacter.GetGroundNormal());
+    state.crouching = entry.crouching;
+    return state;
+}
+
+void PhysicsWorld::StepFixed() {
+    for (const std::unique_ptr<CharacterEntry> &entry : mImpl->characters) {
+        StepCharacter(*mImpl, *entry);
+    }
+    mImpl->system.Update(float(kFixedDelta), 1, &mImpl->tempAllocator, &mImpl->jobSystem);
+}
+
+void PhysicsWorld::Advance(float deltaSeconds) {
+    if (deltaSeconds <= 0.0f) {
+        return;
+    }
+    mImpl->accumulator += double(deltaSeconds);
+    // 1e-9 absorbs binary rounding of 1/60 so 1.0 s runs 60 ticks, not 59.
+    while (mImpl->accumulator + 1.0e-9 >= kFixedDelta) {
+        mImpl->accumulator = std::max(0.0, mImpl->accumulator - kFixedDelta);
+        StepFixed();
+    }
+}
+
+const std::string &PhysicsWorld::GetLastError() const { return mImpl->lastError; }
+
+} // namespace openck

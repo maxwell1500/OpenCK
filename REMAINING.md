@@ -58,7 +58,7 @@
     via pinned FetchContent/vendored tags; `OPENCK_BUILD_ENGINE` option in `CMakeLists.txt`.
   - Gate: `openck_engine.exe --version`, `--headless-ticks 180`, `test_engine_m0.exe`,
     `dumpbin /dependents` shows **0 `Qt6*.dll`**.
-- [ ] **M1 — Jolt Physics Core & `CharacterVirtual`**
+- [x] **M1 — Jolt Physics Core & `CharacterVirtual`** *(DONE 2026-12-20 — notes below)*
   - `engine/physics/PhysicsWorld` (layers, fixed-timestep, `CharacterVirtual`
     stairs/slopes/jump/crouch, `CastRay`/`CastShape`, box/sphere/capsule/convex/mesh/heightfield
     rigid bodies, hinge/fixed/swing-twist constraints).
@@ -96,48 +96,94 @@
     preserve `GameOwnershipGuard` anti-piracy blocking (`exit 2`), bump `VERSION 3.0.0`,
     pass CI + isolated `C:\Windows\System32` PATH launch, tag `v3.0.0`.
 
-### Active Paste-Ready Worker Prompt — Milestone `M1`
+### Active Paste-Ready Worker Prompt — Milestone `M2`
 
 When starting a fresh session or handing work to a cheaper model, paste the block
 below. After it finishes, have a reviewer session verify the diff, build, tests,
-and `dumpbin /dependents`, check off `M1` above, and replace this block with `M2`.
+and `dumpbin /dependents`, check off `M2` above, and replace this block with `M3`.
 
 ```text
-TASK: OpenCK v3.0 Milestone M1 — Jolt Physics Core & `CharacterVirtual`
+TASK: OpenCK v3.0 Milestone M2 — Real `bhk*`/`hknp` Collision Translator & NIF Collision Writer
 
 Repo root: C:\Users\max\Projects\OpenCK\openck
 Build dir: C:\Users\max\Projects\OpenCK\build
 
 STRICT ANTI-FAKE RULES:
-1. Do NOT link ANY Qt6 library (Qt6Core, Qt6Gui, Qt6Widgets, Qt6OpenGL, etc.) into `openck_engine` or its tests.
+1. Do NOT link ANY Qt6 library (Qt6Core, Qt6Gui, Qt6Widgets, Qt6OpenGL, etc.) into `openck_engine` or its engine tests.
 2. Do NOT write stubs pretending Jolt/SDL2 exist. Use the pinned FetchContent deps already wired in `openck/engine/CMakeLists.txt` (Jolt Physics v5.2.0, SDL2 release-2.30.11, Dear ImGui v1.91.5).
-3. Keep scope to `openck/engine/physics/` (new), `openck/engine/tests/test_physics_jolt.cpp` (new), `openck/engine/CMakeLists.txt`, and `openck/engine/src/main.cpp` only if wiring requires it. Do not touch the Qt editor sources.
+3. Keep scope to `openck/engine/physics/` (pure C++17 translator, zero Qt/SDL/ImGui), `openck/engine/tests/test_bhk_to_jolt.cpp` (new), `openck/engine/CMakeLists.txt`, and `openck/libs/files/nif/nifblockfile.{hpp,cpp}` only for real collision emission. Do not touch unrelated Qt editor sources.
 4. Do NOT commit or push git changes.
 5. Report every failure, warning, or skipped check honestly.
 
 DELIVERABLES:
-1. `openck/engine/physics/PhysicsWorld.{hpp,cpp}` (pure C++17, Jolt only, zero Qt/SDL/ImGui):
-   - Object/broad-phase layers, fixed 1/60 s timestep with accumulator, gravity (0, -9.81, 0).
-   - Rigid bodies: box, sphere, capsule, convex hull, triangle mesh, heightfield; static + dynamic.
-   - `CastRay` and `CastShape` queries returning hit point, normal, and body.
-   - Constraints: hinge (with angular limits), fixed, swing-twist.
-   - `CharacterVirtual` controller: walk, stair step-up, slope limit, jump, crouch.
-   - Reuse it from `openck_engine` and the tests; keep `test_engine_m0` passing.
-2. `openck/engine/tests/test_physics_jolt.cpp`: standalone executable (NO QtTest) registered via `add_test(...)`, exits 0 on pass and non-zero on fail:
-   - gravity drop kinematics (g = -9.81) within tolerance; box/sphere/capsule/convex/mesh/heightfield body creation sanity.
-   - CharacterVirtual walks up a slope, is blocked by a wall, jumps, crouches, climbs stairs.
-   - CastRay against a triangle returns the expected hit point and face normal.
-   - hinged door rotates and stops at its angular limit.
-   - fixed and swing-twist constraints hold their anchors/axes.
-3. Wire into `openck/engine/CMakeLists.txt`; build `openck_engine`, `test_engine_m0`, and `test_physics_jolt` in `C:\Users\max\Projects\OpenCK\build` (`RelWithDebInfo`).
+1. Real collision translator (`openck/engine/physics/BhkToJolt.{hpp,cpp}`, pure C++17, Jolt-only):
+   - Translate `bhkCollisionObject`, `bhkRigidBody` (and `bhkRigidBodyT`), `bhkBoxShape`,
+     `bhkSphereShape`, `bhkCapsuleShape`, `bhkConvexVerticesShape`,
+     `bhkMoppBvTreeShape`/`bhkCompressedMeshShape`, and existing `HknpPhysicsSystem` (`hknp`)
+     convex shapes into Jolt shapes (box/sphere/capsule/convex hull/mesh).
+   - Plain POD descriptor API at the engine boundary; no Qt types in `engine/physics/`.
+   - Reuse `PhysicsWorld`/Jolt shapes from M1; keep `test_engine_m0` and `test_physics_jolt` passing.
+2. Real collision writer: `NifBlockFile::saveGamebryoStaticMesh` emits `bhkCollisionObject`,
+   `bhkRigidBody` and matching bhk shape blocks using the existing Gamebryo walkers/layout
+   in `libs/files/nif/nifblockfile.cpp` (see `bhkRigidBody`, `bhkCollisionObject` handling).
+3. `openck/engine/tests/test_bhk_to_jolt.cpp`: standalone executable (NO QtTest) registered via
+   `add_test(...)`, exits 0 on pass and non-zero on fail:
+   - box/sphere/capsule/convex hull/compressed mesh/hknp descriptors convert cleanly to Jolt
+     shapes and collide/cast rays correctly through `PhysicsWorld`.
+   - malformed/unsupported blocks fail cleanly (no crash, error reported).
+4. Wire into `openck/engine/CMakeLists.txt`; build `openck_engine`, `test_engine_m0`,
+   `test_physics_jolt`, and `test_bhk_to_jolt` in `C:\Users\max\Projects\OpenCK\build` (`RelWithDebInfo`).
+5. Blender gate: generate starter `.nif`(s) via the existing exporter, import with
+   Blender 4.2.5 + `io_scene_niftools` v0.1.1 and verify collision blocks import intact
+   (document the exact command and output).
 
 REQUIRED VERIFICATION (run and paste exact stdout):
-1. `.\build\bin\RelWithDebInfo\test_physics_jolt.exe`
-2. `.\build\bin\RelWithDebInfo\test_engine_m0.exe`
-3. `.\build\bin\RelWithDebInfo\openck_engine.exe --headless-ticks 180`
-4. `dumpbin /dependents .\build\bin\RelWithDebInfo\openck_engine.exe` (must show ZERO `Qt6*.dll` dependencies!)
-5. `git -C openck status --short`
+1. `.\build\bin\RelWithDebInfo\test_bhk_to_jolt.exe`
+2. `.\build\bin\RelWithDebInfo\test_physics_jolt.exe`
+3. `.\build\bin\RelWithDebInfo\test_engine_m0.exe`
+4. `.\build\bin\RelWithDebInfo\openck_engine.exe --headless-ticks 180`
+5. `dumpbin /dependents .\build\bin\RelWithDebInfo\openck_engine.exe` (must show ZERO `Qt6*.dll` dependencies!)
+6. Blender 4.2.5 + `io_scene_niftools` v0.1.1 import check output
+7. `git -C openck status --short`
 ```
+
+### 2026-12-20 — M1 complete: Jolt Physics Core & `CharacterVirtual`
+
+- `openck/engine/physics/PhysicsWorld.{hpp,cpp}` (pure C++17, Jolt-only; built as the
+  `openck_physics` static library): static/moving object + broad-phase layers, fixed
+  1/60 s step with double-precision accumulator (`Advance()`), gravity `(0, -9.81, 0)`.
+- Rigid bodies: box, sphere, capsule, convex hull, triangle mesh, height field.
+  Mesh/height-field bodies are static-only because Jolt requires `MustBeStatic`;
+  dynamic requests are rejected and reported via `GetLastError()`.
+- Queries: `CastRay` (point, surface normal, body, fraction) and sphere-sweep
+  `CastShape` (contact point on surface, normal, body, fraction).
+- Constraints: hinge (with angular limits), fixed, swing-twist (swing cone + twist
+  limits); invalid axes/body pairs are rejected instead of asserting.
+- `CharacterVirtual` controller: standing/crouching capsule shapes, horizontal walk,
+  stair step-up (`mWalkStairsStepUp`), 50 deg slope limit, jump, crouch (standing up is
+  blocked under low ceilings). Inputs are consumed per fixed step.
+- `openck/engine/src/main.cpp` now reuses `openck::PhysicsWorld` and no longer includes
+  Jolt headers; `test_engine_m0.cpp` is untouched and still passes.
+- `openck/engine/tests/test_physics_jolt.cpp` (standalone, no QtTest; CTest
+  `test_physics_jolt`): 129 checks, all pass — gravity drop `y=5.0133` (semi-implicit
+  `5.01325`), `vy=-9.810`; box/sphere/capsule/convex/mesh/heightfield creation, fall/rest
+  and ray sanity; CastRay on a triangle hits `(0.20, 0.00, 0.20)` normal `(0, 1, 0)`;
+  sphere CastShape fraction `0.350` normal `(-1, 0, 0)`; hinged door stops at `0.985 rad`
+  (limit `1.00`, max `1.006`); fixed anchor holds `(1.000, 5.000, 0.000)`; swing-twist
+  twist `0.500 rad` (limit `0.50`) and swing `0.334 rad` (cone `0.40`) with anchor held;
+  character walks 20 deg slope to `(7.118, 2.065)`, is stopped by 60 deg slope (`x=1.315,
+  y=0.000`) and wall (`x=3.430`), jumps `1.233 m` and lands, stays crouched under a
+  ceiling (stand blocked) and releases outside, climbs 5 stairs to `y=1.000`.
+- Verified 2026-12-20 (RelWithDebInfo, VS 2022 BuildTools 14.44): `test_physics_jolt.exe`
+  `PASS: all 129 checks passed` exit 0; `test_engine_m0.exe` PASS exit 0;
+  `openck_engine.exe --headless-ticks 180` -> `final box Y: 0.5000`,
+  `final box velocity Y: 0.0000`, PASS exit 0; `ctest -C RelWithDebInfo -R
+  "test_physics_jolt|test_engine_m0"` 2/2 passed; `dumpbin /dependents` on
+  `openck_engine.exe` shows zero `Qt6*.dll` (OPENGL32/KERNEL32/USER32/GDI32/WINMM/IMM32/
+  ole32/OLEAUT32/VERSION/ADVAPI32/SETUPAPI/SHELL32 + MSVC CRT, no SDL2.dll).
+  Shortcuts/limits: `Advance()` accumulator is uncapped; `CastShape` sweeps a sphere
+  only; mesh/height-field dynamic bodies are not supported by Jolt; character has no
+  inner rigid body so it cannot push dynamic props.
 
 ### 2026-12-20 — M0 complete: non-Qt `openck_engine` skeleton
 

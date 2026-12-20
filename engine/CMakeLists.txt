@@ -44,6 +44,11 @@ FetchContent_MakeAvailable(imgui)
 
 find_package(OpenGL REQUIRED)
 
+add_library(openck_physics STATIC physics/PhysicsWorld.cpp)
+target_include_directories(openck_physics PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/physics)
+target_compile_definitions(openck_physics PRIVATE NOMINMAX)
+target_link_libraries(openck_physics PUBLIC Jolt)
+
 add_executable(openck_engine
     src/main.cpp
     ${imgui_SOURCE_DIR}/imgui.cpp
@@ -58,12 +63,17 @@ target_include_directories(openck_engine PRIVATE
     ${imgui_SOURCE_DIR}/backends
 )
 target_compile_definitions(openck_engine PRIVATE SDL_MAIN_HANDLED NOMINMAX)
-target_link_libraries(openck_engine PRIVATE Jolt SDL2::SDL2-static OpenGL::GL)
+target_link_libraries(openck_engine PRIVATE openck_physics SDL2::SDL2-static OpenGL::GL)
 
 add_executable(test_engine_m0 tests/test_engine_m0.cpp)
 target_compile_definitions(test_engine_m0 PRIVATE NOMINMAX)
 target_link_libraries(test_engine_m0 PRIVATE Jolt)
 
+add_executable(test_physics_jolt tests/test_physics_jolt.cpp)
+target_compile_definitions(test_physics_jolt PRIVATE NOMINMAX)
+target_link_libraries(test_physics_jolt PRIVATE openck_physics)
+
 if(BUILD_TESTS)
     add_test(NAME test_engine_m0 COMMAND test_engine_m0)
+    add_test(NAME test_physics_jolt COMMAND test_physics_jolt)
 endif()
