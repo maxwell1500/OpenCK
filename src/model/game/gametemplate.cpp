@@ -16,6 +16,7 @@
 #include "../../../libs/files/esm/glob.hpp"
 #include "../../../libs/files/esm/inforecord.hpp"
 #include "../../../libs/files/esm/npcrecord.hpp"
+#include "../../../libs/files/esm/pexwriter.hpp"
 #include "../../../libs/files/esm/questrecord.hpp"
 #include "../../../libs/files/esm/refrecord.hpp"
 #include "../../../libs/files/esm/scriptrecord.hpp"
@@ -2087,6 +2088,13 @@ GameTemplateResult GameTemplate::populateData(Data& data,
         sp.cost = cost;
         sp.spellType = spellType;
         sp.hasSpit = true;
+        if (config.schemaFormat == GameFormat::Game::Skyrim
+            || config.schemaFormat == GameFormat::Game::Fallout4
+            || config.schemaFormat == GameFormat::Game::Starfield)
+        {
+            // Skyrim SE / FO4 / Starfield SPIT is 36 bytes (12 base + 24 extra).
+            sp.spitExtra = QByteArray(24, '\0');
+        }
         data.addSpell(sp);
         return sp.formId;
     };
@@ -2234,6 +2242,36 @@ GameTemplateResult GameTemplate::populateData(Data& data,
                       : QStringLiteral("Return to Cmdr. Vance on the Orbital Command Deck."),
             QStringLiteral("Quest completed.")
         };
+        if (config.schemaFormat == GameFormat::Game::Skyrim
+            || config.schemaFormat == GameFormat::Game::Fallout4
+            || config.schemaFormat == GameFormat::Game::Starfield)
+        {
+            // Real Skyrim SE DNAM (12 bytes): flags=0x0111 (StartGameEnabled|AllowRepeatedStages),
+            // priority=50, unused=0, questType=1 (MainQuest).
+            QByteArray dnam(12, '\0');
+            const quint16 qFlags = 0x0111;
+            const quint8 qPriority = 50;
+            const quint32 qType = 1;
+            std::memcpy(dnam.data() + 0, &qFlags, 2);
+            std::memcpy(dnam.data() + 2, &qPriority, 1);
+            std::memcpy(dnam.data() + 8, &qType, 4);
+            q.rawSubRecords.append(RawSubRecord{ NAME('DNAM'), dnam });
+
+            // Real Skyrim SE objectives: QOBJ(u16) + FNAM(u32) + NNAM(ZString).
+            auto appendObjective = [&](quint16 objIndex, const QString& text) {
+                QByteArray qobj(2, '\0');
+                std::memcpy(qobj.data(), &objIndex, 2);
+                q.rawSubRecords.append(RawSubRecord{ NAME('QOBJ'), qobj });
+                q.rawSubRecords.append(RawSubRecord{ NAME('FNAM'), QByteArray(4, '\0') });
+                q.rawSubRecords.append(RawSubRecord{ NAME('NNAM'), makeZBytes(text) });
+            };
+            appendObjective(10, isFantasy
+                ? QStringLiteral("Defeat the Ashblade Marauder in Ironvault Catacomb")
+                : QStringLiteral("Neutralize Rogue Unit Prime in the Reactor Core"));
+            appendObjective(20, isFantasy
+                ? QStringLiteral("Return to Elder Alaric at Sunforge Keep")
+                : QStringLiteral("Report back to Cmdr. Vance on the Orbital Command Deck"));
+        }
         data.addQuest(q);
         return q.formId;
     }();
@@ -2258,6 +2296,68 @@ GameTemplateResult GameTemplate::populateData(Data& data,
         info.hasTloi = true;
         info.conditions.append(cond);
         info.scriptFragment = fragment;
+        if (!fragment.isEmpty()
+            && (config.schemaFormat == GameFormat::Game::Skyrim
+                || config.schemaFormat == GameFormat::Game::Fallout4))
+        {
+            const QString scriptName = QStringLiteral("TIF__") + infoEdid;
+            const QString fragFuncName = QStringLiteral("Fragment_0");
+            const quint16 pexGameId = (config.schemaFormat == GameFormat::Game::Fallout4) ? 2 : 1;
+            const VmadData fragVmad = Papyrus::PexWriter::buildTopicInfoFragmentVmad(
+                scriptName, fragFuncName, 5, 2);
+            info.rawSubRecords.append(RawSubRecord{ NAME('VMAD'), VmadData::pack(fragVmad) });
+
+            if (!config.outputDataDir.isEmpty())
+            {
+                const QString pscPath = QDir(config.outputDataDir).filePath(
+                    QStringLiteral("Scripts/Source/%1.psc").arg(scriptName));
+                const QString pexPath = QDir(config.outputDataDir).filePath(
+                    QStringLiteral("Scripts/%1.pex").arg(scriptName));
+                QDir().mkpath(QFileInfo(pscPath).absolutePath());
+                QFile pscFile(pscPath);
+                if (pscFile.open(QIODevice::WriteOnly | QIODevice::Truncate))
+                {
+                    const QString pscText = QStringLiteral(
+                        "Scriptname %1 Extends TopicInfo Hidden\n\n"
+                        "Function %2(ObjectReference akSpeakerRef)\n"
+                        ";BEGIN CODE\n%3\n;END CODE\n"
+                        "EndFunction\n").arg(scriptName, fragFuncName, fragment);
+                    pscFile.write(pscText.toUtf8());
+                }
+
+                Papyrus::PexScriptSpec spec;
+                spec.gameId = pexGameId;
+                spec.scriptName = scriptName;
+                spec.parentClass = QStringLiteral("TopicInfo");
+                spec.sourceFileName = scriptName + QStringLiteral(".psc");
+                spec.author = config.author.isEmpty() ? QStringLiteral("OpenCK Creator") : config.author;
+                spec.machine = QStringLiteral("OpenCK");
+
+                Papyrus::PexFunction fn;
+                fn.name = fragFuncName;
+                fn.returnType = QStringLiteral("None");
+                fn.params.append({ QStringLiteral("akSpeakerRef"), QStringLiteral("ObjectReference") });
+                Papyrus::PexInstr callInstr;
+                callInstr.opcode = Papyrus::PexWriter::opcodeCallStatic();
+                Papyrus::PexArg cArg; cArg.type = Papyrus::PexArg::Ident; cArg.strVal = QStringLiteral("Debug");
+                Papyrus::PexArg mArg; mArg.type = Papyrus::PexArg::Ident; mArg.strVal = QStringLiteral("Notification");
+                Papyrus::PexArg dArg; dArg.type = Papyrus::PexArg::Ident; dArg.strVal = QStringLiteral("::nonevar");
+                Papyrus::PexArg nArg; nArg.type = Papyrus::PexArg::Int;   nArg.intVal = 1;
+                Papyrus::PexArg sArg; sArg.type = Papyrus::PexArg::String; sArg.strVal = fragment;
+                callInstr.args = { cArg, mArg, dArg, nArg, sArg };
+                fn.instructions.append(callInstr);
+                Papyrus::PexInstr retInstr;
+                retInstr.opcode = Papyrus::PexWriter::opcodeReturn();
+                Papyrus::PexArg nullArg; nullArg.type = Papyrus::PexArg::Null;
+                retInstr.args = { nullArg };
+                fn.instructions.append(retInstr);
+                spec.functions.append(fn);
+
+                QString pexErr;
+                if (!Papyrus::PexWriter::savePexFile(pexPath, spec, &pexErr))
+                    result.warnings.append(QStringLiteral("Failed to write PEX '%1': %2").arg(pexPath, pexErr));
+            }
+        }
         data.addInfo(info);
 
         DialRecord dial;

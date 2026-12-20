@@ -1365,6 +1365,38 @@ GameExportResult GameExporter::exportGame(const GameExportOptions& options,
             copiedLower.insert(key);
             ++result.assetsCopied;
         }
+
+        // Also bundle creator-authored compiled Papyrus scripts (.pex) and optional sources (.psc).
+        const QString scriptsDir = srcDir.filePath(QStringLiteral("Scripts"));
+        if (QDir(scriptsDir).exists())
+        {
+            QDirIterator sIt(scriptsDir, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+            while (sIt.hasNext())
+            {
+                sIt.next();
+                const QFileInfo sfi = sIt.fileInfo();
+                if (sfi.isSymLink())
+                    continue;
+                const QString ext = sfi.suffix().toLower();
+                if (ext != QLatin1String("pex") && ext != QLatin1String("psc"))
+                    continue;
+                if (isBlockedRetailPackageFile(sfi.fileName()))
+                    continue;
+                const QString rel = srcDir.relativeFilePath(sfi.absoluteFilePath());
+                const QString key = rel.toLower();
+                if (copiedLower.contains(key))
+                    continue;
+                const QString dstScript = QDir(outputDataDirPath).filePath(rel);
+                QString copyErr;
+                if (!copyFileOverwrite(sfi.absoluteFilePath(), dstScript, &copyErr))
+                {
+                    result.warnings.append(copyErr);
+                    continue;
+                }
+                copiedLower.insert(key);
+                ++result.assetsCopied;
+            }
+        }
     }
 
     // Post-copy verification: guarantee 0 .bsa, 0 .ba2, and 0 reserved retail masters exist in <outputDir>/Data/.

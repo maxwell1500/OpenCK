@@ -126,14 +126,19 @@ void NpcRecord::save(ESMWriter& esm) const
 
     esm.writeSubZString('EDID', editorId);
     components.saveAll(esm);
-    esm.writeSubData<quint32>('RNAM', race);
-    esm.writeSubData<quint32>('CNAM', class_);
+    if (race != 0)
+        esm.writeSubData<quint32>('RNAM', race);
+    if (class_ != 0)
+        esm.writeSubData<quint32>('CNAM', class_);
     if (!factionIds.isEmpty())
     {
         for (quint32 f : factionIds)
-            esm.writeSubData<quint32>('ANAM', f);
+        {
+            if (f != 0)
+                esm.writeSubData<quint32>('ANAM', f);
+        }
     }
-    else
+    else if (faction != 0)
     {
         esm.writeSubData<quint32>('ANAM', faction);
     }
