@@ -110,7 +110,7 @@ void SpellRecord::save(ESMWriter& esm) const
         esm.endSubRecord();
     };
 
-    bool wroteEdid = false, wroteFlags = false, wroteSpit = false, wroteSnam = false;
+    bool wroteEdid = false, wroteFlags = false, wroteSpit = false, wroteSnam = false, wroteFull = false;
     for (NAME sub : loadOrder)
     {
         switch (sub)
@@ -137,13 +137,35 @@ void SpellRecord::save(ESMWriter& esm) const
                 break;
             default:
                 if (!components.writeSubrecord(sub, esm))
-                    replay.write(sub, esm);
+                {
+                    if (replay.write(sub, esm) && sub == NAME('FULL'))
+                        wroteFull = true;
+                }
                 break;
         }
     }
 
     if (!wroteEdid && !editorId.isEmpty())
         esm.writeSubZString('EDID', editorId);
+    if (!wroteFull && !esm.wroteFullInCurrentRecord() && (loadOrder.isEmpty() || !fullName.isEmpty()))
+    {
+        bool hasRawFull = false;
+        for (const auto& raw : rawSubRecords)
+        {
+            if (raw.name == NAME('FULL'))
+            {
+                hasRawFull = true;
+                break;
+            }
+        }
+        if (!hasRawFull)
+        {
+            if (nameComp)
+                components.saveAll(esm);
+            else if (!fullName.isEmpty())
+                esm.writeSubZString('FULL', fullName);
+        }
+    }
     if (!wroteFlags && hasFlags)
         writeFlags();
     if (!wroteSpit && (hasSpit || spellType != 0 || cost != 0 || flags != 0))
