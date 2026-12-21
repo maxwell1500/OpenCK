@@ -1,0 +1,69 @@
+// OpenCK v3.0: zero-Qt game world loader (game.json -> ESM -> NIFs -> Jolt bodies + CharacterVirtual).
+#pragma once
+
+#include "BhkToJolt.hpp"
+#include "PhysicsWorld.hpp"
+#include "io/EsmReader.hpp"
+#include "io/GameManifest.hpp"
+#include "io/NifReader.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace openck {
+
+struct GameModel {
+    std::string path;         // resolved absolute path
+    std::string relativePath; // MODL path from ESM
+    NifModel nif;
+};
+
+struct GameInstance {
+    size_t modelIndex = 0;
+    std::string refEditorId;
+    std::string baseEditorId;
+    std::string baseType;
+    bool dynamic = false;
+    bool bhkCollision = false;
+    Vec3 position{}; // engine-space model origin (updated from body when dynamic)
+    Quat rotation{}; // engine-space model rotation
+    BodyId body;
+    Vec3 bodyToModelPos{}; // local offset from body pose to model origin
+    Quat bodyToModelRot{}; // local rotation from body pose to model rotation
+};
+
+struct GameCell {
+    std::string editorId;
+    std::string name;
+    std::vector<GameInstance> instances;
+};
+
+struct GameWorld {
+    GameManifest manifest;
+    EsmPlugin esm;
+    std::vector<GameModel> models;
+    GameCell cell;
+    PhysicsWorld physics;
+    CharacterId player;
+    size_t esmRefCount = 0;
+    size_t resolvedRefCount = 0;
+    size_t skippedRefCount = 0;
+    size_t staticBodies = 0;
+    size_t dynamicBodies = 0;
+    size_t nifWithBhk = 0;
+};
+
+// Spawns the cell's REFRs as Jolt bodies and a character at the cell origin.
+// PhysicsWorld::InitializeJolt() must have been called first.
+bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::string &error,
+                   const std::string &cellOverride = std::string());
+
+// Copies poses of dynamic rigid bodies back to their GameInstance transforms.
+void SyncDynamicInstances(GameWorld &world);
+
+// Steps the loaded world and checks floor/wall collision and character grounding.
+bool VerifyGameWorld(GameWorld &world, std::string &error);
+
+} // namespace openck
