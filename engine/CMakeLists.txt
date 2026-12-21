@@ -42,6 +42,27 @@ FetchContent_Declare(imgui
 )
 FetchContent_MakeAvailable(imgui)
 
+# Recast & Detour v1.6.0 (zlib) - real navmesh generation and pathfinding.
+# CMake 4 needs an explicit policy floor for recastnavigation's cmake_minimum_required(3.1).
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "Allow subprojects with older CMake minimums" FORCE)
+set(RECASTNAVIGATION_DEMO OFF CACHE BOOL "" FORCE)
+set(RECASTNAVIGATION_TESTS OFF CACHE BOOL "" FORCE)
+set(RECASTNAVIGATION_EXAMPLES OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(recastnavigation
+    GIT_REPOSITORY https://github.com/recastnavigation/recastnavigation.git
+    GIT_TAG v1.6.0
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(recastnavigation)
+foreach(_recast_target Recast Detour DetourCrowd DetourTileCache DebugUtils)
+    if(TARGET ${_recast_target})
+        target_compile_options(${_recast_target} PRIVATE
+            $<$<CXX_COMPILER_ID:MSVC>:/w>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-w>
+        )
+    endif()
+endforeach()
+
 find_package(OpenGL REQUIRED)
 
 add_library(openck_physics STATIC physics/PhysicsWorld.cpp physics/BhkToJolt.cpp)
@@ -58,6 +79,32 @@ add_library(openck_anim STATIC
 target_include_directories(openck_anim PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(openck_anim PRIVATE NOMINMAX)
 target_link_libraries(openck_anim PUBLIC openck_physics)
+
+# Pure C++17 (zero Qt/SDL/OpenGL) Recast+Detour navmesh + NPC agent.
+add_library(openck_ai STATIC
+    ai/NavMesh.cpp
+    ai/NpcAgent.cpp
+)
+target_include_directories(openck_ai PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(openck_ai PRIVATE NOMINMAX)
+target_link_libraries(openck_ai PUBLIC openck_physics Recast Detour)
+
+# Pure C++17 (zero Qt) audio: dynamic OpenAL 1.1 loader + WAV/OGG Vorbis decoders.
+if(MSVC)
+    set_source_files_properties(../external/stb_vorbis.c PROPERTIES COMPILE_OPTIONS "/w")
+else()
+    set_source_files_properties(../external/stb_vorbis.c PROPERTIES COMPILE_OPTIONS "-w")
+endif()
+add_library(openck_audio STATIC
+    audio/AudioEngine.cpp
+    ../external/stb_vorbis.c
+)
+target_include_directories(openck_audio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(openck_audio PRIVATE NOMINMAX STB_VORBIS_NO_PUSHDATA_API STB_VORBIS_NO_STDIO)
+target_link_libraries(openck_audio PUBLIC openck_physics)
+if(NOT WIN32)
+    target_link_libraries(openck_audio PUBLIC ${CMAKE_DL_LIBS})
+endif()
 
 add_executable(openck_engine
     src/main.cpp
@@ -88,7 +135,7 @@ target_include_directories(openck_world PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(openck_world PRIVATE NOMINMAX)
 target_link_libraries(openck_world PUBLIC openck_physics)
 
-target_link_libraries(openck_engine PRIVATE openck_world openck_anim openck_physics SDL2::SDL2-static OpenGL::GL)
+target_link_libraries(openck_engine PRIVATE openck_world openck_anim openck_ai openck_audio openck_physics SDL2::SDL2-static OpenGL::GL)
 
 add_executable(test_engine_m0 tests/test_engine_m0.cpp)
 target_compile_definitions(test_engine_m0 PRIVATE NOMINMAX)
@@ -110,10 +157,15 @@ add_executable(test_engine_m4 tests/test_engine_m4.cpp)
 target_compile_definitions(test_engine_m4 PRIVATE NOMINMAX)
 target_link_libraries(test_engine_m4 PRIVATE openck_anim openck_physics)
 
+add_executable(test_engine_m5 tests/test_engine_m5.cpp)
+target_compile_definitions(test_engine_m5 PRIVATE NOMINMAX)
+target_link_libraries(test_engine_m5 PRIVATE openck_ai openck_audio openck_physics)
+
 if(BUILD_TESTS)
     add_test(NAME test_engine_m0 COMMAND test_engine_m0)
     add_test(NAME test_physics_jolt COMMAND test_physics_jolt)
     add_test(NAME test_bhk_to_jolt COMMAND test_bhk_to_jolt)
     add_test(NAME test_engine_m3 COMMAND test_engine_m3)
     add_test(NAME test_engine_m4 COMMAND test_engine_m4)
+    add_test(NAME test_engine_m5 COMMAND test_engine_m5)
 endif()

@@ -1,0 +1,71 @@
+// OpenCK v3.0: OpenAL 1.1 dynamic loader + WAV (PCM16) / OGG Vorbis (stb_vorbis) audio engine.
+// Zero Qt. Falls back to a headless/no-device mode when OpenAL or an audio device is unavailable.
+#pragma once
+
+#include "PhysicsWorld.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace openck {
+
+struct PcmClip {
+    int sampleRate = 0;
+    int channels = 0;
+    std::vector<int16_t> samples; // interleaved signed 16-bit
+
+    size_t FrameCount() const { return channels > 0 ? samples.size() / static_cast<size_t>(channels) : 0; }
+    float DurationSeconds() const
+    {
+        return sampleRate > 0 ? static_cast<float>(FrameCount()) / static_cast<float>(sampleRate) : 0.0f;
+    }
+};
+
+// Pure decoder helpers (usable without an audio device).
+bool DecodeWav(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
+bool DecodeOgg(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
+bool DecodeAudioMemory(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
+bool LoadAudioFile(const std::string &path, PcmClip &out, std::string &error);
+
+class AudioEngine {
+public:
+    using SoundHandle = uint32_t; // 0 = invalid
+    using VoiceHandle = uint32_t; // 0 = invalid
+
+    AudioEngine();
+    ~AudioEngine();
+    AudioEngine(const AudioEngine &) = delete;
+    AudioEngine &operator=(const AudioEngine &) = delete;
+
+    // Dynamically loads OpenAL32.dll (real OpenAL 1.1). Returns true even when no library or
+    // device is available; check HasDevice()/BackendName()/LastError() for the actual mode.
+    bool Initialize(std::string *statusOut = nullptr);
+    void Shutdown();
+    bool IsInitialized() const;
+    bool HasDevice() const;
+    const std::string &BackendName() const;
+    const std::string &LastError() const;
+
+    void SetListenerPosition(Vec3 position);
+    void SetListenerOrientation(Vec3 forward, Vec3 up);
+
+    SoundHandle LoadSoundFromMemory(const std::vector<uint8_t> &bytes, std::string *error = nullptr);
+    SoundHandle LoadSoundFile(const std::string &path, std::string *error = nullptr);
+    const PcmClip *GetClip(SoundHandle sound) const;
+
+    // Positional one-shot/looping SFX. Returns 0 when no audio device is active.
+    VoiceHandle Play(SoundHandle sound, Vec3 position, float volume = 1.0f, bool loop = false);
+    void Stop(VoiceHandle voice);
+    void SetVoiceVolume(VoiceHandle voice, float volume);
+    void SetMasterVolume(float volume);
+    float MasterVolume() const;
+
+    struct Impl;
+
+private:
+    std::unique_ptr<Impl> mImpl;
+};
+
+} // namespace openck
