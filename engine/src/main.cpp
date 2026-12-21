@@ -610,6 +610,7 @@ namespace {
             bool fullscreen = false;
             bool running = true;
             bool jumpQueued = false;
+            bool showJournal = false;
             bool relativeMouse = false;
             double accumulator = 0.0;
             Uint64 freq = SDL_GetPerformanceFrequency();
@@ -667,6 +668,8 @@ namespace {
                             doQuickSave();
                         } else if (sym == SDLK_F9 && uiState != UiState::Title) {
                             doQuickLoad();
+                        } else if (sym == SDLK_j && uiState != UiState::Title) {
+                            showJournal = !showJournal;
                         } else if (uiState == UiState::Playing) {
                             if (sym == SDLK_SPACE) {
                                 jumpQueued = true;
@@ -685,7 +688,7 @@ namespace {
                         pitch = std::max(-1.5f, std::min(1.5f, pitch));
                         session.SetPlayerAim(yaw, pitch);
                     } else if (event.type == SDL_MOUSEBUTTONDOWN && uiState == UiState::Playing &&
-                               event.button.button == SDL_BUTTON_LEFT) {
+                               event.button.button == SDL_BUTTON_LEFT && !session.Dialogue().active) {
                         if (session.Genre() == openck::GenreMode::Rpg)
                             session.MeleeAttack();
                         else
@@ -851,21 +854,76 @@ namespace {
                         ImGui::Separator();
                         for (const std::string &note : notes) ImGui::TextUnformatted(note.c_str());
                     }
-                    ImGui::TextDisabled("WASD move | Mouse look | LMB attack | R reload | E interact | Esc pause");
+                    ImGui::TextDisabled("WASD move | Mouse look | LMB attack | R reload | E interact | J journal | Esc pause");
                     ImGui::End();
 
                     if (session.Dialogue().active && uiState == UiState::Playing) {
-                        ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y - 110.0f), ImGuiCond_Always,
+                        ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y - 170.0f), ImGuiCond_Always,
                                                 ImVec2(0.5f, 0.5f));
-                        ImGui::SetNextWindowBgAlpha(0.75f);
+                        ImGui::SetNextWindowSize(ImVec2(520.0f, 0.0f), ImGuiCond_Always);
+                        ImGui::SetNextWindowBgAlpha(0.82f);
                         ImGui::Begin("##dialogue", nullptr,
-                                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+                                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                                          ImGuiWindowFlags_AlwaysAutoResize);
-                        ImGui::Text("%s", session.Dialogue().npcName.c_str());
-                        ImGui::Text("Topic: %s", session.Dialogue().topic.c_str());
-                        ImGui::TextDisabled("Press E to end conversation");
+                        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.55f, 1.0f), "%s",
+                                           session.Dialogue().npcName.c_str());
+                        ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 500.0f);
+                        ImGui::TextUnformatted(session.Dialogue().text.c_str());
+                        ImGui::PopTextWrapPos();
+                        if (session.Dialogue().goodbye)
+                            ImGui::TextDisabled("Goodbye.");
+                        const std::vector<std::string> &topics = session.Dialogue().topics;
+                        if (!topics.empty()) {
+                            ImGui::Separator();
+                            for (const std::string &topic : topics) {
+                                if (ImGui::Selectable(topic.c_str())) {
+                                    std::string topicError;
+                                    if (!session.SelectDialogueTopic(topic, &topicError))
+                                        session.ShowMessage(topicError);
+                                }
+                            }
+                        }
+                        ImGui::Separator();
+                        if (ImGui::Button("End conversation (E)"))
+                            session.EndDialogue();
                         ImGui::End();
                     }
+                }
+
+                if (showJournal && uiState != UiState::Title) {
+                    ImGui::SetNextWindowPos(ImVec2(display.x - 430.0f, 90.0f), ImGuiCond_FirstUseEver);
+                    ImGui::SetNextWindowSize(ImVec2(410.0f, 360.0f), ImGuiCond_FirstUseEver);
+                    ImGui::Begin("Journal (J)", &showJournal, ImGuiWindowFlags_NoCollapse);
+                    const std::vector<openck::JournalEntry> &entries = session.JournalEntries();
+                    if (entries.empty()) {
+                        ImGui::TextDisabled("No journal entries yet.");
+                    } else {
+                        // One active entry per quest, ordered by latest update.
+                        std::vector<size_t> latest;
+                        for (size_t i = 0; i < entries.size(); ++i) {
+                            bool replaced = false;
+                            for (size_t &index : latest) {
+                                if (entries[index].questId == entries[i].questId) {
+                                    index = i;
+                                    replaced = true;
+                                    break;
+                                }
+                            }
+                            if (!replaced)
+                                latest.push_back(i);
+                        }
+                        std::sort(latest.begin(), latest.end());
+                        for (size_t index : latest) {
+                            const openck::JournalEntry &entry = entries[index];
+                            ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.55f, 1.0f), "%s  (stage %d)",
+                                               entry.questId.c_str(), entry.stage);
+                            ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 380.0f);
+                            ImGui::TextUnformatted(entry.text.empty() ? "(no journal text)" : entry.text.c_str());
+                            ImGui::PopTextWrapPos();
+                            ImGui::Separator();
+                        }
+                    }
+                    ImGui::End();
                 }
 
                 if (uiState == UiState::Title) {
@@ -901,6 +959,7 @@ namespace {
                     }
                     if (ImGui::Button("Quick Save (F5)", ImVec2(280.0f, 34.0f))) doQuickSave();
                     if (ImGui::Button("Quick Load (F9)", ImVec2(280.0f, 34.0f))) doQuickLoad();
+                    if (ImGui::Button("Journal (J)", ImVec2(280.0f, 34.0f))) showJournal = !showJournal;
                     if (ImGui::CollapsingHeader("Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
                         ImGui::SliderFloat("Mouse sensitivity", &sensitivity, 0.2f, 3.0f);
                         if (ImGui::SliderFloat("Master volume", &volume, 0.0f, 1.0f) && audioInitialized)

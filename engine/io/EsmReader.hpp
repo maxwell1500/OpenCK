@@ -24,6 +24,71 @@ struct EsmNpcItem {
     std::string itemEditorId;
 };
 
+// TES3 AI package subrecords (AI_W / AI_T / AI_F / AI_E / AI_A + CNDT).
+struct EsmAiPackage {
+    enum class Type { Wander, Travel, Follow, Escort, Activate };
+    Type type = Type::Wander;
+    // AI_W
+    int16_t distance = 0;
+    int16_t duration = 0;
+    uint8_t timeOfDay = 0;
+    uint8_t idle[8] = {};
+    uint8_t shouldRepeat = 0;
+    // AI_T / AI_F / AI_E target position (game units).
+    Vec3 position{};
+    std::string targetEditorId; // AI_F / AI_E id or AI_A object name
+    std::string cellName;       // CNDT
+};
+
+struct EsmDialogueCondition {
+    std::string rule; // raw SCVR rule text
+    uint8_t index = 0;
+    char function = '0'; // '1' numeric function, '2' global, '3' local, '4' journal, '5' item, '6' dead, '7'-'C' inverted
+    int functionNumber = 0;
+    char valueType = 'l'; // 's' short, 'l' long, 'f' float
+    char comparison = '0'; // '0' =, '1' !=, '2' >, '3' >=, '4' <, '5' <=
+    std::string variable;
+    bool isFloat = false;
+    int32_t intValue = 0;
+    float floatValue = 0.0f;
+    bool valid = false;
+};
+
+struct EsmDialogueInfo {
+    std::string id;             // INAM
+    std::string prev;           // PNAM
+    std::string next;           // NNAM
+    int32_t type = 0;           // DATA[0]
+    int32_t disposition = 0;    // DATA[1], or journal index when type == 4
+    int8_t rank = -1;           // DATA[8]
+    int8_t gender = -1;         // DATA[9]
+    int8_t pcRank = -1;         // DATA[10]
+    std::string actorEditorId;  // ONAM
+    std::string raceEditorId;   // RNAM
+    std::string classEditorId;  // CNAM
+    std::string factionEditorId; // FNAM ("FFFF" = factionless)
+    std::string cellEditorId;   // ANAM
+    std::string pcFactionEditorId; // DNAM
+    std::string responseText;   // NAME
+    std::string sound;          // SNAM
+    std::string resultScript;   // BNAM
+    int questStatus = 0;        // QSTN/QSTF/QSTR
+    std::vector<EsmDialogueCondition> conditions; // SCVR + INTV/FLTV
+    bool deleted = false;
+};
+
+struct EsmDialogueInfoRef {
+    uint64_t fileOffset = 0;
+    uint32_t payloadSize = 0;
+};
+
+struct EsmDialogue {
+    std::string editorId; // NAME (topic id)
+    uint8_t type = 0;     // DATA: 0 topic, 1 voice, 2 greeting, 3 persuasion, 4 journal
+    std::vector<EsmDialogueInfoRef> infoRefs; // file-backed lazy INFO index
+    std::vector<EsmDialogueInfo> infos;       // populated by in-memory Parse()
+};
+
 struct EsmObject {
     uint32_t formId = 0;
     std::string type; // STAT, NPC_, DOOR, CONT, WEAP, ARMO, ALCH, AMMO, ...
@@ -38,6 +103,14 @@ struct EsmObject {
     std::vector<EsmNpcItem> inventory;
     // TES3 ARMO/CLOT INDX + BNAM/CNAM body-part overrides.
     std::vector<EsmPartRef> partRefs;
+    // TES3 NPC_ CNAM/ANAM/SCRI/NPDT.
+    std::string classEditorId;
+    std::string factionEditorId;
+    std::string scriptEditorId;
+    int npcDisposition = -1;
+    int npcRank = 0;
+    int npcLevel = 1;
+    std::vector<EsmAiPackage> aiPackages;
 };
 
 struct EsmBodyPart {
@@ -125,11 +198,14 @@ struct EsmPlugin {
     std::vector<EsmBodyPart> bodyParts;
     std::unordered_map<std::string, size_t> bodyPartIndex; // lowercase editor id
     std::unordered_map<std::string, size_t> objectEditorIndex; // lowercase editor id
-    std::string sourcePath; // set by LoadFile() for lazy LAND reads
+    std::vector<EsmDialogue> dialogues;
+    std::unordered_map<std::string, size_t> dialogueIndex; // lowercase topic id
+    std::string sourcePath; // set by LoadFile() for lazy LAND/INFO reads
 
     const EsmObject *FindObject(uint32_t formId) const;
     const EsmObject *FindObjectByEditorId(const std::string &editorId) const;
     const EsmBodyPart *FindBodyPart(const std::string &editorId) const;
+    const EsmDialogue *FindDialogue(const std::string &editorId) const;
     const EsmCell *FindCell(const std::string &editorId) const;
     const EsmCell *FindExteriorCell(int32_t gridX, int32_t gridY) const;
     const EsmLandRef *FindLandRef(int32_t gridX, int32_t gridY) const;
@@ -146,6 +222,14 @@ public:
     // Reads the LAND payload for (gridX, gridY) from the indexed plugin file (or inline Parse data).
     static bool LoadLand(const EsmPlugin &plugin, int32_t gridX, int32_t gridY, EsmLandData &out,
                          std::string *error = nullptr);
+    // Parses one INFO record payload (INAM/PNAM/NNAM/DATA/SCVR/ONAM/...).
+    static bool ParseDialogueInfo(const uint8_t *data, size_t size, EsmDialogueInfo &out, std::string &error);
+    // Reads and parses every INFO record belonging to a DIAL topic (lazy by file offset, ordered by PNAM/NNAM).
+    static bool LoadDialogueInfos(const EsmPlugin &plugin, const EsmDialogue &dialogue,
+                                  std::vector<EsmDialogueInfo> &out, std::string *error = nullptr);
+    // Reads every DIAL's INFO records using one file handle (called lazily by the dialogue filter).
+    static bool LoadAllDialogueInfos(const EsmPlugin &plugin, std::vector<std::vector<EsmDialogueInfo>> &out,
+                                     std::string *error = nullptr);
 };
 
 } // namespace openck

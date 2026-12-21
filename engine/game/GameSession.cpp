@@ -1,4 +1,5 @@
 #include "game/GameSession.hpp"
+#include "game/DialogueSystem.hpp"
 #include "render/CharacterAssembly.hpp"
 
 #include <algorithm>
@@ -42,6 +43,23 @@ bool Fail(std::string *error, const std::string &message)
 
 bool Finite(float v) { return std::isfinite(v); }
 bool FiniteVec(Vec3 v) { return Finite(v.x) && Finite(v.y) && Finite(v.z); }
+
+std::string LowerAscii(std::string s)
+{
+    for (char &c : s)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string TrimAscii(const std::string &s)
+{
+    size_t begin = 0, end = s.size();
+    while (begin < end && std::isspace(static_cast<unsigned char>(s[begin])))
+        ++begin;
+    while (end > begin && std::isspace(static_cast<unsigned char>(s[end - 1])))
+        --end;
+    return s.substr(begin, end - begin);
+}
 
 Vec3 Add(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 Vec3 Sub(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
@@ -490,6 +508,9 @@ struct NpcEntry {
     size_t characterIndex = static_cast<size_t>(-1);
     Vec3 lastCharacterPos{};
     bool hasLastCharacterPos = false;
+    bool talkedToPlayer = false;
+    std::string aiPackage = "None";
+    bool exteriorNpc = false;
     NpcAgent agent;
     NpcAgentConfig config;
     bool hasAgent = false;
@@ -526,6 +547,9 @@ struct GameSession::Impl {
     std::map<std::string, std::map<std::string, int>> inventory;
     std::map<std::string, std::string> equipment;
     std::map<std::string, int> questStages;
+    std::vector<JournalEntry> journalEntries;
+    std::vector<std::string> knownTopics;
+    DialogueSystem dialogueSystem;
     std::set<std::string> defeatedNpcs;
     std::set<std::string> collectedPickups;
     std::set<std::string> openedContainers;
@@ -550,6 +574,11 @@ struct GameSession::Impl {
     void RefreshItemTypes();
     void UpdateSwimming();
     const EsmCell *ActiveEsmCell() const;
+    DialogueActor MakeDialogueActor(const NpcEntry &npc) const;
+    DialogueWorldState MakeDialogueWorldState(const NpcEntry *npc) const;
+    void AddKnownTopic(const std::string &topic);
+    bool ApplyJournalStage(const std::string &id, int stage);
+    void RunDialogueScript(const std::string &script);
     bool BuildNavMesh(std::string *error);
     bool InitNpcs(std::string *error);
     bool LoadCell(const std::string &cellId, std::string *error, bool exterior = false, int32_t gridX = 0,
@@ -588,6 +617,149 @@ void GameSession::Impl::UpdateSwimming()
         swimming = false;
     }
     world->physics.SetCharacterSwimming(world->player, swimming);
+}
+
+DialogueActor GameSession::Impl::MakeDialogueActor(const NpcEntry &npc) const
+{
+    DialogueActor actor;
+    actor.refEditorId = npc.refEditorId;
+    actor.baseEditorId = npc.baseEditorId;
+    actor.name = npc.name;
+    if (world != nullptr) {
+        const EsmObject *base = world->esm.FindObjectByEditorId(npc.baseEditorId);
+        if (base != nullptr) {
+            actor.baseEditorId = base->editorId;
+            if (!base->raceEditorId.empty())
+                actor.raceEditorId = base->raceEditorId;
+            actor.classEditorId = base->classEditorId;
+            actor.factionEditorId = base->factionEditorId;
+            actor.scriptEditorId = base->scriptEditorId;
+            actor.female = base->female;
+            actor.disposition = base->npcDisposition >= 0 ? base->npcDisposition : 50;
+            actor.rank = base->npcRank;
+            actor.level = std::max(1, base->npcLevel);
+        }
+    }
+    return actor;
+}
+
+DialogueWorldState GameSession::Impl::MakeDialogueWorldState(const NpcEntry *npc) const
+{
+    DialogueWorldState state;
+    if (world != nullptr) {
+        state.activeCellName = world->cell.name;
+        state.activeCellEditorId = world->cell.editorId;
+    }
+    state.playerName = "Outlander";
+    state.playerRace = "Imperial";
+    state.playerClass = "Adventurer";
+    state.playerLevel = stats.level;
+    state.playerHealthPercent =
+        stats.maxHealth > 0.0f ? static_cast<int>(100.0f * stats.health / stats.maxHealth) : 0;
+    state.playerMagicka = static_cast<int>(stats.magicka);
+    state.playerFatigue = static_cast<int>(stats.stamina);
+    state.talkedToPlayer = npc != nullptr && npc->talkedToPlayer;
+    state.journalStages = questStages;
+    for (const auto &category : inventory) {
+        for (const auto &item : category.second) {
+            if (item.second > 0)
+                state.itemCounts[LowerAscii(item.first)] += item.second;
+        }
+    }
+    for (const std::string &deadRef : defeatedNpcs)
+        state.deadCounts[LowerAscii(deadRef)] = 1;
+    for (const NpcEntry &entry : npcs) {
+        if (entry.alive)
+            continue;
+        state.deadCounts[LowerAscii(entry.refEditorId)] = 1;
+        state.deadCounts[LowerAscii(entry.baseEditorId)] += 1;
+    }
+    return state;
+}
+
+void GameSession::Impl::AddKnownTopic(const std::string &topic)
+{
+    if (topic.empty())
+        return;
+    const std::string lower = LowerAscii(topic);
+    for (const std::string &known : knownTopics) {
+        if (LowerAscii(known) == lower)
+            return;
+    }
+    knownTopics.push_back(topic);
+}
+
+bool GameSession::Impl::ApplyJournalStage(const std::string &id, int stage)
+{
+    if (id.empty())
+        return false;
+    const int clamped = std::max(0, stage);
+    const auto it = questStages.find(id);
+    if (it != questStages.end() && it->second == clamped)
+        return false;
+    questStages[id] = clamped;
+    JournalEntry entry;
+    entry.questId = id;
+    entry.stage = clamped;
+    const EsmDialogue *journalDialogue = dialogueSystem.FindDialogue(id);
+    if (journalDialogue != nullptr && journalDialogue->type == 4) {
+        DialogueActor actor;
+        const DialogueWorldState ws = MakeDialogueWorldState(nullptr);
+        dialogueSystem.FindJournalText(id, clamped, actor, ws, entry.text);
+    }
+    if (journalEntries.size() >= 1024)
+        journalEntries.erase(journalEntries.begin());
+    journalEntries.push_back(std::move(entry));
+    return true;
+}
+
+void GameSession::Impl::RunDialogueScript(const std::string &script)
+{
+    // Small subset of Morrowind result-script commands needed by dialogue/journal flow.
+    auto nextToken = [](const std::string &line, size_t &pos) -> std::string {
+        while (pos < line.size() && std::isspace(static_cast<unsigned char>(line[pos])))
+            ++pos;
+        if (pos >= line.size())
+            return std::string();
+        if (line[pos] == '"' || line[pos] == '\'') {
+            const char quote = line[pos++];
+            const size_t start = pos;
+            while (pos < line.size() && line[pos] != quote)
+                ++pos;
+            std::string token = line.substr(start, pos - start);
+            if (pos < line.size())
+                ++pos;
+            return token;
+        }
+        const size_t start = pos;
+        while (pos < line.size() && !std::isspace(static_cast<unsigned char>(line[pos])))
+            ++pos;
+        return line.substr(start, pos - start);
+    };
+    size_t lineStart = 0;
+    while (lineStart <= script.size()) {
+        size_t lineEnd = lineStart;
+        while (lineEnd < script.size() && script[lineEnd] != '\n' && script[lineEnd] != '\r')
+            ++lineEnd;
+        const std::string line = TrimAscii(script.substr(lineStart, lineEnd - lineStart));
+        if (!line.empty() && line[0] != ';') {
+            size_t pos = 0;
+            const std::string command = LowerAscii(nextToken(line, pos));
+            if (command == "journal") {
+                const std::string questId = nextToken(line, pos);
+                const std::string stageToken = nextToken(line, pos);
+                if (!questId.empty() && !stageToken.empty())
+                    ApplyJournalStage(questId, std::atoi(stageToken.c_str()));
+            } else if (command == "addtopic") {
+                AddKnownTopic(nextToken(line, pos));
+            } else if (command == "goodbye") {
+                dialogue.goodbye = true;
+            }
+        }
+        if (lineEnd >= script.size())
+            break;
+        lineStart = lineEnd + 1;
+    }
 }
 
 void GameSession::Impl::RefreshItemTypes()
@@ -670,6 +842,70 @@ bool GameSession::Impl::InitNpcs(std::string *error)
             entry.config.loseTargetRange = 25.0f;
             entry.config.eyeHeight = 1.5f;
             entry.config.targetHeight = 1.2f;
+            entry.exteriorNpc = world->cell.exterior;
+            const EsmAiPackage *wanderPackage = nullptr;
+            const EsmAiPackage *travelPackage = nullptr;
+            for (const EsmAiPackage &package : base->aiPackages) {
+                switch (package.type) {
+                case EsmAiPackage::Type::Wander:
+                    if (wanderPackage == nullptr)
+                        wanderPackage = &package;
+                    break;
+                case EsmAiPackage::Type::Travel:
+                    if (travelPackage == nullptr)
+                        travelPackage = &package;
+                    break;
+                default:
+                    break;
+                }
+                if (entry.aiPackage == "None") {
+                    switch (package.type) {
+                    case EsmAiPackage::Type::Wander: entry.aiPackage = "Wander"; break;
+                    case EsmAiPackage::Type::Travel: entry.aiPackage = "Travel"; break;
+                    case EsmAiPackage::Type::Follow: entry.aiPackage = "Follow"; break;
+                    case EsmAiPackage::Type::Escort: entry.aiPackage = "Escort"; break;
+                    case EsmAiPackage::Type::Activate: entry.aiPackage = "Activate"; break;
+                    }
+                }
+            }
+            if (world->cell.exterior && navMesh.IsBaked()) {
+                // Safe local patrol around the spawn point, sized by the AI_W wander package.
+                std::vector<Vec3> patrol;
+                auto addPatrolPoint = [&](Vec3 candidate) {
+                    Vec3 snapped;
+                    if (!navMesh.FindNearestPoint(candidate, snapped, 0.75f) ||
+                        !navMesh.IsPointWalkable(snapped, 0.5f) ||
+                        std::fabs(snapped.y - entry.config.startPosition.y) > 1.0f)
+                        return;
+                    for (const Vec3 &existing : patrol) {
+                        const float dx = existing.x - snapped.x;
+                        const float dz = existing.z - snapped.z;
+                        if (dx * dx + dz * dz < 0.04f)
+                            return;
+                    }
+                    patrol.push_back(snapped);
+                };
+                addPatrolPoint(entry.config.startPosition);
+                const float wanderRadius =
+                    wanderPackage != nullptr
+                        ? std::max(0.75f, std::min(2.5f, std::fabs(float(wanderPackage->distance)) * 0.001f))
+                        : 1.0f;
+                for (int i = 0; i < 4; ++i) {
+                    const float angle = 0.7853982f + float(i) * 1.5707963f;
+                    addPatrolPoint({entry.config.startPosition.x + std::cos(angle) * wanderRadius,
+                                    entry.config.startPosition.y,
+                                    entry.config.startPosition.z + std::sin(angle) * wanderRadius});
+                }
+                if (travelPackage != nullptr) {
+                    const Vec3 travelTarget = GameToEnginePoint(travelPackage->position);
+                    const float tx = travelTarget.x - entry.config.startPosition.x;
+                    const float tz = travelTarget.z - entry.config.startPosition.z;
+                    if (tx * tx + tz * tz <= 8.0f * 8.0f)
+                        addPatrolPoint(travelTarget);
+                }
+                if (patrol.size() > 1)
+                    entry.config.patrolPoints = std::move(patrol);
+            }
             entry.hasAgent = false;
             if (navMesh.IsBaked()) {
                 std::string agentError;
@@ -735,6 +971,7 @@ bool GameSession::Impl::LoadCell(const std::string &cellId, std::string *error, 
         return Fail(error, loadError);
     world = std::move(newWorld);
     cellEditorId = world->cell.editorId;
+    dialogueSystem.SetPlugin(&world->esm);
     RefreshItemTypes();
     if (!BuildNavMesh(nullptr))
         navMesh.Clear(); // NPC-free retail cells still play when navmesh baking has no walkable area
@@ -758,6 +995,7 @@ void GameSession::Impl::SyncNpcSnapshots()
         snap.refEditorId = entry.refEditorId;
         snap.baseEditorId = entry.baseEditorId;
         snap.name = entry.name;
+        snap.aiPackage = entry.aiPackage;
         if (entry.alive) {
             snap.position = NpcPosition(entry);
         } else if (world && entry.instanceIndex < world->cell.instances.size()) {
@@ -935,6 +1173,8 @@ float GameSession::PlayerYaw() const { return mImpl->yaw; }
 float GameSession::PlayerPitch() const { return mImpl->pitch; }
 bool GameSession::IsSwimming() const { return mImpl && mImpl->swimming; }
 
+bool GameSession::IsNavMeshBaked() const { return mImpl && mImpl->navMesh.IsBaked(); }
+
 Vec3 GameSession::AimDirection() const { return ForwardFromYawPitch(mImpl->yaw, mImpl->pitch); }
 
 PlayerStats &GameSession::Stats() { return mImpl->stats; }
@@ -1064,25 +1304,27 @@ const std::string &GameSession::Equipped(const std::string &slot) const
     return it == mImpl->equipment.end() ? kEmpty : it->second;
 }
 
-void GameSession::SetQuestStage(const std::string &id, int stage)
+void GameSession::SetJournalStage(const std::string &id, int stage)
 {
-    if (id.empty())
-        return;
-    const int clamped = std::max(0, stage);
-    const auto it = mImpl->questStages.find(id);
-    if (it != mImpl->questStages.end() && it->second == clamped)
-        return;
-    mImpl->questStages[id] = clamped;
-    ShowMessage("Quest " + id + " stage " + std::to_string(clamped));
+    if (mImpl->ApplyJournalStage(id, stage))
+        ShowMessage("Quest " + id + " stage " + std::to_string(std::max(0, stage)));
 }
 
-int GameSession::GetQuestStage(const std::string &id) const
+void GameSession::SetQuestStage(const std::string &id, int stage) { SetJournalStage(id, stage); }
+
+int GameSession::GetJournalStage(const std::string &id) const
 {
     const auto it = mImpl->questStages.find(id);
     return it == mImpl->questStages.end() ? 0 : it->second;
 }
 
+int GameSession::GetQuestStage(const std::string &id) const { return GetJournalStage(id); }
+
 const std::map<std::string, int> &GameSession::QuestStages() const { return mImpl->questStages; }
+
+const std::vector<JournalEntry> &GameSession::JournalEntries() const { return mImpl->journalEntries; }
+
+const std::vector<std::string> &GameSession::KnownTopics() const { return mImpl->knownTopics; }
 
 void GameSession::ShowMessage(const std::string &message)
 {
@@ -1103,6 +1345,33 @@ bool GameSession::EndDialogue()
     if (!mImpl->dialogue.active)
         return false;
     mImpl->dialogue = DialogueState{};
+    return true;
+}
+
+bool GameSession::SelectDialogueTopic(const std::string &topic, std::string *error)
+{
+    if (!IsInitialized() || !mImpl->dialogue.active)
+        return Fail(error, "no active dialogue");
+    const auto npcIt = mImpl->npcByRef.find(mImpl->dialogue.npcRefEditorId);
+    if (npcIt == mImpl->npcByRef.end() || !mImpl->npcs[npcIt->second].alive)
+        return Fail(error, "dialogue NPC is unavailable");
+    NpcEntry &npc = mImpl->npcs[npcIt->second];
+    DialogueActor actor = mImpl->MakeDialogueActor(npc);
+    DialogueWorldState ws = mImpl->MakeDialogueWorldState(&npc);
+    std::string text;
+    std::string script;
+    if (!mImpl->dialogueSystem.FindResponse(topic, actor, ws, text, script))
+        return Fail(error, "no matching response for topic '" + topic + "'");
+    mImpl->dialogue.topic = topic;
+    mImpl->dialogue.text = text;
+    mImpl->dialogue.goodbye = false;
+    mImpl->AddKnownTopic(topic);
+    mImpl->RunDialogueScript(script);
+
+    // Refresh clickable topics after journal/topic changes.
+    ws = mImpl->MakeDialogueWorldState(&npc);
+    DialogueActor refreshedActor = mImpl->MakeDialogueActor(npc);
+    mImpl->dialogue.topics = mImpl->dialogueSystem.AvailableTopics(refreshedActor, ws, text);
     return true;
 }
 
@@ -1297,6 +1566,8 @@ void GameSession::Update(float deltaSeconds)
                 mImpl->cellEditorId = mImpl->world->cell.editorId;
                 mImpl->dialogue = DialogueState{};
                 mImpl->navMesh.Clear();
+                if (!mImpl->BuildNavMesh(nullptr))
+                    mImpl->navMesh.Clear(); // streamed cells without walkable terrain keep static NPCs
                 if (!mImpl->InitNpcs(nullptr)) {
                     mImpl->npcs.clear();
                     mImpl->npcSnapshots.clear();
@@ -1367,10 +1638,25 @@ bool GameSession::Interact()
         if (npcIt == mImpl->npcByRef.end() || !mImpl->npcs[npcIt->second].alive)
             return false;
         NpcEntry &npc = mImpl->npcs[npcIt->second];
+        mImpl->dialogue = DialogueState{};
         mImpl->dialogue.active = true;
         mImpl->dialogue.npcRefEditorId = refEditorId;
         mImpl->dialogue.npcName = npc.name;
-        mImpl->dialogue.topic = "Greeting";
+        const DialogueActor actor = mImpl->MakeDialogueActor(npc);
+        DialogueWorldState ws = mImpl->MakeDialogueWorldState(&npc);
+        std::string greetingTopic;
+        std::string greetingScript;
+        std::string greeting =
+            mImpl->dialogueSystem.FindGreeting(actor, ws, &greetingTopic, &greetingScript);
+        if (greeting.empty())
+            greeting = "Greeting";
+        mImpl->dialogue.text = greeting;
+        mImpl->dialogue.topic = greetingTopic.empty() ? std::string("Greeting") : greetingTopic;
+        mImpl->dialogue.goodbye = false;
+        npc.talkedToPlayer = true;
+        mImpl->RunDialogueScript(greetingScript);
+        ws = mImpl->MakeDialogueWorldState(&npc);
+        mImpl->dialogue.topics = mImpl->dialogueSystem.AvailableTopics(actor, ws, greeting);
         ShowMessage("Talking to " + npc.name);
         return true;
     }
@@ -1501,6 +1787,15 @@ bool GameSession::Save(const std::string &path, std::string *error)
         out << "\"" << JsonEscape(quest.first) << "\": " << quest.second;
     }
     out << "},\n";
+    out << "  \"journal\": [";
+    for (size_t i = 0; i < mImpl->journalEntries.size(); ++i) {
+        const JournalEntry &entry = mImpl->journalEntries[i];
+        if (i != 0)
+            out << ", ";
+        out << "{\"quest\": \"" << JsonEscape(entry.questId) << "\", \"stage\": " << entry.stage
+            << ", \"text\": \"" << JsonEscape(entry.text) << "\"}";
+    }
+    out << "],\n";
     auto writeStringArray = [&](const char *key, const std::set<std::string> &values, bool last) {
         out << "  \"" << key << "\": [";
         bool first = true;
@@ -1639,6 +1934,29 @@ bool GameSession::Load(const std::string &path, std::string *error)
             return Fail(error, "save quest '" + quest.first + "' has invalid stage");
         savedQuests[quest.first] = stage;
     }
+    std::vector<JournalEntry> savedJournal;
+    if (const JsonValue *journalValue = root.Find("journal")) {
+        if (journalValue->type != JsonValue::Type::Array)
+            return Fail(error, "save 'journal' is not an array");
+        for (const JsonValue &item : journalValue->array) {
+            if (item.type != JsonValue::Type::Object)
+                return Fail(error, "save journal entry is not an object");
+            const JsonValue *quest = item.Find("quest");
+            const JsonValue *stage = item.Find("stage");
+            const JsonValue *textValue = item.Find("text");
+            int stageNumber = 0;
+            if (quest == nullptr || quest->type != JsonValue::Type::String || quest->string.empty() ||
+                !JsonInt(stage, stageNumber) || stageNumber < 0 ||
+                (textValue != nullptr && textValue->type != JsonValue::Type::String))
+                return Fail(error, "save has invalid journal entry");
+            JournalEntry entry;
+            entry.questId = quest->string;
+            entry.stage = stageNumber;
+            if (textValue != nullptr)
+                entry.text = textValue->string;
+            savedJournal.push_back(std::move(entry));
+        }
+    }
 
     auto parseStringSet = [&](const char *key, std::set<std::string> &out) -> bool {
         const JsonValue *value = root.Find(key);
@@ -1678,6 +1996,8 @@ bool GameSession::Load(const std::string &path, std::string *error)
     mImpl->inventory = std::move(savedInventory);
     mImpl->equipment = std::move(savedEquipment);
     mImpl->questStages = std::move(savedQuests);
+    mImpl->journalEntries = std::move(savedJournal);
+    mImpl->knownTopics.clear();
     SetPlayerPosition(savedPos);
     SetPlayerAim(savedYaw, savedPitch);
     mImpl->magazineSize = kDefaultMagazineSize;

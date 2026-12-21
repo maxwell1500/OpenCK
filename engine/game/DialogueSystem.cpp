@@ -1,0 +1,436 @@
+#include "game/DialogueSystem.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace openck {
+namespace {
+
+std::string LowerAscii(std::string s)
+{
+    for (char &c : s)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool EqualsCI(const std::string &a, const std::string &b) { return LowerAscii(a) == LowerAscii(b); }
+
+bool StartsWithCI(const std::string &s, const std::string &prefix)
+{
+    if (s.size() < prefix.size())
+        return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i])))
+            return false;
+    }
+    return true;
+}
+
+int LookupCI(const std::map<std::string, int> &values, const std::string &key, int fallback = 0)
+{
+    const std::string wanted = LowerAscii(key);
+    for (const auto &entry : values) {
+        if (LowerAscii(entry.first) == wanted)
+            return entry.second;
+    }
+    return fallback;
+}
+
+bool Compare(double actual, double expected, char op)
+{
+    switch (op) {
+    case '0': return actual == expected;
+    case '1': return actual != expected;
+    case '2': return actual > expected;
+    case '3': return actual >= expected;
+    case '4': return actual < expected;
+    case '5': return actual <= expected;
+    default: return true;
+    }
+}
+
+bool InCell(const DialogueWorldState &world, const std::string &cellPrefix)
+{
+    if (StartsWithCI(world.activeCellName, cellPrefix) || StartsWithCI(world.activeCellEditorId, cellPrefix))
+        return true;
+    // Cell editor ids and display names sometimes differ only in case/spacing.
+    return EqualsCI(world.activeCellName, cellPrefix) || EqualsCI(world.activeCellEditorId, cellPrefix);
+}
+
+double NumericFunctionValue(int function, const DialogueActor &actor, const DialogueWorldState &world)
+{
+    // Enum values mirror OpenMW components/esm3/dialoguecondition.hpp Function.
+    switch (function) {
+    case 4: return 100; // Health_Percent (actor)
+    case 5: return world.playerReputation;
+    case 6: return world.playerLevel;
+    case 7: return world.playerHealthPercent;
+    case 8: return world.playerMagicka;
+    case 9: return world.playerFatigue;
+    case 38: return 0; // PcGender: male
+    case 42: return world.playerClothingMod;
+    case 43: return world.playerCrimeLevel;
+    case 45: return EqualsCI(actor.raceEditorId, world.playerRace) ? 1 : 0; // SameRace
+    case 46: return (!actor.factionEditorId.empty() && EqualsCI(actor.factionEditorId, world.playerFaction)) ? 1 : 0;
+    case 48: return world.detected ? 1 : 0; // Detected
+    case 49: return 0; // Alarmed
+    case 50: return world.choice; // Choice
+    case 60: return 0; // PcVampire
+    case 61: return actor.level; // Level
+    case 62: return 0; // Attacked
+    case 63: return world.talkedToPlayer ? 1 : 0; // TalkedToPc
+    case 64: return world.playerHealthPercent; // PcHealth
+    case 67: return 30; // Fight
+    case 68: return 30; // Hello
+    case 69: return 0;  // Alarm
+    case 70: return 30; // Flee
+    default: return 0;
+    }
+}
+
+bool EvaluateLocal(const EsmDialogueCondition &condition, const DialogueActor &actor)
+{
+    const std::string wanted = LowerAscii(condition.variable);
+    for (const auto &entry : actor.locals) {
+        if (LowerAscii(entry.first) == wanted) {
+            const double expected =
+                condition.isFloat ? double(condition.floatValue) : double(condition.intValue);
+            return Compare(double(entry.second), expected, condition.comparison);
+        }
+    }
+    return false; // no script / local variable
+}
+
+} // namespace
+
+void DialogueSystem::SetPlugin(const EsmPlugin *esm)
+{
+    mEsm = esm;
+    mLoaded = false;
+    mInfos.clear();
+}
+
+bool DialogueSystem::EnsureLoaded(std::string *error)
+{
+    if (mLoaded)
+        return true;
+    if (mEsm == nullptr) {
+        if (error != nullptr)
+            *error = "dialogue system has no plugin";
+        return false;
+    }
+    std::string loadError;
+    if (!EsmReader::LoadAllDialogueInfos(*mEsm, mInfos, &loadError)) {
+        if (error != nullptr)
+            *error = loadError;
+        mInfos.clear();
+        return false;
+    }
+    mLoaded = true;
+    return true;
+}
+
+bool DialogueSystem::EvaluateCondition(const EsmDialogueCondition &condition, const DialogueActor &actor,
+                                       const DialogueWorldState &world)
+{
+    if (!condition.valid)
+        return true; // malformed SCVR rules are dropped by the original engine
+    const double expected =
+        condition.isFloat ? double(condition.floatValue) : double(condition.intValue);
+    switch (condition.function) {
+    case '1':
+        return Compare(NumericFunctionValue(condition.functionNumber, actor, world), expected,
+                       condition.comparison);
+    case '2': { // Global variable
+        const std::string name = LowerAscii(condition.variable);
+        if (name == "random100")
+            return Compare(50.0, expected, condition.comparison);
+        for (const auto &entry : world.globals) {
+            if (LowerAscii(entry.first) == name)
+                return Compare(double(entry.second), expected, condition.comparison);
+        }
+        return true; // unknown globals are ignored (matches OpenMW auto-generated globals)
+    }
+    case '3': // Local variable
+        return EvaluateLocal(condition, actor);
+    case '4': // Journal stage
+        return Compare(double(LookupCI(world.journalStages, condition.variable, 0)), expected,
+                       condition.comparison);
+    case '5': // Player item count
+        return Compare(double(LookupCI(world.itemCounts, condition.variable, 0)), expected,
+                       condition.comparison);
+    case '6': // Dead count
+        return Compare(double(LookupCI(world.deadCounts, condition.variable, 0)), expected,
+                       condition.comparison);
+    case '7': // NotId
+        return !EqualsCI(actor.baseEditorId, condition.variable) &&
+               !EqualsCI(actor.refEditorId, condition.variable);
+    case '8': // NotFaction
+        return !EqualsCI(actor.factionEditorId, condition.variable);
+    case '9': // NotClass
+        return !EqualsCI(actor.classEditorId, condition.variable);
+    case 'A': // NotRace
+        return !EqualsCI(actor.raceEditorId, condition.variable);
+    case 'B': // NotCell
+        return !StartsWithCI(world.activeCellName, condition.variable) &&
+               !StartsWithCI(world.activeCellEditorId, condition.variable);
+    case 'C': // NotLocal: !Local(compare)
+        return !EvaluateLocal(condition, actor);
+    default:
+        return true;
+    }
+}
+
+bool DialogueSystem::MatchesInfo(const EsmDialogueInfo &info, const DialogueActor &actor,
+                                 const DialogueWorldState &world)
+{
+    if (info.deleted)
+        return false;
+    if (!info.actorEditorId.empty()) {
+        if (!EqualsCI(info.actorEditorId, actor.baseEditorId) &&
+            !EqualsCI(info.actorEditorId, actor.refEditorId))
+            return false;
+    }
+    if (!info.raceEditorId.empty() && !EqualsCI(info.raceEditorId, actor.raceEditorId))
+        return false;
+    if (!info.classEditorId.empty() && !EqualsCI(info.classEditorId, actor.classEditorId))
+        return false;
+    if (!info.factionEditorId.empty()) {
+        if (EqualsCI(info.factionEditorId, "FFFF")) {
+            if (!actor.factionEditorId.empty())
+                return false;
+        } else if (!EqualsCI(info.factionEditorId, actor.factionEditorId)) {
+            return false;
+        }
+    }
+    if (info.rank != -1 && actor.rank < info.rank)
+        return false;
+    if (info.gender != -1) {
+        const int8_t actorGender = actor.female ? 1 : 0; // 0 male, 1 female
+        if (info.gender != actorGender)
+            return false;
+    }
+    if (!info.cellEditorId.empty() && !InCell(world, info.cellEditorId))
+        return false;
+    if (!info.pcFactionEditorId.empty()) {
+        if (!EqualsCI(info.pcFactionEditorId, world.playerFaction))
+            return false;
+        if (info.pcRank >= 0 && world.playerFactionRank < info.pcRank)
+            return false;
+    } else if (info.pcRank != -1) {
+        if (actor.factionEditorId.empty() || !EqualsCI(actor.factionEditorId, world.playerFaction) ||
+            world.playerFactionRank < info.pcRank)
+            return false;
+    }
+    if (actor.disposition < info.disposition)
+        return false;
+    for (const EsmDialogueCondition &condition : info.conditions) {
+        if (!EvaluateCondition(condition, actor, world))
+            return false;
+    }
+    return true;
+}
+
+std::string DialogueSystem::FormatText(const std::string &text, const DialogueActor &actor,
+                                       const DialogueWorldState &world)
+{
+    static const std::pair<const char *, std::string (*)(const DialogueActor &, const DialogueWorldState &)>
+        kNoTable = {nullptr, nullptr};
+    (void)kNoTable;
+    std::string out;
+    out.reserve(text.size() + 32);
+    size_t i = 0;
+    while (i < text.size()) {
+        if (text[i] != '%') {
+            out.push_back(text[i++]);
+            continue;
+        }
+        size_t end = i + 1;
+        while (end < text.size() && std::isalpha(static_cast<unsigned char>(text[end])))
+            ++end;
+        const std::string token = LowerAscii(text.substr(i + 1, end - i - 1));
+        std::string replacement;
+        bool replaced = true;
+        if (token == "pcname") {
+            replacement = world.playerName;
+        } else if (token == "name") {
+            replacement = actor.name.empty() ? actor.baseEditorId : actor.name;
+        } else if (token == "pcrace") {
+            replacement = world.playerRace;
+        } else if (token == "pcclass") {
+            replacement = world.playerClass;
+        } else if (token == "class") {
+            replacement = actor.classEditorId.empty() ? std::string("commoner") : actor.classEditorId;
+        } else if (token == "race") {
+            replacement = actor.raceEditorId;
+        } else if (token == "faction") {
+            replacement = actor.factionEditorId.empty() ? std::string("commoners") : actor.factionEditorId;
+        } else if (token == "rank") {
+            replacement = actor.factionEditorId.empty() ? std::string("member")
+                                                        : ("rank " + std::to_string(actor.rank));
+        } else if (token == "pcrank") {
+            replacement = "rank " + std::to_string(world.playerFactionRank);
+        } else if (token == "pcgender") {
+            replacement = "male";
+        } else if (token == "cell") {
+            replacement = world.activeCellName;
+        } else if (token == "pccrimelevel") {
+            replacement = std::to_string(world.playerCrimeLevel);
+        } else {
+            replaced = false;
+        }
+        if (replaced) {
+            out += replacement;
+            i = end;
+        } else {
+            out.push_back(text[i++]);
+        }
+    }
+    return out;
+}
+
+const EsmDialogue *DialogueSystem::FindDialogue(const std::string &editorId) const
+{
+    return mEsm != nullptr ? mEsm->FindDialogue(editorId) : nullptr;
+}
+
+std::string DialogueSystem::FindGreeting(const DialogueActor &actor, const DialogueWorldState &world,
+                                         std::string *greetingTopic, std::string *resultScriptOut)
+{
+    if (greetingTopic != nullptr)
+        greetingTopic->clear();
+    if (resultScriptOut != nullptr)
+        resultScriptOut->clear();
+    if (mEsm == nullptr || !EnsureLoaded(nullptr))
+        return std::string();
+    for (size_t i = 0; i < mEsm->dialogues.size(); ++i) {
+        if (mEsm->dialogues[i].type != 2)
+            continue;
+        if (i >= mInfos.size())
+            continue;
+        for (const EsmDialogueInfo &info : mInfos[i]) {
+            if (MatchesInfo(info, actor, world)) {
+                if (greetingTopic != nullptr)
+                    *greetingTopic = mEsm->dialogues[i].editorId;
+                if (resultScriptOut != nullptr)
+                    *resultScriptOut = info.resultScript;
+                return FormatText(info.responseText, actor, world);
+            }
+        }
+    }
+    return std::string();
+}
+
+bool DialogueSystem::FindResponse(const std::string &topic, const DialogueActor &actor,
+                                  const DialogueWorldState &world, std::string &textOut,
+                                  std::string &resultScriptOut, std::string *infoIdOut)
+{
+    textOut.clear();
+    resultScriptOut.clear();
+    if (infoIdOut != nullptr)
+        infoIdOut->clear();
+    if (mEsm == nullptr || !EnsureLoaded(nullptr))
+        return false;
+    const std::string wanted = LowerAscii(topic);
+    for (size_t i = 0; i < mEsm->dialogues.size(); ++i) {
+        if (LowerAscii(mEsm->dialogues[i].editorId) != wanted)
+            continue;
+        if (i >= mInfos.size())
+            return false;
+        for (const EsmDialogueInfo &info : mInfos[i]) {
+            if (MatchesInfo(info, actor, world)) {
+                textOut = FormatText(info.responseText, actor, world);
+                resultScriptOut = info.resultScript;
+                if (infoIdOut != nullptr)
+                    *infoIdOut = info.id;
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+std::vector<std::string> DialogueSystem::AvailableTopics(const DialogueActor &actor,
+                                                         const DialogueWorldState &world,
+                                                         const std::string &preferredText, size_t maxTopics)
+{
+    std::vector<std::string> topics;
+    if (mEsm == nullptr || !EnsureLoaded(nullptr) || maxTopics == 0)
+        return topics;
+    const std::string preferred = LowerAscii(preferredText);
+    struct RankedTopic {
+        int score = 0;
+        std::string name;
+    };
+    std::vector<RankedTopic> ranked;
+    for (size_t i = 0; i < mEsm->dialogues.size(); ++i) {
+        const EsmDialogue &dialogue = mEsm->dialogues[i];
+        if (dialogue.type != 0 || EqualsCI(dialogue.editorId, "Info Refusal"))
+            continue;
+        if (i >= mInfos.size())
+            continue;
+        const EsmDialogueInfo *matched = nullptr;
+        for (const EsmDialogueInfo &info : mInfos[i]) {
+            if (MatchesInfo(info, actor, world)) {
+                matched = &info;
+                break;
+            }
+        }
+        if (matched == nullptr)
+            continue;
+        RankedTopic entry;
+        entry.name = dialogue.editorId;
+        if (!preferred.empty() && preferred.find(LowerAscii(dialogue.editorId)) != std::string::npos)
+            entry.score += 4;
+        if (!matched->actorEditorId.empty() &&
+            (EqualsCI(matched->actorEditorId, actor.baseEditorId) ||
+             EqualsCI(matched->actorEditorId, actor.refEditorId)))
+            entry.score += 2;
+        if (!matched->raceEditorId.empty() || !matched->classEditorId.empty() ||
+            !matched->factionEditorId.empty() || !matched->cellEditorId.empty())
+            entry.score += 1;
+        ranked.push_back(std::move(entry));
+    }
+    std::sort(ranked.begin(), ranked.end(), [](const RankedTopic &a, const RankedTopic &b) {
+        if (a.score != b.score)
+            return a.score > b.score;
+        return LowerAscii(a.name) < LowerAscii(b.name);
+    });
+    const size_t count = std::min(maxTopics, ranked.size());
+    topics.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+        topics.push_back(std::move(ranked[i].name));
+    return topics;
+}
+
+bool DialogueSystem::FindJournalText(const std::string &questId, int stage, const DialogueActor &actor,
+                                     const DialogueWorldState &world, std::string &textOut)
+{
+    textOut.clear();
+    if (mEsm == nullptr || !EnsureLoaded(nullptr))
+        return false;
+    const std::string wanted = LowerAscii(questId);
+    for (size_t i = 0; i < mEsm->dialogues.size(); ++i) {
+        if (mEsm->dialogues[i].type != 4 || LowerAscii(mEsm->dialogues[i].editorId) != wanted)
+            continue;
+        if (i >= mInfos.size())
+            return false;
+        for (const EsmDialogueInfo &info : mInfos[i]) {
+            if (info.deleted || info.disposition != stage)
+                continue;
+            textOut = FormatText(info.responseText, actor, world);
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+} // namespace openck

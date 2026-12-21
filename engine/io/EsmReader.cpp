@@ -95,6 +95,82 @@ bool IndexTes3Land(const uint8_t *payload, size_t size, int32_t &gridX, int32_t 
     return true;
 }
 
+bool ParseDialogueConditionRule(const std::string &rule, EsmDialogueCondition &cond)
+{
+    cond = EsmDialogueCondition{};
+    cond.rule = rule;
+    cond.valid = false;
+    if (rule.size() < 5)
+        return false;
+    const char fn = rule[1];
+    cond.function = fn;
+    cond.comparison = rule[4];
+    cond.variable = rule.substr(5);
+    bool ok = true;
+    if (rule[0] >= '0' && rule[0] <= '9')
+        cond.index = static_cast<uint8_t>(rule[0] - '0');
+    else
+        ok = false;
+    if (fn == '1') {
+        if (rule[2] >= '0' && rule[2] <= '9' && rule[3] >= '0' && rule[3] <= '9')
+            cond.functionNumber = (rule[2] - '0') * 10 + (rule[3] - '0');
+        else
+            ok = false;
+    } else if ((fn >= '2' && fn <= '9') || (fn >= 'A' && fn <= 'C')) {
+        cond.valueType = rule[2];
+        if (rule[3] != 'X')
+            ok = false;
+        if (fn == '2' || fn == '3' || fn == 'C') {
+            if (rule[2] != 's' && rule[2] != 'l' && rule[2] != 'f')
+                ok = false;
+        } else if ((fn == '4' && rule[2] != 'J') || (fn == '5' && rule[2] != 'I') ||
+                   (fn == '6' && rule[2] != 'D') || (fn == '7' && rule[2] != 'X') ||
+                   (fn == '8' && rule[2] != 'F') || (fn == '9' && rule[2] != 'C') ||
+                   (fn == 'A' && rule[2] != 'R') || (fn == 'B' && rule[2] != 'L')) {
+            ok = false;
+        }
+    } else {
+        ok = false;
+    }
+    if (cond.comparison < '0' || cond.comparison > '5')
+        ok = false;
+    cond.valid = ok;
+    return cond.valid;
+}
+
+bool ParseDialogueRecord(const uint8_t *payload, size_t size, EsmDialogue &out, std::string &error)
+{
+    out = EsmDialogue{};
+    bool sawName = false;
+    bool sawData = false;
+    size_t pos = 0;
+    while (pos + 8 <= size) {
+        const char *tag = reinterpret_cast<const char *>(payload + pos);
+        const uint32_t subSize = LeU32(payload + pos + 4);
+        pos += 8;
+        if (size_t(subSize) > size - pos)
+            return Fail(error, "TES3 DIAL subrecord extends past record");
+        const uint8_t *body = payload + pos;
+        pos += subSize;
+        if (!sawName && std::memcmp(tag, "NAME", 4) == 0) {
+            out.editorId = ZString(body, subSize);
+            sawName = true;
+        } else if (std::memcmp(tag, "DATA", 4) == 0) {
+            if (subSize < 1)
+                return Fail(error, "truncated TES3 DIAL DATA subrecord");
+            out.type = body[0];
+            sawData = true;
+        }
+    }
+    if (pos != size)
+        return Fail(error, "trailing bytes in TES3 DIAL record");
+    if (!sawName || out.editorId.empty())
+        return Fail(error, "TES3 DIAL record is missing NAME");
+    if (!sawData)
+        return Fail(error, "TES3 DIAL record is missing DATA");
+    return true;
+}
+
 bool ParseTes3Cell(const uint8_t *payload, size_t size, EsmPlugin &out, uint32_t &nextCellFormId,
                    uint32_t &nextRefFormId, std::string &error)
 {
@@ -191,6 +267,41 @@ bool ParseTes3Cell(const uint8_t *payload, size_t size, EsmPlugin &out, uint32_t
     return true;
 }
 
+void OrderDialogueInfos(std::vector<EsmDialogueInfo> &infos)
+{
+    if (infos.size() <= 1)
+        return;
+    std::unordered_map<std::string, size_t> byId;
+    for (size_t i = 0; i < infos.size(); ++i) {
+        if (!infos[i].id.empty())
+            byId.emplace(infos[i].id, i);
+    }
+    std::vector<uint8_t> used(infos.size(), 0);
+    std::vector<EsmDialogueInfo> ordered;
+    ordered.reserve(infos.size());
+    for (size_t i = 0; i < infos.size(); ++i) {
+        if (!infos[i].prev.empty() && byId.find(infos[i].prev) != byId.end())
+            continue;
+        size_t cur = i;
+        size_t guard = 0;
+        while (cur < infos.size() && !used[cur] && guard++ <= infos.size()) {
+            used[cur] = 1;
+            ordered.push_back(infos[cur]);
+            if (infos[cur].next.empty())
+                break;
+            const auto nextIt = byId.find(infos[cur].next);
+            if (nextIt == byId.end())
+                break;
+            cur = nextIt->second;
+        }
+    }
+    for (size_t i = 0; i < infos.size(); ++i) {
+        if (!used[i])
+            ordered.push_back(infos[i]);
+    }
+    infos = std::move(ordered);
+}
+
 bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &error, bool indexLandByOffset)
 {
     if (size < 16 || std::memcmp(data, "TES3", 4) != 0)
@@ -202,6 +313,7 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
     uint32_t nextObjectFormId = 0x80000000u;
     uint32_t nextCellFormId = 0x40000000u;
     uint32_t nextRefFormId = 0x20000000u;
+    size_t currentDialogue = std::numeric_limits<size_t>::max();
 
     while (pos < size) {
         if (size - pos < 16)
@@ -233,6 +345,27 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                 if (!EsmReader::ParseLand(payload, recSize, land, error))
                     return false;
                 out.inlineLands.push_back(std::move(land));
+            }
+        } else if (type == "DIAL") {
+            EsmDialogue dialogue;
+            if (!ParseDialogueRecord(payload, recSize, dialogue, error))
+                return false;
+            const std::string key = LowerAscii(dialogue.editorId);
+            if (out.dialogueIndex.find(key) == out.dialogueIndex.end())
+                out.dialogueIndex.emplace(key, out.dialogues.size());
+            currentDialogue = out.dialogues.size();
+            out.dialogues.push_back(std::move(dialogue));
+        } else if (type == "INFO") {
+            if (currentDialogue < out.dialogues.size()) {
+                if (indexLandByOffset) {
+                    out.dialogues[currentDialogue].infoRefs.push_back(
+                        EsmDialogueInfoRef{payloadOffset, recSize});
+                } else {
+                    EsmDialogueInfo info;
+                    if (!EsmReader::ParseDialogueInfo(payload, recSize, info, error))
+                        return false;
+                    out.dialogues[currentDialogue].infos.push_back(std::move(info));
+                }
             }
         } else if (type == "BODY") {
             EsmBodyPart body;
@@ -338,9 +471,9 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                         obj.partRefs.back().maleEditorId = ZString(body, subSize);
                     }
                 } else if (std::memcmp(tag, "CNAM", 4) == 0) {
-                    if (type == "NPC_") {
-                        // NPC_ CNAM is the class id; only ARMO/CLOT use it as the female body part.
-                    } else if (type == "ARMO" || type == "CLOT") {
+                    if (type == "NPC_")
+                        obj.classEditorId = ZString(body, subSize);
+                    else if (type == "ARMO" || type == "CLOT") {
                         if (obj.partRefs.empty())
                             obj.partRefs.push_back(EsmPartRef{});
                         obj.partRefs.back().femaleEditorId = ZString(body, subSize);
@@ -348,6 +481,65 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                 } else if (std::memcmp(tag, "KNAM", 4) == 0) {
                     if (type == "NPC_")
                         obj.hairEditorId = ZString(body, subSize);
+                } else if (std::memcmp(tag, "ANAM", 4) == 0) {
+                    if (type == "NPC_")
+                        obj.factionEditorId = ZString(body, subSize);
+                } else if (std::memcmp(tag, "SCRI", 4) == 0) {
+                    if (type == "NPC_")
+                        obj.scriptEditorId = ZString(body, subSize);
+                } else if (std::memcmp(tag, "NPDT", 4) == 0) {
+                    if (type == "NPC_") {
+                        if (subSize >= 52) {
+                            obj.npcLevel = static_cast<int>(LeU16(body));
+                            obj.npcDisposition = static_cast<int>(body[44]);
+                            obj.npcRank = static_cast<int>(body[46]);
+                        } else if (subSize >= 5) {
+                            obj.npcLevel = static_cast<int>(LeU16(body));
+                            obj.npcDisposition = static_cast<int>(body[2]);
+                            obj.npcRank = static_cast<int>(body[4]);
+                        }
+                    }
+                } else if (std::memcmp(tag, "AI_W", 4) == 0) {
+                    if (subSize < 14)
+                        return Fail(error, "truncated TES3 AI_W subrecord");
+                    EsmAiPackage pkg;
+                    pkg.type = EsmAiPackage::Type::Wander;
+                    pkg.distance = static_cast<int16_t>(LeU16(body));
+                    pkg.duration = static_cast<int16_t>(LeU16(body + 2));
+                    pkg.timeOfDay = body[4];
+                    std::memcpy(pkg.idle, body + 5, 8);
+                    pkg.shouldRepeat = body[13];
+                    obj.aiPackages.push_back(std::move(pkg));
+                } else if (std::memcmp(tag, "AI_T", 4) == 0) {
+                    if (subSize < 16)
+                        return Fail(error, "truncated TES3 AI_T subrecord");
+                    EsmAiPackage pkg;
+                    pkg.type = EsmAiPackage::Type::Travel;
+                    pkg.position = {LeF32(body), LeF32(body + 4), LeF32(body + 8)};
+                    pkg.shouldRepeat = body[12];
+                    obj.aiPackages.push_back(std::move(pkg));
+                } else if (std::memcmp(tag, "AI_F", 4) == 0 || std::memcmp(tag, "AI_E", 4) == 0) {
+                    if (subSize < 48)
+                        return Fail(error, "truncated TES3 AI_F/AI_E subrecord");
+                    EsmAiPackage pkg;
+                    pkg.type = tag[3] == 'F' ? EsmAiPackage::Type::Follow : EsmAiPackage::Type::Escort;
+                    pkg.position = {LeF32(body), LeF32(body + 4), LeF32(body + 8)};
+                    pkg.duration = static_cast<int16_t>(LeU16(body + 12));
+                    pkg.targetEditorId = ZString(body + 14, 32);
+                    pkg.shouldRepeat = body[46];
+                    obj.aiPackages.push_back(std::move(pkg));
+                } else if (std::memcmp(tag, "AI_A", 4) == 0) {
+                    if (subSize < 32)
+                        return Fail(error, "truncated TES3 AI_A subrecord");
+                    EsmAiPackage pkg;
+                    pkg.type = EsmAiPackage::Type::Activate;
+                    pkg.targetEditorId = ZString(body, 32);
+                    if (subSize >= 33)
+                        pkg.shouldRepeat = body[32];
+                    obj.aiPackages.push_back(std::move(pkg));
+                } else if (std::memcmp(tag, "CNDT", 4) == 0) {
+                    if (!obj.aiPackages.empty())
+                        obj.aiPackages.back().cellName = ZString(body, subSize);
                 } else if (std::memcmp(tag, "FLAG", 4) == 0) {
                     if (subSize < 4)
                         return Fail(error, "truncated TES3 FLAG subrecord");
@@ -402,6 +594,12 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                 if (lower != byLowerId.end())
                     ref.baseFormId = lower->second;
             }
+        }
+    }
+    if (!indexLandByOffset) {
+        for (EsmDialogue &dialogue : out.dialogues) {
+            if (!dialogue.infos.empty())
+                OrderDialogueInfos(dialogue.infos);
         }
     }
     if (out.cells.empty())
@@ -622,6 +820,19 @@ const EsmBodyPart *EsmPlugin::FindBodyPart(const std::string &editorId) const
     return &bodyParts[it->second];
 }
 
+const EsmDialogue *EsmPlugin::FindDialogue(const std::string &editorId) const
+{
+    const std::string key = LowerAscii(editorId);
+    const auto it = dialogueIndex.find(key);
+    if (it != dialogueIndex.end() && it->second < dialogues.size())
+        return &dialogues[it->second];
+    for (const EsmDialogue &dialogue : dialogues) {
+        if (LowerAscii(dialogue.editorId) == key)
+            return &dialogue;
+    }
+    return nullptr;
+}
+
 const EsmCell *EsmPlugin::FindCell(const std::string &editorId) const
 {
     for (const EsmCell &c : cells) {
@@ -809,6 +1020,218 @@ bool EsmReader::LoadLand(const EsmPlugin &plugin, int32_t gridX, int32_t gridY, 
         if (error != nullptr)
             *error = "TES3 LAND INTV grid does not match its index";
         return false;
+    }
+    return true;
+}
+
+bool EsmReader::ParseDialogueInfo(const uint8_t *data, size_t size, EsmDialogueInfo &out, std::string &error)
+{
+    out = EsmDialogueInfo{};
+    if (data == nullptr || size < 8)
+        return Fail(error, "empty or truncated TES3 INFO record");
+    size_t pos = 0;
+    bool sawData = false;
+    bool pendingCondition = false;
+    while (pos + 8 <= size) {
+        const char *tag = reinterpret_cast<const char *>(data + pos);
+        const uint32_t subSize = LeU32(data + pos + 4);
+        pos += 8;
+        if (size_t(subSize) > size - pos)
+            return Fail(error, "TES3 INFO subrecord extends past record");
+        const uint8_t *body = data + pos;
+        pos += subSize;
+        if (std::memcmp(tag, "INAM", 4) == 0) {
+            out.id = ZString(body, subSize);
+        } else if (std::memcmp(tag, "PNAM", 4) == 0) {
+            out.prev = ZString(body, subSize);
+        } else if (std::memcmp(tag, "NNAM", 4) == 0) {
+            out.next = ZString(body, subSize);
+        } else if (std::memcmp(tag, "ONAM", 4) == 0) {
+            out.actorEditorId = ZString(body, subSize);
+        } else if (std::memcmp(tag, "RNAM", 4) == 0) {
+            out.raceEditorId = ZString(body, subSize);
+        } else if (std::memcmp(tag, "CNAM", 4) == 0) {
+            out.classEditorId = ZString(body, subSize);
+        } else if (std::memcmp(tag, "FNAM", 4) == 0) {
+            out.factionEditorId = ZString(body, subSize);
+        } else if (std::memcmp(tag, "ANAM", 4) == 0) {
+            out.cellEditorId = ZString(body, subSize);
+        } else if (std::memcmp(tag, "DNAM", 4) == 0) {
+            out.pcFactionEditorId = ZString(body, subSize);
+        } else if (std::memcmp(tag, "SNAM", 4) == 0) {
+            out.sound = ZString(body, subSize);
+        } else if (std::memcmp(tag, "NAME", 4) == 0) {
+            out.responseText = ZString(body, subSize);
+        } else if (std::memcmp(tag, "BNAM", 4) == 0) {
+            out.resultScript = ZString(body, subSize);
+        } else if (std::memcmp(tag, "DATA", 4) == 0) {
+            if (subSize < 12)
+                return Fail(error, "truncated TES3 INFO DATA subrecord");
+            out.type = static_cast<int32_t>(LeU32(body));
+            out.disposition = static_cast<int32_t>(LeU32(body + 4));
+            out.rank = static_cast<int8_t>(body[8]);
+            out.gender = static_cast<int8_t>(body[9]);
+            out.pcRank = static_cast<int8_t>(body[10]);
+            sawData = true;
+        } else if (std::memcmp(tag, "SCVR", 4) == 0) {
+            if (subSize < 1)
+                return Fail(error, "empty TES3 INFO SCVR subrecord");
+            if (pendingCondition)
+                return Fail(error, "TES3 INFO SCVR condition has no INTV/FLTV value");
+            EsmDialogueCondition cond;
+            // Short/malformed rules are dropped as invalid (ignored) by the original engine.
+            ParseDialogueConditionRule(ZString(body, subSize), cond);
+            out.conditions.push_back(std::move(cond));
+            pendingCondition = true;
+        } else if (std::memcmp(tag, "INTV", 4) == 0 || std::memcmp(tag, "FLTV", 4) == 0) {
+            if (subSize < 4)
+                return Fail(error, "truncated TES3 INFO INTV/FLTV subrecord");
+            if (!pendingCondition)
+                return Fail(error, "TES3 INFO INTV/FLTV subrecord without SCVR");
+            EsmDialogueCondition &cond = out.conditions.back();
+            if (tag[0] == 'I') {
+                cond.isFloat = false;
+                cond.intValue = static_cast<int32_t>(LeU32(body));
+            } else {
+                cond.isFloat = true;
+                cond.floatValue = LeF32(body);
+                cond.intValue = static_cast<int32_t>(cond.floatValue);
+            }
+            pendingCondition = false;
+        } else if (std::memcmp(tag, "QSTN", 4) == 0) {
+            out.questStatus = 1;
+        } else if (std::memcmp(tag, "QSTF", 4) == 0) {
+            out.questStatus = 2;
+        } else if (std::memcmp(tag, "QSTR", 4) == 0) {
+            out.questStatus = 3;
+        } else if (std::memcmp(tag, "DELE", 4) == 0) {
+            out.deleted = true;
+        }
+    }
+    if (pos != size)
+        return Fail(error, "trailing bytes in TES3 INFO record");
+    if (pendingCondition)
+        return Fail(error, "TES3 INFO SCVR condition is missing its INTV/FLTV value");
+    if (!sawData)
+        return Fail(error, "TES3 INFO record is missing DATA");
+    return true;
+}
+
+bool EsmReader::LoadDialogueInfos(const EsmPlugin &plugin, const EsmDialogue &dialogue,
+                                  std::vector<EsmDialogueInfo> &out, std::string *error)
+{
+    out.clear();
+    if (error != nullptr)
+        error->clear();
+    if (dialogue.infoRefs.empty()) {
+        out = dialogue.infos;
+        OrderDialogueInfos(out);
+        return true;
+    }
+    if (plugin.sourcePath.empty()) {
+        if (error != nullptr)
+            *error = "ESM has no source path for lazy INFO read";
+        return false;
+    }
+    std::ifstream file(std::filesystem::u8path(plugin.sourcePath), std::ios::binary);
+    if (!file) {
+        if (error != nullptr)
+            *error = "cannot open ESM '" + plugin.sourcePath + "' for INFO read";
+        return false;
+    }
+    out.reserve(dialogue.infoRefs.size());
+    for (const EsmDialogueInfoRef &ref : dialogue.infoRefs) {
+        if (ref.payloadSize < 8 || ref.payloadSize > 4u * 1024u * 1024u) {
+            if (error != nullptr)
+                *error = "TES3 INFO payload size is out of range";
+            return false;
+        }
+        std::vector<uint8_t> payload(ref.payloadSize);
+        file.seekg(static_cast<std::streamoff>(ref.fileOffset), std::ios::beg);
+        if (!file || !file.read(reinterpret_cast<char *>(payload.data()),
+                                static_cast<std::streamsize>(payload.size()))) {
+            if (error != nullptr)
+                *error = "failed to read TES3 INFO payload";
+            return false;
+        }
+        EsmDialogueInfo info;
+        std::string parseError;
+        if (!ParseDialogueInfo(payload.data(), payload.size(), info, parseError)) {
+            if (error != nullptr)
+                *error = parseError;
+            return false;
+        }
+        out.push_back(std::move(info));
+    }
+    OrderDialogueInfos(out);
+    return true;
+}
+
+bool EsmReader::LoadAllDialogueInfos(const EsmPlugin &plugin, std::vector<std::vector<EsmDialogueInfo>> &out,
+                                     std::string *error)
+{
+    out.clear();
+    if (error != nullptr)
+        error->clear();
+    out.resize(plugin.dialogues.size());
+    bool anyLazy = false;
+    for (const EsmDialogue &dialogue : plugin.dialogues) {
+        if (!dialogue.infoRefs.empty()) {
+            anyLazy = true;
+            break;
+        }
+    }
+    if (!anyLazy) {
+        for (size_t i = 0; i < plugin.dialogues.size(); ++i) {
+            out[i] = plugin.dialogues[i].infos;
+            OrderDialogueInfos(out[i]);
+        }
+        return true;
+    }
+    if (plugin.sourcePath.empty()) {
+        if (error != nullptr)
+            *error = "ESM has no source path for lazy INFO read";
+        return false;
+    }
+    std::ifstream file(std::filesystem::u8path(plugin.sourcePath), std::ios::binary);
+    if (!file) {
+        if (error != nullptr)
+            *error = "cannot open ESM '" + plugin.sourcePath + "' for INFO read";
+        return false;
+    }
+    for (size_t i = 0; i < plugin.dialogues.size(); ++i) {
+        const EsmDialogue &dialogue = plugin.dialogues[i];
+        if (dialogue.infoRefs.empty()) {
+            out[i] = dialogue.infos;
+            OrderDialogueInfos(out[i]);
+            continue;
+        }
+        std::vector<EsmDialogueInfo> &infos = out[i];
+        infos.reserve(dialogue.infoRefs.size());
+        for (const EsmDialogueInfoRef &ref : dialogue.infoRefs) {
+            if (ref.payloadSize < 8 || ref.payloadSize > 4u * 1024u * 1024u) {
+                if (error != nullptr)
+                    *error = "TES3 INFO payload size is out of range";
+                return false;
+            }
+            std::vector<uint8_t> payload(ref.payloadSize);
+            file.seekg(static_cast<std::streamoff>(ref.fileOffset), std::ios::beg);
+            if (!file || !file.read(reinterpret_cast<char *>(payload.data()),
+                                    static_cast<std::streamsize>(payload.size()))) {
+                if (error != nullptr)
+                    *error = "failed to read TES3 INFO payload";
+                return false;
+            }
+            EsmDialogueInfo info;
+            std::string parseError;
+            if (!ParseDialogueInfo(payload.data(), payload.size(), info, parseError)) {
+                if (error != nullptr)
+                    *error = parseError;
+                return false;
+            }
+            infos.push_back(std::move(info));
+        }
+        OrderDialogueInfos(infos);
     }
     return true;
 }

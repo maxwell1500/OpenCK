@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -39,12 +40,22 @@ struct DialogueState {
     std::string npcRefEditorId;
     std::string npcName;
     std::string topic;
+    std::string text;                // filtered greeting or selected topic response
+    std::vector<std::string> topics; // clickable topics with matching INFO entries
+    bool goodbye = false;            // result script requested Goodbye
+};
+
+struct JournalEntry {
+    std::string questId;
+    int stage = 0;
+    std::string text;
 };
 
 struct NpcSnapshot {
     std::string refEditorId;
     std::string baseEditorId;
     std::string name;
+    std::string aiPackage = "None";
     Vec3 position{};
     float health = 0.0f;
     float maxHealth = 100.0f;
@@ -85,6 +96,7 @@ public:
     float PlayerPitch() const;
     Vec3 AimDirection() const;
     bool IsSwimming() const;
+    bool IsNavMeshBaked() const;
 
     PlayerStats &Stats();
     const PlayerStats &Stats() const;
@@ -104,6 +116,10 @@ public:
     void SetQuestStage(const std::string &id, int stage);
     int GetQuestStage(const std::string &id) const;
     const std::map<std::string, int> &QuestStages() const;
+    // TES3 journal: quest stage + chronological entry history (from DIAL type 4 journal INFO records).
+    void SetJournalStage(const std::string &id, int stage);
+    int GetJournalStage(const std::string &id) const;
+    const std::vector<JournalEntry> &JournalEntries() const;
 
     void ShowMessage(const std::string &message);
     const std::vector<std::string> &Notifications() const;
@@ -111,6 +127,8 @@ public:
 
     const DialogueState &Dialogue() const;
     bool EndDialogue();
+    bool SelectDialogueTopic(const std::string &topic, std::string *error = nullptr);
+    const std::vector<std::string> &KnownTopics() const;
 
     bool FireWeapon();
     bool MeleeAttack();
