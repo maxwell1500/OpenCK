@@ -45,6 +45,8 @@ public:
 private:
     std::vector<uint8_t> mData;
     std::string mPath;
+    uint64_t mFileSize = 0;
+    bool mFileBacked = false;
     std::vector<Entry> mEntries;
     std::vector<std::string> mNames;
     std::unordered_map<std::string, size_t> mLookup;

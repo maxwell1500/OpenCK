@@ -190,8 +190,24 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     world.nifWithBhk = 0;
     world.player = CharacterId{};
 
-    if (!LoadGameManifest(gameJsonPath, world.manifest, error))
+    bool directPlugin = false;
+    {
+        std::string ext = std::filesystem::u8path(gameJsonPath).extension().u8string();
+        for (char &ch : ext)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        directPlugin = (ext == ".esm" || ext == ".esp");
+    }
+    if (directPlugin) {
+        const std::filesystem::path pluginFsPath = std::filesystem::u8path(gameJsonPath);
+        world.manifest = GameManifest{};
+        world.manifest.title = pluginFsPath.stem().u8string();
+        world.manifest.plugin = pluginFsPath.filename().u8string();
+        world.manifest.pluginPath = pluginFsPath.u8string();
+        world.manifest.dataDirPath = pluginFsPath.parent_path().u8string();
+        world.manifest.startCell = !cellOverride.empty() ? cellOverride : std::string("Seyda Neen");
+    } else if (!LoadGameManifest(gameJsonPath, world.manifest, error)) {
         return false;
+    }
     LoadBsaArchives(world);
     if (!EsmReader::LoadFile(world.manifest.pluginPath, world.esm, error))
         return false;
@@ -200,10 +216,18 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     const EsmCell *sourceCell = nullptr;
     if (!wantedCell.empty()) {
         sourceCell = world.esm.FindCell(wantedCell);
-        if (sourceCell == nullptr)
+        if (sourceCell == nullptr && !directPlugin)
             return Fail(error, "cell '" + wantedCell + "' not found in '" + world.manifest.pluginPath + "'");
-    } else if (!world.esm.cells.empty()) {
-        sourceCell = &world.esm.cells.front();
+    }
+    if (sourceCell == nullptr && !world.esm.cells.empty()) {
+        for (const EsmCell &candidate : world.esm.cells) {
+            if (!candidate.refs.empty()) {
+                sourceCell = &candidate;
+                break;
+            }
+        }
+        if (sourceCell == nullptr)
+            sourceCell = &world.esm.cells.front();
     }
     if (sourceCell == nullptr)
         return Fail(error, "plugin contains no cells");
@@ -219,8 +243,14 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
             continue;
         }
         size_t modelIndex = 0;
-        if (!LoadCachedModel(base->modelPath, world.manifest.dataDirPath, world, modelCache, modelIndex, error))
-            return Fail(error, "REFR '" + ref.editorId + "': " + error);
+        std::string modelError;
+        if (!LoadCachedModel(base->modelPath, world.manifest.dataDirPath, world, modelCache, modelIndex, modelError)) {
+            if (directPlugin) {
+                ++world.skippedRefCount;
+                continue;
+            }
+            return Fail(error, "REFR '" + ref.editorId + "': " + modelError);
+        }
         modelCache[LowerAscii(base->modelPath)] = modelIndex;
         const GameModel &model = world.models[modelIndex];
         if (model.nif.hasCollision)
