@@ -22,6 +22,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -134,6 +135,16 @@ namespace {
                     streamedRefs, streamedResolved, streamedSkipped);
         std::printf("nifs: models=%zu vertices=%zu triangles=%zu bhk_instances=%zu\n", world.models.size(),
                     totalVertices, totalTriangles, world.nifWithBhk);
+        size_t texturedTerrainShapes = 0;
+        for (const openck::GameModel &model : world.models) {
+            if (model.relativePath.rfind("__terrain__:", 0) != 0)
+                continue;
+            for (const openck::NifShape &shape : model.nif.shapes)
+                if (!shape.diffuseTexture.empty())
+                    ++texturedTerrainShapes;
+        }
+        std::printf("terrain_textures: ltex=%zu textured_terrain_shapes=%zu\n", world.esm.landTextures.size(),
+                    texturedTerrainShapes);
         std::printf("jolt: static_bodies=%zu dynamic_bodies=%zu character_spawned=%d\n", world.staticBodies,
                     world.dynamicBodies, world.player.IsValid() ? 1 : 0);
         size_t bsaEntries = 0;
@@ -232,35 +243,59 @@ namespace {
         SDL_Window *window = nullptr;
         SDL_GLContext glContext = nullptr;
         openck::GlRenderer renderer;
-        std::vector<openck::RenderMesh> meshes;
-        size_t meshCount = 0;
+        std::unordered_map<std::string, openck::RenderMesh> meshCache; // owns GPU buffers by model key
+        std::vector<std::string> cachedKeys;
+        std::vector<openck::RenderMesh> meshes; // aligned with world.models, shares ids with meshCache
         uint64_t uploadedRevision = 0;
         openck::AudioEngine audio;
         bool audioInitialized = false;
         int exitCode = 1;
 
         auto destroyMeshes = [&]() {
-            for (openck::RenderMesh &mesh : meshes) renderer.DestroyMesh(mesh);
+            for (auto &entry : meshCache) renderer.DestroyMesh(entry.second);
+            meshCache.clear();
+            cachedKeys.clear();
             meshes.clear();
-            meshCount = 0;
         };
 
         auto rebuildMeshes = [&](std::string &meshError) -> bool {
-            destroyMeshes();
             openck::GameWorld &world = session.World();
+            std::vector<std::string> newKeys;
+            newKeys.reserve(world.models.size());
+            for (const openck::GameModel &model : world.models) {
+                std::string key = model.relativePath;
+                for (char &ch : key) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                newKeys.push_back(std::move(key));
+            }
+            const openck::MeshCachePlan plan = openck::PlanMeshCacheUpdate(cachedKeys, newKeys);
+            for (const std::string &removed : plan.removedKeys) {
+                auto it = meshCache.find(removed);
+                if (it != meshCache.end()) {
+                    renderer.DestroyMesh(it->second);
+                    meshCache.erase(it);
+                }
+            }
             meshes.resize(world.models.size());
             for (size_t i = 0; i < world.models.size(); ++i) {
-                if (!renderer.CreateModelMesh(world.models[i].nif, world.manifest.dataDirPath, meshes[i], meshError,
-                                              &world.bsaArchives)) {
-                    std::fprintf(stderr, "openck_engine: mesh upload failed for '%s': %s\n",
-                                 world.models[i].relativePath.c_str(), meshError.c_str());
-                    destroyMeshes();
-                    return false;
+                auto it = meshCache.find(newKeys[i]);
+                if (it == meshCache.end()) {
+                    openck::RenderMesh mesh;
+                    if (!renderer.CreateModelMesh(world.models[i].nif, world.manifest.dataDirPath, mesh, meshError,
+                                                  &world.bsaArchives)) {
+                        std::fprintf(stderr, "openck_engine: mesh upload failed for '%s': %s\n",
+                                     world.models[i].relativePath.c_str(), meshError.c_str());
+                        meshes.clear();
+                        return false;
+                    }
+                    it = meshCache.emplace(newKeys[i], std::move(mesh)).first;
                 }
-                ++meshCount;
+                meshes[i] = it->second;
             }
+            std::printf("mesh cache: uploaded=%zu removed=%zu resident=%zu\n", plan.uploadIndices.size(),
+                        plan.removedKeys.size(), meshCache.size());
+            cachedKeys = std::move(newKeys);
             uploadedRevision = session.WorldRevision();
-            return meshCount == world.models.size();
+            return true;
         };
 
         auto cleanup = [&]() {
@@ -538,7 +573,7 @@ namespace {
                     }
                     int steps = 0;
                     while (accumulator >= double(openck::PhysicsWorld::FixedDeltaSeconds) && steps < 8) {
-                        input.jump = jumpQueued;
+                        input.jump = jumpQueued || (session.IsSwimming() && keys[SDL_SCANCODE_SPACE]);
                         jumpQueued = false;
                         world.physics.SetCharacterInput(world.player, input);
                         world.physics.StepFixed();
@@ -609,6 +644,8 @@ namespace {
                     ImGui::Text("%s - %s", world.manifest.title.c_str(), world.cell.name.c_str());
                     ImGui::Text("Genre: %s  FPS: %d  pos: (%.2f, %.2f, %.2f)  grounded: %s", GenreModeName(genre),
                                 fpsValue, st.position.x, st.position.y, st.position.z, st.onGround ? "yes" : "no");
+                    if (session.IsSwimming())
+                        ImGui::TextColored(ImVec4(0.35f, 0.75f, 1.0f, 1.0f), "Swimming  (Space up / Ctrl dive)");
                     char label[80];
                     std::snprintf(label, sizeof(label), "HP %.0f / %.0f", ps.health, ps.maxHealth);
                     ImGui::ProgressBar(ps.maxHealth > 0.0f ? std::max(0.0f, std::min(1.0f, ps.health / ps.maxHealth))

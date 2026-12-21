@@ -541,8 +541,10 @@ struct GameSession::Impl {
     float recoilOffset = 0.0f;
     float hitMarkerTimer = 0.0f;
     float meleeCooldown = 0.0f;
+    bool swimming = false;
 
     void RefreshItemTypes();
+    void UpdateSwimming();
     const EsmCell *ActiveEsmCell() const;
     bool BuildNavMesh(std::string *error);
     bool InitNpcs(std::string *error);
@@ -563,6 +565,25 @@ const EsmCell *GameSession::Impl::ActiveEsmCell() const
     if (world->cell.exterior)
         return world->esm.FindExteriorCell(world->cell.gridX, world->cell.gridY);
     return world->esm.FindCell(cellEditorId);
+}
+
+void GameSession::Impl::UpdateSwimming()
+{
+    if (!world || !world->player.IsValid()) {
+        swimming = false;
+        return;
+    }
+    const CharacterState st = world->physics.GetCharacterState(world->player);
+    const bool water = world->cell.exterior && world->hasWater;
+    if (!water) {
+        swimming = false;
+    } else if (!swimming) {
+        if (st.position.y < -0.05f)
+            swimming = true;
+    } else if (st.position.y > 0.15f) {
+        swimming = false;
+    }
+    world->physics.SetCharacterSwimming(world->player, swimming);
 }
 
 void GameSession::Impl::RefreshItemTypes()
@@ -712,6 +733,7 @@ bool GameSession::Impl::LoadCell(const std::string &cellId, std::string *error, 
     hitMarkerTimer = 0.0f;
     recoilOffset = 0.0f;
     meleeCooldown = 0.0f;
+    swimming = false;
     ++worldRevision;
     return true;
 }
@@ -898,6 +920,7 @@ void GameSession::SetPlayerAim(float yaw, float pitch)
 
 float GameSession::PlayerYaw() const { return mImpl->yaw; }
 float GameSession::PlayerPitch() const { return mImpl->pitch; }
+bool GameSession::IsSwimming() const { return mImpl && mImpl->swimming; }
 
 Vec3 GameSession::AimDirection() const { return ForwardFromYawPitch(mImpl->yaw, mImpl->pitch); }
 
@@ -1241,6 +1264,7 @@ void GameSession::Update(float deltaSeconds)
             }
         }
     }
+    mImpl->UpdateSwimming();
 }
 
 bool GameSession::Interact()
@@ -1387,6 +1411,9 @@ bool GameSession::Save(const std::string &path, std::string *error)
     out << "{\n";
     out << "  \"version\": 1,\n";
     out << "  \"cell\": \"" << JsonEscape(mImpl->cellEditorId) << "\",\n";
+    out << "  \"hasGrid\": " << (mImpl->world->cell.exterior ? "true" : "false") << ",\n";
+    out << "  \"gridX\": " << (mImpl->world->cell.exterior ? mImpl->world->cell.gridX : 0) << ",\n";
+    out << "  \"gridY\": " << (mImpl->world->cell.exterior ? mImpl->world->cell.gridY : 0) << ",\n";
     out << "  \"player\": {\"x\": " << pos.x << ", \"y\": " << pos.y << ", \"z\": " << pos.z
         << ", \"yaw\": " << mImpl->yaw << ", \"pitch\": " << mImpl->pitch << "},\n";
     out << "  \"stats\": {\"health\": " << s.health << ", \"maxHealth\": " << s.maxHealth
@@ -1468,8 +1495,35 @@ bool GameSession::Load(const std::string &path, std::string *error)
     if (cellValue == nullptr || cellValue->type != JsonValue::Type::String || cellValue->string.empty())
         return Fail(error, "save is missing valid 'cell'");
     const std::string savedCell = cellValue->string;
-    if (mImpl->world->esm.FindCell(savedCell) == nullptr)
+    bool savedHasGrid = false;
+    int32_t savedGridX = 0;
+    int32_t savedGridY = 0;
+    if (const JsonValue *hasGridValue = root.Find("hasGrid")) {
+        if (hasGridValue->type != JsonValue::Type::Bool)
+            return Fail(error, "save has invalid 'hasGrid'");
+        savedHasGrid = hasGridValue->boolean;
+    }
+    if (const JsonValue *gridXValue = root.Find("gridX")) {
+        int gx = 0;
+        if (!JsonInt(gridXValue, gx))
+            return Fail(error, "save has invalid 'gridX'");
+        savedGridX = static_cast<int32_t>(gx);
+    }
+    if (const JsonValue *gridYValue = root.Find("gridY")) {
+        int gy = 0;
+        if (!JsonInt(gridYValue, gy))
+            return Fail(error, "save has invalid 'gridY'");
+        savedGridY = static_cast<int32_t>(gy);
+    }
+    if (savedHasGrid) {
+        if (root.Find("gridX") == nullptr || root.Find("gridY") == nullptr)
+            return Fail(error, "save has hasGrid=true but is missing gridX/gridY");
+        if (mImpl->world->esm.FindExteriorCell(savedGridX, savedGridY) == nullptr &&
+            mImpl->world->esm.FindLandRef(savedGridX, savedGridY) == nullptr)
+            return Fail(error, "save references unknown exterior cell grid");
+    } else if (mImpl->world->esm.FindCell(savedCell) == nullptr) {
         return Fail(error, "save references unknown cell '" + savedCell + "'");
+    }
 
     const JsonValue *playerValue = root.Find("player");
     if (playerValue == nullptr || playerValue->type != JsonValue::Type::Object)
@@ -1568,7 +1622,7 @@ bool GameSession::Load(const std::string &path, std::string *error)
     mImpl->collectedPickups = savedCollected;
     mImpl->openedContainers = savedOpened;
     std::string loadError;
-    if (!mImpl->LoadCell(savedCell, &loadError)) {
+    if (!mImpl->LoadCell(savedCell, &loadError, savedHasGrid, savedGridX, savedGridY)) {
         mImpl->defeatedNpcs = oldDefeated;
         mImpl->collectedPickups = oldCollected;
         mImpl->openedContainers = oldOpened;

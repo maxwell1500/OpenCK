@@ -50,22 +50,32 @@ struct EsmCell {
 
 struct EsmPlugin;
 
-// TES3 LAND record: 65x65 heightmap (game units), int8 normals, optional RGB colors.
+// TES3 LAND record: 65x65 heightmap (game units), int8 normals, optional RGB colors and 16x16 VTEX tiles.
 struct EsmLandData {
     static constexpr int kSize = 65;
     static constexpr size_t kNumVerts = 65u * 65u;
+    static constexpr int kTextureSize = 16;
+    static constexpr size_t kNumTextures = 16u * 16u;
     int32_t gridX = 0;
     int32_t gridY = 0;
     uint32_t flags = 0;
     bool hasHeights = false;
     bool hasNormals = false;
     bool hasColors = false;
+    bool hasTextures = false;
     float heightOffset = 0.0f;
     float minHeight = 0.0f;
     float maxHeight = 0.0f;
-    std::vector<float> heights;  // 65*65 game units, index = x + y*65
-    std::vector<int8_t> normals; // 65*65*3 int8
-    std::vector<uint8_t> colors; // 65*65*3 RGB
+    std::vector<float> heights;     // 65*65 game units, index = x + y*65
+    std::vector<int8_t> normals;    // 65*65*3 int8
+    std::vector<uint8_t> colors;    // 65*65*3 RGB
+    std::vector<uint16_t> textures; // 16*16 VTEX, value = LTEX index + 1 (0 = default terrain texture)
+};
+
+struct EsmLandTexture {
+    std::string editorId;
+    int32_t index = 0;
+    std::string texturePath; // DATA path, e.g. Tx_sand_01.tga
 };
 
 struct EsmLandRef {
@@ -82,13 +92,16 @@ struct EsmPlugin {
     std::vector<EsmLandRef> lands;
     std::unordered_map<uint64_t, size_t> landIndex;
     std::vector<EsmLandData> inlineLands; // populated only by in-memory Parse()
-    std::string sourcePath;               // set by LoadFile() for lazy LAND reads
+    std::vector<EsmLandTexture> landTextures;
+    std::unordered_map<int32_t, size_t> landTextureIndex;
+    std::string sourcePath; // set by LoadFile() for lazy LAND reads
 
     const EsmObject *FindObject(uint32_t formId) const;
     const EsmCell *FindCell(const std::string &editorId) const;
     const EsmCell *FindExteriorCell(int32_t gridX, int32_t gridY) const;
     const EsmLandRef *FindLandRef(int32_t gridX, int32_t gridY) const;
     const EsmLandData *FindInlineLand(int32_t gridX, int32_t gridY) const;
+    const EsmLandTexture *FindLandTexture(int32_t index) const;
 };
 
 class EsmReader {

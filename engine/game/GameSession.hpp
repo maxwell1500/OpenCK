@@ -84,6 +84,7 @@ public:
     float PlayerYaw() const;
     float PlayerPitch() const;
     Vec3 AimDirection() const;
+    bool IsSwimming() const;
 
     PlayerStats &Stats();
     const PlayerStats &Stats() const;

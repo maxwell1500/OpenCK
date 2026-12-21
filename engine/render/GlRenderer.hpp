@@ -5,6 +5,7 @@
 #include "render/GameWorld.hpp"
 #include "render/ImageLoader.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -47,6 +48,39 @@ struct RenderCamera {
     float fovY = 1.15f;
     float aspect = 16.0f / 9.0f;
 };
+
+// Pure reconciliation for the incremental GL mesh cache: which resident keys to delete and
+// which new-model indices need CreateModelMesh().
+struct MeshCachePlan {
+    std::vector<std::string> removedKeys;
+    std::vector<size_t> uploadIndices; // indices into newKeys
+    size_t retained = 0;
+};
+
+inline MeshCachePlan PlanMeshCacheUpdate(const std::vector<std::string> &residentKeys,
+                                         const std::vector<std::string> &newKeys)
+{
+    MeshCachePlan plan;
+    auto contains = [](const std::vector<std::string> &list, const std::string &key) {
+        return std::find(list.begin(), list.end(), key) != list.end();
+    };
+    for (const std::string &key : residentKeys) {
+        if (!contains(newKeys, key))
+            plan.removedKeys.push_back(key);
+    }
+    std::vector<std::string> scheduled;
+    for (size_t i = 0; i < newKeys.size(); ++i) {
+        if (contains(residentKeys, newKeys[i])) {
+            ++plan.retained;
+        } else if (!contains(scheduled, newKeys[i])) {
+            scheduled.push_back(newKeys[i]);
+            plan.uploadIndices.push_back(i);
+        } else {
+            ++plan.retained;
+        }
+    }
+    return plan;
+}
 
 class BsaReader;
 

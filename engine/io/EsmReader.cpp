@@ -234,6 +234,37 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                     return false;
                 out.inlineLands.push_back(std::move(land));
             }
+        } else if (type == "LTEX") {
+            EsmLandTexture ltex;
+            bool sawIndex = false;
+            bool sawName = false;
+            size_t sp = 0;
+            while (sp + 8 <= recSize) {
+                const char *tag = reinterpret_cast<const char *>(payload + sp);
+                const uint32_t subSize = LeU32(payload + sp + 4);
+                sp += 8;
+                if (size_t(subSize) > recSize - sp)
+                    return Fail(error, "TES3 LTEX subrecord extends past record");
+                const uint8_t *body = payload + sp;
+                sp += subSize;
+                if (!sawName && std::memcmp(tag, "NAME", 4) == 0) {
+                    ltex.editorId = ZString(body, subSize);
+                    sawName = true;
+                } else if (std::memcmp(tag, "INTV", 4) == 0) {
+                    if (subSize < 4)
+                        return Fail(error, "truncated TES3 LTEX INTV subrecord");
+                    ltex.index = static_cast<int32_t>(LeU32(body));
+                    sawIndex = true;
+                } else if (std::memcmp(tag, "DATA", 4) == 0) {
+                    ltex.texturePath = ZString(body, subSize);
+                }
+            }
+            if (sp != recSize)
+                return Fail(error, "trailing bytes in TES3 LTEX record");
+            if (!sawIndex)
+                return Fail(error, "TES3 LTEX record is missing INTV");
+            out.landTextureIndex[ltex.index] = out.landTextures.size();
+            out.landTextures.push_back(std::move(ltex));
         } else if (IsTes3ObjectType(type)) {
             EsmObject obj;
             obj.formId = nextObjectFormId++;
@@ -535,6 +566,14 @@ const EsmLandData *EsmPlugin::FindInlineLand(int32_t gridX, int32_t gridY) const
     return nullptr;
 }
 
+const EsmLandTexture *EsmPlugin::FindLandTexture(int32_t index) const
+{
+    const auto it = landTextureIndex.find(index);
+    if (it == landTextureIndex.end() || it->second >= landTextures.size())
+        return nullptr;
+    return &landTextures[it->second];
+}
+
 bool EsmReader::ParseLand(const uint8_t *data, size_t size, EsmLandData &out, std::string &error)
 {
     out = EsmLandData{};
@@ -601,6 +640,13 @@ bool EsmReader::ParseLand(const uint8_t *data, size_t size, EsmLandData &out, st
             out.colors.resize(EsmLandData::kNumVerts * 3u);
             std::memcpy(out.colors.data(), body, out.colors.size());
             out.hasColors = true;
+        } else if (std::memcmp(tag, "VTEX", 4) == 0) {
+            if (subSize < EsmLandData::kNumTextures * 2u)
+                return Fail(error, "truncated TES3 LAND VTEX subrecord");
+            out.textures.resize(EsmLandData::kNumTextures);
+            for (size_t i = 0; i < EsmLandData::kNumTextures; ++i)
+                out.textures[i] = LeU16(body + i * 2u);
+            out.hasTextures = true;
         }
         // WNAM, VTEX, DELE and unknown subrecords are skipped.
     }

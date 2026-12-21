@@ -223,7 +223,17 @@ std::vector<Vec3> ModelPositions(const NifModel &model)
 
 // ---- Procedural terrain & NPC placeholder meshes ------------------------------
 
-NifModel BuildTerrainModel(const EsmLandData &land)
+std::string TerrainTexturePath(const EsmPlugin &esm, uint16_t vtex)
+{
+    if (vtex == 0)
+        return "textures/_land_default.dds";
+    const EsmLandTexture *ltex = esm.FindLandTexture(static_cast<int32_t>(vtex) - 1);
+    if (ltex != nullptr && !ltex->texturePath.empty())
+        return ltex->texturePath;
+    return "textures/_land_default.dds";
+}
+
+NifModel BuildTerrainModel(const EsmLandData &land, const EsmPlugin &esm)
 {
     constexpr int kSize = EsmLandData::kSize;
     constexpr int kQuads = kSize - 1;
@@ -235,9 +245,7 @@ NifModel BuildTerrainModel(const EsmLandData &land)
     model.rootName = "TERRAIN";
     model.vertexCount = kSize * kSize;
     model.triangleCount = kQuads * kQuads * 2;
-    model.shapeCount = 1;
     model.vertices.resize(size_t(kSize) * kSize);
-    model.indices.resize(size_t(kQuads) * kQuads * 6u);
 
     for (int iy = 0; iy < kSize; ++iy) {
         for (int ix = 0; ix < kSize; ++ix) {
@@ -299,27 +307,53 @@ NifModel BuildTerrainModel(const EsmLandData &land)
         }
     }
 
-    size_t out = 0;
-    for (int iy = 0; iy < kQuads; ++iy) {
-        for (int ix = 0; ix < kQuads; ++ix) {
-            const uint32_t v00 = static_cast<uint32_t>(iy * kSize + ix);
-            const uint32_t v10 = v00 + 1u;
-            const uint32_t v01 = v00 + static_cast<uint32_t>(kSize);
-            const uint32_t v11 = v01 + 1u;
-            model.indices[out++] = v00;
-            model.indices[out++] = v10;
-            model.indices[out++] = v01;
-            model.indices[out++] = v10;
-            model.indices[out++] = v11;
-            model.indices[out++] = v01;
-        }
-    }
+    auto appendQuad = [&](int ix, int iy) {
+        const uint32_t v00 = static_cast<uint32_t>(iy * kSize + ix);
+        const uint32_t v10 = v00 + 1u;
+        const uint32_t v01 = v00 + static_cast<uint32_t>(kSize);
+        const uint32_t v11 = v01 + 1u;
+        model.indices.push_back(v00);
+        model.indices.push_back(v10);
+        model.indices.push_back(v01);
+        model.indices.push_back(v10);
+        model.indices.push_back(v11);
+        model.indices.push_back(v01);
+    };
 
-    NifShape shape;
-    shape.name = "terrain_" + std::to_string(land.gridX) + "_" + std::to_string(land.gridY);
-    shape.firstIndex = 0;
-    shape.indexCount = static_cast<uint32_t>(model.indices.size());
-    model.shapes.push_back(std::move(shape));
+    if (land.hasTextures && land.textures.size() == EsmLandData::kNumTextures) {
+        // 16x16 VTEX tiles: each tile covers 4x4 quads of the 64x64 quad grid.
+        std::map<std::string, std::vector<std::pair<int, int>>> groups;
+        for (int iy = 0; iy < kQuads; ++iy) {
+            for (int ix = 0; ix < kQuads; ++ix) {
+                const uint16_t vtex = land.textures[size_t(iy / 4) * EsmLandData::kTextureSize + size_t(ix / 4)];
+                groups[TerrainTexturePath(esm, vtex)].push_back({ix, iy});
+            }
+        }
+        model.indices.reserve(size_t(kQuads) * kQuads * 6u);
+        for (const auto &entry : groups) {
+            NifShape shape;
+            shape.name = "terrain_" + std::to_string(land.gridX) + "_" + std::to_string(land.gridY) + "_" +
+                         std::to_string(model.shapes.size());
+            shape.diffuseTexture = entry.first;
+            shape.firstIndex = static_cast<uint32_t>(model.indices.size());
+            for (const auto &quad : entry.second)
+                appendQuad(quad.first, quad.second);
+            shape.indexCount = static_cast<uint32_t>(model.indices.size()) - shape.firstIndex;
+            model.shapes.push_back(std::move(shape));
+        }
+    } else {
+        model.indices.reserve(size_t(kQuads) * kQuads * 6u);
+        for (int iy = 0; iy < kQuads; ++iy) {
+            for (int ix = 0; ix < kQuads; ++ix)
+                appendQuad(ix, iy);
+        }
+        NifShape shape;
+        shape.name = "terrain_" + std::to_string(land.gridX) + "_" + std::to_string(land.gridY);
+        shape.firstIndex = 0;
+        shape.indexCount = static_cast<uint32_t>(model.indices.size());
+        model.shapes.push_back(std::move(shape));
+    }
+    model.shapeCount = static_cast<uint32_t>(model.shapes.size());
     return model;
 }
 
@@ -498,7 +532,7 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                 GameModel model;
                 model.relativePath = "__terrain__:" + std::to_string(gridX) + "," + std::to_string(gridY);
                 model.path = "land://" + std::to_string(gridX) + "," + std::to_string(gridY);
-                model.nif = BuildTerrainModel(land);
+                model.nif = BuildTerrainModel(land, world.esm);
                 const size_t modelIndex = world.models.size();
                 world.models.push_back(std::move(model));
 

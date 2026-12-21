@@ -108,6 +108,7 @@ struct CharacterEntry {
     CharacterSettings settings;
     CharacterInput input;
     bool crouching = false;
+    bool swimming = false;
 };
 
 } // namespace
@@ -189,6 +190,27 @@ void StepCharacter(PhysicsWorld::Impl &impl, CharacterEntry &entry) {
     const auto objectFilter = impl.system.GetDefaultLayerFilter(kLayerMoving);
     const JPH::BodyFilter bodyFilter;
     const JPH::ShapeFilter shapeFilter;
+
+    if (entry.swimming) {
+        const JPH::Vec3 up = character.GetUp();
+        const JPH::Vec3 currentVelocity = character.GetLinearVelocity();
+        const float y = character.GetPosition().GetY();
+        const float buoyancy = std::max(-0.8f, std::min(1.2f, -y * 2.0f));
+        const float verticalTarget = buoyancy + (input.jump ? 2.2f : 0.0f) - (input.crouch ? 2.2f : 0.0f);
+        float verticalSpeed = currentVelocity.Dot(up);
+        const float blend = std::min(1.0f, 8.0f * PhysicsWorld::FixedDeltaSeconds);
+        verticalSpeed += (verticalTarget - verticalSpeed) * blend;
+        const JPH::Vec3 horizontal(input.velocity.x * 0.6f, 0.0f, input.velocity.z * 0.6f);
+        character.SetLinearVelocity(up * verticalSpeed + horizontal);
+        const JPH::Vec3 waterGravity(0.0f, PhysicsWorld::Gravity * 0.1f, 0.0f);
+        JPH::CharacterVirtual::ExtendedUpdateSettings updateSettings;
+        updateSettings.mStickToFloorStepDown = JPH::Vec3::sZero();
+        updateSettings.mWalkStairsStepUp = JPH::Vec3::sZero();
+        character.ExtendedUpdate(PhysicsWorld::FixedDeltaSeconds, waterGravity, updateSettings, broadPhaseFilter,
+                                 objectFilter, bodyFilter, shapeFilter, allocator);
+        entry.input.jump = false;
+        return;
+    }
 
     if (input.crouch != entry.crouching) {
         const JPH::Shape *target = input.crouch ? entry.crouchShape.GetPtr() : entry.standingShape.GetPtr();
@@ -589,6 +611,20 @@ void PhysicsWorld::SetCharacterPosition(CharacterId character, Vec3 position) {
     entry.character->SetPosition(ToJoltR(position));
     entry.character->SetLinearVelocity(JPH::Vec3::sZero());
     entry.input.velocity = {};
+}
+
+void PhysicsWorld::SetCharacterSwimming(CharacterId character, bool swimming) {
+    if (!character.IsValid() || character.value >= mImpl->characters.size()) {
+        return;
+    }
+    mImpl->characters[character.value]->swimming = swimming;
+}
+
+bool PhysicsWorld::IsCharacterSwimming(CharacterId character) const {
+    if (!character.IsValid() || character.value >= mImpl->characters.size()) {
+        return false;
+    }
+    return mImpl->characters[character.value]->swimming;
 }
 
 CharacterState PhysicsWorld::GetCharacterState(CharacterId character) const {

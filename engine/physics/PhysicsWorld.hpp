@@ -139,6 +139,9 @@ public:
     void SetCharacterInput(CharacterId character, const CharacterInput &input);
     void SetCharacterPosition(CharacterId character, Vec3 position);
     CharacterState GetCharacterState(CharacterId character) const;
+    // Swim mode: buoyancy toward y=0 with damped horizontal speed; jump ascends, crouch dives.
+    void SetCharacterSwimming(CharacterId character, bool swimming);
+    bool IsCharacterSwimming(CharacterId character) const;
 
     void StepFixed();
     // Feeds a variable frame delta into the fixed 1/60 s accumulator.
