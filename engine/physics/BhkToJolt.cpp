@@ -1,0 +1,1236 @@
+#include "BhkToJolt.hpp"
+
+#include <cmath>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace openck {
+namespace {
+
+constexpr uint32_t kMaxVertices = 1000000u;
+constexpr uint32_t kMaxShapes = 1000000u;
+constexpr uint32_t kMaxConstraints = 100000u;
+constexpr uint32_t kMaxMoppBytes = 64u * 1024u * 1024u;
+constexpr int kMaxShapeDepth = 16;
+constexpr uint8_t kLayerTrigger = 12;
+constexpr uint8_t kLayerNonCollidable = 15;
+constexpr uint8_t kFilterNoCollision = 0x40;
+constexpr uint8_t kResponseReporting = 2;
+constexpr uint8_t kResponseNone = 3;
+
+bool Fail(std::string &error, const std::string &message) {
+    error = message;
+    return false;
+}
+
+bool IsFinite(float value) { return std::isfinite(value); }
+bool IsFinite(Vec3 value) { return IsFinite(value.x) && IsFinite(value.y) && IsFinite(value.z); }
+bool IsFinite(Quat value) {
+    return IsFinite(value.x) && IsFinite(value.y) && IsFinite(value.z) && IsFinite(value.w);
+}
+
+float Length(Quat q) { return std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w); }
+
+Quat NormalizeOrIdentity(Quat q) {
+    const float length = Length(q);
+    if (length <= 1.0e-8f) {
+        return {};
+    }
+    const float inv = 1.0f / length;
+    return {q.x * inv, q.y * inv, q.z * inv, q.w * inv};
+}
+
+Vec3 Cross(Vec3 a, Vec3 b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+Vec3 Rotate(Quat q, Vec3 v) {
+    const Vec3 u{q.x, q.y, q.z};
+    const Vec3 uv = Cross(u, v);
+    const Vec3 uuv = Cross(u, uv);
+    return {v.x + 2.0f * (q.w * uv.x + uuv.x), v.y + 2.0f * (q.w * uv.y + uuv.y),
+            v.z + 2.0f * (q.w * uv.z + uuv.z)};
+}
+
+Quat Multiply(Quat a, Quat b) {
+    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+            a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+
+// Rotation taking unit vector 'from' to unit vector 'to'.
+Quat FromTo(Vec3 from, Vec3 to) {
+    const float dot = from.x * to.x + from.y * to.y + from.z * to.z;
+    if (dot < -0.999999f) {
+        Vec3 axis = std::fabs(from.x) < 0.9f ? Cross(from, {1.0f, 0.0f, 0.0f})
+                                             : Cross(from, {0.0f, 1.0f, 0.0f});
+        const float axisLength = std::sqrt(axis.x * axis.x + axis.y * axis.y + axis.z * axis.z);
+        if (axisLength <= 1.0e-8f) {
+            return {};
+        }
+        return {axis.x / axisLength, axis.y / axisLength, axis.z / axisLength, 0.0f};
+    }
+    const Vec3 axis = Cross(from, to);
+    return NormalizeOrIdentity({axis.x, axis.y, axis.z, 1.0f + dot});
+}
+
+bool IsNonZero(Vec3 v) { return v.x * v.x + v.y * v.y + v.z * v.z > 1.0e-8f; }
+
+struct Reader {
+    const uint8_t *data;
+    size_t size;
+    size_t pos = 0;
+    bool ok = true;
+
+    Reader(const uint8_t *d, size_t s) : data(d), size(s) {}
+
+    bool Has(size_t count) const { return pos <= size && count <= size - pos; }
+    bool Skip(size_t count) {
+        if (!Has(count)) {
+            ok = false;
+            return false;
+        }
+        pos += count;
+        return true;
+    }
+    uint8_t U8() {
+        if (!Has(1)) {
+            ok = false;
+            return 0;
+        }
+        return data[pos++];
+    }
+    uint16_t U16() {
+        if (!Has(2)) {
+            ok = false;
+            return 0;
+        }
+        const uint16_t value = uint16_t(data[pos]) | (uint16_t(data[pos + 1]) << 8);
+        pos += 2;
+        return value;
+    }
+    uint32_t U32() {
+        if (!Has(4)) {
+            ok = false;
+            return 0;
+        }
+        const uint32_t value = uint32_t(data[pos]) | (uint32_t(data[pos + 1]) << 8) |
+                               (uint32_t(data[pos + 2]) << 16) | (uint32_t(data[pos + 3]) << 24);
+        pos += 4;
+        return value;
+    }
+    float F32() {
+        const uint32_t raw = U32();
+        float value = 0.0f;
+        std::memcpy(&value, &raw, sizeof(value));
+        return value;
+    }
+    Vec3 V3() {
+        const float x = F32();
+        const float y = F32();
+        const float z = F32();
+        return {x, y, z};
+    }
+    Vec3 V3SkipW() {
+        const Vec3 value = V3();
+        F32();
+        return value;
+    }
+    Quat Q() {
+        const float x = F32();
+        const float y = F32();
+        const float z = F32();
+        const float w = F32();
+        return {x, y, z, w};
+    }
+};
+
+uint32_t LeU32(const uint8_t *p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+float LeF32(const uint8_t *p) {
+    const uint32_t raw = LeU32(p);
+    float value = 0.0f;
+    std::memcpy(&value, &raw, sizeof(value));
+    return value;
+}
+
+uint32_t BeU32(const uint8_t *p) {
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+
+const BhkBlockView *BlockAt(const BhkBlockView *blocks, size_t blockCount, uint32_t index, const char *role,
+                            std::string &error) {
+    if (index >= blockCount) {
+        error = std::string(role) + " block reference " + std::to_string(index) + " out of range (" +
+                std::to_string(blockCount) + " blocks)";
+        return nullptr;
+    }
+    const BhkBlockView &block = blocks[index];
+    if (block.type == nullptr) {
+        error = std::string(role) + " block " + std::to_string(index) + " has no type";
+        return nullptr;
+    }
+    if (block.data == nullptr && block.size != 0) {
+        error = std::string(role) + " block " + std::to_string(index) + " has null data";
+        return nullptr;
+    }
+    return &block;
+}
+
+bool TranslateShape(const BhkBlockView *blocks, size_t blockCount, uint32_t shapeIndex, uint32_t bsVersion,
+                    BhkShapeDesc &out, std::string &error, int depth);
+
+bool TranslateBoxShape(const BhkBlockView &block, BhkShapeDesc &out, std::string &error) {
+    if (block.size < 32) {
+        return Fail(error, "truncated bhkBoxShape");
+    }
+    Reader r(block.data, block.size);
+    r.Skip(16); // material, radius, unused_01
+    const Vec3 dimensions = r.V3();
+    if (!r.ok) {
+        return Fail(error, "truncated bhkBoxShape");
+    }
+    if (!IsFinite(dimensions) || dimensions.x <= 0.0f || dimensions.y <= 0.0f || dimensions.z <= 0.0f) {
+        return Fail(error, "bhkBoxShape dimensions must be finite and positive");
+    }
+    out = BhkShapeDesc{};
+    out.kind = BhkShapeKind::Box;
+    out.halfExtents = dimensions;
+    return true;
+}
+
+bool TranslateSphereShape(const BhkBlockView &block, BhkShapeDesc &out, std::string &error) {
+    if (block.size < 8) {
+        return Fail(error, "truncated bhkSphereShape");
+    }
+    Reader r(block.data, block.size);
+    r.Skip(4); // material
+    const float radius = r.F32();
+    if (!r.ok) {
+        return Fail(error, "truncated bhkSphereShape");
+    }
+    if (!IsFinite(radius) || radius <= 0.0f) {
+        return Fail(error, "bhkSphereShape radius must be finite and positive");
+    }
+    out = BhkShapeDesc{};
+    out.kind = BhkShapeKind::Sphere;
+    out.radius = radius;
+    return true;
+}
+
+bool TranslateCapsuleShape(const BhkBlockView &block, BhkShapeDesc &out, std::string &error) {
+    if (block.size < 48) {
+        return Fail(error, "truncated bhkCapsuleShape");
+    }
+    Reader r(block.data, block.size);
+    r.Skip(4); // material
+    const float radius = r.F32();
+    r.Skip(8); // unused_01
+    const Vec3 firstPoint = r.V3();
+    const float radius1 = r.F32();
+    const Vec3 secondPoint = r.V3();
+    const float radius2 = r.F32();
+    if (!r.ok) {
+        return Fail(error, "truncated bhkCapsuleShape");
+    }
+    if (!IsFinite(radius) || radius <= 0.0f || !IsFinite(radius1) || !IsFinite(radius2)) {
+        return Fail(error, "bhkCapsuleShape radius must be finite and positive");
+    }
+    if (!IsFinite(firstPoint) || !IsFinite(secondPoint)) {
+        return Fail(error, "bhkCapsuleShape points must be finite");
+    }
+    out = BhkShapeDesc{};
+    out.kind = BhkShapeKind::Capsule;
+    out.radius = radius;
+    out.pointA = firstPoint;
+    out.pointB = secondPoint;
+    // shortcut: per-end radius_1/radius_2 are validated but ignored; Jolt capsules
+    // are uniform-radius. Revisit if asymmetric capsules need a compound shape.
+    return true;
+}
+
+bool TranslateConvexVerticesShape(const BhkBlockView &block, BhkShapeDesc &out, std::string &error) {
+    if (block.size < 36) {
+        return Fail(error, "truncated bhkConvexVerticesShape");
+    }
+    Reader r(block.data, block.size);
+    r.Skip(32); // material, radius, vertices_property, normals_property
+    const uint32_t numVertices = r.U32();
+    if (!r.ok) {
+        return Fail(error, "truncated bhkConvexVerticesShape");
+    }
+    if (numVertices > kMaxVertices) {
+        return Fail(error, "bhkConvexVerticesShape vertex count out of range");
+    }
+    if (numVertices < 4) {
+        return Fail(error, "bhkConvexVerticesShape needs at least 4 vertices");
+    }
+    if (!r.Has(size_t(numVertices) * 16u)) {
+        return Fail(error, "truncated bhkConvexVerticesShape vertices");
+    }
+    BhkShapeDesc shape;
+    shape.kind = BhkShapeKind::ConvexHull;
+    shape.points.reserve(numVertices);
+    for (uint32_t i = 0; i < numVertices; ++i) {
+        const Vec3 point = r.V3();
+        r.Skip(4); // w
+        if (!r.ok) {
+            return Fail(error, "truncated bhkConvexVerticesShape vertices");
+        }
+        if (!IsFinite(point)) {
+            return Fail(error, "bhkConvexVerticesShape has a non-finite vertex");
+        }
+        shape.points.push_back(point);
+    }
+    const uint32_t numNormals = r.U32();
+    if (!r.ok) {
+        return Fail(error, "truncated bhkConvexVerticesShape normals");
+    }
+    if (numNormals > kMaxVertices) {
+        return Fail(error, "bhkConvexVerticesShape normal count out of range");
+    }
+    if (!r.Has(size_t(numNormals) * 16u)) {
+        return Fail(error, "truncated bhkConvexVerticesShape normals");
+    }
+    out = std::move(shape);
+    return true;
+}
+
+bool DecodeCompressedMeshData(const BhkBlockView &block, Vec3 scale, BhkShapeDesc &out, std::string &error) {
+    struct ChunkTransform {
+        Quat rotation;
+        Vec3 translation;
+    };
+    Reader r(block.data, block.size);
+    const uint32_t bitsPerIndex = r.U32();
+    const uint32_t bitsPerWIndex = r.U32();
+    if (!r.ok) {
+        return Fail(error, "truncated bhkCompressedMeshShapeData");
+    }
+    if (bitsPerIndex != 17u || bitsPerWIndex != 18u) {
+        return Fail(error, "unsupported compressed mesh index format");
+    }
+    r.Skip(8); // mask_w_index, mask_index
+    const float quantizationError = r.F32();
+    if (!r.ok) {
+        return Fail(error, "truncated bhkCompressedMeshShapeData");
+    }
+    if (!IsFinite(quantizationError) || quantizationError <= 0.0f) {
+        return Fail(error, "invalid compressed mesh quantization error");
+    }
+    if (!r.Skip(32u + 2u)) { // HkAabb, welding_type, material_type
+        return Fail(error, "truncated bhkCompressedMeshShapeData");
+    }
+    for (int width : {4, 2, 1}) {
+        const uint32_t count = r.U32();
+        if (!r.ok) {
+            return Fail(error, "truncated compressed mesh material table");
+        }
+        if (count > kMaxVertices) {
+            return Fail(error, "compressed mesh material table too large");
+        }
+        if (!r.Has(size_t(count) * size_t(width))) {
+            return Fail(error, "truncated compressed mesh material table");
+        }
+        r.Skip(size_t(count) * size_t(width));
+    }
+    const uint32_t materialCount = r.U32();
+    if (!r.ok) {
+        return Fail(error, "truncated compressed mesh materials");
+    }
+    if (materialCount > kMaxShapes) {
+        return Fail(error, "compressed mesh material count out of range");
+    }
+    if (!r.Has(size_t(materialCount) * 8u)) {
+        return Fail(error, "truncated compressed mesh materials");
+    }
+    std::vector<uint8_t> layers;
+    layers.reserve(materialCount);
+    for (uint32_t i = 0; i < materialCount; ++i) {
+        r.Skip(4); // material
+        layers.push_back(r.U8());
+        r.Skip(3); // filter flags + group
+    }
+    if (!r.ok) {
+        return Fail(error, "truncated compressed mesh materials");
+    }
+    const uint32_t namedCount = r.U32();
+    if (!r.ok) {
+        return Fail(error, "truncated compressed mesh named material count");
+    }
+    if (namedCount != 0) {
+        return Fail(error, "named compressed mesh materials are unsupported");
+    }
+    const uint32_t transformCount = r.U32();
+    if (!r.ok) {
+        return Fail(error, "truncated compressed mesh transform count");
+    }
+    if (transformCount > kMaxShapes) {
+        return Fail(error, "compressed mesh transform count out of range");
+    }
+    if (!r.Has(size_t(transformCount) * 32u)) {
+        return Fail(error, "truncated compressed mesh transforms");
+    }
+    std::vector<ChunkTransform> transforms;
+    transforms.reserve(transformCount);
+    for (uint32_t i = 0; i < transformCount; ++i) {
+        const Vec3 translation = r.V3SkipW();
+        const Quat rotation = r.Q();
+        if (!r.ok) {
+            return Fail(error, "truncated compressed mesh transforms");
+        }
+        if (!IsFinite(translation) || !IsFinite(rotation)) {
+            return Fail(error, "non-finite compressed mesh transform");
+        }
+        transforms.push_back({NormalizeOrIdentity(rotation), translation});
+    }
+    const uint32_t bigVertexCount = r.U32();
+    if (!r.ok) {
+        return Fail(error, "truncated compressed mesh big vertex count");
+    }
+    if (bigVertexCount > kMaxVertices) {
+        return Fail(error, "compressed mesh big vertex count out of range");
+    }
+    if (!r.Has(size_t(bigVertexCount) * 16u)) {
+        return Fail(error, "truncated compressed mesh big vertices");
+    }
+    BhkShapeDesc shape;
+    shape.kind = BhkShapeKind::Mesh;
+    shape.points.reserve(bigVertexCount);
+    for (uint32_t i = 0; i < bigVertexCount; ++i) {
+        Vec3 point = r.V3SkipW();
+        if (!r.ok) {
+            return Fail(error, "truncated compressed mesh big vertices");
+        }
+        if (!IsFinite(point)) {
+            return Fail(error, "non-finite compressed mesh big vertex");
+        }
+        point.x *= scale.x;
+        point.y *= scale.y;
+        point.z *= scale.z;
+        shape.points.push_back(point);
+    }
+    const uint32_t bigTriangleCount = r.U32();
+    if (!r.ok) {
+        return Fail(error, "truncated compressed mesh big triangle count");
+    }
+    if (bigTriangleCount > kMaxVertices) {
+        return Fail(error, "compressed mesh big triangle count out of range");
+    }
+    if (!r.Has(size_t(bigTriangleCount) * 14u)) {
+        return Fail(error, "truncated compressed mesh big triangles");
+    }
+    for (uint32_t i = 0; i < bigTriangleCount; ++i) {
+        const uint32_t a = r.U16();
+        const uint32_t b = r.U16();
+        const uint32_t c = r.U16();
+        const uint32_t material = r.U32();
+        r.Skip(2); // welding_info
+        if (!r.ok) {
+            return Fail(error, "truncated compressed mesh big triangles");
+        }
+        if (material >= layers.size()) {
+            return Fail(error, "big compressed triangle material out of range");
+        }
+        if (a >= bigVertexCount || b >= bigVertexCount || c >= bigVertexCount) {
+            return Fail(error, "big compressed triangle index out of range");
+        }
+        if (layers[material] != kLayerNonCollidable && a != b && b != c && a != c) {
+            shape.indices.push_back(a);
+            shape.indices.push_back(b);
+            shape.indices.push_back(c);
+        }
+    }
+    const uint32_t chunkCount = r.U32();
+    if (!r.ok) {
+        return Fail(error, "truncated compressed mesh chunk count");
+    }
+    if (chunkCount > kMaxShapes) {
+        return Fail(error, "compressed mesh chunk count out of range");
+    }
+    for (uint32_t chunk = 0; chunk < chunkCount; ++chunk) {
+        const Vec3 chunkTranslation = r.V3SkipW();
+        const uint32_t material = r.U32();
+        const uint16_t reference = r.U16();
+        const uint16_t transformIndex = r.U16();
+        if (!r.ok) {
+            return Fail(error, "truncated compressed mesh chunk");
+        }
+        if (!IsFinite(chunkTranslation)) {
+            return Fail(error, "non-finite compressed mesh chunk translation");
+        }
+        if (reference != 0xffffu) {
+            return Fail(error, "referenced compressed chunk is unsupported");
+        }
+        if (material >= layers.size()) {
+            return Fail(error, "compressed chunk material out of range");
+        }
+        if (transformIndex >= transforms.size()) {
+            return Fail(error, "compressed chunk transform out of range");
+        }
+        const ChunkTransform &chunkTransform = transforms[transformIndex];
+        const uint32_t coordinateCount = r.U32();
+        if (!r.ok) {
+            return Fail(error, "truncated compressed mesh chunk");
+        }
+        if (coordinateCount > kMaxVertices * 3u) {
+            return Fail(error, "compressed mesh vertex limit exceeded");
+        }
+        if (coordinateCount % 3u != 0) {
+            return Fail(error, "incomplete compressed mesh vertices");
+        }
+        const uint32_t vertexCount = coordinateCount / 3u;
+        if (shape.points.size() + vertexCount > kMaxVertices) {
+            return Fail(error, "compressed mesh vertex limit exceeded");
+        }
+        if (!r.Has(size_t(vertexCount) * 6u)) {
+            return Fail(error, "truncated compressed mesh vertices");
+        }
+        const uint32_t baseVertex = static_cast<uint32_t>(shape.points.size());
+        for (uint32_t i = 0; i < vertexCount; ++i) {
+            const Vec3 quantized{float(r.U16()) * quantizationError, float(r.U16()) * quantizationError,
+                                 float(r.U16()) * quantizationError};
+            if (!r.ok) {
+                return Fail(error, "truncated compressed mesh vertices");
+            }
+            const Vec3 local{chunkTranslation.x + quantized.x, chunkTranslation.y + quantized.y,
+                             chunkTranslation.z + quantized.z};
+            const Vec3 rotated = Rotate(chunkTransform.rotation, local);
+            const Vec3 point{(rotated.x + chunkTransform.translation.x) * scale.x,
+                             (rotated.y + chunkTransform.translation.y) * scale.y,
+                             (rotated.z + chunkTransform.translation.z) * scale.z};
+            if (!IsFinite(point)) {
+                return Fail(error, "non-finite compressed mesh vertex");
+            }
+            shape.points.push_back(point);
+        }
+        const uint32_t indexCount = r.U32();
+        if (!r.ok) {
+            return Fail(error, "truncated compressed mesh chunk");
+        }
+        if (indexCount > kMaxVertices * 3u) {
+            return Fail(error, "compressed mesh index limit exceeded");
+        }
+        if (!r.Has(size_t(indexCount) * 2u)) {
+            return Fail(error, "truncated compressed mesh indices");
+        }
+        std::vector<uint32_t> indices;
+        indices.reserve(indexCount);
+        for (uint32_t i = 0; i < indexCount; ++i) {
+            const uint16_t index = r.U16();
+            if (index >= vertexCount) {
+                return Fail(error, "compressed mesh index out of range");
+            }
+            indices.push_back(baseVertex + index);
+        }
+        const uint32_t stripCount = r.U32();
+        if (!r.ok) {
+            return Fail(error, "truncated compressed mesh strip count");
+        }
+        if (stripCount > kMaxVertices) {
+            return Fail(error, "compressed mesh strip count out of range");
+        }
+        if (!r.Has(size_t(stripCount) * 2u)) {
+            return Fail(error, "truncated compressed mesh strips");
+        }
+        std::vector<uint16_t> strips;
+        strips.reserve(stripCount);
+        for (uint32_t i = 0; i < stripCount; ++i) {
+            strips.push_back(r.U16());
+        }
+        const uint32_t weldCount = r.U32();
+        if (!r.ok) {
+            return Fail(error, "truncated compressed mesh welding count");
+        }
+        if (weldCount > kMaxVertices * 3u) {
+            return Fail(error, "compressed mesh welding count out of range");
+        }
+        if (!r.Has(size_t(weldCount) * 2u)) {
+            return Fail(error, "truncated compressed mesh welding info");
+        }
+        r.Skip(size_t(weldCount) * 2u);
+        const bool collidable = layers[material] != kLayerNonCollidable;
+        size_t used = 0;
+        for (uint16_t length : strips) {
+            if (length < 3 || used + length > indices.size()) {
+                return Fail(error, "invalid compressed strip length");
+            }
+            if (collidable) {
+                for (size_t i = 0; i + 2 < length; ++i) {
+                    const bool odd = (i % 2u) != 0;
+                    const uint32_t a = indices[used + i + (odd ? 1u : 0u)];
+                    const uint32_t b = indices[used + i + (odd ? 0u : 1u)];
+                    const uint32_t c = indices[used + i + 2];
+                    if (a != b && b != c && a != c) {
+                        shape.indices.push_back(a);
+                        shape.indices.push_back(b);
+                        shape.indices.push_back(c);
+                    }
+                }
+            }
+            used += length;
+        }
+        if ((indices.size() - used) % 3u != 0) {
+            return Fail(error, "incomplete compressed triangle tail");
+        }
+        if (collidable) {
+            for (size_t tail = used; tail + 2 < indices.size(); tail += 3) {
+                const uint32_t a = indices[tail];
+                const uint32_t b = indices[tail + 1];
+                const uint32_t c = indices[tail + 2];
+                if (a != b && b != c && a != c) {
+                    shape.indices.push_back(a);
+                    shape.indices.push_back(b);
+                    shape.indices.push_back(c);
+                }
+            }
+        }
+    }
+    const uint32_t convexPieceCount = r.U32();
+    if (!r.ok) {
+        return Fail(error, "truncated compressed mesh convex piece count");
+    }
+    if (convexPieceCount != 0) {
+        return Fail(error, "compressed mesh convex pieces are unsupported");
+    }
+    if (r.pos != block.size) {
+        return Fail(error, "unsupported trailing data in compressed mesh");
+    }
+    if (shape.indices.empty()) {
+        return Fail(error, "compressed mesh has no physical triangles");
+    }
+    out = std::move(shape);
+    return true;
+}
+
+bool TranslateCompressedMeshShape(const BhkBlockView *blocks, size_t blockCount, const BhkBlockView &block,
+                                  BhkShapeDesc &out, std::string &error) {
+    if (block.size < 56) {
+        return Fail(error, "truncated bhkCompressedMeshShape");
+    }
+    Reader r(block.data, block.size);
+    r.Skip(16); // target, user_data, radius, unknown_float_1
+    const Vec3 scale = r.V3();
+    r.F32();    // scale.w
+    r.Skip(20); // radius_copy, scale_copy (Vector4)
+    const uint32_t dataRef = r.U32();
+    if (!r.ok) {
+        return Fail(error, "truncated bhkCompressedMeshShape");
+    }
+    if (!IsFinite(scale) || scale.x <= 0.0f || scale.y <= 0.0f || scale.z <= 0.0f) {
+        return Fail(error, "invalid compressed mesh scale");
+    }
+    const BhkBlockView *dataBlock = BlockAt(blocks, blockCount, dataRef, "compressed mesh data", error);
+    if (dataBlock == nullptr) {
+        return false;
+    }
+    if (std::strcmp(dataBlock->type, "bhkCompressedMeshShapeData") != 0) {
+        return Fail(error, std::string("bhkCompressedMeshShape references ") + dataBlock->type +
+                               " instead of bhkCompressedMeshShapeData");
+    }
+    return DecodeCompressedMeshData(*dataBlock, scale, out, error);
+}
+
+bool TranslateMoppShape(const BhkBlockView *blocks, size_t blockCount, const BhkBlockView &block, uint32_t bsVersion,
+                        BhkShapeDesc &out, std::string &error, int depth) {
+    const size_t headerSize = (bsVersion > 34u) ? 41u : 40u;
+    if (block.size < headerSize) {
+        return Fail(error, "truncated bhkMoppBvTreeShape");
+    }
+    Reader r(block.data, block.size);
+    const uint32_t childRef = r.U32();
+    r.Skip(12); // unused_01
+    const float scale = r.F32();
+    const uint32_t dataSize = r.U32();
+    r.Skip(16); // mopp_code.offset
+    if (bsVersion > 34u) {
+        r.U8(); // mopp_code.build_type
+    }
+    if (!r.ok) {
+        return Fail(error, "truncated bhkMoppBvTreeShape");
+    }
+    if (!IsFinite(scale) || scale <= 0.0f) {
+        return Fail(error, "bhkMoppBvTreeShape scale must be finite and positive");
+    }
+    if (dataSize > kMaxMoppBytes) {
+        return Fail(error, "bhkMoppBvTreeShape MOPP data too large");
+    }
+    if (!r.Has(dataSize)) {
+        return Fail(error, "truncated bhkMoppBvTreeShape MOPP data");
+    }
+    // shortcut: bhkMoppBvTreeShape.scale is validated but not applied (Blender import
+    // also ignores it); apply it if real content shows non-unit MOPP scales.
+    return TranslateShape(blocks, blockCount, childRef, bsVersion, out, error, depth + 1);
+}
+
+bool TranslateShape(const BhkBlockView *blocks, size_t blockCount, uint32_t shapeIndex, uint32_t bsVersion,
+                    BhkShapeDesc &out, std::string &error, int depth) {
+    if (depth > kMaxShapeDepth) {
+        return Fail(error, "bhk shape reference depth exceeded (cycle?)");
+    }
+    const BhkBlockView *block = BlockAt(blocks, blockCount, shapeIndex, "shape", error);
+    if (block == nullptr) {
+        return false;
+    }
+    const std::string type(block->type);
+    if (type == "bhkBoxShape") {
+        return TranslateBoxShape(*block, out, error);
+    }
+    if (type == "bhkSphereShape") {
+        return TranslateSphereShape(*block, out, error);
+    }
+    if (type == "bhkCapsuleShape") {
+        return TranslateCapsuleShape(*block, out, error);
+    }
+    if (type == "bhkConvexVerticesShape") {
+        return TranslateConvexVerticesShape(*block, out, error);
+    }
+    if (type == "bhkMoppBvTreeShape") {
+        return TranslateMoppShape(blocks, blockCount, *block, bsVersion, out, error, depth);
+    }
+    if (type == "bhkCompressedMeshShape") {
+        return TranslateCompressedMeshShape(blocks, blockCount, *block, out, error);
+    }
+    return Fail(error, "unsupported bhk shape block type '" + type + "'");
+}
+
+bool TranslateRigidBody(const BhkBlockView *blocks, size_t blockCount, uint32_t bodyIndex, uint32_t bsVersion,
+                        BhkBodyDesc &out, std::string &error) {
+    const BhkBlockView *bodyBlock = BlockAt(blocks, blockCount, bodyIndex, "rigid body", error);
+    if (bodyBlock == nullptr) {
+        return false;
+    }
+    const std::string bodyType(bodyBlock->type);
+    if (bodyType != "bhkRigidBody" && bodyType != "bhkRigidBodyT") {
+        return Fail(error, "collision object references " + bodyType + " instead of bhkRigidBody/bhkRigidBodyT");
+    }
+    Reader r(bodyBlock->data, bodyBlock->size);
+    const uint32_t shapeRef = r.U32();     // 0
+    const uint32_t worldFilter = r.U32();  // 4
+    if (!r.Skip(20)) {                     // world object info (8..27)
+        return Fail(error, "truncated " + bodyType);
+    }
+    const uint8_t entityResponse = r.U8(); // 28
+    if (!r.Skip(3)) {                      // unused, process_contact_callback_delay
+        return Fail(error, "truncated " + bodyType);
+    }
+    if (!r.ok) {
+        return Fail(error, "truncated " + bodyType);
+    }
+
+    uint8_t infoResponse = 0;
+    uint32_t infoFilter = 0;
+    Vec3 translation{};
+    Quat rotation{};
+    Vec3 linearVelocity{};
+    Vec3 angularVelocity{};
+    float mass = 1.0f;
+    float linearDamping = 0.0f;
+    float angularDamping = 0.0f;
+    float friction = 0.5f;
+    float restitution = 0.0f;
+    float gravityFactor = 1.0f;
+    uint8_t motionSystem = 0;
+
+    if (bsVersion <= 34u) {
+        // bhkRigidBodyCInfo550660, 20.x file layout (version >= 10.1.0.0).
+        if (!r.Skip(4)) {
+            return Fail(error, "truncated " + bodyType);
+        }
+        infoFilter = r.U32();
+        if (!r.Skip(4)) {
+            return Fail(error, "truncated " + bodyType);
+        }
+        infoResponse = r.U8();
+        if (!r.Skip(1u + 2u + 4u)) { // unused_03, delay, unused_04
+            return Fail(error, "truncated " + bodyType);
+        }
+        translation = r.V3SkipW();
+        rotation = r.Q();
+        linearVelocity = r.V3SkipW();
+        angularVelocity = r.V3SkipW();
+        if (!r.Skip(48u + 16u)) { // inertia_tensor, center
+            return Fail(error, "truncated " + bodyType);
+        }
+        mass = r.F32();
+        linearDamping = r.F32();
+        angularDamping = r.F32();
+        friction = r.F32();
+        restitution = r.F32();
+        if (!r.Skip(12)) { // max_linear_velocity, max_angular_velocity, penetration_depth
+            return Fail(error, "truncated " + bodyType);
+        }
+        motionSystem = r.U8();
+        if (!r.Skip(3u + 12u)) { // deactivator, solver, quality, unused_05
+            return Fail(error, "truncated " + bodyType);
+        }
+    } else if (bsVersion >= 83u && bsVersion != 130u) {
+        // bhkRigidBodyCInfo2010, 212 bytes.
+        if (!r.Skip(4)) {
+            return Fail(error, "truncated " + bodyType);
+        }
+        infoFilter = r.U32();
+        if (!r.Skip(4u + 4u)) { // unused_02, unknown_int_1
+            return Fail(error, "truncated " + bodyType);
+        }
+        infoResponse = r.U8();
+        if (!r.Skip(1u + 2u)) { // unused_03, process_contact_callback_delay
+            return Fail(error, "truncated " + bodyType);
+        }
+        translation = r.V3SkipW();
+        rotation = r.Q();
+        linearVelocity = r.V3SkipW();
+        angularVelocity = r.V3SkipW();
+        if (!r.Skip(48u + 16u)) { // inertia_tensor, center
+            return Fail(error, "truncated " + bodyType);
+        }
+        mass = r.F32();
+        linearDamping = r.F32();
+        angularDamping = r.F32();
+        if (!r.Skip(4)) { // time_factor
+            return Fail(error, "truncated " + bodyType);
+        }
+        gravityFactor = r.F32();
+        friction = r.F32();
+        if (!r.Skip(4)) { // rolling_friction_multiplier
+            return Fail(error, "truncated " + bodyType);
+        }
+        restitution = r.F32();
+        if (!r.Skip(12)) { // max linear/angular velocity, penetration depth
+            return Fail(error, "truncated " + bodyType);
+        }
+        motionSystem = r.U8();
+        if (!r.Skip(7u + 12u)) { // remaining bytes of info + unused_04
+            return Fail(error, "truncated " + bodyType);
+        }
+    } else if (bsVersion == 130u) {
+        return Fail(error, "bhkRigidBodyCInfo2014 (bsVersion 130) is unsupported");
+    } else {
+        return Fail(error, "unsupported bhkRigidBody info layout for bsVersion " + std::to_string(bsVersion));
+    }
+    if (!r.ok) {
+        return Fail(error, "truncated " + bodyType);
+    }
+    const uint32_t numConstraints = r.U32();
+    if (!r.ok) {
+        return Fail(error, "truncated " + bodyType);
+    }
+    if (numConstraints > kMaxConstraints) {
+        return Fail(error, "too many constraints in " + bodyType);
+    }
+    if (!r.Skip(size_t(numConstraints) * 4u)) {
+        return Fail(error, "truncated " + bodyType + " constraint references");
+    }
+    if (bsVersion < 76u) {
+        r.U32();
+    } else {
+        r.U16();
+    }
+    if (!r.ok) {
+        return Fail(error, "truncated " + bodyType + " body flags");
+    }
+
+    const uint8_t worldLayer = uint8_t(worldFilter & 0xffu);
+    const uint8_t worldFlags = uint8_t((worldFilter >> 8) & 0xffu);
+    const uint8_t infoFlags = uint8_t((infoFilter >> 8) & 0xffu);
+    if (entityResponse > 3u || infoResponse > 3u) {
+        return Fail(error, "invalid collision response in " + bodyType);
+    }
+    if (entityResponse == kResponseReporting || entityResponse == kResponseNone ||
+        infoResponse == kResponseReporting || infoResponse == kResponseNone) {
+        return Fail(error, "non-colliding rigid body (collision response " +
+                               std::to_string(infoResponse != 1u ? infoResponse : entityResponse) + ")");
+    }
+    if (((worldFlags | infoFlags) & kFilterNoCollision) != 0) {
+        return Fail(error, "non-colliding rigid body (No Collision filter flag)");
+    }
+    if (bsVersion >= 83u) {
+        if (worldLayer == kLayerTrigger) {
+            return Fail(error, "trigger volume (layer 12) is not physical");
+        }
+        if (worldLayer == kLayerNonCollidable) {
+            return Fail(error, "non-collidable rigid body layer (15)");
+        }
+    }
+    if (!IsFinite(translation) || !IsFinite(rotation) || !IsFinite(linearVelocity) || !IsFinite(angularVelocity)) {
+        return Fail(error, "non-finite rigid body transform or velocity");
+    }
+    if (!IsFinite(mass) || !IsFinite(linearDamping) || !IsFinite(angularDamping) || !IsFinite(friction) ||
+        !IsFinite(restitution) || !IsFinite(gravityFactor)) {
+        return Fail(error, "non-finite rigid body property");
+    }
+    if (mass < 0.0f) {
+        return Fail(error, "negative rigid body mass");
+    }
+    if (friction < 0.0f || restitution < 0.0f || linearDamping < 0.0f || angularDamping < 0.0f) {
+        return Fail(error, "negative rigid body property");
+    }
+
+    bool dynamic = false;
+    switch (motionSystem) {
+    case 1:
+    case 2:
+    case 3:
+    case 4:
+    case 5:
+    case 8:
+        dynamic = true;
+        break;
+    case 6:
+    case 7:
+        dynamic = false;
+        break;
+    case 0:
+        return Fail(error, "invalid rigid body motion type 0");
+    case 9:
+        return Fail(error, "character motion type is unsupported");
+    default:
+        return Fail(error, "unsupported rigid body motion type " + std::to_string(motionSystem));
+    }
+
+    BhkBodyDesc body;
+    body.dynamic = dynamic;
+    body.linearVelocity = linearVelocity;
+    body.angularVelocity = angularVelocity;
+    body.friction = friction;
+    body.restitution = restitution;
+    body.linearDamping = linearDamping;
+    body.angularDamping = angularDamping;
+    body.mass = mass;
+    body.gravityFactor = gravityFactor;
+    if (bodyType == "bhkRigidBodyT") {
+        // Plain bhkRigidBody ignores the info translation/rotation, matching Blender's
+        // importer; only bhkRigidBodyT contributes a body transform.
+        if (Length(rotation) <= 1.0e-6f) {
+            return Fail(error, "invalid rigid body rotation (zero length)");
+        }
+        body.position = translation;
+        body.rotation = NormalizeOrIdentity(rotation);
+    }
+    if (!TranslateShape(blocks, blockCount, shapeRef, bsVersion, body.shape, error, 0)) {
+        return false;
+    }
+    out = std::move(body);
+    return true;
+}
+
+bool ValidateBodyDesc(const BhkBodyDesc &body, std::string &error) {
+    if (!IsFinite(body.position) || !IsFinite(body.linearVelocity) || !IsFinite(body.angularVelocity)) {
+        return Fail(error, "non-finite body position or velocity");
+    }
+    if (!IsFinite(body.rotation)) {
+        return Fail(error, "non-finite body rotation");
+    }
+    if (!IsFinite(body.friction) || !IsFinite(body.restitution) || !IsFinite(body.linearDamping) ||
+        !IsFinite(body.angularDamping) || !IsFinite(body.mass)) {
+        return Fail(error, "non-finite body property");
+    }
+    if (body.friction < 0.0f || body.restitution < 0.0f || body.linearDamping < 0.0f ||
+        body.angularDamping < 0.0f || body.mass < 0.0f) {
+        return Fail(error, "negative body property");
+    }
+    const BhkShapeDesc &shape = body.shape;
+    switch (shape.kind) {
+    case BhkShapeKind::Box:
+        if (!IsFinite(shape.halfExtents) || shape.halfExtents.x <= 0.0f || shape.halfExtents.y <= 0.0f ||
+            shape.halfExtents.z <= 0.0f) {
+            return Fail(error, "box half extents must be finite and positive");
+        }
+        break;
+    case BhkShapeKind::Sphere:
+        if (!IsFinite(shape.radius) || shape.radius <= 0.0f) {
+            return Fail(error, "sphere radius must be finite and positive");
+        }
+        break;
+    case BhkShapeKind::Capsule:
+        if (!IsFinite(shape.radius) || shape.radius <= 0.0f) {
+            return Fail(error, "capsule radius must be finite and positive");
+        }
+        if (!IsFinite(shape.pointA) || !IsFinite(shape.pointB)) {
+            return Fail(error, "capsule points must be finite");
+        }
+        break;
+    case BhkShapeKind::ConvexHull:
+        if (shape.points.size() < 4) {
+            return Fail(error, "convex hull needs at least 4 points");
+        }
+        for (const Vec3 &point : shape.points) {
+            if (!IsFinite(point)) {
+                return Fail(error, "convex hull point is not finite");
+            }
+        }
+        break;
+    case BhkShapeKind::Mesh:
+        if (shape.points.empty() || shape.indices.empty() || shape.indices.size() % 3u != 0) {
+            return Fail(error, "triangle mesh needs vertices and a non-empty multiple of 3 indices");
+        }
+        for (const Vec3 &point : shape.points) {
+            if (!IsFinite(point)) {
+                return Fail(error, "triangle mesh vertex is not finite");
+            }
+        }
+        for (uint32_t index : shape.indices) {
+            if (index >= shape.points.size()) {
+                return Fail(error, "triangle mesh index out of range");
+            }
+        }
+        break;
+    default:
+        return Fail(error, "unsupported bhk shape kind");
+    }
+    return true;
+}
+
+} // namespace
+
+bool TranslateBhkCollisionObject(const BhkBlockView *blocks, size_t blockCount, uint32_t collisionObjectIndex,
+                                 uint32_t bsVersion, BhkBodyDesc &out, std::string &error) {
+    out = BhkBodyDesc{};
+    error.clear();
+    if (blocks == nullptr) {
+        return Fail(error, "no block table provided");
+    }
+    if (collisionObjectIndex >= blockCount) {
+        return Fail(error, "collision object block index out of range");
+    }
+    const BhkBlockView &collisionObject = blocks[collisionObjectIndex];
+    if (collisionObject.type == nullptr) {
+        return Fail(error, "collision object block has no type");
+    }
+    if (collisionObject.data == nullptr && collisionObject.size != 0) {
+        return Fail(error, "collision object block has null data");
+    }
+    const std::string type(collisionObject.type);
+    const bool baseVariant = type == "bhkCollisionObject" || type == "bhkSPCollisionObject" ||
+                             type == "bhkPCollisionObject";
+    const bool blendVariant = type == "bhkBlendCollisionObject";
+    if (!baseVariant && !blendVariant) {
+        return Fail(error, "unsupported collision object block type '" + type + "'");
+    }
+    size_t minimumSize = 10u;
+    if (blendVariant) {
+        minimumSize += (bsVersion < 9u ? 16u : 8u);
+    }
+    if (collisionObject.size < minimumSize) {
+        return Fail(error, "truncated " + type);
+    }
+    Reader r(collisionObject.data, collisionObject.size);
+    r.U32(); // target node reference (not needed for physics)
+    r.U16(); // flags
+    const uint32_t bodyRef = r.U32();
+    if (!r.ok) {
+        return Fail(error, "truncated " + type);
+    }
+    const BhkBlockView *bodyBlock = BlockAt(blocks, blockCount, bodyRef, "collision body", error);
+    if (bodyBlock == nullptr) {
+        return false;
+    }
+    if (!TranslateRigidBody(blocks, blockCount, bodyRef, bsVersion, out, error)) {
+        out = BhkBodyDesc{};
+        return false;
+    }
+    return true;
+}
+
+bool TranslateHknpPhysicsSystem(const uint8_t *data, size_t size, BhkShapeDesc &out, std::string &error) {
+    out = BhkShapeDesc{};
+    error.clear();
+    if (data == nullptr) {
+        return Fail(error, "no bhkPhysicsSystem data");
+    }
+    if (size < 12u) {
+        return Fail(error, "truncated bhkPhysicsSystem payload");
+    }
+    const uint32_t dataLength = LeU32(data);
+    if (dataLength < 8u || size_t(4u) + dataLength > size) {
+        return Fail(error, "invalid bhkPhysicsSystem data length");
+    }
+    if (std::memcmp(data + 8, "TAG0", 4) != 0) {
+        return Fail(error, "bhkPhysicsSystem missing TAG0 chunk");
+    }
+    const uint32_t tag0Size = BeU32(data + 4) & 0xffffffu;
+    if (tag0Size < 8u || size_t(4u) + tag0Size > size || size_t(4u) + tag0Size > size_t(4u) + dataLength) {
+        return Fail(error, "truncated bhkPhysicsSystem TAG0 chunk");
+    }
+    const size_t tag0End = size_t(4u) + tag0Size;
+    bool haveData = false;
+    size_t dataOffset = 0;
+    size_t dataSize = 0;
+    bool haveIndx = false;
+    size_t indxOffset = 0;
+    size_t indxSize = 0;
+    size_t pos = 12u;
+    while (pos < tag0End) {
+        if (tag0End - pos < 8u) {
+            return Fail(error, "truncated bhkPhysicsSystem chunk header");
+        }
+        const uint32_t chunkSize = BeU32(data + pos) & 0xffffffu;
+        if (chunkSize < 8u || chunkSize > tag0End - pos) {
+            return Fail(error, "truncated bhkPhysicsSystem chunk");
+        }
+        if (std::memcmp(data + pos + 4, "DATA", 4) == 0) {
+            dataOffset = pos + 8u;
+            dataSize = chunkSize - 8u;
+            haveData = true;
+        } else if (std::memcmp(data + pos + 4, "INDX", 4) == 0) {
+            indxOffset = pos + 8u;
+            indxSize = chunkSize - 8u;
+            haveIndx = true;
+        }
+        pos += chunkSize;
+    }
+    if (!haveData) {
+        return Fail(error, "bhkPhysicsSystem missing DATA chunk");
+    }
+    if (!haveIndx) {
+        return Fail(error, "bhkPhysicsSystem missing INDX chunk");
+    }
+
+    struct Item {
+        uint32_t typeIdx;
+        uint32_t dataOff;
+        uint32_t count;
+    };
+    std::vector<Item> items;
+    const uint8_t *indx = data + indxOffset;
+    size_t indxPos = 0;
+    while (indxPos < indxSize) {
+        if (indxSize - indxPos < 8u) {
+            return Fail(error, "truncated bhkPhysicsSystem INDX chunk header");
+        }
+        const uint32_t chunkSize = BeU32(indx + indxPos) & 0xffffffu;
+        if (chunkSize < 8u || chunkSize > indxSize - indxPos) {
+            return Fail(error, "truncated bhkPhysicsSystem INDX chunk");
+        }
+        if (std::memcmp(indx + indxPos + 4, "ITEM", 4) == 0) {
+            const size_t bodySize = chunkSize - 8u;
+            if (bodySize % 12u != 0) {
+                return Fail(error, "truncated bhkPhysicsSystem ITEM record");
+            }
+            for (size_t off = indxPos + 8u; off < indxPos + chunkSize; off += 12u) {
+                items.push_back({LeU32(indx + off), LeU32(indx + off + 4), LeU32(indx + off + 8)});
+            }
+        }
+        indxPos += chunkSize;
+    }
+    if (items.empty()) {
+        return Fail(error, "bhkPhysicsSystem has no ITEM records");
+    }
+    if (dataSize < 608u) {
+        return Fail(error, "bhkPhysicsSystem DATA chunk is too short");
+    }
+    const uint8_t *dataChunk = data + dataOffset;
+    const uint32_t vertexItemIndex = LeU32(dataChunk + 556);
+    const Item *vertexItem = nullptr;
+    if (vertexItemIndex < items.size()) {
+        vertexItem = &items[vertexItemIndex];
+    } else {
+        for (const Item &item : items) {
+            if (item.typeIdx == vertexItemIndex) {
+                vertexItem = &item;
+                break;
+            }
+        }
+    }
+    if (vertexItem == nullptr) {
+        return Fail(error, "bhkPhysicsSystem vertex item not found");
+    }
+    if (vertexItem->count < 4u) {
+        return Fail(error, "hknp convex shape needs at least 4 vertices");
+    }
+    if (vertexItem->count > kMaxVertices) {
+        return Fail(error, "hknp convex shape vertex count out of range");
+    }
+    if (vertexItem->dataOff > dataSize || size_t(vertexItem->count) * 12u > dataSize - vertexItem->dataOff) {
+        return Fail(error, "hknp vertex array out of range");
+    }
+    BhkShapeDesc shape;
+    shape.kind = BhkShapeKind::ConvexHull;
+    shape.points.reserve(vertexItem->count);
+    const uint8_t *vertices = dataChunk + vertexItem->dataOff;
+    for (uint32_t i = 0; i < vertexItem->count; ++i) {
+        const Vec3 point{LeF32(vertices + size_t(i) * 12u), LeF32(vertices + size_t(i) * 12u + 4u),
+                         LeF32(vertices + size_t(i) * 12u + 8u)};
+        if (!IsFinite(point)) {
+            return Fail(error, "hknp convex shape has a non-finite vertex");
+        }
+        shape.points.push_back(point);
+    }
+    out = std::move(shape);
+    return true;
+}
+
+BodyId SpawnBhkBody(PhysicsWorld &world, const BhkBodyDesc &body, std::string &error) {
+    error.clear();
+    if (!ValidateBodyDesc(body, error)) {
+        return {};
+    }
+    BodySettings settings;
+    settings.dynamic = body.dynamic;
+    settings.position = body.position;
+    settings.rotation = body.rotation;
+    settings.friction = body.friction;
+    settings.restitution = body.restitution;
+    settings.linearDamping = body.linearDamping;
+    settings.angularDamping = body.angularDamping;
+
+    BodyId id;
+    switch (body.shape.kind) {
+    case BhkShapeKind::Box:
+        id = world.AddBox(body.shape.halfExtents, settings);
+        break;
+    case BhkShapeKind::Sphere:
+        id = world.AddSphere(body.shape.radius, settings);
+        break;
+    case BhkShapeKind::Capsule: {
+        const Vec3 &a = body.shape.pointA;
+        const Vec3 &b = body.shape.pointB;
+        const Vec3 delta{b.x - a.x, b.y - a.y, b.z - a.z};
+        const float length = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
+        const Vec3 center{0.5f * (a.x + b.x), 0.5f * (a.y + b.y), 0.5f * (a.z + b.z)};
+        const Quat bodyRotation = NormalizeOrIdentity(body.rotation);
+        const Vec3 offset = Rotate(bodyRotation, center);
+        settings.position = {body.position.x + offset.x, body.position.y + offset.y, body.position.z + offset.z};
+        if (length > 1.0e-6f) {
+            const Vec3 axis{delta.x / length, delta.y / length, delta.z / length};
+            settings.rotation = Multiply(bodyRotation, FromTo({0.0f, 1.0f, 0.0f}, axis));
+        } else {
+            settings.rotation = bodyRotation;
+        }
+        id = world.AddCapsule(0.5f * length, body.shape.radius, settings);
+        break;
+    }
+    case BhkShapeKind::ConvexHull:
+        id = world.AddConvexHull(body.shape.points, settings);
+        break;
+    case BhkShapeKind::Mesh:
+        id = world.AddTriangleMesh(body.shape.points, body.shape.indices, settings);
+        break;
+    default:
+        error = "unsupported bhk shape kind";
+        return {};
+    }
+    if (!id.IsValid()) {
+        error = world.GetLastError();
+        if (error.empty()) {
+            error = "PhysicsWorld rejected body";
+        }
+        return {};
+    }
+    if (body.dynamic) {
+        if (IsNonZero(body.linearVelocity)) {
+            world.SetLinearVelocity(id, body.linearVelocity);
+        }
+        if (IsNonZero(body.angularVelocity)) {
+            world.SetAngularVelocity(id, body.angularVelocity);
+        }
+    }
+    return id;
+}
+
+} // namespace openck

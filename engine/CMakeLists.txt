@@ -44,7 +44,7 @@ FetchContent_MakeAvailable(imgui)
 
 find_package(OpenGL REQUIRED)
 
-add_library(openck_physics STATIC physics/PhysicsWorld.cpp)
+add_library(openck_physics STATIC physics/PhysicsWorld.cpp physics/BhkToJolt.cpp)
 target_include_directories(openck_physics PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/physics)
 target_compile_definitions(openck_physics PRIVATE NOMINMAX)
 target_link_libraries(openck_physics PUBLIC Jolt)
@@ -73,7 +73,12 @@ add_executable(test_physics_jolt tests/test_physics_jolt.cpp)
 target_compile_definitions(test_physics_jolt PRIVATE NOMINMAX)
 target_link_libraries(test_physics_jolt PRIVATE openck_physics)
 
+add_executable(test_bhk_to_jolt tests/test_bhk_to_jolt.cpp)
+target_compile_definitions(test_bhk_to_jolt PRIVATE NOMINMAX)
+target_link_libraries(test_bhk_to_jolt PRIVATE openck_physics)
+
 if(BUILD_TESTS)
     add_test(NAME test_engine_m0 COMMAND test_engine_m0)
     add_test(NAME test_physics_jolt COMMAND test_physics_jolt)
+    add_test(NAME test_bhk_to_jolt COMMAND test_bhk_to_jolt)
 endif()

@@ -767,7 +767,7 @@ bool walkBhkMoppBvTreeShape(Cursor& c, quint32 version, quint32 bsVersion)
     const quint32 dataSize = c.u32();
     if (!c.ok() || dataSize > 64u * 1024u * 1024u) return false;
     if (version >= kMoppOffsetVersion) c.raw(16);            // mopp_code.offset
-    if (bsVersion > kMoppBuildTypeBsVersion) c.u32();        // mopp_code.build_type
+    if (bsVersion > kMoppBuildTypeBsVersion) c.u8();         // mopp_code.build_type
     c.raw(static_cast<int>(dataSize));                      // mopp_code.data
     return c.ok();
 }
@@ -914,10 +914,8 @@ bool walkBhkRigidBody(Cursor& c, quint32 version, quint32 bsVersion)
         if (!skipRigidBodyCInfo550660(c, version)) return false;
     } else if (bsVersion >= kRigidBodyCInfo2010BsVersion
                && bsVersion != kRigidBodyCInfo2014BsVersion) {
-        // BhkRigidBodyCInfo2010 has not been measured against shipped bytes, so
-        // decline rather than guess: a wrong length would misread every block
-        // after this one. The opaque fallback keeps the file readable.
-        return false;
+        // bhkRigidBodyCInfo2010 is 212 bytes (nifgen layout, Skyrim bs_version 83).
+        c.raw(212);
     } else if (bsVersion == kRigidBodyCInfo2014BsVersion) {
         return false;
     }
@@ -4447,7 +4445,38 @@ bool NifBlockFile::saveGamebryoStaticMesh(const QString& path,
     }
 
     const int numShapes = shapes.size();
-    const quint32 numBlocks = static_cast<quint32>(1 + 4 * numShapes);
+
+    // Combined root-space AABB of every shape; the emitted collision values are
+    // converted to Havok units. Non-finite vertices are skipped; no emit if none exist.
+    constexpr float kSkyrimHavokScale = 0.0142875f; // 1 / 69.99 (bsVersion 83)
+    bool haveBounds = false;
+    Nif::Vector3 boundsMin{0.0f, 0.0f, 0.0f};
+    Nif::Vector3 boundsMax{0.0f, 0.0f, 0.0f};
+    for (const Nif::TriShape& shape : shapes) {
+        const QMatrix4x4 local = shape.transform.localMatrix();
+        for (const Nif::Vector3& vertex : shape.vertices) {
+            const QVector3D p = local.map(QVector3D(vertex.x, vertex.y, vertex.z));
+            if (!std::isfinite(p.x()) || !std::isfinite(p.y()) || !std::isfinite(p.z()))
+                continue;
+            if (!haveBounds) {
+                boundsMin = Nif::Vector3{p.x(), p.y(), p.z()};
+                boundsMax = boundsMin;
+                haveBounds = true;
+                continue;
+            }
+            boundsMin.x = std::min(boundsMin.x, p.x());
+            boundsMin.y = std::min(boundsMin.y, p.y());
+            boundsMin.z = std::min(boundsMin.z, p.z());
+            boundsMax.x = std::max(boundsMax.x, p.x());
+            boundsMax.y = std::max(boundsMax.y, p.y());
+            boundsMax.z = std::max(boundsMax.z, p.z());
+        }
+    }
+    const bool emitCollision = haveBounds;
+    const quint32 collisionObjectIdx = static_cast<quint32>(1 + 4 * numShapes);
+    const quint32 rigidBodyIdx = collisionObjectIdx + 1;
+    const quint32 boxShapeIdx = collisionObjectIdx + 2;
+    const quint32 numBlocks = static_cast<quint32>(1 + 4 * numShapes) + (emitCollision ? 3u : 0u);
 
     QStringList blockTypes;
     blockTypes.append(QStringLiteral("NiNode"));
@@ -4456,6 +4485,11 @@ bool NifBlockFile::saveGamebryoStaticMesh(const QString& path,
         blockTypes.append(QStringLiteral("NiTriShapeData"));
         blockTypes.append(QStringLiteral("BSLightingShaderProperty"));
         blockTypes.append(QStringLiteral("BSShaderTextureSet"));
+    }
+    if (emitCollision) {
+        blockTypes.append(QStringLiteral("bhkCollisionObject"));
+        blockTypes.append(QStringLiteral("bhkRigidBodyT"));
+        blockTypes.append(QStringLiteral("bhkBoxShape"));
     }
 
     QVector<quint16> blockTypeIndices;
@@ -4466,6 +4500,11 @@ bool NifBlockFile::saveGamebryoStaticMesh(const QString& path,
         blockTypeIndices.append(2u);
         blockTypeIndices.append(3u);
         blockTypeIndices.append(4u);
+    }
+    if (emitCollision) {
+        blockTypeIndices.append(5u);
+        blockTypeIndices.append(6u);
+        blockTypeIndices.append(7u);
     }
 
     QVector<QByteArray> blockPayloads;
@@ -4488,7 +4527,7 @@ bool NifBlockFile::saveGamebryoStaticMesh(const QString& path,
         appendVec3(node, Nif::Vector3{0.0f, 0.0f, 0.0f});
         appendIdentityRotation(node);
         appendF32(node, 1.0f); // scale
-        appendI32(node, -1);   // collisionObject
+        appendI32(node, emitCollision ? static_cast<qint32>(collisionObjectIdx) : -1); // collisionObject
         appendU32(node, static_cast<quint32>(numShapes));
         for (int i = 0; i < numShapes; ++i)
             appendI32(node, 1 + i * 4);
@@ -4715,6 +4754,92 @@ bool NifBlockFile::saveGamebryoStaticMesh(const QString& path,
             for (int slot = 1; slot < 9; ++slot)
                 appendU32(texSet, 0u);
             blockPayloads.append(texSet);
+        }
+    }
+
+    if (emitCollision) {
+        // Collision is one static box around the combined bounds, in Havok units.
+        // bhkCollisionObject (10 bytes): target root node, active flag, body ref.
+        {
+            QByteArray collisionObject;
+            appendI32(collisionObject, 0);
+            appendU16(collisionObject, 1u);
+            appendI32(collisionObject, static_cast<qint32>(rigidBodyIdx));
+            blockPayloads.append(collisionObject);
+        }
+        // bhkRigidBodyT (250 bytes): 32-byte world/entity prefix, 2010 info,
+        // empty constraint list, u16 body flags.
+        {
+            const float centerX = 0.5f * (boundsMin.x + boundsMax.x) * kSkyrimHavokScale;
+            const float centerY = 0.5f * (boundsMin.y + boundsMax.y) * kSkyrimHavokScale;
+            const float centerZ = 0.5f * (boundsMin.z + boundsMax.z) * kSkyrimHavokScale;
+            QByteArray body;
+            body.reserve(250);
+            appendI32(body, static_cast<qint32>(boxShapeIdx)); // shape
+            appendU32(body, 1u);                               // havok_filter: static layer
+            appendU32(body, 0u);                               // world_info.unused_01
+            appendU8(body, 1u);                                // world_info.broad_phase_type = entity
+            appendU8(body, 0u); appendU8(body, 0u); appendU8(body, 0u); // world_info.unused_02
+            appendU32(body, 0u);                               // property.data
+            appendU32(body, 0u);                               // property.size
+            appendU32(body, 0x80000000u);                      // property.capacity_and_flags
+            appendU8(body, 1u);                                // entity_info.collision_response = simple contact
+            appendU8(body, 0u);                                // entity_info.unused
+            appendU16(body, 0xffffu);                          // entity_info.process_contact_callback_delay
+            // bhkRigidBodyCInfo2010 (212 bytes).
+            appendU32(body, 0u);                               // unused_01
+            appendU32(body, 1u);                               // havok_filter: static layer
+            appendU32(body, 0u);                               // unused_02
+            appendU32(body, 0u);                               // unknown_int_1
+            appendU8(body, 1u);                                // collision_response = simple contact
+            appendU8(body, 0u);                                // unused_03
+            appendU16(body, 0xffffu);                          // process_contact_callback_delay
+            appendF32(body, centerX); appendF32(body, centerY); appendF32(body, centerZ);
+            appendF32(body, 0.0f);                             // translation
+            appendF32(body, 0.0f); appendF32(body, 0.0f); appendF32(body, 0.0f); appendF32(body, 1.0f); // rotation
+            for (int i = 0; i < 8; ++i) appendF32(body, 0.0f); // linear_velocity, angular_velocity
+            for (int i = 0; i < 12; ++i)                       // inertia_tensor (3 rows of 4 floats)
+                appendF32(body, (i % 4 == 0) ? 1.0f : 0.0f);
+            for (int i = 0; i < 4; ++i) appendF32(body, 0.0f); // center
+            appendF32(body, 0.0f);                             // mass (fixed body)
+            appendF32(body, 0.1f);                             // linear_damping
+            appendF32(body, 0.05f);                            // angular_damping
+            appendF32(body, 1.0f);                             // time_factor
+            appendF32(body, 1.0f);                             // gravity_factor
+            appendF32(body, 0.5f);                             // friction
+            appendF32(body, 0.0f);                             // rolling_friction_multiplier
+            appendF32(body, 0.4f);                             // restitution
+            appendF32(body, 104.4f);                           // max_linear_velocity
+            appendF32(body, 31.57f);                           // max_angular_velocity
+            appendF32(body, 0.15f);                            // penetration_depth
+            appendU8(body, 7u);                                // motion_system = fixed
+            appendU8(body, 1u);                                // deactivator_type = never
+            appendU8(body, 1u);                                // solver_deactivation = off
+            appendU8(body, 1u);                                // quality_type = fixed
+            appendU8(body, 0u);                                // auto_remove_level
+            appendU8(body, 0u);                                // response_modifier_flags
+            appendU8(body, 3u);                                // num_shape_keys_in_contact_point
+            appendU8(body, 0u);                                // force_collided_onto_ppu
+            for (int i = 0; i < 12; ++i) appendU8(body, 0u);   // unused_04
+            appendU32(body, 0u);                               // num_constraints
+            appendU16(body, 0u);                               // body_flags
+            blockPayloads.append(body);
+        }
+        // bhkBoxShape (32 bytes).
+        {
+            const auto halfExtent = [](float minV, float maxV) {
+                return std::max(0.5f * (maxV - minV) * kSkyrimHavokScale, 0.0001f);
+            };
+            QByteArray box;
+            box.reserve(32);
+            appendU32(box, 0u);                                // material
+            appendF32(box, 0.005f);                            // radius
+            for (int i = 0; i < 8; ++i) appendU8(box, 0u);     // unused_01
+            appendF32(box, halfExtent(boundsMin.x, boundsMax.x));
+            appendF32(box, halfExtent(boundsMin.y, boundsMax.y));
+            appendF32(box, halfExtent(boundsMin.z, boundsMax.z));
+            appendF32(box, 0.0f);                              // unused_float
+            blockPayloads.append(box);
         }
     }
 
