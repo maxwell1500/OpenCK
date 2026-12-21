@@ -1,0 +1,228 @@
+#include "physics/Ragdoll.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <string>
+
+namespace openck {
+namespace {
+
+struct PartSpec {
+    const char *name;
+    const char *parent; // nullptr for the root part
+    bool box;
+    float a; // box: half extent x; capsule: half height
+    float b; // box: half extent y; capsule: radius
+    float c; // box: half extent z (unused for capsules)
+    float swingCone;
+    float twistMin;
+    float twistMax;
+};
+
+constexpr PartSpec kPartSpecs[] = {
+    {"pelvis", nullptr, true, 0.13f, 0.07f, 0.09f, 0.0f, 0.0f, 0.0f},
+    {"spine", "pelvis", false, 0.12f, 0.11f, 0.0f, 0.45f, -0.35f, 0.35f},
+    {"head", "spine", false, 0.08f, 0.10f, 0.0f, 0.60f, -0.50f, 0.50f},
+    {"upper_arm_l", "spine", false, 0.09f, 0.05f, 0.0f, 1.15f, -0.40f, 0.40f},
+    {"lower_arm_l", "upper_arm_l", false, 0.10f, 0.045f, 0.0f, 1.00f, -0.30f, 0.30f},
+    {"upper_arm_r", "spine", false, 0.09f, 0.05f, 0.0f, 1.15f, -0.40f, 0.40f},
+    {"lower_arm_r", "upper_arm_r", false, 0.10f, 0.045f, 0.0f, 1.00f, -0.30f, 0.30f},
+    {"upper_leg_l", "pelvis", false, 0.14f, 0.065f, 0.0f, 1.00f, -0.30f, 0.30f},
+    {"lower_leg_l", "upper_leg_l", false, 0.15f, 0.055f, 0.0f, 0.80f, -0.20f, 0.20f},
+    {"upper_leg_r", "pelvis", false, 0.14f, 0.065f, 0.0f, 1.00f, -0.30f, 0.30f},
+    {"lower_leg_r", "upper_leg_r", false, 0.15f, 0.055f, 0.0f, 0.80f, -0.20f, 0.20f},
+};
+static_assert(sizeof(kPartSpecs) / sizeof(kPartSpecs[0]) == Ragdoll::kPartCount, "ragdoll part count mismatch");
+
+bool Fail(std::string &error, const std::string &message)
+{
+    error = message;
+    return false;
+}
+
+bool Finite(Vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
+
+Vec3 Normalize(Vec3 v)
+{
+    const float len = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+    if (len <= 1.0e-8f)
+        return {};
+    return {v.x / len, v.y / len, v.z / len};
+}
+
+Vec3 Cross(Vec3 a, Vec3 b)
+{
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+} // namespace
+
+bool Ragdoll::Create(PhysicsWorld &world, const anim::Skeleton &skeleton,
+                     const std::vector<anim::Mat4> &boneWorldMatrices, std::string &error)
+{
+    error.clear();
+    mParts.clear();
+    mInitialBoneWorlds.clear();
+    mInverseBindPose.clear();
+    mJointCount = 0;
+    mWorld = nullptr;
+    mLayer = 0;
+
+    if (skeleton.bones.empty() || boneWorldMatrices.size() != skeleton.bones.size())
+        return Fail(error, "ragdoll needs one world matrix per skeleton bone");
+    for (size_t i = 0; i < boneWorldMatrices.size(); ++i) {
+        if (!Finite(boneWorldMatrices[i].GetTranslation()))
+            return Fail(error, "ragdoll bone world matrix " + std::to_string(i) + " is not finite");
+    }
+
+    int32_t boneIndices[kPartCount];
+    for (size_t p = 0; p < kPartCount; ++p) {
+        boneIndices[p] = skeleton.FindBone(kPartSpecs[p].name);
+        if (boneIndices[p] < 0)
+            return Fail(error, std::string("ragdoll skeleton is missing bone '") + kPartSpecs[p].name + "'");
+    }
+
+    static std::atomic<uint32_t> sNextLayer{2};
+    const uint32_t layer = sNextLayer.fetch_add(1, std::memory_order_relaxed);
+    if (layer > 60000u)
+        return Fail(error, "ragdoll isolating collision layer space exhausted");
+    mLayer = static_cast<uint16_t>(layer);
+
+    mParts.reserve(kPartCount);
+    std::vector<Vec3> initialPositions;
+    initialPositions.reserve(kPartCount);
+    for (size_t p = 0; p < kPartCount; ++p) {
+        const PartSpec &spec = kPartSpecs[p];
+        const anim::Mat4 &worldMatrix = boneWorldMatrices[static_cast<size_t>(boneIndices[p])];
+        const Vec3 position = worldMatrix.GetTranslation();
+        const Quat rotation = worldMatrix.GetRotation();
+
+        BodySettings settings;
+        settings.dynamic = true;
+        settings.position = position;
+        settings.rotation = rotation;
+        settings.friction = 0.8f;
+        settings.restitution = 0.0f;
+        settings.linearDamping = 0.08f;
+        settings.angularDamping = 0.35f;
+        settings.objectLayer = mLayer;
+        const BodyId body = spec.box ? world.AddBox({spec.a, spec.b, spec.c}, settings)
+                                     : world.AddCapsule(spec.a, spec.b, settings);
+        if (!body.IsValid())
+            return Fail(error, std::string("failed to create ragdoll part '") + spec.name + "': " +
+                                   world.GetLastError());
+
+        RagdollPart part;
+        part.name = spec.name;
+        part.boneIndex = boneIndices[p];
+        part.box = spec.box;
+        part.body = body;
+        part.parentPart = -1;
+        if (spec.parent != nullptr) {
+            for (size_t q = 0; q < mParts.size(); ++q) {
+                if (mParts[q].name == spec.parent) {
+                    part.parentPart = static_cast<int32_t>(q);
+                    break;
+                }
+            }
+            if (part.parentPart < 0)
+                return Fail(error, std::string("ragdoll part '") + spec.name + "' has an unknown parent");
+        }
+        mParts.push_back(part);
+        initialPositions.push_back(position);
+    }
+
+    // Link every child to its parent with a world-space SwingTwistConstraint anchored
+    // midway between the parent and child bone centers.
+    for (size_t p = 0; p < kPartCount; ++p) {
+        const RagdollPart &child = mParts[p];
+        if (child.parentPart < 0)
+            continue;
+        const PartSpec &spec = kPartSpecs[p];
+        const RagdollPart &parent = mParts[static_cast<size_t>(child.parentPart)];
+        const Vec3 parentPos = initialPositions[static_cast<size_t>(child.parentPart)];
+        const Vec3 childPos = initialPositions[p];
+        const Vec3 anchor{0.5f * (parentPos.x + childPos.x), 0.5f * (parentPos.y + childPos.y),
+                          0.5f * (parentPos.z + childPos.z)};
+
+        Vec3 twistAxis = Normalize(boneWorldMatrices[static_cast<size_t>(child.boneIndex)].TransformDirection({0, 1, 0}));
+        if (!Finite(twistAxis) || (twistAxis.x == 0.0f && twistAxis.y == 0.0f && twistAxis.z == 0.0f)) {
+            const Vec3 delta{childPos.x - parentPos.x, childPos.y - parentPos.y, childPos.z - parentPos.z};
+            twistAxis = Normalize(delta);
+            if (twistAxis.x == 0.0f && twistAxis.y == 0.0f && twistAxis.z == 0.0f)
+                twistAxis = {0.0f, 1.0f, 0.0f};
+        }
+        Vec3 reference{1.0f, 0.0f, 0.0f};
+        const float dotRef = twistAxis.x;
+        if (std::fabs(dotRef) > 0.9f)
+            reference = {0.0f, 0.0f, 1.0f};
+        Vec3 planeAxis = Normalize(Cross(twistAxis, reference));
+        if (planeAxis.x == 0.0f && planeAxis.y == 0.0f && planeAxis.z == 0.0f) {
+            const Vec3 fallback{0.0f, 0.0f, 1.0f};
+            planeAxis = Normalize(Cross(twistAxis, fallback));
+        }
+
+        if (!world.AddSwingTwist(parent.body, child.body, anchor, twistAxis, planeAxis, spec.swingCone, spec.twistMin,
+                                 spec.twistMax)) {
+            return Fail(error, std::string("failed to create ragdoll joint '") + spec.name + "': " +
+                                   world.GetLastError());
+        }
+        ++mJointCount;
+    }
+
+    mWorld = &world;
+    mInitialBoneWorlds = boneWorldMatrices;
+    mInverseBindPose.resize(skeleton.bones.size());
+    for (size_t i = 0; i < skeleton.bones.size(); ++i)
+        mInverseBindPose[i] = skeleton.bones[i].inverseBindPose;
+    return true;
+}
+
+bool Ragdoll::ApplyImpulse(Vec3 impulse)
+{
+    if (!IsValid() || !Finite(impulse))
+        return false;
+    const RagdollPart *spine = FindPart("spine");
+    if (spine == nullptr)
+        return false;
+    return mWorld->ApplyImpulse(spine->body, impulse);
+}
+
+void Ragdoll::GetBoneWorldMatrices(std::vector<anim::Mat4> &out) const
+{
+    out = mInitialBoneWorlds;
+    if (mWorld == nullptr)
+        return;
+    for (const RagdollPart &part : mParts) {
+        if (part.boneIndex < 0 || static_cast<size_t>(part.boneIndex) >= out.size())
+            continue;
+        const Vec3 position = mWorld->GetPosition(part.body);
+        const Quat rotation = mWorld->GetRotation(part.body);
+        out[static_cast<size_t>(part.boneIndex)] = anim::Mat4::FromTRS(position, rotation, {1.0f, 1.0f, 1.0f});
+    }
+}
+
+void Ragdoll::GetSkinningMatrices(std::vector<anim::Mat4> &out) const
+{
+    GetBoneWorldMatrices(out);
+    for (size_t i = 0; i < out.size() && i < mInverseBindPose.size(); ++i)
+        out[i] = out[i] * mInverseBindPose[i];
+}
+
+const RagdollPart *Ragdoll::FindPart(const std::string &name) const
+{
+    for (const RagdollPart &part : mParts) {
+        if (part.name == name)
+            return &part;
+    }
+    return nullptr;
+}
+
+BodyId Ragdoll::BodyForBone(const std::string &name) const
+{
+    const RagdollPart *part = FindPart(name);
+    return part != nullptr ? part->body : BodyId{};
+}
+
+} // namespace openck

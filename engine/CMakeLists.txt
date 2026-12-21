@@ -49,6 +49,16 @@ target_include_directories(openck_physics PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/phy
 target_compile_definitions(openck_physics PRIVATE NOMINMAX)
 target_link_libraries(openck_physics PUBLIC Jolt)
 
+# Pure C++17 (zero Qt/SDL/OpenGL) skeleton FK, animation state machine and Jolt ragdoll.
+add_library(openck_anim STATIC
+    anim/Skeleton.cpp
+    anim/AnimStateMachine.cpp
+    physics/Ragdoll.cpp
+)
+target_include_directories(openck_anim PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(openck_anim PRIVATE NOMINMAX)
+target_link_libraries(openck_anim PUBLIC openck_physics)
+
 add_executable(openck_engine
     src/main.cpp
     render/GlRenderer.cpp
@@ -78,7 +88,7 @@ target_include_directories(openck_world PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(openck_world PRIVATE NOMINMAX)
 target_link_libraries(openck_world PUBLIC openck_physics)
 
-target_link_libraries(openck_engine PRIVATE openck_world openck_physics SDL2::SDL2-static OpenGL::GL)
+target_link_libraries(openck_engine PRIVATE openck_world openck_anim openck_physics SDL2::SDL2-static OpenGL::GL)
 
 add_executable(test_engine_m0 tests/test_engine_m0.cpp)
 target_compile_definitions(test_engine_m0 PRIVATE NOMINMAX)
@@ -96,9 +106,14 @@ add_executable(test_engine_m3 tests/test_engine_m3.cpp)
 target_compile_definitions(test_engine_m3 PRIVATE NOMINMAX)
 target_link_libraries(test_engine_m3 PRIVATE openck_world openck_physics)
 
+add_executable(test_engine_m4 tests/test_engine_m4.cpp)
+target_compile_definitions(test_engine_m4 PRIVATE NOMINMAX)
+target_link_libraries(test_engine_m4 PRIVATE openck_anim openck_physics)
+
 if(BUILD_TESTS)
     add_test(NAME test_engine_m0 COMMAND test_engine_m0)
     add_test(NAME test_physics_jolt COMMAND test_physics_jolt)
     add_test(NAME test_bhk_to_jolt COMMAND test_bhk_to_jolt)
     add_test(NAME test_engine_m3 COMMAND test_engine_m3)
+    add_test(NAME test_engine_m4 COMMAND test_engine_m4)
 endif()

@@ -39,6 +39,7 @@ namespace {
 
 constexpr JPH::ObjectLayer kLayerStatic = 0;
 constexpr JPH::ObjectLayer kLayerMoving = 1;
+constexpr JPH::ObjectLayer kFirstIsolatedLayer = 2; // one layer per ragdoll (no self-collision)
 // Double-precision step keeps Advance(1.0f) at exactly 60 ticks; float 1/60 rounds up.
 constexpr double kFixedDelta = 1.0 / 60.0;
 
@@ -64,14 +65,19 @@ public:
 class ObjectVsBroadPhaseLayerFilterImpl final : public JPH::ObjectVsBroadPhaseLayerFilter {
 public:
     bool ShouldCollide(JPH::ObjectLayer inLayer1, JPH::BroadPhaseLayer inLayer2) const override {
-        return inLayer1 == kLayerMoving || inLayer2 == BroadPhaseLayers::kMoving;
+        // Static objects do not need to find other static broadphase objects.
+        return inLayer1 != kLayerStatic || inLayer2 == BroadPhaseLayers::kMoving;
     }
 };
 
 class ObjectLayerPairFilterImpl final : public JPH::ObjectLayerPairFilter {
 public:
     bool ShouldCollide(JPH::ObjectLayer inLayer1, JPH::ObjectLayer inLayer2) const override {
-        return inLayer1 == kLayerMoving || inLayer2 == kLayerMoving;
+        if (inLayer1 == kLayerStatic && inLayer2 == kLayerStatic)
+            return false;
+        if (inLayer1 == inLayer2 && inLayer1 >= kFirstIsolatedLayer)
+            return false; // bodies of one ragdoll share an isolated layer
+        return true;
     }
 };
 
@@ -138,9 +144,16 @@ BodyId AddShape(PhysicsWorld::Impl &impl, const JPH::ShapeSettings &shapeSetting
         return {};
     }
     const bool dynamic = settings.dynamic;
+    JPH::ObjectLayer objectLayer = dynamic ? kLayerMoving : kLayerStatic;
+    if (settings.objectLayer >= 0) {
+        if (settings.objectLayer > 0xffff) {
+            impl.lastError = "object layer out of range";
+            return {};
+        }
+        objectLayer = static_cast<JPH::ObjectLayer>(settings.objectLayer);
+    }
     JPH::BodyCreationSettings body(shape.Get(), ToJoltR(settings.position), ToJolt(settings.rotation),
-                                   dynamic ? JPH::EMotionType::Dynamic : JPH::EMotionType::Static,
-                                   dynamic ? kLayerMoving : kLayerStatic);
+                                   dynamic ? JPH::EMotionType::Dynamic : JPH::EMotionType::Static, objectLayer);
     body.mFriction = settings.friction;
     body.mRestitution = settings.restitution;
     body.mLinearDamping = settings.linearDamping;
@@ -353,6 +366,23 @@ void PhysicsWorld::SetAngularVelocity(BodyId body, Vec3 velocity) {
         bodies.SetAngularVelocity(JPH::BodyID(body.value), ToJolt(velocity));
         bodies.ActivateBody(JPH::BodyID(body.value));
     }
+}
+
+bool PhysicsWorld::ApplyImpulse(BodyId body, Vec3 impulse) {
+    if (!IsAdded(*mImpl, body) || !std::isfinite(impulse.x) || !std::isfinite(impulse.y) ||
+        !std::isfinite(impulse.z)) {
+        mImpl->lastError = "impulse requires a live body and finite vector";
+        return false;
+    }
+    JPH::BodyInterface &bodies = mImpl->system.GetBodyInterface();
+    const JPH::BodyID id(body.value);
+    if (bodies.GetMotionType(id) != JPH::EMotionType::Dynamic) {
+        mImpl->lastError = "impulse requires a dynamic body";
+        return false;
+    }
+    bodies.AddImpulse(id, ToJolt(impulse));
+    bodies.ActivateBody(id);
+    return true;
 }
 
 RayHit PhysicsWorld::CastRay(Vec3 origin, Vec3 direction) const {

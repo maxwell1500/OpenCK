@@ -45,6 +45,7 @@ struct GlApi {
     X(PFNGLDELETEBUFFERSPROC, glDeleteBuffers)                                                                         \
     X(PFNGLENABLEVERTEXATTRIBARRAYPROC, glEnableVertexAttribArray)                                                     \
     X(PFNGLVERTEXATTRIBPOINTERPROC, glVertexAttribPointer)                                                             \
+    X(PFNGLVERTEXATTRIBIPOINTERPROC, glVertexAttribIPointer)                                                           \
     X(PFNGLACTIVETEXTUREPROC, glActiveTexture)                                                                         \
     X(PFNGLGENERATEMIPMAPPROC, glGenerateMipmap)
 
@@ -174,16 +175,27 @@ layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec4 aColor;
 layout(location = 3) in vec2 aUV;
+layout(location = 4) in ivec4 aBoneIndices;
+layout(location = 5) in vec4 aBoneWeights;
 uniform mat4 uModel;
 uniform mat4 uViewProj;
+uniform mat4 uBonePalette[64];
+uniform int uSkinned;
 out vec3 vWorldPos;
 out vec3 vNormal;
 out vec4 vColor;
 out vec2 vUV;
 void main() {
-    vec4 world = uModel * vec4(aPos, 1.0);
+    mat4 skinMatrix = mat4(1.0);
+    if (uSkinned != 0) {
+        skinMatrix = uBonePalette[aBoneIndices.x] * aBoneWeights.x +
+                     uBonePalette[aBoneIndices.y] * aBoneWeights.y +
+                     uBonePalette[aBoneIndices.z] * aBoneWeights.z +
+                     uBonePalette[aBoneIndices.w] * aBoneWeights.w;
+    }
+    vec4 world = uModel * (skinMatrix * vec4(aPos, 1.0));
     vWorldPos = world.xyz;
-    vNormal = mat3(uModel) * aNormal;
+    vNormal = mat3(uModel) * (mat3(skinMatrix) * aNormal);
     vColor = aColor;
     vUV = aUV;
     gl_Position = uViewProj * world;
@@ -270,6 +282,7 @@ struct GlRenderer::Impl {
 
     int uLitModel = -1, uLitViewProj = -1, uLitCameraPos = -1, uLitSunDir = -1, uLitSunColor = -1, uLitAmbient = -1;
     int uLitFogColor = -1, uLitFogStart = -1, uLitFogEnd = -1, uLitDiffuse = -1, uLitHasDiffuse = -1;
+    int uLitBones = -1, uLitSkinned = -1;
     int uSkyForward = -1, uSkyRight = -1, uSkyUp = -1, uSkyTanHalfFov = -1, uSkyAspect = -1;
     int uSkyZenith = -1, uSkyHorizon = -1, uSkyGround = -1;
 
@@ -408,6 +421,8 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitFogEnd = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uFogEnd");
     mImpl->uLitDiffuse = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uDiffuse");
     mImpl->uLitHasDiffuse = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasDiffuse");
+    mImpl->uLitBones = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBonePalette[0]");
+    mImpl->uLitSkinned = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSkinned");
     mImpl->uSkyForward = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uCamForward");
     mImpl->uSkyRight = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uCamRight");
     mImpl->uSkyUp = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uCamUp");
@@ -524,6 +539,94 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
     return true;
 }
 
+bool GlRenderer::CreateSkinnedMesh(const std::vector<SkinnedVertex> &vertices, const std::vector<uint32_t> &indices,
+                                   const std::string &diffuseTexture, const std::string &dataDir, RenderMesh &out,
+                                   std::string &error)
+{
+    out = RenderMesh{};
+    error.clear();
+    if (!mImpl->initialized) {
+        error = "renderer is not initialized";
+        return false;
+    }
+    static_assert(sizeof(SkinnedVertex) == 80, "SkinnedVertex layout must be 80 bytes");
+    if (vertices.empty() || indices.empty() || indices.size() % 3 != 0) {
+        error = "skinned mesh needs vertices and a non-empty multiple of 3 indices";
+        return false;
+    }
+    for (uint32_t idx : indices) {
+        if (idx >= vertices.size()) {
+            error = "skinned mesh index out of range";
+            return false;
+        }
+    }
+    constexpr int kMaxBones = 64;
+    std::vector<SkinnedVertex> sanitized = vertices;
+    int maxBoneIndex = -1;
+    for (SkinnedVertex &v : sanitized) {
+        float sum = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            float &w = v.boneWeights[k];
+            if (!std::isfinite(w) || w <= 0.0f) {
+                w = 0.0f;
+                v.boneIndices[k] = 0;
+            } else {
+                if (v.boneIndices[k] >= static_cast<uint32_t>(kMaxBones)) {
+                    error = "skinned vertex bone index out of range (max 64 bones)";
+                    return false;
+                }
+                maxBoneIndex = std::max(maxBoneIndex, static_cast<int>(v.boneIndices[k]));
+                sum += w;
+            }
+        }
+        if (sum <= 1.0e-8f) {
+            v.boneIndices[0] = 0;
+            v.boneWeights[0] = 1.0f;
+            v.boneWeights[1] = v.boneWeights[2] = v.boneWeights[3] = 0.0f;
+            maxBoneIndex = std::max(maxBoneIndex, 0);
+        } else {
+            for (float &w : v.boneWeights)
+                w /= sum;
+        }
+    }
+
+    mImpl->gl.glGenVertexArrays(1, &out.vao);
+    mImpl->gl.glGenBuffers(1, &out.vbo);
+    mImpl->gl.glGenBuffers(1, &out.ebo);
+    mImpl->gl.glBindVertexArray(out.vao);
+    mImpl->gl.glBindBuffer(GL_ARRAY_BUFFER, out.vbo);
+    mImpl->gl.glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(sanitized.size() * sizeof(SkinnedVertex)), sanitized.data(),
+                           GL_STATIC_DRAW);
+    mImpl->gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, out.ebo);
+    mImpl->gl.glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(indices.size() * sizeof(uint32_t)), indices.data(),
+                           GL_STATIC_DRAW);
+    const GLsizei stride = GLsizei(sizeof(SkinnedVertex));
+    mImpl->gl.glEnableVertexAttribArray(0);
+    mImpl->gl.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(0));
+    mImpl->gl.glEnableVertexAttribArray(1);
+    mImpl->gl.glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(12));
+    mImpl->gl.glEnableVertexAttribArray(2);
+    mImpl->gl.glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(24));
+    mImpl->gl.glEnableVertexAttribArray(3);
+    mImpl->gl.glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(40));
+    mImpl->gl.glEnableVertexAttribArray(4);
+    mImpl->gl.glVertexAttribIPointer(4, 4, GL_UNSIGNED_INT, stride, reinterpret_cast<const void *>(48));
+    mImpl->gl.glEnableVertexAttribArray(5);
+    mImpl->gl.glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(64));
+    mImpl->gl.glBindVertexArray(0);
+    mImpl->gl.glBindBuffer(GL_ARRAY_BUFFER, 0);
+    mImpl->gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+
+    RenderMesh::Range range;
+    range.firstIndex = 0;
+    range.indexCount = static_cast<unsigned int>(indices.size());
+    range.texture = mImpl->ResolveTexture(diffuseTexture, dataDir);
+    out.ranges.push_back(range);
+    out.skinned = true;
+    out.maxBoneIndex = maxBoneIndex;
+    return true;
+}
+
 void GlRenderer::DestroyMesh(RenderMesh &mesh)
 {
     if (!mImpl || !mImpl->initialized) {
@@ -540,7 +643,7 @@ void GlRenderer::DestroyMesh(RenderMesh &mesh)
 }
 
 void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMesh> &meshes, const RenderCamera &camera,
-                             int width, int height)
+                             int width, int height, const std::vector<SkinnedDraw> &skinnedDraws)
 {
     if (!mImpl->initialized || width <= 0 || height <= 0)
         return;
@@ -587,17 +690,10 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     mImpl->gl.glUniform1f(mImpl->uLitFogStart, kFogStart);
     mImpl->gl.glUniform1f(mImpl->uLitFogEnd, kFogEnd);
     mImpl->gl.glUniform1i(mImpl->uLitDiffuse, 0);
+    mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
     mImpl->gl.glActiveTexture(GL_TEXTURE0);
 
-    for (const GameInstance &inst : world.cell.instances) {
-        if (inst.modelIndex >= meshes.size())
-            continue;
-        const RenderMesh &mesh = meshes[inst.modelIndex];
-        if (mesh.vao == 0)
-            continue;
-        const Mat4 model = ModelMatrix(inst.position, inst.rotation);
-        mImpl->gl.glUniformMatrix4fv(mImpl->uLitModel, 1, GL_FALSE, model.m);
-        mImpl->gl.glBindVertexArray(mesh.vao);
+    auto drawMeshRanges = [&](const RenderMesh &mesh) {
         for (const RenderMesh::Range &range : mesh.ranges) {
             if (range.texture != 0) {
                 glBindTexture(GL_TEXTURE_2D, range.texture);
@@ -609,7 +705,37 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
             glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
                            reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
         }
+    };
+
+    for (const GameInstance &inst : world.cell.instances) {
+        if (inst.modelIndex >= meshes.size())
+            continue;
+        const RenderMesh &mesh = meshes[inst.modelIndex];
+        if (mesh.vao == 0 || mesh.skinned)
+            continue;
+        const Mat4 model = ModelMatrix(inst.position, inst.rotation);
+        mImpl->gl.glUniformMatrix4fv(mImpl->uLitModel, 1, GL_FALSE, model.m);
+        mImpl->gl.glBindVertexArray(mesh.vao);
+        drawMeshRanges(mesh);
     }
+
+    constexpr size_t kMaxBones = 64;
+    for (const SkinnedDraw &draw : skinnedDraws) {
+        if (draw.mesh == nullptr || draw.mesh->vao == 0 || !draw.mesh->skinned)
+            continue;
+        if (draw.bonePalette.empty() || draw.bonePalette.size() > kMaxBones || draw.mesh->maxBoneIndex < 0 ||
+            static_cast<size_t>(draw.mesh->maxBoneIndex) >= draw.bonePalette.size())
+            continue;
+        const Mat4 model = ModelMatrix(draw.position, draw.rotation);
+        mImpl->gl.glUniformMatrix4fv(mImpl->uLitModel, 1, GL_FALSE, model.m);
+        mImpl->gl.glUniformMatrix4fv(mImpl->uLitBones, GLsizei(draw.bonePalette.size()), GL_FALSE,
+                                     &draw.bonePalette[0].m[0]);
+        mImpl->gl.glUniform1i(mImpl->uLitSkinned, 1);
+        mImpl->gl.glBindVertexArray(draw.mesh->vao);
+        drawMeshRanges(*draw.mesh);
+    }
+    mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
+
     mImpl->gl.glBindVertexArray(0);
     mImpl->gl.glUseProgram(0);
     glBindTexture(GL_TEXTURE_2D, 0);

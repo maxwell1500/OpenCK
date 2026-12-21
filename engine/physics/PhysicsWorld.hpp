@@ -41,6 +41,10 @@ struct BodySettings {
     float restitution = 0.0f;
     float linearDamping = 0.0f;
     float angularDamping = 0.0f;
+    // -1 picks the default layer: static (0) for static bodies, moving (1) for dynamic
+    // bodies. Layers >= 2 are self-isolated: bodies sharing a layer >= 2 do not collide
+    // with each other (used by ragdoll parts so adjacent limbs never fight joints).
+    int32_t objectLayer = -1;
 };
 
 struct RayHit {
@@ -113,6 +117,8 @@ public:
     Vec3 GetAngularVelocity(BodyId body) const;
     void SetLinearVelocity(BodyId body, Vec3 velocity);
     void SetAngularVelocity(BodyId body, Vec3 velocity);
+    // Applies a world-space impulse at the body's center of mass (dynamic bodies only).
+    bool ApplyImpulse(BodyId body, Vec3 impulse);
 
     // Queries. direction is direction * max distance.
     RayHit CastRay(Vec3 origin, Vec3 direction) const;

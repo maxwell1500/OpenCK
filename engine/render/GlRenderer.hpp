@@ -1,9 +1,11 @@
 // OpenCK v3.0: zero-Qt OpenGL 3.3 core renderer (lit vertex-color/texture shader + sky/fog).
 #pragma once
 
+#include "anim/Skeleton.hpp"
 #include "render/GameWorld.hpp"
 #include "render/ImageLoader.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -14,12 +16,28 @@ struct RenderMesh {
     unsigned int vao = 0;
     unsigned int vbo = 0;
     unsigned int ebo = 0;
+    bool skinned = false;
+    int maxBoneIndex = -1;
     struct Range {
         unsigned int firstIndex = 0;
         unsigned int indexCount = 0;
         unsigned int texture = 0; // 0 = vertex colors only
     };
     std::vector<Range> ranges;
+};
+
+// Skinned vertex with four bone influences (weights are normalized on upload).
+struct SkinnedVertex {
+    NifVertex vertex;
+    uint32_t boneIndices[4] = {0, 0, 0, 0};
+    float boneWeights[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+};
+
+struct SkinnedDraw {
+    const RenderMesh *mesh = nullptr;
+    Vec3 position{};
+    Quat rotation{};
+    std::vector<anim::Mat4> bonePalette; // world[i] * inverseBindPose[i]
 };
 
 struct RenderCamera {
@@ -41,9 +59,14 @@ public:
     void Shutdown();
 
     bool CreateModelMesh(const NifModel &model, const std::string &dataDir, RenderMesh &out, std::string &error);
+    // Optional GPU skinning path (4 bone indices + 4 weights, up to 64 palette bones).
+    // Static meshes built by CreateModelMesh keep uSkinned = 0 and are unaffected.
+    bool CreateSkinnedMesh(const std::vector<SkinnedVertex> &vertices, const std::vector<uint32_t> &indices,
+                           const std::string &diffuseTexture, const std::string &dataDir, RenderMesh &out,
+                           std::string &error);
     void DestroyMesh(RenderMesh &mesh);
     void RenderFrame(const GameWorld &world, const std::vector<RenderMesh> &meshes, const RenderCamera &camera,
-                     int width, int height);
+                     int width, int height, const std::vector<SkinnedDraw> &skinnedDraws = {});
 
     const std::string &GlVersion() const;
     const std::string &GlRendererName() const;

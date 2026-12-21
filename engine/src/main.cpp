@@ -60,7 +60,7 @@ namespace {
                 const bool fell = y < kBoxStartY - 1.0;
                 const bool restsOnFloor = std::fabs(y - kBoxRestY) < 0.02;
                 const bool stopped = std::fabs(vy) < 0.05;
-                std::printf("openck_engine 3.0.0-m3 headless: ticks=%d dt=1/60s gravity=%.2f\n", ticks, kGravity);
+                std::printf("openck_engine 3.0.0-m4 headless: ticks=%d dt=1/60s gravity=%.2f\n", ticks, kGravity);
                 std::printf("final box Y: %.4f (start %.1f, rest %.2f)\n", y, kBoxStartY, kBoxRestY);
                 std::printf("final box velocity Y: %.4f\n", vy);
                 if (fell && restsOnFloor && stopped) {
@@ -87,7 +87,7 @@ namespace {
         {
             openck::GameWorld world;
             std::string error;
-            std::printf("openck_engine 3.0.0-m3 --headless-load\n");
+            std::printf("openck_engine 3.0.0-m4 --headless-load\n");
             if (!openck::LoadGameWorld(gameJson, world, error, cellOverride)) {
                 std::fprintf(stderr, "openck_engine: headless load failed: %s\n", error.c_str());
                 exitCode = 1;
@@ -262,7 +262,7 @@ namespace {
                     std::fprintf(stderr, "openck_engine: %s\n", error.c_str());
                     break;
                 }
-                std::printf("openck_engine 3.0.0-m3 screenshot: %s (%dx%d, gl=%s, renderer=%s)\n", screenshotPath.c_str(),
+                std::printf("openck_engine 3.0.0-m4 screenshot: %s (%dx%d, gl=%s, renderer=%s)\n", screenshotPath.c_str(),
                             dw, dh, renderer.GlVersion().c_str(), renderer.GlRendererName().c_str());
                 std::printf("screenshot lit pixels: %zu / %d\n", litPixels, dw * dh);
                 exitCode = 0;
@@ -279,7 +279,7 @@ namespace {
             if (SDL_SetRelativeMouseMode(SDL_TRUE) != 0) {
                 std::fprintf(stderr, "openck_engine: warning: relative mouse mode unavailable: %s\n", SDL_GetError());
             }
-            std::printf("openck_engine 3.0.0-m3: cell '%s' (%s), refs=%zu, models=%zu, jolt static=%zu dynamic=%zu\n",
+            std::printf("openck_engine 3.0.0-m4: cell '%s' (%s), refs=%zu, models=%zu, jolt static=%zu dynamic=%zu\n",
                         world.cell.editorId.c_str(), world.cell.name.c_str(), world.resolvedRefCount, world.models.size(),
                         world.staticBodies, world.dynamicBodies);
             std::printf("GL_VERSION=%s GL_RENDERER=%s\n", renderer.GlVersion().c_str(), renderer.GlRendererName().c_str());
@@ -419,7 +419,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--version") {
-            std::printf("openck_engine 3.0.0-m3\n");
+            std::printf("openck_engine 3.0.0-m4\n");
             return 0;
         }
         if (arg == "--headless-ticks") {
