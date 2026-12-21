@@ -3,6 +3,7 @@
 
 #include "BhkToJolt.hpp"
 #include "PhysicsWorld.hpp"
+#include "io/BsaReader.hpp"
 #include "io/EsmReader.hpp"
 #include "io/GameManifest.hpp"
 #include "io/NifReader.hpp"
@@ -44,6 +45,7 @@ struct GameCell {
 struct GameWorld {
     GameManifest manifest;
     EsmPlugin esm;
+    std::vector<BsaReader> bsaArchives; // TES3 .bsa fallbacks in Data directory (Morrowind.bsa first)
     std::vector<GameModel> models;
     GameCell cell;
     PhysicsWorld physics;

@@ -1,5 +1,7 @@
 #include "render/GlRenderer.hpp"
 
+#include "io/BsaReader.hpp"
+
 #include <SDL.h>
 #include <SDL_opengl.h>
 
@@ -347,7 +349,8 @@ struct GlRenderer::Impl {
         return true;
     }
 
-    unsigned int ResolveTexture(const std::string &texturePath, const std::string &dataDir)
+    unsigned int ResolveTexture(const std::string &texturePath, const std::string &dataDir,
+                                const std::vector<BsaReader> *bsaArchives = nullptr)
     {
         if (texturePath.empty())
             return 0;
@@ -362,7 +365,23 @@ struct GlRenderer::Impl {
             return it->second;
         RgbaImage image;
         std::string error;
-        if (!LoadTextureImage(full, image, error)) {
+        bool loaded = LoadTextureImage(full, image, error);
+        if (!loaded && bsaArchives != nullptr) {
+            for (const BsaReader &archive : *bsaArchives) {
+                std::vector<uint8_t> bytes;
+                if (!archive.Extract(rel, bytes, nullptr))
+                    continue;
+                std::string decodeError;
+                if (DecodeTextureMemory(bytes.data(), bytes.size(), image, decodeError)) {
+                    loaded = true;
+                    error.clear();
+                } else {
+                    error = archive.Path() + ":" + rel + ": " + decodeError;
+                }
+                break;
+            }
+        }
+        if (!loaded) {
             std::fprintf(stderr, "openck_engine: texture skipped: %s\n", error.c_str());
             textureCache[key] = 0;
             return 0;
@@ -478,7 +497,8 @@ void GlRenderer::Shutdown()
     mImpl->initialized = false;
 }
 
-bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataDir, RenderMesh &out, std::string &error)
+bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataDir, RenderMesh &out, std::string &error,
+                                 const std::vector<BsaReader> *bsaArchives)
 {
     out = RenderMesh{};
     error.clear();
@@ -528,7 +548,7 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
                                                                                              std::min<size_t>(shape.firstIndex, model.indices.size())));
         if (range.firstIndex >= model.indices.size())
             continue;
-        range.texture = mImpl->ResolveTexture(shape.diffuseTexture, dataDir);
+        range.texture = mImpl->ResolveTexture(shape.diffuseTexture, dataDir, bsaArchives);
         out.ranges.push_back(range);
     }
     if (out.ranges.empty()) {
@@ -541,7 +561,7 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
 
 bool GlRenderer::CreateSkinnedMesh(const std::vector<SkinnedVertex> &vertices, const std::vector<uint32_t> &indices,
                                    const std::string &diffuseTexture, const std::string &dataDir, RenderMesh &out,
-                                   std::string &error)
+                                   std::string &error, const std::vector<BsaReader> *bsaArchives)
 {
     out = RenderMesh{};
     error.clear();
@@ -620,7 +640,7 @@ bool GlRenderer::CreateSkinnedMesh(const std::vector<SkinnedVertex> &vertices, c
     RenderMesh::Range range;
     range.firstIndex = 0;
     range.indexCount = static_cast<unsigned int>(indices.size());
-    range.texture = mImpl->ResolveTexture(diffuseTexture, dataDir);
+    range.texture = mImpl->ResolveTexture(diffuseTexture, dataDir, bsaArchives);
     out.ranges.push_back(range);
     out.skinned = true;
     out.maxBoneIndex = maxBoneIndex;

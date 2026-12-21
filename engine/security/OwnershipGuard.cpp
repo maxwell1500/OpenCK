@@ -494,6 +494,60 @@ void TryRegisterRegistryPath(const std::string &rawPath, const std::string &sour
     }
 }
 
+void ScanXboxGamesInstalls(std::vector<DetectedInstall> &out, std::unordered_set<std::string> &seenData)
+{
+    wchar_t systemDrive[MAX_PATH] = {};
+    const DWORD length = GetEnvironmentVariableW(L"SystemDrive", systemDrive, MAX_PATH);
+    std::wstring root = length > 0 ? std::wstring(systemDrive, length) : std::wstring(L"C:");
+    root += L"\\XboxGames";
+    std::error_code ec;
+    const fs::path xboxRoot(root);
+    if (!fs::is_directory(xboxRoot, ec))
+        return;
+
+    auto tryCandidate = [&](const fs::path &programPath) {
+        if (!fs::is_directory(programPath, ec))
+            return;
+        const std::string programDir = programPath.generic_string();
+        static const char *kGames[] = {"Morrowind", "Oblivion", "Skyrim", "Fallout3", "FalloutNewVegas", "Fallout4",
+                                       "Starfield"};
+        for (const char *gamePtr : kGames) {
+            const std::string game = gamePtr;
+            const fs::path dataLeaf = game == "Morrowind" ? "Data Files" : "Data";
+            const std::string dataPath = (programPath / dataLeaf).generic_string();
+            if (!fs::is_directory(fs::u8path(dataPath), ec))
+                continue;
+            if (!HasRetailExecutable(game, programDir, dataPath) || !HasPrimaryMaster(game, dataPath))
+                continue;
+            const std::string normData = NormalizeDir(dataPath);
+            if (!seenData.insert(normData).second)
+                continue;
+            DetectedInstall inst;
+            inst.game = game;
+            inst.programDir = programDir;
+            inst.dataPath = dataPath;
+            inst.displayName = GameDisplayName(game);
+            inst.source = "XboxGames";
+            out.push_back(std::move(inst));
+        }
+    };
+
+    for (fs::directory_iterator gameIt(xboxRoot, ec), end; !ec && gameIt != end; gameIt.increment(ec)) {
+        if (!gameIt->is_directory(ec))
+            continue;
+        const fs::path content = gameIt->path() / "Content";
+        if (!fs::is_directory(content, ec))
+            continue;
+        tryCandidate(content);
+        std::error_code childEc;
+        for (fs::directory_iterator variantIt(content, childEc), childEnd; !childEc && variantIt != childEnd;
+             variantIt.increment(childEc)) {
+            if (variantIt->is_directory(childEc))
+                tryCandidate(variantIt->path());
+        }
+    }
+}
+
 void ScanRegistryInstalls(std::vector<DetectedInstall> &out, std::unordered_set<std::string> &seenData)
 {
     auto scanChildKeyPaths = [&](HKEY root, const wchar_t *subKey, const std::vector<std::wstring> &valueNames,
@@ -537,7 +591,7 @@ void ScanRegistryInstalls(std::vector<DetectedInstall> &out, std::unordered_set<
 
 #endif
 
-std::vector<DetectedInstall> ScanLicensedInstalls()
+std::vector<DetectedInstall> ScanLicensedInstallsInternal()
 {
     std::vector<DetectedInstall> out;
     std::unordered_set<std::string> seenData;
@@ -548,6 +602,7 @@ std::vector<DetectedInstall> ScanLicensedInstalls()
             out.push_back(std::move(inst));
     }
     ScanRegistryInstalls(out, seenData);
+    ScanXboxGamesInstalls(out, seenData);
 #endif
     return out;
 }
@@ -675,6 +730,21 @@ OwnershipInspection OwnershipGuard::InspectPluginDependencies(const std::string 
     return result;
 }
 
+std::vector<OwnershipInstall> OwnershipGuard::ScanLicensedInstalls()
+{
+    std::vector<OwnershipInstall> out;
+    for (const DetectedInstall &inst : ScanLicensedInstallsInternal()) {
+        OwnershipInstall pub;
+        pub.game = inst.game;
+        pub.programDir = inst.programDir;
+        pub.dataPath = inst.dataPath;
+        pub.displayName = inst.displayName;
+        pub.source = inst.source;
+        out.push_back(std::move(pub));
+    }
+    return out;
+}
+
 OwnershipResult OwnershipGuard::VerifyExecutionAllowed(const std::string &pluginPath)
 {
     OwnershipResult out;
@@ -719,7 +789,7 @@ OwnershipResult OwnershipGuard::VerifyExecutionAllowed(const std::string &plugin
     }
 
     out.retailRequired = true;
-    const std::vector<DetectedInstall> installs = ScanLicensedInstalls();
+    const std::vector<DetectedInstall> installs = ScanLicensedInstallsInternal();
     for (const Requirement &req : requirements) {
         const DetectedInstall *matched = nullptr;
         for (const DetectedInstall &inst : installs) {

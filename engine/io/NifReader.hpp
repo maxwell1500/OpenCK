@@ -1,5 +1,5 @@
-// OpenCK v3.0: zero-Qt Gamebryo 20.2.0.7 (Skyrim bsVersion 83) NIF reader.
-// Only real Gamebryo containers are accepted; custom NNIF files are rejected.
+// OpenCK v3.0: zero-Qt Gamebryo 20.2.0.7 (Skyrim bsVersion 83) and NetImmerse 4.0.0.2 NIF reader.
+// Only real Gamebryo/NetImmerse containers are accepted; custom NNIF files are rejected.
 #pragma once
 
 #include "BhkToJolt.hpp"
@@ -33,6 +33,7 @@ struct NifShape {
 
 struct NifModel {
     std::string rootName;
+    uint32_t nifVersion = 0;
     uint32_t bsVersion = 0;
     uint32_t blockCount = 0;
     uint32_t shapeCount = 0;

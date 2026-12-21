@@ -16,6 +16,7 @@ struct RgbaImage {
 
 bool DecodeTga(const uint8_t *data, size_t size, RgbaImage &out, std::string &error);
 bool DecodeDds(const uint8_t *data, size_t size, RgbaImage &out, std::string &error);
+bool DecodeTextureMemory(const uint8_t *data, size_t size, RgbaImage &out, std::string &error);
 bool LoadTextureImage(const std::string &path, RgbaImage &out, std::string &error);
 
 } // namespace openck

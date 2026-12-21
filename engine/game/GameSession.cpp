@@ -762,6 +762,13 @@ bool GameSession::Impl::FindDoorTarget(const std::string &doorRefEditorId, std::
     const uint32_t targetDoorForm = door->xtelDoorRef;
     const Vec3 targetGamePos = door->xtelPosition;
     const Vec3 targetGameRot = door->xtelRotation;
+    if (!door->xtelCellEditorId.empty()) {
+        // TES3 DNAM names the destination cell directly.
+        targetCell = door->xtelCellEditorId;
+        targetPos = GameToEnginePoint(targetGamePos);
+        targetYaw = targetGameRot.z;
+        return true;
+    }
     for (const EsmCell &candidate : world->esm.cells) {
         for (const EsmRef &ref : candidate.refs) {
             if (ref.formId == targetDoorForm) {

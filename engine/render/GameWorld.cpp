@@ -101,15 +101,65 @@ bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, Ga
     while (!rel.empty() && rel.front() == '/')
         rel.erase(rel.begin());
     const std::string absPath = dataDir + "/" + rel;
-    if (!FileExists(absPath))
-        return Fail(error, "missing NIF for model '" + modelRel + "' at '" + absPath + "'");
     GameModel model;
-    model.path = absPath;
     model.relativePath = modelRel;
-    if (!NifReader::LoadFile(absPath, model.nif, error))
-        return false;
+    if (FileExists(absPath)) {
+        model.path = absPath;
+        if (!NifReader::LoadFile(absPath, model.nif, error))
+            return false;
+    } else {
+        std::vector<uint8_t> bytes;
+        bool found = false;
+        for (const BsaReader &archive : world.bsaArchives) {
+            if (archive.Extract(rel, bytes, nullptr)) {
+                found = true;
+                model.path = archive.Path() + ":" + rel;
+                break;
+            }
+        }
+        if (!found) {
+            return Fail(error, "missing NIF for model '" + modelRel + "' at '" + absPath +
+                                   "' (not found loose or in BSA archives)");
+        }
+        if (!NifReader::Parse(bytes.data(), bytes.size(), model.nif, error)) {
+            error = model.path + ": " + error;
+            return false;
+        }
+    }
     outIndex = world.models.size();
     world.models.push_back(std::move(model));
+    return true;
+}
+
+bool LoadBsaArchives(GameWorld &world)
+{
+    world.bsaArchives.clear();
+    std::error_code ec;
+    std::vector<std::filesystem::path> paths;
+    for (std::filesystem::directory_iterator it(std::filesystem::u8path(world.manifest.dataDirPath), ec), end;
+         !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec))
+            continue;
+        std::string ext = it->path().extension().u8string();
+        for (char &ch : ext)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (ext == ".bsa")
+            paths.push_back(it->path());
+    }
+    std::sort(paths.begin(), paths.end(), [](const std::filesystem::path &a, const std::filesystem::path &b) {
+        const std::string an = LowerAscii(a.filename().u8string());
+        const std::string bn = LowerAscii(b.filename().u8string());
+        const bool aMain = an == "morrowind.bsa";
+        const bool bMain = bn == "morrowind.bsa";
+        if (aMain != bMain)
+            return aMain;
+        return an < bn;
+    });
+    for (const std::filesystem::path &path : paths) {
+        BsaReader reader;
+        if (reader.LoadFile(path.u8string(), nullptr))
+            world.bsaArchives.push_back(std::move(reader));
+    }
     return true;
 }
 
@@ -129,6 +179,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
 {
     error.clear();
     world.esm = EsmPlugin{};
+    world.bsaArchives.clear();
     world.models.clear();
     world.cell = GameCell{};
     world.esmRefCount = 0;
@@ -141,6 +192,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
 
     if (!LoadGameManifest(gameJsonPath, world.manifest, error))
         return false;
+    LoadBsaArchives(world);
     if (!EsmReader::LoadFile(world.manifest.pluginPath, world.esm, error))
         return false;
 

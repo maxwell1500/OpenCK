@@ -14,6 +14,14 @@ struct OwnershipInspection {
     std::string error;
 };
 
+struct OwnershipInstall {
+    std::string game;
+    std::string programDir;
+    std::string dataPath;
+    std::string displayName;
+    std::string source;
+};
+
 struct OwnershipResult {
     bool allowed = false;
     bool retailRequired = false;
@@ -29,6 +37,7 @@ public:
     static bool IsReservedRetailMasterName(const std::string &fileName);
     static std::string RequiredGameForMaster(const std::string &fileName);
     static OwnershipInspection InspectPluginDependencies(const std::string &pluginPath);
+    static std::vector<OwnershipInstall> ScanLicensedInstalls();
     static OwnershipResult VerifyExecutionAllowed(const std::string &pluginPath);
 };
 

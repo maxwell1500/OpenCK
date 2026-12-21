@@ -136,9 +136,13 @@ target_include_directories(openck_script PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(openck_script PRIVATE NOMINMAX)
 target_link_libraries(openck_script PUBLIC openck_lua openck_game)
 
+# Pure C++17 (zero Qt) retail ownership guard shared by the engine CLI and tests.
+add_library(openck_security STATIC security/OwnershipGuard.cpp)
+target_include_directories(openck_security PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(openck_security PRIVATE NOMINMAX)
+
 add_executable(openck_engine
     src/main.cpp
-    security/OwnershipGuard.cpp
     render/GlRenderer.cpp
     ${imgui_SOURCE_DIR}/imgui.cpp
     ${imgui_SOURCE_DIR}/imgui_draw.cpp
@@ -158,6 +162,7 @@ target_compile_definitions(openck_engine PRIVATE SDL_MAIN_HANDLED NOMINMAX OPENC
 add_library(openck_world STATIC
     io/NifReader.cpp
     io/EsmReader.cpp
+    io/BsaReader.cpp
     io/GameManifest.cpp
     render/ImageLoader.cpp
     render/GameWorld.cpp
@@ -166,7 +171,7 @@ target_include_directories(openck_world PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(openck_world PRIVATE NOMINMAX)
 target_link_libraries(openck_world PUBLIC openck_physics)
 
-target_link_libraries(openck_engine PRIVATE openck_world openck_anim openck_ai openck_audio openck_game openck_script openck_physics SDL2::SDL2-static OpenGL::GL)
+target_link_libraries(openck_engine PRIVATE openck_world openck_anim openck_ai openck_audio openck_game openck_script openck_physics openck_security SDL2::SDL2-static OpenGL::GL)
 
 add_executable(test_engine_m0 tests/test_engine_m0.cpp)
 target_compile_definitions(test_engine_m0 PRIVATE NOMINMAX)
@@ -196,6 +201,10 @@ add_executable(test_engine_m6 tests/test_engine_m6.cpp)
 target_compile_definitions(test_engine_m6 PRIVATE NOMINMAX)
 target_link_libraries(test_engine_m6 PRIVATE openck_script openck_game openck_world openck_ai openck_physics)
 
+add_executable(test_engine_m8 tests/test_engine_m8.cpp)
+target_compile_definitions(test_engine_m8 PRIVATE NOMINMAX)
+target_link_libraries(test_engine_m8 PRIVATE openck_world openck_physics openck_security)
+
 if(BUILD_TESTS)
     add_test(NAME test_engine_m0 COMMAND test_engine_m0)
     add_test(NAME test_physics_jolt COMMAND test_physics_jolt)
@@ -204,4 +213,5 @@ if(BUILD_TESTS)
     add_test(NAME test_engine_m4 COMMAND test_engine_m4)
     add_test(NAME test_engine_m5 COMMAND test_engine_m5)
     add_test(NAME test_engine_m6 COMMAND test_engine_m6)
+    add_test(NAME test_engine_m8 COMMAND test_engine_m8)
 endif()

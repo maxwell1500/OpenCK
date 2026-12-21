@@ -133,6 +133,16 @@ bool DecodeDds(const uint8_t *data, size_t size, RgbaImage &out, std::string &er
     return true;
 }
 
+bool DecodeTextureMemory(const uint8_t *data, size_t size, RgbaImage &out, std::string &error)
+{
+    out = RgbaImage{};
+    error.clear();
+    if (data == nullptr || size < 4)
+        return Fail(error, "truncated texture data");
+    const bool isDds = std::memcmp(data, "DDS ", 4) == 0;
+    return isDds ? DecodeDds(data, size, out, error) : DecodeTga(data, size, out, error);
+}
+
 bool LoadTextureImage(const std::string &path, RgbaImage &out, std::string &error)
 {
     out = RgbaImage{};
@@ -148,8 +158,7 @@ bool LoadTextureImage(const std::string &path, RgbaImage &out, std::string &erro
     std::vector<uint8_t> bytes(static_cast<size_t>(length));
     if (!file.read(reinterpret_cast<char *>(bytes.data()), length))
         return Fail(error, "failed to read texture '" + path + "'");
-    const bool isDds = bytes.size() >= 4 && std::memcmp(bytes.data(), "DDS ", 4) == 0;
-    if (!(isDds ? DecodeDds(bytes.data(), bytes.size(), out, error) : DecodeTga(bytes.data(), bytes.size(), out, error))) {
+    if (!DecodeTextureMemory(bytes.data(), bytes.size(), out, error)) {
         error = path + ": " + error;
         return false;
     }

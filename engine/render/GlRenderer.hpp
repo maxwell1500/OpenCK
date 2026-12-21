@@ -48,6 +48,8 @@ struct RenderCamera {
     float aspect = 16.0f / 9.0f;
 };
 
+class BsaReader;
+
 class GlRenderer {
 public:
     GlRenderer();
@@ -58,12 +60,13 @@ public:
     bool Initialize(std::string &error);
     void Shutdown();
 
-    bool CreateModelMesh(const NifModel &model, const std::string &dataDir, RenderMesh &out, std::string &error);
+    bool CreateModelMesh(const NifModel &model, const std::string &dataDir, RenderMesh &out, std::string &error,
+                         const std::vector<BsaReader> *bsaArchives = nullptr);
     // Optional GPU skinning path (4 bone indices + 4 weights, up to 64 palette bones).
     // Static meshes built by CreateModelMesh keep uSkinned = 0 and are unaffected.
     bool CreateSkinnedMesh(const std::vector<SkinnedVertex> &vertices, const std::vector<uint32_t> &indices,
                            const std::string &diffuseTexture, const std::string &dataDir, RenderMesh &out,
-                           std::string &error);
+                           std::string &error, const std::vector<BsaReader> *bsaArchives = nullptr);
     void DestroyMesh(RenderMesh &mesh);
     void RenderFrame(const GameWorld &world, const std::vector<RenderMesh> &meshes, const RenderCamera &camera,
                      int width, int height, const std::vector<SkinnedDraw> &skinnedDraws = {});

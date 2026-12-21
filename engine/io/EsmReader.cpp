@@ -42,12 +42,203 @@ bool IsSupportedObjectType(const std::string &type)
            type == "ALCH" || type == "AMMO";
 }
 
+bool IsTes3ObjectType(const std::string &type) { return IsSupportedObjectType(type); }
+
+std::string LowerAscii(std::string s)
+{
+    for (char &ch : s)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+}
+
 std::string ZString(const uint8_t *data, size_t size)
 {
     size_t len = 0;
     while (len < size && data[len] != 0)
         ++len;
     return std::string(reinterpret_cast<const char *>(data), len);
+}
+
+bool ParseTes3Cell(const uint8_t *payload, size_t size, EsmPlugin &out, uint32_t &nextCellFormId,
+                   uint32_t &nextRefFormId, std::string &error)
+{
+    EsmCell cell;
+    cell.formId = nextCellFormId++;
+    bool sawName = false;
+    bool refActive = false;
+    bool refHasData = false;
+    uint32_t refNum = 0;
+    size_t refOrdinal = 0;
+    EsmRef cur;
+
+    auto finishRef = [&]() {
+        if (!refActive)
+            return;
+        if (!cur.baseEditorId.empty()) {
+            const uint32_t suffix = refNum != 0 ? refNum : static_cast<uint32_t>(++refOrdinal);
+            cur.editorId = cur.baseEditorId + "#" + std::to_string(suffix);
+            cell.refs.push_back(cur);
+        }
+        cur = EsmRef{};
+        refActive = false;
+        refHasData = false;
+        refNum = 0;
+    };
+
+    size_t pos = 0;
+    while (pos + 8 <= size) {
+        const char *tag = reinterpret_cast<const char *>(payload + pos);
+        const uint32_t subSize = LeU32(payload + pos + 4);
+        pos += 8;
+        if (size_t(subSize) > size - pos)
+            return Fail(error, "TES3 CELL subrecord extends past record");
+        const uint8_t *body = payload + pos;
+        pos += subSize;
+
+        if (std::memcmp(tag, "FRMR", 4) == 0) {
+            finishRef();
+            refActive = true;
+            refNum = subSize >= 4 ? LeU32(body) : 0;
+            cur.formId = nextRefFormId++;
+            continue;
+        }
+        if (!refActive) {
+            if (!sawName && std::memcmp(tag, "NAME", 4) == 0) {
+                cell.editorId = ZString(body, subSize);
+                sawName = true;
+            } else if (std::memcmp(tag, "FNAM", 4) == 0) {
+                cell.fullName = ZString(body, subSize);
+            } else if (std::memcmp(tag, "DATA", 4) == 0 && subSize >= 12) {
+                const uint32_t flags = LeU32(body);
+                cell.flags = static_cast<uint8_t>(flags & 0xffu);
+                cell.gridX = static_cast<int32_t>(LeU32(body + 4));
+                cell.gridY = static_cast<int32_t>(LeU32(body + 8));
+            }
+        } else {
+            if (std::memcmp(tag, "NAME", 4) == 0 && cur.baseEditorId.empty()) {
+                cur.baseEditorId = ZString(body, subSize);
+            } else if (std::memcmp(tag, "XSCL", 4) == 0 && subSize >= 4) {
+                cur.scale = LeF32(body);
+                if (!std::isfinite(cur.scale) || cur.scale == 0.0f)
+                    return Fail(error, "TES3 CELL XSCL has invalid scale");
+            } else if (std::memcmp(tag, "DATA", 4) == 0 && subSize >= 24 && !refHasData) {
+                cur.position = {LeF32(body), LeF32(body + 4), LeF32(body + 8)};
+                cur.rotation = {LeF32(body + 12), LeF32(body + 16), LeF32(body + 20)};
+                if (!std::isfinite(cur.position.x) || !std::isfinite(cur.position.y) ||
+                    !std::isfinite(cur.position.z) || !std::isfinite(cur.rotation.x) ||
+                    !std::isfinite(cur.rotation.y) || !std::isfinite(cur.rotation.z))
+                    return Fail(error, "TES3 FRMR DATA has non-finite transform");
+                refHasData = true;
+            } else if (std::memcmp(tag, "DODT", 4) == 0 && subSize >= 24) {
+                cur.xtelPosition = {LeF32(body), LeF32(body + 4), LeF32(body + 8)};
+                cur.xtelRotation = {LeF32(body + 12), LeF32(body + 16), LeF32(body + 20)};
+                if (!std::isfinite(cur.xtelPosition.x) || !std::isfinite(cur.xtelPosition.y) ||
+                    !std::isfinite(cur.xtelPosition.z) || !std::isfinite(cur.xtelRotation.x) ||
+                    !std::isfinite(cur.xtelRotation.y) || !std::isfinite(cur.xtelRotation.z))
+                    return Fail(error, "TES3 DODT has non-finite transform");
+                cur.hasXtel = true;
+            } else if (std::memcmp(tag, "DNAM", 4) == 0) {
+                cur.xtelCellEditorId = ZString(body, subSize);
+                if (!cur.xtelCellEditorId.empty())
+                    cur.hasXtel = true;
+            }
+        }
+    }
+    finishRef();
+    if (pos != size)
+        return Fail(error, "trailing bytes in TES3 CELL record");
+    if (cell.editorId.empty() && cell.fullName.empty())
+        cell.editorId = "Cell_" + std::to_string(out.cells.size());
+    if (cell.fullName.empty())
+        cell.fullName = cell.editorId;
+    out.cells.push_back(std::move(cell));
+    return true;
+}
+
+bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &error)
+{
+    if (size < 16 || std::memcmp(data, "TES3", 4) != 0)
+        return Fail(error, "not a TES3 plugin (missing TES3 header)");
+    const uint32_t headerSize = LeU32(data + 4);
+    if (size_t(16) + headerSize > size)
+        return Fail(error, "truncated TES3 header");
+    size_t pos = 16 + headerSize;
+    uint32_t nextObjectFormId = 0x80000000u;
+    uint32_t nextCellFormId = 0x40000000u;
+    uint32_t nextRefFormId = 0x20000000u;
+
+    while (pos < size) {
+        if (size - pos < 16)
+            return Fail(error, "truncated TES3 record header");
+        const uint8_t *hdr = data + pos;
+        const std::string type(reinterpret_cast<const char *>(hdr), 4);
+        const uint32_t recSize = LeU32(hdr + 4);
+        pos += 16;
+        if (size_t(recSize) > size - pos)
+            return Fail(error, "TES3 record '" + type + "' extends past file");
+        const uint8_t *payload = data + pos;
+
+        if (type == "CELL") {
+            if (!ParseTes3Cell(payload, recSize, out, nextCellFormId, nextRefFormId, error))
+                return false;
+        } else if (IsTes3ObjectType(type)) {
+            EsmObject obj;
+            obj.formId = nextObjectFormId++;
+            obj.type = type;
+            size_t sp = 0;
+            bool sawName = false;
+            while (sp + 8 <= recSize) {
+                const char *tag = reinterpret_cast<const char *>(payload + sp);
+                const uint32_t subSize = LeU32(payload + sp + 4);
+                sp += 8;
+                if (size_t(subSize) > recSize - sp)
+                    return Fail(error, "TES3 record '" + type + "' subrecord extends past record");
+                const uint8_t *body = payload + sp;
+                sp += subSize;
+                if (!sawName && std::memcmp(tag, "NAME", 4) == 0) {
+                    obj.editorId = ZString(body, subSize);
+                    sawName = true;
+                } else if (std::memcmp(tag, "FNAM", 4) == 0) {
+                    obj.fullName = ZString(body, subSize);
+                } else if (std::memcmp(tag, "MODL", 4) == 0) {
+                    obj.modelPath = ZString(body, subSize);
+                }
+            }
+            if (sp != recSize)
+                return Fail(error, "trailing bytes in TES3 record '" + type + "'");
+            out.objectIndex[obj.formId] = out.objects.size();
+            out.objects.push_back(std::move(obj));
+        }
+        pos += recSize;
+    }
+    if (pos != size)
+        return Fail(error, "trailing bytes in TES3 plugin");
+
+    std::unordered_map<std::string, uint32_t> byId;
+    std::unordered_map<std::string, uint32_t> byLowerId;
+    for (const EsmObject &obj : out.objects) {
+        if (obj.editorId.empty())
+            continue;
+        byId.emplace(obj.editorId, obj.formId);
+        byLowerId.emplace(LowerAscii(obj.editorId), obj.formId);
+    }
+    for (EsmCell &cell : out.cells) {
+        for (EsmRef &ref : cell.refs) {
+            if (ref.baseFormId != 0 || ref.baseEditorId.empty())
+                continue;
+            const auto exact = byId.find(ref.baseEditorId);
+            if (exact != byId.end()) {
+                ref.baseFormId = exact->second;
+            } else {
+                const auto lower = byLowerId.find(LowerAscii(ref.baseEditorId));
+                if (lower != byLowerId.end())
+                    ref.baseFormId = lower->second;
+            }
+        }
+    }
+    if (out.cells.empty())
+        return Fail(error, "ESM contains no CELL records");
+    return true;
 }
 
 struct ParsedSubrecords {
@@ -267,7 +458,11 @@ bool EsmReader::Parse(const uint8_t *data, size_t size, EsmPlugin &out, std::str
 {
     out = EsmPlugin{};
     error.clear();
-    if (data == nullptr || size < kRecordHeaderSize)
+    if (data == nullptr || size < 16)
+        return Fail(error, "empty or truncated ESM file");
+    if (std::memcmp(data, "TES3", 4) == 0)
+        return ParseTes3(data, size, out, error);
+    if (size < kRecordHeaderSize)
         return Fail(error, "empty or truncated ESM file");
     if (std::memcmp(data, "TES4", 4) != 0)
         return Fail(error, "not a TES4 plugin (missing TES4 header)");

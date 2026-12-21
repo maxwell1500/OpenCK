@@ -1,5 +1,6 @@
 #include "audio/AudioEngine.hpp"
 #include "game/GameSession.hpp"
+#include "io/EsmReader.hpp"
 #include "io/GameManifest.hpp"
 #include "render/GameWorld.hpp"
 #include "render/GlRenderer.hpp"
@@ -136,6 +137,43 @@ namespace {
         return exitCode;
     }
 
+    int RunHeadlessLoadPlugin(const std::string &pluginPath) {
+        openck::EsmPlugin esm;
+        std::string error;
+        std::printf("openck_engine %s --headless-load (plugin)\n", kEngineVersion);
+        if (!openck::EsmReader::LoadFile(pluginPath, esm, error)) {
+            std::fprintf(stderr, "openck_engine: headless plugin load failed: %s\n", error.c_str());
+            return 1;
+        }
+        size_t refCount = 0;
+        for (const openck::EsmCell &cell : esm.cells)
+            refCount += cell.refs.size();
+        std::printf("plugin: objects=%zu cells=%zu refs=%zu\n", esm.objects.size(), esm.cells.size(), refCount);
+        const openck::EsmCell *shown = nullptr;
+        for (const openck::EsmCell &cell : esm.cells) {
+            if (!cell.refs.empty() && cell.editorId.rfind("Cell_", 0) != 0) {
+                shown = &cell;
+                break;
+            }
+        }
+        if (shown == nullptr) {
+            for (const openck::EsmCell &cell : esm.cells) {
+                if (!cell.refs.empty()) {
+                    shown = &cell;
+                    break;
+                }
+            }
+        }
+        if (shown == nullptr && !esm.cells.empty())
+            shown = &esm.cells.front();
+        if (shown != nullptr) {
+            std::printf("cell: %s (%s) refs=%zu\n", shown->editorId.c_str(), shown->fullName.c_str(),
+                        shown->refs.size());
+        }
+        std::printf("PASS: plugin parsed with zero errors\n");
+        return 0;
+    }
+
     bool WriteScreenshotPpm(const std::string &path, int width, int height, const std::vector<unsigned char> &rgba,
                             size_t &litPixels, std::string &error) {
         std::ofstream out(path, std::ios::binary);
@@ -198,7 +236,8 @@ namespace {
             openck::GameWorld &world = session.World();
             meshes.resize(world.models.size());
             for (size_t i = 0; i < world.models.size(); ++i) {
-                if (!renderer.CreateModelMesh(world.models[i].nif, world.manifest.dataDirPath, meshes[i], meshError)) {
+                if (!renderer.CreateModelMesh(world.models[i].nif, world.manifest.dataDirPath, meshes[i], meshError,
+                                              &world.bsaArchives)) {
                     std::fprintf(stderr, "openck_engine: mesh upload failed for '%s': %s\n",
                                  world.models[i].relativePath.c_str(), meshError.c_str());
                     destroyMeshes();
@@ -735,6 +774,8 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "Ownership verification failed: %s\n", blockReason.c_str());
             return 2;
         }
+        if (PathEndsWithPluginExtension(headlessLoadPath))
+            return RunHeadlessLoadPlugin(headlessLoadPath);
         return RunHeadlessLoad(headlessLoadPath, cellOverride);
     }
     if (wantHeadlessTicks) return RunHeadless(ticks);
