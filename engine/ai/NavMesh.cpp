@@ -222,6 +222,10 @@ bool NavMesh::Bake(const std::vector<Vec3> &vertices, const std::vector<uint32_t
         SetError(error, "Recast failed to build detail mesh");
         return false;
     }
+    // RecastMeshDetail adds one extra cellHeight when converting detail verts to world space;
+    // undo it so the navmesh surface matches the source floor height.
+    for (int i = 0; i < res.dmesh->nverts; ++i)
+        res.dmesh->verts[i * 3 + 1] -= cfg.ch;
     for (int i = 0; i < res.pmesh->npolys; ++i) {
         if (res.pmesh->areas[i] == RC_WALKABLE_AREA)
             res.pmesh->flags[i] = kWalkPolyFlag;

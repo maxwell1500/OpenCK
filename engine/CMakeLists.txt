@@ -42,6 +42,24 @@ FetchContent_Declare(imgui
 )
 FetchContent_MakeAvailable(imgui)
 
+# Lua 5.4.8 (MIT) - real gameplay scripting VM. The repository ships no CMakeLists;
+# onelua.c builds the full core+standard libraries as one static object with MAKE_LIB.
+FetchContent_Declare(lua
+    GIT_REPOSITORY https://github.com/lua/lua.git
+    GIT_TAG v5.4.8
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(lua)
+if(MSVC)
+    add_library(openck_lua STATIC ${lua_SOURCE_DIR}/onelua.c)
+    target_compile_options(openck_lua PRIVATE /w)
+else()
+    add_library(openck_lua STATIC ${lua_SOURCE_DIR}/onelua.c)
+    target_compile_options(openck_lua PRIVATE -w)
+endif()
+target_include_directories(openck_lua PUBLIC ${lua_SOURCE_DIR})
+target_compile_definitions(openck_lua PRIVATE MAKE_LIB)
+
 # Recast & Detour v1.6.0 (zlib) - real navmesh generation and pathfinding.
 # CMake 4 needs an explicit policy floor for recastnavigation's cmake_minimum_required(3.1).
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "Allow subprojects with older CMake minimums" FORCE)
@@ -106,6 +124,18 @@ if(NOT WIN32)
     target_link_libraries(openck_audio PUBLIC ${CMAKE_DL_LIBS})
 endif()
 
+# Pure C++17 (zero Qt) gameplay session: stats, inventory, quests, combat, doors, atomic saves.
+add_library(openck_game STATIC game/GameSession.cpp)
+target_include_directories(openck_game PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(openck_game PRIVATE NOMINMAX)
+target_link_libraries(openck_game PUBLIC openck_world openck_ai openck_physics)
+
+# Pure C++17 (zero Qt) sandboxed Lua 5.4 host wired to GameSession.
+add_library(openck_script STATIC script/LuaHost.cpp)
+target_include_directories(openck_script PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(openck_script PRIVATE NOMINMAX)
+target_link_libraries(openck_script PUBLIC openck_lua openck_game)
+
 add_executable(openck_engine
     src/main.cpp
     render/GlRenderer.cpp
@@ -135,7 +165,7 @@ target_include_directories(openck_world PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(openck_world PRIVATE NOMINMAX)
 target_link_libraries(openck_world PUBLIC openck_physics)
 
-target_link_libraries(openck_engine PRIVATE openck_world openck_anim openck_ai openck_audio openck_physics SDL2::SDL2-static OpenGL::GL)
+target_link_libraries(openck_engine PRIVATE openck_world openck_anim openck_ai openck_audio openck_game openck_script openck_physics SDL2::SDL2-static OpenGL::GL)
 
 add_executable(test_engine_m0 tests/test_engine_m0.cpp)
 target_compile_definitions(test_engine_m0 PRIVATE NOMINMAX)
@@ -161,6 +191,10 @@ add_executable(test_engine_m5 tests/test_engine_m5.cpp)
 target_compile_definitions(test_engine_m5 PRIVATE NOMINMAX)
 target_link_libraries(test_engine_m5 PRIVATE openck_ai openck_audio openck_physics)
 
+add_executable(test_engine_m6 tests/test_engine_m6.cpp)
+target_compile_definitions(test_engine_m6 PRIVATE NOMINMAX)
+target_link_libraries(test_engine_m6 PRIVATE openck_script openck_game openck_world openck_ai openck_physics)
+
 if(BUILD_TESTS)
     add_test(NAME test_engine_m0 COMMAND test_engine_m0)
     add_test(NAME test_physics_jolt COMMAND test_physics_jolt)
@@ -168,4 +202,5 @@ if(BUILD_TESTS)
     add_test(NAME test_engine_m3 COMMAND test_engine_m3)
     add_test(NAME test_engine_m4 COMMAND test_engine_m4)
     add_test(NAME test_engine_m5 COMMAND test_engine_m5)
+    add_test(NAME test_engine_m6 COMMAND test_engine_m6)
 endif()

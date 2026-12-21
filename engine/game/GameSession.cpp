@@ -1,0 +1,1514 @@
+#include "game/GameSession.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <locale>
+#include <set>
+#include <sstream>
+#include <unordered_map>
+#include <utility>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace openck {
+namespace {
+
+constexpr float kEyeHeight = 1.5f;
+constexpr float kInteractRange = 3.0f;
+constexpr float kNpcRadius = 0.35f;
+constexpr float kNpcHeight = 1.8f;
+constexpr float kNpcMeleeHeight = 1.0f;
+constexpr size_t kMaxNotifications = 8;
+
+bool Fail(std::string *error, const std::string &message)
+{
+    if (error != nullptr)
+        *error = message;
+    return false;
+}
+
+bool Finite(float v) { return std::isfinite(v); }
+bool FiniteVec(Vec3 v) { return Finite(v.x) && Finite(v.y) && Finite(v.z); }
+
+Vec3 Add(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+Vec3 Sub(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+Vec3 Scale(Vec3 v, float s) { return {v.x * s, v.y * s, v.z * s}; }
+
+float Length(Vec3 v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); }
+
+Vec3 Normalize(Vec3 v)
+{
+    const float len = Length(v);
+    if (len <= 1.0e-8f)
+        return {0.0f, 0.0f, -1.0f};
+    return {v.x / len, v.y / len, v.z / len};
+}
+
+Vec3 Cross(Vec3 a, Vec3 b)
+{
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+Vec3 Rotate(Quat q, Vec3 v)
+{
+    const float len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (len <= 1.0e-8f)
+        return v;
+    const float inv = 1.0f / len;
+    const Vec3 u{q.x * inv, q.y * inv, q.z * inv};
+    const float w = q.w * inv;
+    const Vec3 uv = Cross(u, v);
+    const Vec3 uuv = Cross(u, uv);
+    return {v.x + 2.0f * (w * uv.x + uuv.x), v.y + 2.0f * (w * uv.y + uuv.y),
+            v.z + 2.0f * (w * uv.z + uuv.z)};
+}
+
+Vec3 GameToEnginePoint(Vec3 p)
+{
+    return {p.x * kNifGameUnitToMeters, p.z * kNifGameUnitToMeters, -p.y * kNifGameUnitToMeters};
+}
+
+Vec3 ForwardFromYawPitch(float yaw, float pitch)
+{
+    const float cp = std::cos(pitch);
+    return {std::sin(yaw) * cp, std::sin(pitch), -std::cos(yaw) * cp};
+}
+
+bool IsPickupType(const std::string &type)
+{
+    return type == "WEAP" || type == "ARMO" || type == "ALCH" || type == "AMMO";
+}
+
+bool IsInteractableType(const std::string &type)
+{
+    return type == "NPC_" || type == "DOOR" || type == "CONT" || IsPickupType(type);
+}
+
+bool RayAabbFraction(Vec3 origin, Vec3 dir, Vec3 mn, Vec3 mx, float &tOut)
+{
+    float tmin = 0.0f;
+    float tmax = 1.0f;
+    const float o[3] = {origin.x, origin.y, origin.z};
+    const float d[3] = {dir.x, dir.y, dir.z};
+    const float lo[3] = {mn.x, mn.y, mn.z};
+    const float hi[3] = {mx.x, mx.y, mx.z};
+    for (int axis = 0; axis < 3; ++axis) {
+        if (std::fabs(d[axis]) <= 1.0e-8f) {
+            if (o[axis] < lo[axis] || o[axis] > hi[axis])
+                return false;
+            continue;
+        }
+        const float inv = 1.0f / d[axis];
+        float t1 = (lo[axis] - o[axis]) * inv;
+        float t2 = (hi[axis] - o[axis]) * inv;
+        if (t1 > t2)
+            std::swap(t1, t2);
+        tmin = std::max(tmin, t1);
+        tmax = std::min(tmax, t2);
+        if (tmin > tmax)
+            return false;
+    }
+    tOut = tmin;
+    return true;
+}
+
+std::string JsonEscape(const std::string &s)
+{
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (const char ch : s) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        switch (ch) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20u) {
+                const char hex[] = "0123456789abcdef";
+                out += "\\u00";
+                out.push_back(hex[(c >> 4) & 0x0f]);
+                out.push_back(hex[c & 0x0f]);
+            } else {
+                out.push_back(ch);
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+struct JsonValue {
+    enum class Type { Null, Bool, Number, String, Array, Object };
+    Type type = Type::Null;
+    bool boolean = false;
+    double number = 0.0;
+    std::string string;
+    std::vector<JsonValue> array;
+    std::map<std::string, JsonValue> object;
+
+    const JsonValue *Find(const std::string &key) const
+    {
+        if (type != Type::Object)
+            return nullptr;
+        const auto it = object.find(key);
+        return it == object.end() ? nullptr : &it->second;
+    }
+};
+
+struct JsonParser {
+    const std::string &text;
+    size_t pos = 0;
+    std::string error;
+
+    void SkipWs()
+    {
+        while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n' ||
+                                     text[pos] == '\r'))
+            ++pos;
+    }
+
+    static void AppendUtf8(std::string &out, uint32_t cp)
+    {
+        if (cp <= 0x7fu) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7ffu) {
+            out.push_back(static_cast<char>(0xc0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
+        } else {
+            out.push_back(static_cast<char>(0xe0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3fu)));
+        }
+    }
+
+    bool ParseString(std::string &out)
+    {
+        SkipWs();
+        if (pos >= text.size() || text[pos] != '"') {
+            error = "JSON string expected";
+            return false;
+        }
+        ++pos;
+        out.clear();
+        while (pos < text.size()) {
+            const char ch = text[pos++];
+            if (ch == '"')
+                return true;
+            if (ch == '\\') {
+                if (pos >= text.size()) {
+                    error = "unterminated JSON escape";
+                    return false;
+                }
+                const char esc = text[pos++];
+                switch (esc) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case 'u': {
+                    if (pos + 4 > text.size()) {
+                        error = "truncated JSON unicode escape";
+                        return false;
+                    }
+                    uint32_t cp = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        const char h = text[pos++];
+                        cp <<= 4;
+                        if (h >= '0' && h <= '9')
+                            cp |= uint32_t(h - '0');
+                        else if (h >= 'a' && h <= 'f')
+                            cp |= uint32_t(h - 'a' + 10);
+                        else if (h >= 'A' && h <= 'F')
+                            cp |= uint32_t(h - 'A' + 10);
+                        else {
+                            error = "invalid JSON unicode escape";
+                            return false;
+                        }
+                    }
+                    AppendUtf8(out, cp);
+                    break;
+                }
+                default:
+                    error = "invalid JSON escape";
+                    return false;
+                }
+            } else if (static_cast<unsigned char>(ch) < 0x20u) {
+                error = "control character in JSON string";
+                return false;
+            } else {
+                out.push_back(ch);
+            }
+        }
+        error = "unterminated JSON string";
+        return false;
+    }
+
+    bool ParseNumber(double &out)
+    {
+        SkipWs();
+        if (pos >= text.size()) {
+            error = "JSON number expected";
+            return false;
+        }
+        const char *start = text.c_str() + pos;
+        char *end = nullptr;
+        const double value = std::strtod(start, &end);
+        if (end == start) {
+            error = "JSON number expected";
+            return false;
+        }
+        pos += static_cast<size_t>(end - start);
+        if (!std::isfinite(value)) {
+            error = "JSON number is not finite";
+            return false;
+        }
+        out = value;
+        return true;
+    }
+
+    bool ParseValue(JsonValue &out, int depth)
+    {
+        if (depth > 32) {
+            error = "JSON nesting too deep";
+            return false;
+        }
+        SkipWs();
+        if (pos >= text.size()) {
+            error = "unexpected end of JSON";
+            return false;
+        }
+        const char ch = text[pos];
+        if (ch == '{') {
+            out.type = JsonValue::Type::Object;
+            ++pos;
+            SkipWs();
+            if (pos < text.size() && text[pos] == '}') {
+                ++pos;
+                return true;
+            }
+            for (;;) {
+                std::string key;
+                if (!ParseString(key))
+                    return false;
+                SkipWs();
+                if (pos >= text.size() || text[pos] != ':') {
+                    error = "JSON ':' expected";
+                    return false;
+                }
+                ++pos;
+                JsonValue value;
+                if (!ParseValue(value, depth + 1))
+                    return false;
+                out.object[std::move(key)] = std::move(value);
+                SkipWs();
+                if (pos < text.size() && text[pos] == ',') {
+                    ++pos;
+                    continue;
+                }
+                if (pos < text.size() && text[pos] == '}') {
+                    ++pos;
+                    return true;
+                }
+                error = "JSON ',' or '}' expected";
+                return false;
+            }
+        }
+        if (ch == '[') {
+            out.type = JsonValue::Type::Array;
+            ++pos;
+            SkipWs();
+            if (pos < text.size() && text[pos] == ']') {
+                ++pos;
+                return true;
+            }
+            for (;;) {
+                JsonValue value;
+                if (!ParseValue(value, depth + 1))
+                    return false;
+                out.array.push_back(std::move(value));
+                SkipWs();
+                if (pos < text.size() && text[pos] == ',') {
+                    ++pos;
+                    continue;
+                }
+                if (pos < text.size() && text[pos] == ']') {
+                    ++pos;
+                    return true;
+                }
+                error = "JSON ',' or ']' expected";
+                return false;
+            }
+        }
+        if (ch == '"') {
+            out.type = JsonValue::Type::String;
+            return ParseString(out.string);
+        }
+        if (text.compare(pos, 4, "true") == 0) {
+            out.type = JsonValue::Type::Bool;
+            out.boolean = true;
+            pos += 4;
+            return true;
+        }
+        if (text.compare(pos, 5, "false") == 0) {
+            out.type = JsonValue::Type::Bool;
+            out.boolean = false;
+            pos += 5;
+            return true;
+        }
+        if (text.compare(pos, 4, "null") == 0) {
+            out.type = JsonValue::Type::Null;
+            pos += 4;
+            return true;
+        }
+        out.type = JsonValue::Type::Number;
+        return ParseNumber(out.number);
+    }
+
+    bool Parse(JsonValue &out)
+    {
+        if (!ParseValue(out, 0))
+            return false;
+        SkipWs();
+        if (pos != text.size()) {
+            error = "trailing characters after JSON value";
+            return false;
+        }
+        return true;
+    }
+};
+
+bool JsonInt(const JsonValue *v, int &out)
+{
+    if (v == nullptr || v->type != JsonValue::Type::Number)
+        return false;
+    const double rounded = std::round(v->number);
+    if (!std::isfinite(rounded) || std::fabs(v->number - rounded) > 1.0e-6 || rounded < -2147483648.0 ||
+        rounded > 2147483647.0)
+        return false;
+    out = static_cast<int>(rounded);
+    return true;
+}
+
+bool JsonFloat(const JsonValue *v, float &out)
+{
+    if (v == nullptr || v->type != JsonValue::Type::Number)
+        return false;
+    if (!std::isfinite(v->number) || v->number < -3.0e38 || v->number > 3.0e38)
+        return false;
+    out = static_cast<float>(v->number);
+    return std::isfinite(out);
+}
+
+bool WriteFileAtomic(const std::string &path, const std::string &data, std::string *error)
+{
+    const std::filesystem::path target = std::filesystem::u8path(path);
+    std::filesystem::path temp = target;
+    temp += ".tmp";
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        if (!out)
+            return Fail(error, "cannot open temporary save file '" + temp.u8string() + "'");
+        out.write(data.data(), static_cast<std::streamsize>(data.size()));
+        out.flush();
+        if (!out) {
+            out.close();
+            std::error_code ec;
+            std::filesystem::remove(temp, ec);
+            return Fail(error, "failed to write temporary save file '" + temp.u8string() + "'");
+        }
+    }
+#ifdef _WIN32
+    const std::wstring tempW = temp.wstring();
+    const std::wstring targetW = target.wstring();
+    if (!MoveFileExW(tempW.c_str(), targetW.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD code = GetLastError();
+        std::error_code ec;
+        std::filesystem::remove(temp, ec);
+        return Fail(error, "failed to atomically replace save file (Win32 error " + std::to_string(code) + ")");
+    }
+#else
+    if (std::rename(temp.string().c_str(), target.string().c_str()) != 0) {
+        std::error_code ec;
+        std::filesystem::remove(temp, ec);
+        return Fail(error, "failed to atomically replace save file '" + path + "'");
+    }
+#endif
+    return true;
+}
+
+} // namespace
+
+const char *GenreModeName(GenreMode mode)
+{
+    switch (mode) {
+    case GenreMode::Rpg: return "rpg";
+    case GenreMode::Shooter: return "shooter";
+    case GenreMode::Hybrid: return "hybrid";
+    }
+    return "rpg";
+}
+
+GenreMode ParseGenreMode(const std::string &genre)
+{
+    std::string lower;
+    lower.reserve(genre.size());
+    for (const char ch : genre)
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    if (lower == "shooter")
+        return GenreMode::Shooter;
+    if (lower == "hybrid")
+        return GenreMode::Hybrid;
+    return GenreMode::Rpg;
+}
+
+struct NpcEntry {
+    std::string refEditorId;
+    std::string baseEditorId;
+    std::string name;
+    size_t instanceIndex = 0;
+    NpcAgent agent;
+    NpcAgentConfig config;
+    float health = 100.0f;
+    float maxHealth = 100.0f;
+    bool alive = true;
+};
+
+struct GameSession::Impl {
+    std::string gameJsonPath;
+    std::string cellEditorId;
+    std::unique_ptr<GameWorld> world;
+    GenreMode genre = GenreMode::Rpg;
+    uint64_t worldRevision = 0;
+
+    NavMesh navMesh;
+    std::vector<NpcEntry> npcs;
+    std::vector<NpcSnapshot> npcSnapshots;
+    std::unordered_map<uint32_t, size_t> bodyToNpc;
+    std::unordered_map<std::string, size_t> npcByRef;
+
+    std::unordered_map<std::string, std::string> itemTypes;
+    std::map<std::string, std::map<std::string, int>> inventory;
+    std::map<std::string, std::string> equipment;
+    std::map<std::string, int> questStages;
+    std::set<std::string> defeatedNpcs;
+    std::set<std::string> collectedPickups;
+    std::set<std::string> openedContainers;
+
+    PlayerStats stats;
+    DialogueState dialogue;
+    std::vector<std::string> notifications;
+    std::string lastMessage;
+
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+
+    int magazineSize = GameSession::kDefaultMagazineSize;
+    int magazineAmmo = GameSession::kDefaultMagazineSize;
+    bool reloading = false;
+    float reloadTimer = 0.0f;
+    float recoilOffset = 0.0f;
+    float hitMarkerTimer = 0.0f;
+    float meleeCooldown = 0.0f;
+
+    void RefreshItemTypes();
+    bool BuildNavMesh(std::string *error);
+    bool InitNpcs(std::string *error);
+    bool LoadCell(const std::string &cellId, std::string *error);
+    void SyncNpcSnapshots();
+    bool DamageNpc(size_t index, float damage);
+    bool HasClearLineToNpc(Vec3 origin, Vec3 target, size_t npcIndex) const;
+    bool FindDoorTarget(const std::string &doorRefEditorId, std::string &targetCell, Vec3 &targetPos,
+                        float &targetYaw, std::string *error) const;
+};
+
+void GameSession::Impl::RefreshItemTypes()
+{
+    itemTypes.clear();
+    if (!world)
+        return;
+    for (const EsmObject &obj : world->esm.objects) {
+        if (IsPickupType(obj.type))
+            itemTypes[obj.editorId] = obj.type;
+    }
+}
+
+bool GameSession::Impl::BuildNavMesh(std::string *error)
+{
+    navMesh.Clear();
+    if (!world)
+        return Fail(error, "no world loaded for navmesh bake");
+    std::vector<Vec3> vertices;
+    std::vector<uint32_t> indices;
+    for (const GameInstance &inst : world->cell.instances) {
+        if (inst.collected || inst.dynamic || inst.baseType == "NPC_")
+            continue;
+        if (inst.modelIndex >= world->models.size())
+            continue;
+        const GameModel &model = world->models[inst.modelIndex];
+        if (model.nif.vertices.empty() || model.nif.indices.empty())
+            continue;
+        const uint32_t base = static_cast<uint32_t>(vertices.size());
+        vertices.reserve(vertices.size() + model.nif.vertices.size());
+        for (const NifVertex &v : model.nif.vertices) {
+            const Vec3 rotated = Rotate(inst.rotation, {v.px, v.py, v.pz});
+            vertices.push_back(Add(rotated, inst.position));
+        }
+        indices.reserve(indices.size() + model.nif.indices.size());
+        for (const uint32_t index : model.nif.indices)
+            indices.push_back(base + index);
+    }
+    NavMeshConfig config;
+    std::string bakeError;
+    if (!navMesh.Bake(vertices, indices, config, &bakeError))
+        return Fail(error, "navmesh bake failed: " + bakeError);
+    return true;
+}
+
+bool GameSession::Impl::InitNpcs(std::string *error)
+{
+    npcs.clear();
+    npcSnapshots.clear();
+    bodyToNpc.clear();
+    npcByRef.clear();
+    if (!world)
+        return Fail(error, "no world loaded for NPC init");
+    const EsmCell *cell = world->esm.FindCell(cellEditorId);
+    if (cell == nullptr)
+        return Fail(error, "cell '" + cellEditorId + "' not found while spawning NPCs");
+
+    for (const EsmRef &ref : cell->refs) {
+        const EsmObject *base = world->esm.FindObject(ref.baseFormId);
+        if (base == nullptr || base->type != "NPC_")
+            continue;
+        size_t instanceIndex = world->cell.instances.size();
+        for (size_t i = 0; i < world->cell.instances.size(); ++i) {
+            if (world->cell.instances[i].refEditorId == ref.editorId) {
+                instanceIndex = i;
+                break;
+            }
+        }
+        if (instanceIndex >= world->cell.instances.size())
+            continue;
+
+        NpcEntry entry;
+        entry.refEditorId = ref.editorId;
+        entry.baseEditorId = base->editorId;
+        entry.name = base->fullName.empty() ? base->editorId : base->fullName;
+        entry.instanceIndex = instanceIndex;
+        entry.config.startPosition = GameToEnginePoint(ref.position);
+        entry.config.visionRange = 15.0f;
+        entry.config.loseTargetRange = 25.0f;
+        entry.config.eyeHeight = 1.5f;
+        entry.config.targetHeight = 1.2f;
+        std::string agentError;
+        if (!entry.agent.Initialize(navMesh, entry.config, &agentError))
+            return Fail(error, "NPC '" + ref.editorId + "' init failed: " + agentError);
+        entry.maxHealth = 100.0f;
+        const bool dead = defeatedNpcs.count(ref.editorId) != 0;
+        entry.health = dead ? 0.0f : entry.maxHealth;
+        entry.alive = !dead;
+
+        GameInstance &inst = world->cell.instances[instanceIndex];
+        if (!entry.alive) {
+            if (inst.body.IsValid()) {
+                world->physics.RemoveBody(inst.body);
+                inst.body = BodyId{};
+            }
+        } else {
+            inst.position = entry.agent.Position();
+            if (inst.body.IsValid())
+                bodyToNpc[inst.body.value] = npcs.size();
+        }
+        npcByRef[entry.refEditorId] = npcs.size();
+        npcs.push_back(std::move(entry));
+    }
+
+    for (GameInstance &inst : world->cell.instances) {
+        if (inst.collected || !IsPickupType(inst.baseType))
+            continue;
+        if (collectedPickups.count(inst.refEditorId) == 0)
+            continue;
+        inst.collected = true;
+        if (inst.body.IsValid()) {
+            world->physics.RemoveBody(inst.body);
+            inst.body = BodyId{};
+        }
+    }
+    SyncNpcSnapshots();
+    return true;
+}
+
+bool GameSession::Impl::LoadCell(const std::string &cellId, std::string *error)
+{
+    auto newWorld = std::make_unique<GameWorld>();
+    std::string loadError;
+    if (!LoadGameWorld(gameJsonPath, *newWorld, loadError, cellId))
+        return Fail(error, loadError);
+    world = std::move(newWorld);
+    cellEditorId = world->cell.editorId;
+    RefreshItemTypes();
+    if (!BuildNavMesh(error))
+        return false;
+    if (!InitNpcs(error))
+        return false;
+    dialogue = DialogueState{};
+    hitMarkerTimer = 0.0f;
+    recoilOffset = 0.0f;
+    meleeCooldown = 0.0f;
+    ++worldRevision;
+    return true;
+}
+
+void GameSession::Impl::SyncNpcSnapshots()
+{
+    npcSnapshots.clear();
+    npcSnapshots.reserve(npcs.size());
+    for (const NpcEntry &entry : npcs) {
+        NpcSnapshot snap;
+        snap.refEditorId = entry.refEditorId;
+        snap.baseEditorId = entry.baseEditorId;
+        snap.name = entry.name;
+        if (entry.alive) {
+            snap.position = entry.agent.Position();
+        } else if (world && entry.instanceIndex < world->cell.instances.size()) {
+            snap.position = world->cell.instances[entry.instanceIndex].position;
+        }
+        snap.health = entry.health;
+        snap.maxHealth = entry.maxHealth;
+        snap.alive = entry.alive;
+        snap.state = entry.agent.State();
+        npcSnapshots.push_back(std::move(snap));
+    }
+}
+
+bool GameSession::Impl::DamageNpc(size_t index, float damage)
+{
+    if (index >= npcs.size() || !npcs[index].alive)
+        return false;
+    NpcEntry &npc = npcs[index];
+    npc.health = std::max(0.0f, npc.health - std::max(0.0f, damage));
+    bool defeated = false;
+    if (npc.health <= 0.0f) {
+        npc.health = 0.0f;
+        npc.alive = false;
+        defeated = true;
+        defeatedNpcs.insert(npc.refEditorId);
+        if (world && npc.instanceIndex < world->cell.instances.size()) {
+            GameInstance &inst = world->cell.instances[npc.instanceIndex];
+            inst.position = npc.agent.Position();
+            if (inst.body.IsValid()) {
+                world->physics.RemoveBody(inst.body);
+                inst.body = BodyId{};
+            }
+        }
+        if (dialogue.active && dialogue.npcRefEditorId == npc.refEditorId)
+            dialogue = DialogueState{};
+    }
+    SyncNpcSnapshots();
+    return defeated;
+}
+
+bool GameSession::Impl::HasClearLineToNpc(Vec3 origin, Vec3 target, size_t npcIndex) const
+{
+    const Vec3 delta = Sub(target, origin);
+    if (Length(delta) <= 1.0e-4f)
+        return true;
+    const RayHit hit = world->physics.CastRay(origin, delta);
+    if (!hit.hit || hit.fraction >= 0.995f)
+        return true;
+    const auto it = bodyToNpc.find(hit.body.value);
+    return it != bodyToNpc.end() && it->second == npcIndex;
+}
+
+bool GameSession::Impl::FindDoorTarget(const std::string &doorRefEditorId, std::string &targetCell, Vec3 &targetPos,
+                                       float &targetYaw, std::string *error) const
+{
+    if (!world)
+        return Fail(error, "no world loaded");
+    const EsmCell *cell = world->esm.FindCell(cellEditorId);
+    if (cell == nullptr)
+        return Fail(error, "current cell '" + cellEditorId + "' not found");
+    const EsmRef *door = nullptr;
+    for (const EsmRef &ref : cell->refs) {
+        if (ref.editorId == doorRefEditorId) {
+            door = &ref;
+            break;
+        }
+    }
+    if (door == nullptr)
+        return Fail(error, "door REFR '" + doorRefEditorId + "' not found in cell '" + cellEditorId + "'");
+    if (!door->hasXtel)
+        return Fail(error, "door REFR '" + doorRefEditorId + "' has no XTEL teleport data");
+    const uint32_t targetDoorForm = door->xtelDoorRef;
+    const Vec3 targetGamePos = door->xtelPosition;
+    const Vec3 targetGameRot = door->xtelRotation;
+    for (const EsmCell &candidate : world->esm.cells) {
+        for (const EsmRef &ref : candidate.refs) {
+            if (ref.formId == targetDoorForm) {
+                targetCell = candidate.editorId;
+                targetPos = GameToEnginePoint(targetGamePos);
+                targetYaw = targetGameRot.z;
+                return true;
+            }
+        }
+    }
+    return Fail(error, "XTEL target door form " + std::to_string(targetDoorForm) + " not found in plugin");
+}
+
+GameSession::GameSession() : mImpl(std::make_unique<Impl>()) {}
+GameSession::~GameSession() = default;
+
+bool GameSession::Initialize(const std::string &gameJsonPath, std::string *error, const std::string &cellOverride)
+{
+    if (error != nullptr)
+        error->clear();
+    mImpl = std::make_unique<Impl>();
+    mImpl->gameJsonPath = gameJsonPath;
+    if (!mImpl->LoadCell(cellOverride, error)) {
+        mImpl = std::make_unique<Impl>();
+        return false;
+    }
+    mImpl->genre = ParseGenreMode(mImpl->world->manifest.genre);
+    mImpl->stats = PlayerStats{};
+    mImpl->magazineSize = kDefaultMagazineSize;
+    mImpl->magazineAmmo = kDefaultMagazineSize;
+    return true;
+}
+
+bool GameSession::IsInitialized() const { return mImpl && mImpl->world != nullptr; }
+
+GameWorld &GameSession::World() { return *mImpl->world; }
+const GameWorld &GameSession::World() const { return *mImpl->world; }
+
+GenreMode GameSession::Genre() const { return mImpl->genre; }
+const std::string &GameSession::CellEditorId() const { return mImpl->cellEditorId; }
+uint64_t GameSession::WorldRevision() const { return mImpl->worldRevision; }
+
+Vec3 GameSession::PlayerPosition() const
+{
+    if (!mImpl->world || !mImpl->world->player.IsValid())
+        return {};
+    return mImpl->world->physics.GetCharacterState(mImpl->world->player).position;
+}
+
+void GameSession::SetPlayerPosition(Vec3 position)
+{
+    if (!mImpl->world || !mImpl->world->player.IsValid() || !FiniteVec(position))
+        return;
+    mImpl->world->physics.SetCharacterPosition(mImpl->world->player, position);
+}
+
+void GameSession::SetPlayerAim(float yaw, float pitch)
+{
+    if (!Finite(yaw) || !Finite(pitch))
+        return;
+    mImpl->yaw = yaw;
+    mImpl->pitch = std::max(-1.5f, std::min(1.5f, pitch));
+}
+
+float GameSession::PlayerYaw() const { return mImpl->yaw; }
+float GameSession::PlayerPitch() const { return mImpl->pitch; }
+
+Vec3 GameSession::AimDirection() const { return ForwardFromYawPitch(mImpl->yaw, mImpl->pitch); }
+
+PlayerStats &GameSession::Stats() { return mImpl->stats; }
+const PlayerStats &GameSession::Stats() const { return mImpl->stats; }
+
+bool GameSession::ModifyHealth(float delta)
+{
+    if (!Finite(delta))
+        return false;
+    mImpl->stats.health = std::max(0.0f, std::min(mImpl->stats.maxHealth, mImpl->stats.health + delta));
+    mImpl->stats.dead = mImpl->stats.health <= 0.0f;
+    return !mImpl->stats.dead;
+}
+
+int GameSession::XpForNextLevel() const { return 100 * std::max(1, mImpl->stats.level); }
+
+void GameSession::AddXp(int amount)
+{
+    if (amount <= 0)
+        return;
+    mImpl->stats.xp += amount;
+    while (mImpl->stats.xp >= XpForNextLevel()) {
+        mImpl->stats.xp -= XpForNextLevel();
+        ++mImpl->stats.level;
+        mImpl->stats.maxHealth += 10.0f;
+        mImpl->stats.maxMagicka += 5.0f;
+        mImpl->stats.maxStamina += 10.0f;
+        mImpl->stats.health = mImpl->stats.maxHealth;
+        mImpl->stats.magicka = mImpl->stats.maxMagicka;
+        mImpl->stats.stamina = mImpl->stats.maxStamina;
+        mImpl->stats.dead = false;
+        ShowMessage("Level up! Level " + std::to_string(mImpl->stats.level));
+    }
+}
+
+std::string GameSession::ItemType(const std::string &id) const
+{
+    for (const auto &category : mImpl->inventory) {
+        if (category.second.count(id) != 0)
+            return category.first;
+    }
+    const auto it = mImpl->itemTypes.find(id);
+    return it == mImpl->itemTypes.end() ? std::string() : it->second;
+}
+
+bool GameSession::AddItem(const std::string &id, int count, const std::string &type)
+{
+    if (id.empty() || count <= 0)
+        return false;
+    std::string category = type;
+    if (category.empty())
+        category = ItemType(id);
+    if (category.empty())
+        category = "MISC";
+    mImpl->inventory[category][id] += count;
+    if ((category == "WEAP" || category == "ARMO") && mImpl->equipment[category].empty())
+        mImpl->equipment[category] = id;
+    return true;
+}
+
+bool GameSession::RemoveItem(const std::string &id, int count)
+{
+    if (id.empty() || count <= 0)
+        return false;
+    for (auto &category : mImpl->inventory) {
+        const auto it = category.second.find(id);
+        if (it == category.second.end())
+            continue;
+        if (it->second < count)
+            return false;
+        it->second -= count;
+        if (it->second == 0) {
+            category.second.erase(it);
+            const auto eq = mImpl->equipment.find(category.first);
+            if (eq != mImpl->equipment.end() && eq->second == id)
+                mImpl->equipment.erase(eq);
+        }
+        return true;
+    }
+    return false;
+}
+
+int GameSession::ItemCount(const std::string &id) const
+{
+    int total = 0;
+    for (const auto &category : mImpl->inventory) {
+        const auto it = category.second.find(id);
+        if (it != category.second.end())
+            total += it->second;
+    }
+    return total;
+}
+
+int GameSession::CategoryCount(const std::string &type) const
+{
+    int total = 0;
+    const auto it = mImpl->inventory.find(type);
+    if (it != mImpl->inventory.end()) {
+        for (const auto &item : it->second)
+            total += item.second;
+    }
+    return total;
+}
+
+const std::map<std::string, int> &GameSession::Items(const std::string &type) const
+{
+    static const std::map<std::string, int> kEmpty;
+    const auto it = mImpl->inventory.find(type);
+    return it == mImpl->inventory.end() ? kEmpty : it->second;
+}
+
+bool GameSession::Equip(const std::string &id)
+{
+    const std::string type = ItemType(id);
+    if (type != "WEAP" && type != "ARMO" && type != "AMMO")
+        return false;
+    if (ItemCount(id) <= 0)
+        return false;
+    mImpl->equipment[type] = id;
+    return true;
+}
+
+const std::string &GameSession::Equipped(const std::string &slot) const
+{
+    static const std::string kEmpty;
+    const auto it = mImpl->equipment.find(slot);
+    return it == mImpl->equipment.end() ? kEmpty : it->second;
+}
+
+void GameSession::SetQuestStage(const std::string &id, int stage)
+{
+    if (id.empty())
+        return;
+    const int clamped = std::max(0, stage);
+    const auto it = mImpl->questStages.find(id);
+    if (it != mImpl->questStages.end() && it->second == clamped)
+        return;
+    mImpl->questStages[id] = clamped;
+    ShowMessage("Quest " + id + " stage " + std::to_string(clamped));
+}
+
+int GameSession::GetQuestStage(const std::string &id) const
+{
+    const auto it = mImpl->questStages.find(id);
+    return it == mImpl->questStages.end() ? 0 : it->second;
+}
+
+const std::map<std::string, int> &GameSession::QuestStages() const { return mImpl->questStages; }
+
+void GameSession::ShowMessage(const std::string &message)
+{
+    if (message.empty())
+        return;
+    mImpl->lastMessage = message;
+    mImpl->notifications.push_back(message);
+    if (mImpl->notifications.size() > kMaxNotifications)
+        mImpl->notifications.erase(mImpl->notifications.begin());
+}
+
+const std::vector<std::string> &GameSession::Notifications() const { return mImpl->notifications; }
+const std::string &GameSession::LastMessage() const { return mImpl->lastMessage; }
+const DialogueState &GameSession::Dialogue() const { return mImpl->dialogue; }
+
+bool GameSession::EndDialogue()
+{
+    if (!mImpl->dialogue.active)
+        return false;
+    mImpl->dialogue = DialogueState{};
+    return true;
+}
+
+bool GameSession::FireWeapon()
+{
+    if (!IsInitialized() || mImpl->stats.dead)
+        return false;
+    if (mImpl->reloading)
+        return false;
+    if (mImpl->magazineAmmo <= 0) {
+        ShowMessage("Magazine empty - press R to reload");
+        return false;
+    }
+    --mImpl->magazineAmmo;
+    mImpl->recoilOffset = std::min(0.25f, mImpl->recoilOffset + 0.045f);
+
+    const Vec3 origin = Add(PlayerPosition(), {0.0f, kEyeHeight, 0.0f});
+    const Vec3 dir = Normalize(ForwardFromYawPitch(mImpl->yaw, mImpl->pitch + mImpl->recoilOffset));
+    const Vec3 rayVec = Scale(dir, kWeaponRange);
+    const RayHit worldHit = mImpl->world->physics.CastRay(origin, rayVec);
+    float bestFraction = worldHit.hit ? worldHit.fraction : 1.0f;
+    size_t hitNpc = mImpl->npcs.size();
+
+    if (worldHit.hit) {
+        const auto it = mImpl->bodyToNpc.find(worldHit.body.value);
+        if (it != mImpl->bodyToNpc.end() && it->second < mImpl->npcs.size() && mImpl->npcs[it->second].alive)
+            hitNpc = it->second;
+    }
+    if (hitNpc == mImpl->npcs.size()) {
+        for (size_t i = 0; i < mImpl->npcs.size(); ++i) {
+            if (!mImpl->npcs[i].alive)
+                continue;
+            const Vec3 pos = mImpl->npcs[i].agent.Position();
+            const Vec3 mn{pos.x - kNpcRadius, pos.y, pos.z - kNpcRadius};
+            const Vec3 mx{pos.x + kNpcRadius, pos.y + kNpcHeight, pos.z + kNpcRadius};
+            float t = 0.0f;
+            if (RayAabbFraction(origin, rayVec, mn, mx, t) && t < bestFraction - 1.0e-4f) {
+                bestFraction = t;
+                hitNpc = i;
+            }
+        }
+    }
+
+    if (hitNpc < mImpl->npcs.size()) {
+        const std::string name = mImpl->npcs[hitNpc].name;
+        const bool defeated = mImpl->DamageNpc(hitNpc, kWeaponDamage);
+        mImpl->hitMarkerTimer = 0.25f;
+        if (defeated) {
+            AddXp(kNpcXpReward);
+            ShowMessage(name + " defeated (+" + std::to_string(kNpcXpReward) + " XP)");
+            mImpl->SyncNpcSnapshots();
+        }
+    }
+    return true;
+}
+
+bool GameSession::MeleeAttack()
+{
+    if (!IsInitialized() || mImpl->stats.dead || mImpl->meleeCooldown > 0.0f)
+        return false;
+    mImpl->meleeCooldown = 0.45f;
+    const Vec3 playerPos = PlayerPosition();
+    const Vec3 origin = Add(playerPos, {0.0f, 1.2f, 0.0f});
+    const Vec3 forward = Normalize({std::sin(mImpl->yaw), 0.0f, -std::cos(mImpl->yaw)});
+    size_t best = mImpl->npcs.size();
+    float bestDist = kMeleeRange + 1.0e-4f;
+    for (size_t i = 0; i < mImpl->npcs.size(); ++i) {
+        if (!mImpl->npcs[i].alive)
+            continue;
+        const Vec3 pos = mImpl->npcs[i].agent.Position();
+        const Vec3 delta{pos.x - playerPos.x, 0.0f, pos.z - playerPos.z};
+        const float dist = Length(delta);
+        if (dist > kMeleeRange || std::fabs(pos.y - playerPos.y) > 1.0f)
+            continue;
+        if (dist > 1.0e-4f) {
+            const float dot = (delta.x * forward.x + delta.z * forward.z) / dist;
+            if (dot < 0.1f)
+                continue;
+        }
+        const Vec3 target{pos.x, pos.y + kNpcMeleeHeight, pos.z};
+        if (!mImpl->HasClearLineToNpc(origin, target, i))
+            continue;
+        if (dist < bestDist) {
+            bestDist = dist;
+            best = i;
+        }
+    }
+    if (best == mImpl->npcs.size())
+        return false;
+    const std::string name = mImpl->npcs[best].name;
+    const bool defeated = mImpl->DamageNpc(best, kMeleeDamage);
+    mImpl->hitMarkerTimer = 0.25f;
+    if (defeated) {
+        AddXp(kNpcXpReward);
+        ShowMessage(name + " defeated (+" + std::to_string(kNpcXpReward) + " XP)");
+        mImpl->SyncNpcSnapshots();
+    }
+    return true;
+}
+
+bool GameSession::Reload()
+{
+    if (!IsInitialized() || mImpl->stats.dead || mImpl->reloading)
+        return false;
+    if (mImpl->magazineAmmo >= mImpl->magazineSize)
+        return false;
+    mImpl->reloading = true;
+    mImpl->reloadTimer = kReloadDuration;
+    ShowMessage("Reloading...");
+    return true;
+}
+
+void GameSession::Update(float deltaSeconds)
+{
+    if (!IsInitialized())
+        return;
+    if (!Finite(deltaSeconds) || deltaSeconds < 0.0f)
+        deltaSeconds = 0.0f;
+    if (mImpl->reloading) {
+        mImpl->reloadTimer -= deltaSeconds;
+        if (mImpl->reloadTimer <= 0.0f) {
+            mImpl->reloadTimer = 0.0f;
+            mImpl->reloading = false;
+            mImpl->magazineAmmo = mImpl->magazineSize;
+            ShowMessage("Reloaded");
+        }
+    }
+    mImpl->recoilOffset = std::max(0.0f, mImpl->recoilOffset - 0.18f * deltaSeconds);
+    mImpl->hitMarkerTimer = std::max(0.0f, mImpl->hitMarkerTimer - deltaSeconds);
+    mImpl->meleeCooldown = std::max(0.0f, mImpl->meleeCooldown - deltaSeconds);
+
+    const Vec3 playerPos = PlayerPosition();
+    const bool playerAlive = !mImpl->stats.dead;
+    for (NpcEntry &npc : mImpl->npcs) {
+        if (!npc.alive)
+            continue;
+        GameInstance *inst = npc.instanceIndex < mImpl->world->cell.instances.size()
+                                 ? &mImpl->world->cell.instances[npc.instanceIndex]
+                                 : nullptr;
+        const BodyId ignoreBody = inst != nullptr ? inst->body : BodyId{};
+        npc.agent.Update(deltaSeconds, playerPos, playerAlive, mImpl->world->physics, ignoreBody);
+        if (inst != nullptr) {
+            inst->position = npc.agent.Position();
+            if (inst->body.IsValid())
+                mImpl->world->physics.SetBodyPosition(inst->body, inst->position);
+        }
+    }
+    mImpl->SyncNpcSnapshots();
+}
+
+bool GameSession::Interact()
+{
+    if (!IsInitialized() || mImpl->stats.dead)
+        return false;
+    if (mImpl->dialogue.active)
+        return EndDialogue();
+    const Vec3 playerPos = PlayerPosition();
+    size_t bestIndex = mImpl->world->cell.instances.size();
+    float bestDist = kInteractRange + 1.0e-4f;
+    const EsmCell *cell = mImpl->world->esm.FindCell(mImpl->cellEditorId);
+    for (size_t i = 0; i < mImpl->world->cell.instances.size(); ++i) {
+        const GameInstance &inst = mImpl->world->cell.instances[i];
+        if (inst.collected || !IsInteractableType(inst.baseType))
+            continue;
+        Vec3 pos = inst.position;
+        if (inst.baseType == "NPC_") {
+            const auto npcIt = mImpl->npcByRef.find(inst.refEditorId);
+            if (npcIt == mImpl->npcByRef.end() || !mImpl->npcs[npcIt->second].alive)
+                continue;
+            pos = mImpl->npcs[npcIt->second].agent.Position();
+        } else if (inst.baseType == "DOOR") {
+            bool hasXtel = false;
+            if (cell != nullptr) {
+                for (const EsmRef &ref : cell->refs) {
+                    if (ref.editorId == inst.refEditorId && ref.hasXtel) {
+                        hasXtel = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasXtel)
+                continue;
+        }
+        const float dist = Length(Sub(pos, playerPos));
+        if (dist < bestDist) {
+            bestDist = dist;
+            bestIndex = i;
+        }
+    }
+    if (bestIndex >= mImpl->world->cell.instances.size()) {
+        ShowMessage("Nothing to interact with");
+        return false;
+    }
+
+    const std::string refEditorId = mImpl->world->cell.instances[bestIndex].refEditorId;
+    const std::string baseType = mImpl->world->cell.instances[bestIndex].baseType;
+    const std::string baseEditorId = mImpl->world->cell.instances[bestIndex].baseEditorId;
+
+    if (baseType == "NPC_") {
+        const auto npcIt = mImpl->npcByRef.find(refEditorId);
+        if (npcIt == mImpl->npcByRef.end() || !mImpl->npcs[npcIt->second].alive)
+            return false;
+        NpcEntry &npc = mImpl->npcs[npcIt->second];
+        mImpl->dialogue.active = true;
+        mImpl->dialogue.npcRefEditorId = refEditorId;
+        mImpl->dialogue.npcName = npc.name;
+        mImpl->dialogue.topic = "Greeting";
+        ShowMessage("Talking to " + npc.name);
+        return true;
+    }
+    if (baseType == "DOOR") {
+        std::string doorError;
+        if (!TeleportThroughDoor(refEditorId, &doorError)) {
+            ShowMessage("Door: " + doorError);
+            return false;
+        }
+        return true;
+    }
+    if (baseType == "CONT") {
+        if (mImpl->openedContainers.count(refEditorId) != 0) {
+            ShowMessage("Container is empty");
+            return true;
+        }
+        mImpl->openedContainers.insert(refEditorId);
+        if (baseEditorId == "Starter_ArmoryChest") {
+            AddItem("Starter_SunwardCuirass", 1, "ARMO");
+            AddItem("Starter_VitalityDraught", 2, "ALCH");
+            ShowMessage("Opened Armory Chest: Sunward Cuirass + 2 Vitality Draught");
+        } else {
+            AddItem("Starter_VitalityDraught", 1, "ALCH");
+            ShowMessage("Opened " + baseEditorId);
+        }
+        return true;
+    }
+    if (IsPickupType(baseType)) {
+        const int count = baseType == "AMMO" ? 12 : 1;
+        AddItem(baseEditorId, count, baseType);
+        GameInstance &inst = mImpl->world->cell.instances[bestIndex];
+        inst.collected = true;
+        mImpl->collectedPickups.insert(refEditorId);
+        if (inst.body.IsValid()) {
+            mImpl->world->physics.RemoveBody(inst.body);
+            inst.body = BodyId{};
+        }
+        ShowMessage("Picked up " + baseEditorId + " x" + std::to_string(count));
+        return true;
+    }
+    return false;
+}
+
+bool GameSession::TeleportThroughDoor(const std::string &doorRefEditorId, std::string *error)
+{
+    if (error != nullptr)
+        error->clear();
+    if (!IsInitialized())
+        return Fail(error, "game session is not initialized");
+    std::string targetCell;
+    Vec3 targetPos;
+    float targetYaw = 0.0f;
+    if (!mImpl->FindDoorTarget(doorRefEditorId, targetCell, targetPos, targetYaw, error))
+        return false;
+    if (!mImpl->LoadCell(targetCell, error))
+        return false;
+    SetPlayerPosition(targetPos);
+    SetPlayerAim(targetYaw, 0.0f);
+    ShowMessage("Entered " + mImpl->world->cell.name);
+    return true;
+}
+
+bool GameSession::Save(const std::string &path, std::string *error)
+{
+    if (error != nullptr)
+        error->clear();
+    if (!IsInitialized())
+        return Fail(error, "game session is not initialized");
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::setprecision(9);
+    const Vec3 pos = PlayerPosition();
+    const PlayerStats &s = mImpl->stats;
+    out << "{\n";
+    out << "  \"version\": 1,\n";
+    out << "  \"cell\": \"" << JsonEscape(mImpl->cellEditorId) << "\",\n";
+    out << "  \"player\": {\"x\": " << pos.x << ", \"y\": " << pos.y << ", \"z\": " << pos.z
+        << ", \"yaw\": " << mImpl->yaw << ", \"pitch\": " << mImpl->pitch << "},\n";
+    out << "  \"stats\": {\"health\": " << s.health << ", \"maxHealth\": " << s.maxHealth
+        << ", \"magicka\": " << s.magicka << ", \"maxMagicka\": " << s.maxMagicka
+        << ", \"stamina\": " << s.stamina << ", \"maxStamina\": " << s.maxStamina
+        << ", \"level\": " << s.level << ", \"xp\": " << s.xp
+        << ", \"dead\": " << (s.dead ? "true" : "false") << "},\n";
+    out << "  \"inventory\": {";
+    bool firstCategory = true;
+    for (const auto &category : mImpl->inventory) {
+        if (!firstCategory)
+            out << ", ";
+        firstCategory = false;
+        out << "\"" << JsonEscape(category.first) << "\": {";
+        bool firstItem = true;
+        for (const auto &item : category.second) {
+            if (!firstItem)
+                out << ", ";
+            firstItem = false;
+            out << "\"" << JsonEscape(item.first) << "\": " << item.second;
+        }
+        out << "}";
+    }
+    out << "},\n";
+    out << "  \"equipment\": {";
+    bool firstEquip = true;
+    for (const auto &slot : mImpl->equipment) {
+        if (!firstEquip)
+            out << ", ";
+        firstEquip = false;
+        out << "\"" << JsonEscape(slot.first) << "\": \"" << JsonEscape(slot.second) << "\"";
+    }
+    out << "},\n";
+    out << "  \"quests\": {";
+    bool firstQuest = true;
+    for (const auto &quest : mImpl->questStages) {
+        if (!firstQuest)
+            out << ", ";
+        firstQuest = false;
+        out << "\"" << JsonEscape(quest.first) << "\": " << quest.second;
+    }
+    out << "},\n";
+    auto writeStringArray = [&](const char *key, const std::set<std::string> &values, bool last) {
+        out << "  \"" << key << "\": [";
+        bool first = true;
+        for (const std::string &value : values) {
+            if (!first)
+                out << ", ";
+            first = false;
+            out << "\"" << JsonEscape(value) << "\"";
+        }
+        out << "]" << (last ? "\n" : ",\n");
+    };
+    writeStringArray("defeatedNpcs", mImpl->defeatedNpcs, false);
+    writeStringArray("collectedPickups", mImpl->collectedPickups, false);
+    writeStringArray("openedContainers", mImpl->openedContainers, true);
+    out << "}\n";
+    return WriteFileAtomic(path, out.str(), error);
+}
+
+bool GameSession::Load(const std::string &path, std::string *error)
+{
+    if (error != nullptr)
+        error->clear();
+    if (!IsInitialized())
+        return Fail(error, "game session is not initialized");
+    std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
+    if (!file)
+        return Fail(error, "cannot open save file '" + path + "'");
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    JsonValue root;
+    JsonParser parser{text};
+    if (!parser.Parse(root))
+        return Fail(error, "save JSON parse error: " + parser.error);
+    if (root.type != JsonValue::Type::Object)
+        return Fail(error, "save root must be a JSON object");
+
+    const JsonValue *cellValue = root.Find("cell");
+    if (cellValue == nullptr || cellValue->type != JsonValue::Type::String || cellValue->string.empty())
+        return Fail(error, "save is missing valid 'cell'");
+    const std::string savedCell = cellValue->string;
+    if (mImpl->world->esm.FindCell(savedCell) == nullptr)
+        return Fail(error, "save references unknown cell '" + savedCell + "'");
+
+    const JsonValue *playerValue = root.Find("player");
+    if (playerValue == nullptr || playerValue->type != JsonValue::Type::Object)
+        return Fail(error, "save is missing valid 'player'");
+    Vec3 savedPos;
+    float savedYaw = 0.0f;
+    float savedPitch = 0.0f;
+    if (!JsonFloat(playerValue->Find("x"), savedPos.x) || !JsonFloat(playerValue->Find("y"), savedPos.y) ||
+        !JsonFloat(playerValue->Find("z"), savedPos.z) || !JsonFloat(playerValue->Find("yaw"), savedYaw) ||
+        !JsonFloat(playerValue->Find("pitch"), savedPitch))
+        return Fail(error, "save has invalid 'player' transform");
+
+    const JsonValue *statsValue = root.Find("stats");
+    if (statsValue == nullptr || statsValue->type != JsonValue::Type::Object)
+        return Fail(error, "save is missing valid 'stats'");
+    PlayerStats savedStats;
+    if (!JsonFloat(statsValue->Find("health"), savedStats.health) ||
+        !JsonFloat(statsValue->Find("maxHealth"), savedStats.maxHealth) ||
+        !JsonFloat(statsValue->Find("magicka"), savedStats.magicka) ||
+        !JsonFloat(statsValue->Find("maxMagicka"), savedStats.maxMagicka) ||
+        !JsonFloat(statsValue->Find("stamina"), savedStats.stamina) ||
+        !JsonFloat(statsValue->Find("maxStamina"), savedStats.maxStamina) ||
+        !JsonInt(statsValue->Find("level"), savedStats.level) ||
+        !JsonInt(statsValue->Find("xp"), savedStats.xp))
+        return Fail(error, "save has invalid 'stats' values");
+    const JsonValue *deadValue = statsValue->Find("dead");
+    if (deadValue == nullptr || deadValue->type != JsonValue::Type::Bool)
+        return Fail(error, "save is missing valid 'stats.dead'");
+    savedStats.dead = deadValue->boolean;
+    if (savedStats.maxHealth <= 0.0f || savedStats.maxMagicka < 0.0f || savedStats.maxStamina < 0.0f ||
+        savedStats.level < 1 || savedStats.xp < 0)
+        return Fail(error, "save has out-of-range 'stats' values");
+
+    std::map<std::string, std::map<std::string, int>> savedInventory;
+    const JsonValue *inventoryValue = root.Find("inventory");
+    if (inventoryValue == nullptr || inventoryValue->type != JsonValue::Type::Object)
+        return Fail(error, "save is missing valid 'inventory'");
+    for (const auto &category : inventoryValue->object) {
+        if (category.second.type != JsonValue::Type::Object)
+            return Fail(error, "save inventory category '" + category.first + "' is not an object");
+        for (const auto &item : category.second.object) {
+            int count = 0;
+            if (!JsonInt(&item.second, count) || count <= 0)
+                return Fail(error, "save inventory item '" + item.first + "' has invalid count");
+            savedInventory[category.first][item.first] = count;
+        }
+    }
+
+    std::map<std::string, std::string> savedEquipment;
+    if (const JsonValue *equipmentValue = root.Find("equipment")) {
+        if (equipmentValue->type != JsonValue::Type::Object)
+            return Fail(error, "save 'equipment' is not an object");
+        for (const auto &slot : equipmentValue->object) {
+            if (slot.second.type != JsonValue::Type::String)
+                return Fail(error, "save equipment slot '" + slot.first + "' is not a string");
+            if (!slot.second.string.empty())
+                savedEquipment[slot.first] = slot.second.string;
+        }
+    }
+
+    std::map<std::string, int> savedQuests;
+    const JsonValue *questsValue = root.Find("quests");
+    if (questsValue == nullptr || questsValue->type != JsonValue::Type::Object)
+        return Fail(error, "save is missing valid 'quests'");
+    for (const auto &quest : questsValue->object) {
+        int stage = 0;
+        if (!JsonInt(&quest.second, stage) || stage < 0)
+            return Fail(error, "save quest '" + quest.first + "' has invalid stage");
+        savedQuests[quest.first] = stage;
+    }
+
+    auto parseStringSet = [&](const char *key, std::set<std::string> &out) -> bool {
+        const JsonValue *value = root.Find(key);
+        if (value == nullptr)
+            return true;
+        if (value->type != JsonValue::Type::Array)
+            return false;
+        for (const JsonValue &entry : value->array) {
+            if (entry.type != JsonValue::Type::String)
+                return false;
+            out.insert(entry.string);
+        }
+        return true;
+    };
+    std::set<std::string> savedDefeated;
+    std::set<std::string> savedCollected;
+    std::set<std::string> savedOpened;
+    if (!parseStringSet("defeatedNpcs", savedDefeated) || !parseStringSet("collectedPickups", savedCollected) ||
+        !parseStringSet("openedContainers", savedOpened))
+        return Fail(error, "save has invalid string array fields");
+
+    const std::set<std::string> oldDefeated = mImpl->defeatedNpcs;
+    const std::set<std::string> oldCollected = mImpl->collectedPickups;
+    const std::set<std::string> oldOpened = mImpl->openedContainers;
+    mImpl->defeatedNpcs = savedDefeated;
+    mImpl->collectedPickups = savedCollected;
+    mImpl->openedContainers = savedOpened;
+    std::string loadError;
+    if (!mImpl->LoadCell(savedCell, &loadError)) {
+        mImpl->defeatedNpcs = oldDefeated;
+        mImpl->collectedPickups = oldCollected;
+        mImpl->openedContainers = oldOpened;
+        return Fail(error, loadError);
+    }
+
+    mImpl->stats = savedStats;
+    mImpl->inventory = std::move(savedInventory);
+    mImpl->equipment = std::move(savedEquipment);
+    mImpl->questStages = std::move(savedQuests);
+    SetPlayerPosition(savedPos);
+    SetPlayerAim(savedYaw, savedPitch);
+    mImpl->magazineSize = kDefaultMagazineSize;
+    mImpl->magazineAmmo = mImpl->magazineSize;
+    mImpl->reloading = false;
+    mImpl->reloadTimer = 0.0f;
+    mImpl->recoilOffset = 0.0f;
+    mImpl->hitMarkerTimer = 0.0f;
+    mImpl->meleeCooldown = 0.0f;
+    mImpl->dialogue = DialogueState{};
+    ShowMessage("Loaded save");
+    return true;
+}
+
+bool GameSession::QuickSave(std::string *error) { return Save("save.json", error); }
+bool GameSession::QuickLoad(std::string *error) { return Load("save.json", error); }
+
+int GameSession::MagazineAmmo() const { return mImpl->magazineAmmo; }
+int GameSession::MagazineSize() const { return mImpl->magazineSize; }
+bool GameSession::IsReloading() const { return mImpl->reloading; }
+float GameSession::ReloadTimer() const { return mImpl->reloadTimer; }
+float GameSession::RecoilOffset() const { return mImpl->recoilOffset; }
+float GameSession::HitMarkerTimer() const { return mImpl->hitMarkerTimer; }
+float GameSession::MeleeCooldown() const { return mImpl->meleeCooldown; }
+
+const std::vector<NpcSnapshot> &GameSession::Npcs() const { return mImpl->npcSnapshots; }
+bool GameSession::IsNpcDefeated(const std::string &refEditorId) const
+{
+    return mImpl->defeatedNpcs.count(refEditorId) != 0;
+}
+bool GameSession::IsPickupCollected(const std::string &refEditorId) const
+{
+    return mImpl->collectedPickups.count(refEditorId) != 0;
+}
+bool GameSession::IsContainerOpened(const std::string &refEditorId) const
+{
+    return mImpl->openedContainers.count(refEditorId) != 0;
+}
+
+} // namespace openck

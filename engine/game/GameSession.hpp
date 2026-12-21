@@ -1,0 +1,145 @@
+// OpenCK v3.0: pure C++17 gameplay session (stats, inventory, quests, combat, doors, saves).
+#pragma once
+
+#include "ai/NavMesh.hpp"
+#include "ai/NpcAgent.hpp"
+#include "render/GameWorld.hpp"
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace openck {
+
+enum class GenreMode {
+    Rpg,
+    Shooter,
+    Hybrid,
+};
+
+const char *GenreModeName(GenreMode mode);
+GenreMode ParseGenreMode(const std::string &genre);
+
+struct PlayerStats {
+    float health = 100.0f;
+    float maxHealth = 100.0f;
+    float magicka = 50.0f;
+    float maxMagicka = 50.0f;
+    float stamina = 100.0f;
+    float maxStamina = 100.0f;
+    int level = 1;
+    int xp = 0;
+    bool dead = false;
+};
+
+struct DialogueState {
+    bool active = false;
+    std::string npcRefEditorId;
+    std::string npcName;
+    std::string topic;
+};
+
+struct NpcSnapshot {
+    std::string refEditorId;
+    std::string baseEditorId;
+    std::string name;
+    Vec3 position{};
+    float health = 0.0f;
+    float maxHealth = 100.0f;
+    bool alive = false;
+    NpcAgentState state = NpcAgentState::Patrol;
+};
+
+class GameSession {
+public:
+    static constexpr float kWeaponDamage = 50.0f;
+    static constexpr float kMeleeDamage = 50.0f;
+    static constexpr float kWeaponRange = 80.0f;
+    static constexpr float kMeleeRange = 2.6f;
+    static constexpr float kReloadDuration = 1.2f;
+    static constexpr int kDefaultMagazineSize = 12;
+    static constexpr int kNpcXpReward = 120;
+
+    GameSession();
+    ~GameSession();
+    GameSession(const GameSession &) = delete;
+    GameSession &operator=(const GameSession &) = delete;
+
+    // PhysicsWorld::InitializeJolt() must be called before Initialize().
+    bool Initialize(const std::string &gameJsonPath, std::string *error = nullptr,
+                    const std::string &cellOverride = std::string());
+    bool IsInitialized() const;
+
+    GameWorld &World();
+    const GameWorld &World() const;
+    GenreMode Genre() const;
+    const std::string &CellEditorId() const;
+    uint64_t WorldRevision() const;
+
+    Vec3 PlayerPosition() const;
+    void SetPlayerPosition(Vec3 position);
+    void SetPlayerAim(float yaw, float pitch);
+    float PlayerYaw() const;
+    float PlayerPitch() const;
+    Vec3 AimDirection() const;
+
+    PlayerStats &Stats();
+    const PlayerStats &Stats() const;
+    bool ModifyHealth(float delta);
+    void AddXp(int amount);
+    int XpForNextLevel() const;
+
+    bool AddItem(const std::string &id, int count = 1, const std::string &type = std::string());
+    bool RemoveItem(const std::string &id, int count = 1);
+    int ItemCount(const std::string &id) const;
+    int CategoryCount(const std::string &type) const;
+    const std::map<std::string, int> &Items(const std::string &type) const;
+    std::string ItemType(const std::string &id) const;
+    bool Equip(const std::string &id);
+    const std::string &Equipped(const std::string &slot) const;
+
+    void SetQuestStage(const std::string &id, int stage);
+    int GetQuestStage(const std::string &id) const;
+    const std::map<std::string, int> &QuestStages() const;
+
+    void ShowMessage(const std::string &message);
+    const std::vector<std::string> &Notifications() const;
+    const std::string &LastMessage() const;
+
+    const DialogueState &Dialogue() const;
+    bool EndDialogue();
+
+    bool FireWeapon();
+    bool MeleeAttack();
+    bool Reload();
+    void Update(float deltaSeconds);
+    bool Interact();
+    bool TeleportThroughDoor(const std::string &doorRefEditorId, std::string *error = nullptr);
+
+    bool Save(const std::string &path, std::string *error = nullptr);
+    bool Load(const std::string &path, std::string *error = nullptr);
+    bool QuickSave(std::string *error = nullptr);
+    bool QuickLoad(std::string *error = nullptr);
+
+    int MagazineAmmo() const;
+    int MagazineSize() const;
+    bool IsReloading() const;
+    float ReloadTimer() const;
+    float RecoilOffset() const;
+    float HitMarkerTimer() const;
+    float MeleeCooldown() const;
+
+    const std::vector<NpcSnapshot> &Npcs() const;
+    bool IsNpcDefeated(const std::string &refEditorId) const;
+    bool IsPickupCollected(const std::string &refEditorId) const;
+    bool IsContainerOpened(const std::string &refEditorId) const;
+
+    struct Impl;
+
+private:
+    std::unique_ptr<Impl> mImpl;
+};
+
+} // namespace openck

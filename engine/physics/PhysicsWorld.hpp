@@ -117,11 +117,13 @@ public:
     Vec3 GetAngularVelocity(BodyId body) const;
     void SetLinearVelocity(BodyId body, Vec3 velocity);
     void SetAngularVelocity(BodyId body, Vec3 velocity);
+    void SetBodyPosition(BodyId body, Vec3 position);
+    void RemoveBody(BodyId body);
     // Applies a world-space impulse at the body's center of mass (dynamic bodies only).
     bool ApplyImpulse(BodyId body, Vec3 impulse);
 
-    // Queries. direction is direction * max distance.
-    RayHit CastRay(Vec3 origin, Vec3 direction) const;
+    // Queries. direction is direction * max distance. ignoreBody skips one body (e.g. self LOS).
+    RayHit CastRay(Vec3 origin, Vec3 direction, BodyId ignoreBody = {}) const;
     // Sweeps a sphere of the given radius along direction.
     ShapeCastHit CastShape(float radius, Vec3 origin, Vec3 direction) const;
 
@@ -135,6 +137,7 @@ public:
 
     CharacterId AddCharacter(const CharacterSettings &settings = {});
     void SetCharacterInput(CharacterId character, const CharacterInput &input);
+    void SetCharacterPosition(CharacterId character, Vec3 position);
     CharacterState GetCharacterState(CharacterId character) const;
 
     void StepFixed();

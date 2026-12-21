@@ -708,7 +708,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     };
 
     for (const GameInstance &inst : world.cell.instances) {
-        if (inst.modelIndex >= meshes.size())
+        if (inst.collected || inst.modelIndex >= meshes.size())
             continue;
         const RenderMesh &mesh = meshes[inst.modelIndex];
         if (mesh.vao == 0 || mesh.skinned)

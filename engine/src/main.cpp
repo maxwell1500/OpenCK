@@ -1,3 +1,5 @@
+#include "audio/AudioEngine.hpp"
+#include "game/GameSession.hpp"
 #include "render/GameWorld.hpp"
 #include "render/GlRenderer.hpp"
 #include "render/ImageLoader.hpp"
@@ -10,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -60,7 +63,7 @@ namespace {
                 const bool fell = y < kBoxStartY - 1.0;
                 const bool restsOnFloor = std::fabs(y - kBoxRestY) < 0.02;
                 const bool stopped = std::fabs(vy) < 0.05;
-                std::printf("openck_engine 3.0.0-m5 headless: ticks=%d dt=1/60s gravity=%.2f\n", ticks, kGravity);
+                std::printf("openck_engine 3.0.0-m6 headless: ticks=%d dt=1/60s gravity=%.2f\n", ticks, kGravity);
                 std::printf("final box Y: %.4f (start %.1f, rest %.2f)\n", y, kBoxStartY, kBoxRestY);
                 std::printf("final box velocity Y: %.4f\n", vy);
                 if (fell && restsOnFloor && stopped) {
@@ -87,7 +90,7 @@ namespace {
         {
             openck::GameWorld world;
             std::string error;
-            std::printf("openck_engine 3.0.0-m5 --headless-load\n");
+            std::printf("openck_engine 3.0.0-m6 --headless-load\n");
             if (!openck::LoadGameWorld(gameJson, world, error, cellOverride)) {
                 std::fprintf(stderr, "openck_engine: headless load failed: %s\n", error.c_str());
                 exitCode = 1;
@@ -155,9 +158,9 @@ namespace {
 
     int RunGame(const std::string &gameJson, const std::string &cellOverride, const std::string &screenshotPath) {
         openck::PhysicsWorld::InitializeJolt();
-        openck::GameWorld world;
+        openck::GameSession session;
         std::string error;
-        if (!openck::LoadGameWorld(gameJson, world, error, cellOverride)) {
+        if (!session.Initialize(gameJson, &error, cellOverride)) {
             std::fprintf(stderr, "openck_engine: load failed: %s\n", error.c_str());
             openck::PhysicsWorld::ShutdownJolt();
             return 1;
@@ -167,13 +170,42 @@ namespace {
         SDL_Window *window = nullptr;
         SDL_GLContext glContext = nullptr;
         openck::GlRenderer renderer;
-        std::vector<openck::RenderMesh> meshes(world.models.size());
+        std::vector<openck::RenderMesh> meshes;
         size_t meshCount = 0;
+        uint64_t uploadedRevision = 0;
+        openck::AudioEngine audio;
+        bool audioInitialized = false;
         int exitCode = 1;
 
-        auto cleanup = [&]() {
+        auto destroyMeshes = [&]() {
             for (openck::RenderMesh &mesh : meshes) renderer.DestroyMesh(mesh);
             meshes.clear();
+            meshCount = 0;
+        };
+
+        auto rebuildMeshes = [&](std::string &meshError) -> bool {
+            destroyMeshes();
+            openck::GameWorld &world = session.World();
+            meshes.resize(world.models.size());
+            for (size_t i = 0; i < world.models.size(); ++i) {
+                if (!renderer.CreateModelMesh(world.models[i].nif, world.manifest.dataDirPath, meshes[i], meshError)) {
+                    std::fprintf(stderr, "openck_engine: mesh upload failed for '%s': %s\n",
+                                 world.models[i].relativePath.c_str(), meshError.c_str());
+                    destroyMeshes();
+                    return false;
+                }
+                ++meshCount;
+            }
+            uploadedRevision = session.WorldRevision();
+            return meshCount == world.models.size();
+        };
+
+        auto cleanup = [&]() {
+            destroyMeshes();
+            if (audioInitialized) {
+                audio.Shutdown();
+                audioInitialized = false;
+            }
             renderer.Shutdown();
             if (imguiInit) {
                 ImGui_ImplOpenGL3_Shutdown();
@@ -186,6 +218,10 @@ namespace {
             if (sdlInit) SDL_Quit();
             openck::PhysicsWorld::ShutdownJolt();
         };
+
+        std::string audioStatus;
+        audioInitialized = audio.Initialize(&audioStatus);
+        if (audioInitialized) audio.SetMasterVolume(1.0f);
 
         do {
             SDL_SetMainReady();
@@ -202,9 +238,10 @@ namespace {
             SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
             SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
             const std::string title = std::string("OpenCK Engine 3.0 - ") +
-                                      (world.manifest.title.empty() ? world.cell.editorId : world.manifest.title);
+                                      (session.World().manifest.title.empty() ? session.World().cell.editorId
+                                                                              : session.World().manifest.title);
             window = SDL_CreateWindow(title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                      world.manifest.windowWidth, world.manifest.windowHeight,
+                                      session.World().manifest.windowWidth, session.World().manifest.windowHeight,
                                       SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
             if (window == nullptr) {
                 std::fprintf(stderr, "openck_engine: SDL_CreateWindow failed: %s\n", SDL_GetError());
@@ -225,18 +262,11 @@ namespace {
                 break;
             }
             rendererInit = true;
-            for (size_t i = 0; i < world.models.size(); ++i) {
-                if (!renderer.CreateModelMesh(world.models[i].nif, world.manifest.dataDirPath, meshes[i], error)) {
-                    std::fprintf(stderr, "openck_engine: mesh upload failed for '%s': %s\n",
-                                 world.models[i].relativePath.c_str(), error.c_str());
-                    break;
-                }
-                ++meshCount;
-            }
-            if (meshCount != world.models.size()) break;
+            if (!rebuildMeshes(error)) break;
 
             if (!screenshotPath.empty()) {
                 // Settle dynamic pickups then capture a clean frame (no ImGui overlay).
+                openck::GameWorld &world = session.World();
                 openck::CharacterInput idle;
                 for (int i = 0; i < 30; ++i) {
                     world.physics.SetCharacterInput(world.player, idle);
@@ -262,8 +292,9 @@ namespace {
                     std::fprintf(stderr, "openck_engine: %s\n", error.c_str());
                     break;
                 }
-                std::printf("openck_engine 3.0.0-m5 screenshot: %s (%dx%d, gl=%s, renderer=%s)\n", screenshotPath.c_str(),
-                            dw, dh, renderer.GlVersion().c_str(), renderer.GlRendererName().c_str());
+                std::printf("openck_engine 3.0.0-m6 screenshot: %s (%dx%d, gl=%s, renderer=%s)\n",
+                            screenshotPath.c_str(), dw, dh, renderer.GlVersion().c_str(),
+                            renderer.GlRendererName().c_str());
                 std::printf("screenshot lit pixels: %zu / %d\n", litPixels, dw * dh);
                 exitCode = 0;
                 break;
@@ -275,32 +306,58 @@ namespace {
             ImGui_ImplSDL2_InitForOpenGL(window, glContext);
             ImGui_ImplOpenGL3_Init("#version 330 core");
             imguiInit = true;
+            SDL_SetRelativeMouseMode(SDL_FALSE);
 
-            if (SDL_SetRelativeMouseMode(SDL_TRUE) != 0) {
-                std::fprintf(stderr, "openck_engine: warning: relative mouse mode unavailable: %s\n", SDL_GetError());
-            }
-            std::printf("openck_engine 3.0.0-m5: cell '%s' (%s), refs=%zu, models=%zu, jolt static=%zu dynamic=%zu\n",
-                        world.cell.editorId.c_str(), world.cell.name.c_str(), world.resolvedRefCount, world.models.size(),
-                        world.staticBodies, world.dynamicBodies);
-            std::printf("GL_VERSION=%s GL_RENDERER=%s\n", renderer.GlVersion().c_str(), renderer.GlRendererName().c_str());
+            const openck::GameWorld &startupWorld = session.World();
+            std::printf("openck_engine 3.0.0-m6: cell '%s' (%s), refs=%zu, models=%zu, jolt static=%zu dynamic=%zu\n",
+                        startupWorld.cell.editorId.c_str(), startupWorld.cell.name.c_str(),
+                        startupWorld.resolvedRefCount, startupWorld.models.size(), startupWorld.staticBodies,
+                        startupWorld.dynamicBodies);
+            std::printf("GL_VERSION=%s GL_RENDERER=%s\n", renderer.GlVersion().c_str(),
+                        renderer.GlRendererName().c_str());
 
-            float yaw = 0.0f, pitch = 0.0f;
-            bool relativeMouse = true;
-            bool jumpQueued = false;
+            enum class UiState { Title, Playing, Paused };
+            UiState uiState = UiState::Title;
+            float yaw = session.PlayerYaw();
+            float pitch = session.PlayerPitch();
+            float sensitivity = 1.0f;
+            float volume = 1.0f;
+            bool fullscreen = false;
             bool running = true;
+            bool jumpQueued = false;
+            bool relativeMouse = false;
             double accumulator = 0.0;
             Uint64 freq = SDL_GetPerformanceFrequency();
             Uint64 prevCounter = SDL_GetPerformanceCounter();
             unsigned long long frames = 0;
             double fpsTimer = 0.0;
             int fpsValue = 0;
-            size_t sceneVertices = 0, sceneTriangles = 0;
-            for (const openck::GameModel &model : world.models) {
-                sceneVertices += model.nif.vertexCount;
-                sceneTriangles += model.nif.triangleCount;
-            }
 
+            auto doQuickSave = [&]() {
+                std::string saveError;
+                if (session.QuickSave(&saveError))
+                    session.ShowMessage("Quick saved");
+                else
+                    session.ShowMessage("Quick save failed: " + saveError);
+            };
+            auto doQuickLoad = [&]() {
+                std::string loadError;
+                if (!session.QuickLoad(&loadError)) {
+                    session.ShowMessage("Quick load failed: " + loadError);
+                    return;
+                }
+                std::string meshError;
+                if (uploadedRevision != session.WorldRevision() && !rebuildMeshes(meshError)) {
+                    session.ShowMessage("Quick load mesh error: " + meshError);
+                    return;
+                }
+                yaw = session.PlayerYaw();
+                pitch = session.PlayerPitch();
+            };
+
+            exitCode = 0;
             while (running) {
+                session.SetPlayerAim(yaw, pitch);
                 SDL_Event event;
                 while (SDL_PollEvent(&event)) {
                     if (imguiInit) ImGui_ImplSDL2_ProcessEvent(&event);
@@ -308,25 +365,65 @@ namespace {
                         running = false;
                     } else if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_CLOSE) {
                         running = false;
-                    } else if (event.type == SDL_KEYDOWN && event.key.keysym.sym == SDLK_ESCAPE) {
-                        running = false;
-                    } else if (event.type == SDL_MOUSEMOTION && relativeMouse) {
-                        yaw += float(event.motion.xrel) * 0.0022f;
-                        pitch -= float(event.motion.yrel) * 0.0022f;
+                    } else if (event.type == SDL_KEYDOWN && !event.key.repeat) {
+                        const SDL_Keycode sym = event.key.keysym.sym;
+                        if (sym == SDLK_ESCAPE) {
+                            if (uiState == UiState::Playing) {
+                                uiState = UiState::Paused;
+                                relativeMouse = false;
+                                SDL_SetRelativeMouseMode(SDL_FALSE);
+                            } else if (uiState == UiState::Paused) {
+                                uiState = UiState::Playing;
+                                relativeMouse = SDL_SetRelativeMouseMode(SDL_TRUE) == 0;
+                                prevCounter = SDL_GetPerformanceCounter();
+                                accumulator = 0.0;
+                            }
+                        } else if (sym == SDLK_F5 && uiState != UiState::Title) {
+                            doQuickSave();
+                        } else if (sym == SDLK_F9 && uiState != UiState::Title) {
+                            doQuickLoad();
+                        } else if (uiState == UiState::Playing) {
+                            if (sym == SDLK_SPACE) {
+                                jumpQueued = true;
+                            } else if (sym == SDLK_r) {
+                                session.Reload();
+                            } else if (sym == SDLK_e) {
+                                if (session.Dialogue().active)
+                                    session.EndDialogue();
+                                else
+                                    session.Interact();
+                            }
+                        }
+                    } else if (event.type == SDL_MOUSEMOTION && uiState == UiState::Playing && relativeMouse) {
+                        yaw += float(event.motion.xrel) * 0.0022f * sensitivity;
+                        pitch -= float(event.motion.yrel) * 0.0022f * sensitivity;
                         pitch = std::max(-1.5f, std::min(1.5f, pitch));
-                    } else if (event.type == SDL_MOUSEBUTTONDOWN && !relativeMouse) {
-                        relativeMouse = SDL_SetRelativeMouseMode(SDL_TRUE) == 0;
-                    } else if (event.type == SDL_KEYDOWN && event.key.keysym.sym == SDLK_SPACE &&
-                               !event.key.repeat) {
-                        jumpQueued = true;
+                        session.SetPlayerAim(yaw, pitch);
+                    } else if (event.type == SDL_MOUSEBUTTONDOWN && uiState == UiState::Playing &&
+                               event.button.button == SDL_BUTTON_LEFT) {
+                        if (session.Genre() == openck::GenreMode::Rpg)
+                            session.MeleeAttack();
+                        else
+                            session.FireWeapon();
                     }
                 }
 
+                if (uploadedRevision != session.WorldRevision()) {
+                    std::string meshError;
+                    if (!rebuildMeshes(meshError)) {
+                        exitCode = 1;
+                        break;
+                    }
+                    yaw = session.PlayerYaw();
+                    pitch = session.PlayerPitch();
+                    jumpQueued = false;
+                }
+
+                openck::GameWorld &world = session.World();
                 const Uint64 now = SDL_GetPerformanceCounter();
                 double dt = double(now - prevCounter) / double(freq ? freq : 1);
                 prevCounter = now;
                 if (dt > 0.1) dt = 0.1;
-                accumulator += dt;
                 fpsTimer += dt;
                 ++frames;
                 if (fpsTimer >= 0.5) {
@@ -335,34 +432,45 @@ namespace {
                     fpsTimer = 0.0;
                 }
 
-                const Uint8 *keys = SDL_GetKeyboardState(nullptr);
-                const float fwdInput = (keys[SDL_SCANCODE_W] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_S] ? 1.0f : 0.0f);
-                const float strafeInput = (keys[SDL_SCANCODE_D] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_A] ? 1.0f : 0.0f);
-                const bool crouch = keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_C];
-                openck::CharacterInput input;
-                input.crouch = crouch;
-                const float fwdX = std::sin(yaw), fwdZ = -std::cos(yaw);
-                const float rightX = std::cos(yaw), rightZ = std::sin(yaw);
-                float moveX = fwdX * fwdInput + rightX * strafeInput;
-                float moveZ = fwdZ * fwdInput + rightZ * strafeInput;
-                const float moveLen = std::sqrt(moveX * moveX + moveZ * moveZ);
-                if (moveLen > 1.0e-4f) {
-                    const float speed = crouch ? 1.8f : 3.4f;
-                    moveX = moveX / moveLen * speed;
-                    moveZ = moveZ / moveLen * speed;
-                    input.velocity = {moveX, 0.0f, moveZ};
-                }
-                int steps = 0;
-                while (accumulator >= double(openck::PhysicsWorld::FixedDeltaSeconds) && steps < 8) {
-                    input.jump = jumpQueued;
+                if (uiState == UiState::Playing) {
+                    accumulator += dt;
+                    const Uint8 *keys = SDL_GetKeyboardState(nullptr);
+                    const bool alive = !session.Stats().dead;
+                    const float fwdInput =
+                        alive ? ((keys[SDL_SCANCODE_W] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_S] ? 1.0f : 0.0f))
+                              : 0.0f;
+                    const float strafeInput =
+                        alive ? ((keys[SDL_SCANCODE_D] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_A] ? 1.0f : 0.0f))
+                              : 0.0f;
+                    const bool crouch = alive && (keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_C]);
+                    openck::CharacterInput input;
+                    input.crouch = crouch;
+                    const float fwdX = std::sin(yaw), fwdZ = -std::cos(yaw);
+                    const float rightX = std::cos(yaw), rightZ = std::sin(yaw);
+                    float moveX = fwdX * fwdInput + rightX * strafeInput;
+                    float moveZ = fwdZ * fwdInput + rightZ * strafeInput;
+                    const float moveLen = std::sqrt(moveX * moveX + moveZ * moveZ);
+                    if (moveLen > 1.0e-4f) {
+                        const float speed = crouch ? 1.8f : 3.4f;
+                        moveX = moveX / moveLen * speed;
+                        moveZ = moveZ / moveLen * speed;
+                        input.velocity = {moveX, 0.0f, moveZ};
+                    }
+                    int steps = 0;
+                    while (accumulator >= double(openck::PhysicsWorld::FixedDeltaSeconds) && steps < 8) {
+                        input.jump = jumpQueued;
+                        jumpQueued = false;
+                        world.physics.SetCharacterInput(world.player, input);
+                        world.physics.StepFixed();
+                        session.Update(float(openck::PhysicsWorld::FixedDeltaSeconds));
+                        accumulator -= double(openck::PhysicsWorld::FixedDeltaSeconds);
+                        ++steps;
+                    }
+                    if (steps == 8) accumulator = 0.0;
+                    openck::SyncDynamicInstances(world);
+                } else {
                     jumpQueued = false;
-                    world.physics.SetCharacterInput(world.player, input);
-                    world.physics.StepFixed();
-                    accumulator -= double(openck::PhysicsWorld::FixedDeltaSeconds);
-                    ++steps;
                 }
-                if (steps == 8) accumulator = 0.0;
-                openck::SyncDynamicInstances(world);
 
                 const openck::CharacterState st = world.physics.GetCharacterState(world.player);
                 int dw = 0, dh = 0;
@@ -370,29 +478,157 @@ namespace {
                 openck::RenderCamera camera;
                 camera.eye = {st.position.x, st.position.y + (st.crouching ? 1.0f : 1.5f), st.position.z};
                 camera.yaw = yaw;
-                camera.pitch = pitch;
+                camera.pitch = std::max(-1.5f, std::min(1.5f, pitch + session.RecoilOffset()));
                 camera.aspect = dh > 0 ? float(dw) / float(dh) : 1.0f;
                 renderer.RenderFrame(world, meshes, camera, dw, dh);
 
                 ImGui_ImplOpenGL3_NewFrame();
                 ImGui_ImplSDL2_NewFrame();
                 ImGui::NewFrame();
-                ImGui::SetNextWindowPos(ImVec2(12.0f, 12.0f), ImGuiCond_FirstUseEver);
-                ImGui::SetNextWindowBgAlpha(0.65f);
-                ImGui::Begin("OpenCK Engine 3.0", nullptr, ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize);
-                ImGui::Text("%s - %s (%s)", world.manifest.title.c_str(), world.cell.name.c_str(),
-                            world.cell.editorId.c_str());
-                ImGui::Text("FPS: %d  pos: (%.2f, %.2f, %.2f)  grounded: %s", fpsValue, st.position.x, st.position.y,
-                            st.position.z, st.onGround ? "yes" : "no");
-                ImGui::Text("Jolt bodies: %zu static, %zu dynamic  models: %zu (%zu verts, %zu tris)", world.staticBodies,
-                            world.dynamicBodies, world.models.size(), sceneVertices, sceneTriangles);
-                ImGui::Text("WASD move | Mouse look | Space jump | Ctrl/C crouch | Esc quit");
-                ImGui::End();
+                const ImVec2 display = ImGui::GetIO().DisplaySize;
+
+                if (uiState != UiState::Title) {
+                    const openck::PlayerStats &ps = session.Stats();
+                    const openck::GenreMode genre = session.Genre();
+                    if (uiState == UiState::Playing) {
+                        ImDrawList *draw = ImGui::GetBackgroundDrawList();
+                        const ImVec2 center(display.x * 0.5f, display.y * 0.5f);
+                        if (genre == openck::GenreMode::Rpg) {
+                            draw->AddCircleFilled(center, 2.5f, IM_COL32(245, 245, 245, 220));
+                        } else {
+                            const ImU32 color = session.HitMarkerTimer() > 0.0f ? IM_COL32(255, 90, 90, 255)
+                                                                                : IM_COL32(240, 240, 240, 220);
+                            draw->AddCircle(center, 7.0f, color, 20, 1.5f);
+                            draw->AddLine(ImVec2(center.x - 14.0f, center.y), ImVec2(center.x - 6.0f, center.y),
+                                          color, 1.5f);
+                            draw->AddLine(ImVec2(center.x + 6.0f, center.y), ImVec2(center.x + 14.0f, center.y),
+                                          color, 1.5f);
+                            draw->AddLine(ImVec2(center.x, center.y - 14.0f), ImVec2(center.x, center.y - 6.0f),
+                                          color, 1.5f);
+                            draw->AddLine(ImVec2(center.x, center.y + 6.0f), ImVec2(center.x, center.y + 14.0f),
+                                          color, 1.5f);
+                        }
+                        if (session.HitMarkerTimer() > 0.0f) {
+                            const ImU32 hitColor = IM_COL32(255, 70, 70, 255);
+                            draw->AddLine(ImVec2(center.x - 12.0f, center.y - 12.0f),
+                                          ImVec2(center.x - 4.0f, center.y - 4.0f), hitColor, 2.0f);
+                            draw->AddLine(ImVec2(center.x + 12.0f, center.y - 12.0f),
+                                          ImVec2(center.x + 4.0f, center.y - 4.0f), hitColor, 2.0f);
+                            draw->AddLine(ImVec2(center.x - 12.0f, center.y + 12.0f),
+                                          ImVec2(center.x - 4.0f, center.y + 4.0f), hitColor, 2.0f);
+                            draw->AddLine(ImVec2(center.x + 12.0f, center.y + 12.0f),
+                                          ImVec2(center.x + 4.0f, center.y + 4.0f), hitColor, 2.0f);
+                        }
+                    }
+
+                    ImGui::SetNextWindowPos(ImVec2(14.0f, 14.0f), ImGuiCond_Always);
+                    ImGui::SetNextWindowBgAlpha(0.58f);
+                    ImGui::Begin("##hud", nullptr,
+                                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+                                     ImGuiWindowFlags_AlwaysAutoResize);
+                    ImGui::Text("%s - %s", world.manifest.title.c_str(), world.cell.name.c_str());
+                    ImGui::Text("Genre: %s  FPS: %d  pos: (%.2f, %.2f, %.2f)  grounded: %s", GenreModeName(genre),
+                                fpsValue, st.position.x, st.position.y, st.position.z, st.onGround ? "yes" : "no");
+                    char label[80];
+                    std::snprintf(label, sizeof(label), "HP %.0f / %.0f", ps.health, ps.maxHealth);
+                    ImGui::ProgressBar(ps.maxHealth > 0.0f ? std::max(0.0f, std::min(1.0f, ps.health / ps.maxHealth))
+                                                           : 0.0f,
+                                       ImVec2(210.0f, 14.0f), label);
+                    std::snprintf(label, sizeof(label), "MP %.0f / %.0f", ps.magicka, ps.maxMagicka);
+                    ImGui::ProgressBar(ps.maxMagicka > 0.0f
+                                           ? std::max(0.0f, std::min(1.0f, ps.magicka / ps.maxMagicka))
+                                           : 0.0f,
+                                       ImVec2(210.0f, 14.0f), label);
+                    std::snprintf(label, sizeof(label), "SP %.0f / %.0f", ps.stamina, ps.maxStamina);
+                    ImGui::ProgressBar(ps.maxStamina > 0.0f
+                                           ? std::max(0.0f, std::min(1.0f, ps.stamina / ps.maxStamina))
+                                           : 0.0f,
+                                       ImVec2(210.0f, 14.0f), label);
+                    if (genre != openck::GenreMode::Rpg) {
+                        ImGui::Text("Ammo: %d / %d", session.MagazineAmmo(), session.MagazineSize());
+                        if (session.IsReloading()) {
+                            const float progress = std::max(
+                                0.0f, std::min(1.0f, 1.0f - session.ReloadTimer() / openck::GameSession::kReloadDuration));
+                            std::snprintf(label, sizeof(label), "Reloading %.1fs", std::max(0.0f, session.ReloadTimer()));
+                            ImGui::ProgressBar(progress, ImVec2(210.0f, 14.0f), label);
+                        } else {
+                            ImGui::TextUnformatted("R: Reload");
+                        }
+                    }
+                    if (genre != openck::GenreMode::Shooter)
+                        ImGui::Text("Lv %d  XP %d / %d", ps.level, ps.xp, session.XpForNextLevel());
+                    if (ps.dead) ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "You are dead");
+                    const std::vector<std::string> &notes = session.Notifications();
+                    if (!notes.empty()) {
+                        ImGui::Separator();
+                        for (const std::string &note : notes) ImGui::TextUnformatted(note.c_str());
+                    }
+                    ImGui::TextDisabled("WASD move | Mouse look | LMB attack | R reload | E interact | Esc pause");
+                    ImGui::End();
+
+                    if (session.Dialogue().active && uiState == UiState::Playing) {
+                        ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y - 110.0f), ImGuiCond_Always,
+                                                ImVec2(0.5f, 0.5f));
+                        ImGui::SetNextWindowBgAlpha(0.75f);
+                        ImGui::Begin("##dialogue", nullptr,
+                                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+                                         ImGuiWindowFlags_AlwaysAutoResize);
+                        ImGui::Text("%s", session.Dialogue().npcName.c_str());
+                        ImGui::Text("Topic: %s", session.Dialogue().topic.c_str());
+                        ImGui::TextDisabled("Press E to end conversation");
+                        ImGui::End();
+                    }
+                }
+
+                if (uiState == UiState::Title) {
+                    ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always,
+                                            ImVec2(0.5f, 0.5f));
+                    ImGui::SetNextWindowBgAlpha(0.85f);
+                    ImGui::Begin("OpenCK Engine 3.0", nullptr,
+                                 ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+                                     ImGuiWindowFlags_AlwaysAutoResize);
+                    ImGui::Text("%s", world.manifest.title.empty() ? "OpenCK Game" : world.manifest.title.c_str());
+                    ImGui::Text("Genre: %s  Cell: %s", GenreModeName(session.Genre()), world.cell.name.c_str());
+                    ImGui::Separator();
+                    if (ImGui::Button("Start", ImVec2(280.0f, 36.0f))) {
+                        uiState = UiState::Playing;
+                        relativeMouse = SDL_SetRelativeMouseMode(SDL_TRUE) == 0;
+                        prevCounter = SDL_GetPerformanceCounter();
+                        accumulator = 0.0;
+                    }
+                    if (ImGui::Button("Quit", ImVec2(280.0f, 36.0f))) running = false;
+                    ImGui::End();
+                } else if (uiState == UiState::Paused) {
+                    ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always,
+                                            ImVec2(0.5f, 0.5f));
+                    ImGui::SetNextWindowBgAlpha(0.88f);
+                    ImGui::Begin("Paused", nullptr,
+                                 ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+                                     ImGuiWindowFlags_AlwaysAutoResize);
+                    if (ImGui::Button("Resume", ImVec2(280.0f, 34.0f))) {
+                        uiState = UiState::Playing;
+                        relativeMouse = SDL_SetRelativeMouseMode(SDL_TRUE) == 0;
+                        prevCounter = SDL_GetPerformanceCounter();
+                        accumulator = 0.0;
+                    }
+                    if (ImGui::Button("Quick Save (F5)", ImVec2(280.0f, 34.0f))) doQuickSave();
+                    if (ImGui::Button("Quick Load (F9)", ImVec2(280.0f, 34.0f))) doQuickLoad();
+                    if (ImGui::CollapsingHeader("Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
+                        ImGui::SliderFloat("Mouse sensitivity", &sensitivity, 0.2f, 3.0f);
+                        if (ImGui::SliderFloat("Master volume", &volume, 0.0f, 1.0f) && audioInitialized)
+                            audio.SetMasterVolume(volume);
+                        if (ImGui::Checkbox("Fullscreen", &fullscreen))
+                            SDL_SetWindowFullscreen(window, fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+                    }
+                    if (ImGui::Button("Quit", ImVec2(280.0f, 34.0f))) running = false;
+                    if (!session.LastMessage().empty()) ImGui::TextDisabled("%s", session.LastMessage().c_str());
+                    ImGui::End();
+                }
+
                 ImGui::Render();
                 ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
                 SDL_GL_SwapWindow(window);
             }
-            exitCode = 0;
         } while (false);
 
         cleanup();
@@ -419,7 +655,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--version") {
-            std::printf("openck_engine 3.0.0-m5\n");
+            std::printf("openck_engine 3.0.0-m6\n");
             return 0;
         }
         if (arg == "--headless-ticks") {

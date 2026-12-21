@@ -52,6 +52,7 @@ bool NpcAgent::Initialize(const NavMesh &navMesh, const NpcAgentConfig &config, 
     mHealth = 1.0f;
     mNeedsPath = true;
     mHasLineOfSight = false;
+    mSelfBody = BodyId{};
 
     if (!navMesh.IsBaked()) {
         if (error != nullptr)
@@ -96,7 +97,7 @@ bool NpcAgent::ComputeLineOfSight(const PhysicsWorld &physics, Vec3 target) cons
     const float dist = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
     if (dist <= 1.0e-4f)
         return true;
-    const RayHit hit = physics.CastRay(from, delta);
+    const RayHit hit = physics.CastRay(from, delta, mSelfBody);
     if (!hit.hit)
         return true;
     return hit.fraction >= 0.995f;
@@ -239,7 +240,7 @@ Vec3 NpcAgent::ChooseCoverGoal(Vec3 target, PhysicsWorld &physics) const
             const Vec3 eye{snapped.x, snapped.y + mConfig.eyeHeight, snapped.z};
             const Vec3 tgt{target.x, target.y + mConfig.targetHeight, target.z};
             const Vec3 delta{tgt.x - eye.x, tgt.y - eye.y, tgt.z - eye.z};
-            const RayHit hit = physics.CastRay(eye, delta);
+            const RayHit hit = physics.CastRay(eye, delta, mSelfBody);
             const bool blocked = hit.hit && hit.fraction < 0.995f;
             const float distToTarget = std::sqrt((snapped.x - target.x) * (snapped.x - target.x) +
                                                  (snapped.z - target.z) * (snapped.z - target.z));
@@ -266,12 +267,14 @@ void NpcAgent::EnterCoverRetreat(Vec3 target, PhysicsWorld &physics)
     mNeedsPath = !RequestPath(mGoal);
 }
 
-void NpcAgent::Update(float deltaSeconds, Vec3 targetPosition, bool targetAlive, PhysicsWorld &physics)
+void NpcAgent::Update(float deltaSeconds, Vec3 targetPosition, bool targetAlive, PhysicsWorld &physics,
+                      BodyId ignoreBody)
 {
     if (mNav == nullptr)
         return;
     if (!std::isfinite(deltaSeconds) || deltaSeconds < 0.0f)
         deltaSeconds = 0.0f;
+    mSelfBody = ignoreBody;
     mTargetAlive = targetAlive && Finite(targetPosition);
     const float distToTarget = mTargetAlive ? DistanceTo(targetPosition) : 1.0e9f;
     mHasLineOfSight = mTargetAlive && ComputeLineOfSight(physics, targetPosition);

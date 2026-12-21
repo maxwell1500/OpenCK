@@ -6,6 +6,7 @@
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Body/BodyFilter.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
 #include <Jolt/Physics/Body/BodyLock.h>
 #include <Jolt/Physics/Character/CharacterVirtual.h>
@@ -368,6 +369,22 @@ void PhysicsWorld::SetAngularVelocity(BodyId body, Vec3 velocity) {
     }
 }
 
+void PhysicsWorld::SetBodyPosition(BodyId body, Vec3 position) {
+    if (IsAdded(*mImpl, body)) {
+        mImpl->system.GetBodyInterface().SetPosition(JPH::BodyID(body.value), ToJoltR(position),
+                                                     JPH::EActivation::DontActivate);
+    }
+}
+
+void PhysicsWorld::RemoveBody(BodyId body) {
+    if (!IsAdded(*mImpl, body)) {
+        return;
+    }
+    JPH::BodyInterface &bodies = mImpl->system.GetBodyInterface();
+    bodies.RemoveBody(JPH::BodyID(body.value));
+    bodies.DestroyBody(JPH::BodyID(body.value));
+}
+
 bool PhysicsWorld::ApplyImpulse(BodyId body, Vec3 impulse) {
     if (!IsAdded(*mImpl, body) || !std::isfinite(impulse.x) || !std::isfinite(impulse.y) ||
         !std::isfinite(impulse.z)) {
@@ -385,14 +402,16 @@ bool PhysicsWorld::ApplyImpulse(BodyId body, Vec3 impulse) {
     return true;
 }
 
-RayHit PhysicsWorld::CastRay(Vec3 origin, Vec3 direction) const {
+RayHit PhysicsWorld::CastRay(Vec3 origin, Vec3 direction, BodyId ignoreBody) const {
     RayHit out;
     if (!IsNonZero(direction)) {
         return out;
     }
     const JPH::RRayCast ray(ToJoltR(origin), ToJolt(direction));
     JPH::RayCastResult result;
-    if (!mImpl->system.GetNarrowPhaseQuery().CastRay(ray, result)) {
+    const JPH::IgnoreSingleBodyFilter filter(JPH::BodyID(ignoreBody.value));
+    if (!mImpl->system.GetNarrowPhaseQuery().CastRay(ray, result, JPH::BroadPhaseLayerFilter{},
+                                                    JPH::ObjectLayerFilter{}, filter)) {
         return out;
     }
     const JPH::RVec3 hitPosition = ray.GetPointOnRay(result.mFraction);
@@ -560,6 +579,16 @@ void PhysicsWorld::SetCharacterInput(CharacterId character, const CharacterInput
     CharacterEntry &entry = *mImpl->characters[character.value];
     entry.input = input;
     entry.input.velocity.y = 0.0f;
+}
+
+void PhysicsWorld::SetCharacterPosition(CharacterId character, Vec3 position) {
+    if (!character.IsValid() || character.value >= mImpl->characters.size()) {
+        return;
+    }
+    CharacterEntry &entry = *mImpl->characters[character.value];
+    entry.character->SetPosition(ToJoltR(position));
+    entry.character->SetLinearVelocity(JPH::Vec3::sZero());
+    entry.input.velocity = {};
 }
 
 CharacterState PhysicsWorld::GetCharacterState(CharacterId character) const {

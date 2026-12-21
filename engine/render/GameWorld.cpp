@@ -270,7 +270,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
 void SyncDynamicInstances(GameWorld &world)
 {
     for (GameInstance &inst : world.cell.instances) {
-        if (!inst.dynamic || !inst.body.IsValid())
+        if (inst.collected || !inst.dynamic || !inst.body.IsValid())
             continue;
         const Vec3 bodyPos = world.physics.GetPosition(inst.body);
         const Quat bodyRot = world.physics.GetRotation(inst.body);

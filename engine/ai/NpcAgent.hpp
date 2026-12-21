@@ -50,7 +50,9 @@ class NpcAgent {
 public:
     // navMesh must outlive the agent. physics is only passed to Update for LOS/cover rays.
     bool Initialize(const NavMesh &navMesh, const NpcAgentConfig &config, std::string *error = nullptr);
-    void Update(float deltaSeconds, Vec3 targetPosition, bool targetAlive, PhysicsWorld &physics);
+    // ignoreBody skips the agent's own physics body when tracing LOS/cover rays.
+    void Update(float deltaSeconds, Vec3 targetPosition, bool targetAlive, PhysicsWorld &physics,
+                BodyId ignoreBody = {});
 
     NpcAgentState State() const { return mState; }
     const char *StateName() const { return NpcAgentStateName(mState); }
@@ -89,6 +91,7 @@ private:
     bool mNeedsPath = true;
     bool mHasLineOfSight = false;
     bool mTargetAlive = false;
+    BodyId mSelfBody;
 };
 
 } // namespace openck

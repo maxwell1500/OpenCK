@@ -27,6 +27,7 @@ struct GameInstance {
     std::string baseType;
     bool dynamic = false;
     bool bhkCollision = false;
+    bool collected = false; // pickups removed from the world after interaction
     Vec3 position{}; // engine-space model origin (updated from body when dynamic)
     Quat rotation{}; // engine-space model rotation
     BodyId body;
