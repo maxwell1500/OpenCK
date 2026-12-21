@@ -13,6 +13,17 @@
 
 namespace openck {
 
+struct EsmPartRef {
+    uint8_t part = 0;           // ARMO/CLOT INDX (PartReferenceType 0..26)
+    std::string maleEditorId;   // BNAM
+    std::string femaleEditorId; // CNAM
+};
+
+struct EsmNpcItem {
+    int32_t count = 0; // NPCO count
+    std::string itemEditorId;
+};
+
 struct EsmObject {
     uint32_t formId = 0;
     std::string type; // STAT, NPC_, DOOR, CONT, WEAP, ARMO, ALCH, AMMO, ...
@@ -20,6 +31,23 @@ struct EsmObject {
     std::string fullName;
     std::string modelPath;
     std::string raceEditorId; // TES3 RNAM (NPC_ race)
+    // TES3 NPC_ BNAM/KNAM/FLAG/NPCO.
+    std::string headEditorId;
+    std::string hairEditorId;
+    bool female = false;
+    std::vector<EsmNpcItem> inventory;
+    // TES3 ARMO/CLOT INDX + BNAM/CNAM body-part overrides.
+    std::vector<EsmPartRef> partRefs;
+};
+
+struct EsmBodyPart {
+    std::string editorId;
+    std::string modelPath;
+    std::string raceEditorId; // FNAM
+    uint8_t part = 0;         // BYDT[0] MeshPart 0..14
+    uint8_t vampire = 0;      // BYDT[1]
+    uint8_t flags = 0;        // BYDT[2]: 1 female, 2 not playable
+    uint8_t type = 0;         // BYDT[3]: 0 skin, 1 clothing, 2 armor
 };
 
 struct EsmRef {
@@ -94,9 +122,14 @@ struct EsmPlugin {
     std::vector<EsmLandData> inlineLands; // populated only by in-memory Parse()
     std::vector<EsmLandTexture> landTextures;
     std::unordered_map<int32_t, size_t> landTextureIndex;
+    std::vector<EsmBodyPart> bodyParts;
+    std::unordered_map<std::string, size_t> bodyPartIndex; // lowercase editor id
+    std::unordered_map<std::string, size_t> objectEditorIndex; // lowercase editor id
     std::string sourcePath; // set by LoadFile() for lazy LAND reads
 
     const EsmObject *FindObject(uint32_t formId) const;
+    const EsmObject *FindObjectByEditorId(const std::string &editorId) const;
+    const EsmBodyPart *FindBodyPart(const std::string &editorId) const;
     const EsmCell *FindCell(const std::string &editorId) const;
     const EsmCell *FindExteriorCell(int32_t gridX, int32_t gridY) const;
     const EsmLandRef *FindLandRef(int32_t gridX, int32_t gridY) const;

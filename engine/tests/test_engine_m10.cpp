@@ -871,7 +871,8 @@ void TestRealMorrowindSmoke()
         CHECK(world.esmRefCount > 300);
         CHECK(world.resolvedRefCount > 290);
         CHECK(world.skippedRefCount <= 20);
-        CHECK(world.placeholderNpcs >= 12);
+        CHECK(world.placeholderNpcs + world.assembledNpcs >= 12);
+        CHECK(world.assembledNpcs >= 12);
         CHECK(world.modelErrors.empty());
         CHECK(VerifyCellPlayer(world, error));
         if (!error.empty())
@@ -892,7 +893,12 @@ void TestRealMorrowindSmoke()
             if (!world.IsInActiveCell(inst) || inst.baseType != "NPC_")
                 continue;
             ++activeNpcs;
-            if (inst.modelIndex >= world.models.size())
+            if (inst.assembledCharacter) {
+                const CharacterInstance *ci = world.FindCharacterForInstance(inst);
+                if (ci == nullptr || ci->modelIndex >= world.characterModels.size() ||
+                    world.characterModels[ci->modelIndex].mesh.vertices.empty())
+                    npcModelsOk = false;
+            } else if (inst.modelIndex >= world.models.size())
                 npcModelsOk = false;
             else if (world.models[inst.modelIndex].nif.vertices.empty())
                 npcModelsOk = false;
@@ -942,6 +948,11 @@ void TestRealMorrowindSmoke()
             for (const GameInstance &inst : session.World().cell.instances) {
                 if (!session.World().IsInActiveCell(inst) || inst.baseType != "NPC_")
                     continue;
+                if (inst.assembledCharacter && session.World().FindCharacterForInstance(inst) != nullptr) {
+                    npcPos = inst.position;
+                    foundNpc = true;
+                    break;
+                }
                 if (inst.modelIndex < session.World().models.size() &&
                     session.World().models[inst.modelIndex].relativePath.rfind("__npc_placeholder__:", 0) == 0) {
                     npcPos = inst.position;

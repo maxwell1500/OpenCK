@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -135,6 +136,28 @@ namespace {
                     streamedRefs, streamedResolved, streamedSkipped);
         std::printf("nifs: models=%zu vertices=%zu triangles=%zu bhk_instances=%zu\n", world.models.size(),
                     totalVertices, totalTriangles, world.nifWithBhk);
+        size_t characterVertices = 0, characterTriangles = 0, characterShapes = 0, characterWeapons = 0,
+               characterShields = 0;
+        for (const openck::CharacterModel &cm : world.characterModels) {
+            characterVertices += cm.mesh.vertices.size();
+            characterTriangles += cm.mesh.indices.size() / 3u;
+            characterShapes += cm.mesh.shapes.size();
+            if (cm.hasWeapon)
+                ++characterWeapons;
+            if (cm.hasShield)
+                ++characterShields;
+        }
+        std::printf("characters: assembled=%zu fallback=%zu models=%zu vertices=%zu triangles=%zu shapes=%zu "
+                    "weapons=%zu shields=%zu anim_sets=%zu\n",
+                    world.assembledNpcs, world.placeholderNpcs, world.characterModels.size(), characterVertices,
+                    characterTriangles, characterShapes, characterWeapons, characterShields,
+                    world.characterAnimSets.size());
+        for (const auto &entry : world.characterAnimSets) {
+            const openck::CharacterAnimSet &set = entry.second;
+            std::printf("  anim[%s]: bones=%zu idle=%d walk=%d attack=%d dead=%d\n", set.kind.c_str(),
+                        set.skeleton.bones.size(), set.hasIdle ? 1 : 0, set.hasWalk ? 1 : 0,
+                        set.hasAttack ? 1 : 0, set.hasDead ? 1 : 0);
+        }
         size_t texturedTerrainShapes = 0;
         for (const openck::GameModel &model : world.models) {
             if (model.relativePath.rfind("__terrain__:", 0) != 0)
@@ -246,6 +269,9 @@ namespace {
         std::unordered_map<std::string, openck::RenderMesh> meshCache; // owns GPU buffers by model key
         std::vector<std::string> cachedKeys;
         std::vector<openck::RenderMesh> meshes; // aligned with world.models, shares ids with meshCache
+        std::unordered_map<std::string, openck::RenderMesh> characterMeshCache; // assembled character meshes by key
+        std::vector<std::string> cachedCharacterKeys;
+        std::vector<openck::RenderMesh> characterMeshes; // aligned with world.characterModels
         uint64_t uploadedRevision = 0;
         openck::AudioEngine audio;
         bool audioInitialized = false;
@@ -256,6 +282,10 @@ namespace {
             meshCache.clear();
             cachedKeys.clear();
             meshes.clear();
+            for (auto &entry : characterMeshCache) renderer.DestroyMesh(entry.second);
+            characterMeshCache.clear();
+            cachedCharacterKeys.clear();
+            characterMeshes.clear();
         };
 
         auto rebuildMeshes = [&](std::string &meshError) -> bool {
@@ -294,8 +324,106 @@ namespace {
             std::printf("mesh cache: uploaded=%zu removed=%zu resident=%zu\n", plan.uploadIndices.size(),
                         plan.removedKeys.size(), meshCache.size());
             cachedKeys = std::move(newKeys);
+
+            // Assembled character skinned meshes (multi-texture, incremental cache).
+            std::vector<std::string> newCharacterKeys;
+            newCharacterKeys.reserve(world.characterModels.size());
+            for (const openck::CharacterModel &model : world.characterModels)
+                newCharacterKeys.push_back(model.key);
+            const openck::MeshCachePlan charPlan = openck::PlanMeshCacheUpdate(cachedCharacterKeys, newCharacterKeys);
+            for (const std::string &removed : charPlan.removedKeys) {
+                auto it = characterMeshCache.find(removed);
+                if (it != characterMeshCache.end()) {
+                    renderer.DestroyMesh(it->second);
+                    characterMeshCache.erase(it);
+                }
+            }
+            characterMeshes.resize(world.characterModels.size());
+            for (size_t i = 0; i < world.characterModels.size(); ++i) {
+                auto it = characterMeshCache.find(newCharacterKeys[i]);
+                if (it == characterMeshCache.end()) {
+                    const openck::CharacterModel &model = world.characterModels[i];
+                    std::vector<openck::SkinnedVertex> skinnedVertices;
+                    skinnedVertices.reserve(model.mesh.vertices.size());
+                    for (size_t v = 0; v < model.mesh.vertices.size(); ++v) {
+                        openck::SkinnedVertex sv;
+                        sv.vertex = model.mesh.vertices[v];
+                        if (v < model.mesh.vertexSkin.size()) {
+                            for (int k = 0; k < 4; ++k) {
+                                sv.boneIndices[k] = model.mesh.vertexSkin[v].bone[k];
+                                sv.boneWeights[k] = model.mesh.vertexSkin[v].weight[k];
+                            }
+                        }
+                        skinnedVertices.push_back(sv);
+                    }
+                    std::vector<openck::SkinnedMeshRange> ranges;
+                    ranges.reserve(model.mesh.shapes.size());
+                    for (const openck::NifShape &shape : model.mesh.shapes) {
+                        openck::SkinnedMeshRange range;
+                        range.firstIndex = shape.firstIndex;
+                        range.indexCount = shape.indexCount;
+                        range.diffuseTexture = shape.diffuseTexture;
+                        ranges.push_back(std::move(range));
+                    }
+                    openck::RenderMesh mesh;
+                    if (!renderer.CreateSkinnedModelMesh(skinnedVertices, model.mesh.indices, ranges,
+                                                         world.manifest.dataDirPath, mesh, meshError,
+                                                         &world.bsaArchives)) {
+                        std::fprintf(stderr, "openck_engine: character mesh upload failed for '%s': %s\n",
+                                     model.key.c_str(), meshError.c_str());
+                        meshes.clear();
+                        return false;
+                    }
+                    it = characterMeshCache.emplace(newCharacterKeys[i], std::move(mesh)).first;
+                }
+                characterMeshes[i] = it->second;
+            }
+            std::printf("character mesh cache: uploaded=%zu removed=%zu resident=%zu\n",
+                        charPlan.uploadIndices.size(), charPlan.removedKeys.size(), characterMeshCache.size());
+            cachedCharacterKeys = std::move(newCharacterKeys);
             uploadedRevision = session.WorldRevision();
             return true;
+        };
+
+        auto buildSkinnedDraws = [&]() {
+            std::vector<openck::SkinnedDraw> draws;
+            openck::GameWorld &world = session.World();
+            for (const openck::GameInstance &inst : world.cell.instances) {
+                if (!inst.assembledCharacter || inst.collected)
+                    continue;
+                const openck::CharacterInstance *ci = world.FindCharacterForInstance(inst);
+                if (ci == nullptr || ci->modelIndex >= characterMeshes.size() ||
+                    ci->modelIndex >= world.characterModels.size())
+                    continue;
+                const openck::RenderMesh &mesh = characterMeshes[ci->modelIndex];
+                if (mesh.vao == 0 || !mesh.skinned)
+                    continue;
+                std::vector<openck::anim::Mat4> worldMats;
+                std::vector<openck::anim::Mat4> palette;
+                bool ok = false;
+                if (ci->anim)
+                    ok = ci->anim->EvaluatePalette(worldMats, palette);
+                if (!ok || palette.empty()) {
+                    const openck::CharacterAnimSet *set =
+                        world.FindCharacterAnimSet(world.characterModels[ci->modelIndex].skeletonKind);
+                    if (set == nullptr)
+                        continue;
+                    std::vector<openck::anim::Transform> local;
+                    local.reserve(set->skeleton.bones.size());
+                    for (const openck::anim::Bone &bone : set->skeleton.bones)
+                        local.push_back(bone.localBindPose);
+                    ok = set->skeleton.EvaluatePalette(local, worldMats, palette);
+                }
+                if (!ok || palette.empty())
+                    continue;
+                openck::SkinnedDraw draw;
+                draw.mesh = &mesh;
+                draw.position = inst.position;
+                draw.rotation = inst.rotation;
+                draw.bonePalette = std::move(palette);
+                draws.push_back(std::move(draw));
+            }
+            return draws;
         };
 
         auto cleanup = [&]() {
@@ -378,19 +506,61 @@ namespace {
                 camera.eye = {st.position.x, st.position.y + 1.5f, st.position.z};
                 camera.yaw = 0.0f;
                 camera.pitch = -0.04f;
+                // Frame an assembled character with a clear line of sight so the screenshot shows real bodies.
+                std::vector<const openck::GameInstance *> characterInstances;
+                for (const openck::GameInstance &inst : world.cell.instances) {
+                    if (inst.assembledCharacter && !inst.collected && world.IsInActiveCell(inst))
+                        characterInstances.push_back(&inst);
+                }
+                std::sort(characterInstances.begin(), characterInstances.end(),
+                          [&](const openck::GameInstance *a, const openck::GameInstance *b) {
+                              const float adx = a->position.x - st.position.x, adz = a->position.z - st.position.z;
+                              const float bdx = b->position.x - st.position.x, bdz = b->position.z - st.position.z;
+                              return adx * adx + adz * adz < bdx * bdx + bdz * bdz;
+                          });
+                bool cameraSet = false;
+                for (const openck::GameInstance *inst : characterInstances) {
+                    const openck::Vec3 target{inst->position.x, inst->position.y + 0.8f, inst->position.z};
+                    const float baseAngle = std::atan2(st.position.x - inst->position.x,
+                                                       st.position.z - inst->position.z);
+                    for (float radius : {2.6f, 3.2f, 3.8f}) {
+                        for (int step = 0; step < 8 && !cameraSet; ++step) {
+                            const int dirIndex = (step % 2 == 0) ? (step / 2) : -((step + 1) / 2);
+                            const float angle = baseAngle + float(dirIndex) * (3.14159265f / 4.0f);
+                            const openck::Vec3 eye{inst->position.x + std::sin(angle) * radius,
+                                                   inst->position.y + 0.95f,
+                                                   inst->position.z + std::cos(angle) * radius};
+                            const openck::Vec3 toEye{eye.x - target.x, eye.y - target.y, eye.z - target.z};
+                            const openck::RayHit hit = world.physics.CastRay(target, toEye, inst->body);
+                            if (hit.hit && hit.fraction < 0.96f)
+                                continue;
+                            camera.eye = eye;
+                            const openck::Vec3 dir{target.x - eye.x, target.y - eye.y, target.z - eye.z};
+                            camera.yaw = std::atan2(dir.x, -dir.z);
+                            camera.pitch = std::atan2(dir.y, std::sqrt(dir.x * dir.x + dir.z * dir.z));
+                            cameraSet = true;
+                            break;
+                        }
+                        if (cameraSet)
+                            break;
+                    }
+                    if (cameraSet)
+                        break;
+                }
                 camera.aspect = dh > 0 ? float(dw) / float(dh) : 1.0f;
-                renderer.RenderFrame(world, meshes, camera, dw, dh);
+                const std::vector<openck::SkinnedDraw> skinnedDraws = buildSkinnedDraws();
+                renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws);
                 glFinish();
                 const Uint64 benchFreq = SDL_GetPerformanceFrequency();
                 const Uint64 benchStart = SDL_GetPerformanceCounter();
                 constexpr int kBenchFrames = 30;
                 for (int i = 0; i < kBenchFrames; ++i)
-                    renderer.RenderFrame(world, meshes, camera, dw, dh);
+                    renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws);
                 glFinish();
                 const Uint64 benchEnd = SDL_GetPerformanceCounter();
                 const double avgFrameMs = double(benchEnd - benchStart) * 1000.0 /
                                           double(benchFreq ? benchFreq : 1) / double(kBenchFrames);
-                renderer.RenderFrame(world, meshes, camera, dw, dh);
+                renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws);
                 glFinish();
                 std::vector<unsigned char> pixels(size_t(dw) * size_t(dh) * 4u);
                 glPixelStorei(GL_PACK_ALIGNMENT, 1);
@@ -595,7 +765,8 @@ namespace {
                 camera.yaw = yaw;
                 camera.pitch = std::max(-1.5f, std::min(1.5f, pitch + session.RecoilOffset()));
                 camera.aspect = dh > 0 ? float(dw) / float(dh) : 1.0f;
-                renderer.RenderFrame(world, meshes, camera, dw, dh);
+                const std::vector<openck::SkinnedDraw> skinnedDraws = buildSkinnedDraws();
+                renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws);
 
                 ImGui_ImplOpenGL3_NewFrame();
                 ImGui_ImplSDL2_NewFrame();

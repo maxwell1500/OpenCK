@@ -1,0 +1,1093 @@
+#include "render/CharacterAssembly.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <set>
+#include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace openck {
+namespace {
+
+std::string LowerAscii(std::string s)
+{
+    for (char &c : s)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::string NormalizeRel(std::string rel)
+{
+    for (char &c : rel) {
+        if (c == '\\')
+            c = '/';
+    }
+    while (!rel.empty() && rel.front() == '/')
+        rel.erase(rel.begin());
+    return rel;
+}
+
+std::string TrimAscii(const std::string &s)
+{
+    size_t begin = 0, end = s.size();
+    while (begin < end && std::isspace(static_cast<unsigned char>(s[begin])))
+        ++begin;
+    while (end > begin && std::isspace(static_cast<unsigned char>(s[end - 1])))
+        --end;
+    return s.substr(begin, end - begin);
+}
+
+bool StartsWithCI(const std::string &s, const std::string &prefix)
+{
+    if (s.size() < prefix.size())
+        return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i])))
+            return false;
+    }
+    return true;
+}
+
+bool ReadFileBytes(const std::string &path, std::vector<uint8_t> &out)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(std::filesystem::u8path(path), ec))
+        return false;
+    std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
+    if (!file)
+        return false;
+    file.seekg(0, std::ios::end);
+    const std::streamoff length = file.tellg();
+    if (length <= 0 || length > 256ll * 1024ll * 1024ll)
+        return false;
+    file.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(length));
+    return static_cast<bool>(file.read(reinterpret_cast<char *>(out.data()), length));
+}
+
+bool LoadBytesFromWorld(const GameWorld &world, const std::string &modelRel, std::vector<uint8_t> &out,
+                        std::string &error)
+{
+    out.clear();
+    const std::string rel = NormalizeRel(modelRel);
+    const std::string dataDir = world.manifest.dataDirPath;
+    for (const std::string &candidate : {dataDir + "/" + rel, dataDir + "/meshes/" + rel}) {
+        if (ReadFileBytes(candidate, out))
+            return true;
+    }
+    std::vector<std::string> candidates;
+    candidates.push_back(rel);
+    if (rel.rfind("meshes/", 0) != 0)
+        candidates.push_back("meshes/" + rel);
+    for (const BsaReader &archive : world.bsaArchives) {
+        for (const std::string &candidate : candidates) {
+            if (archive.Extract(candidate, out, nullptr))
+                return true;
+        }
+    }
+    error = "missing NIF for character model '" + modelRel + "' (not found loose or in BSA archives)";
+    return false;
+}
+
+bool LoadPartModelIndex(GameWorld &world, const std::string &modelPath, size_t &outIndex, std::string &error)
+{
+    const std::string key = LowerAscii(NormalizeRel(modelPath));
+    const auto it = world.partModelCache.find(key);
+    if (it != world.partModelCache.end() && it->second < world.partModels.size()) {
+        outIndex = it->second;
+        return true;
+    }
+    std::vector<uint8_t> bytes;
+    if (!LoadBytesFromWorld(world, modelPath, bytes, error))
+        return false;
+    NifModel nif;
+    std::string parseError;
+    if (!NifReader::Parse(bytes.data(), bytes.size(), nif, parseError)) {
+        error = modelPath + ": " + parseError;
+        return false;
+    }
+    outIndex = world.partModels.size();
+    world.partModels.push_back(std::move(nif));
+    world.partModelCache[key] = outIndex;
+    return true;
+}
+
+int32_t FindBoneIndexCI(const anim::Skeleton &skeleton, const std::string &name)
+{
+    const std::string wanted = LowerAscii(name);
+    for (size_t i = 0; i < skeleton.bones.size(); ++i) {
+        if (LowerAscii(skeleton.bones[i].name) == wanted)
+            return static_cast<int32_t>(i);
+    }
+    return -1;
+}
+
+// ---- Skeleton + animation clip loading ----------------------------------------
+
+void BuildFallbackHumanoidSkeleton(anim::Skeleton &skel)
+{
+    skel.bones.clear();
+    auto add = [&](const char *name, const char *parent, Vec3 localTranslation) {
+        anim::Bone bone;
+        bone.name = name;
+        bone.localBindPose.translation = localTranslation;
+        if (parent != nullptr) {
+            for (size_t i = 0; i < skel.bones.size(); ++i) {
+                if (skel.bones[i].name == parent) {
+                    bone.parentIndex = static_cast<int32_t>(i);
+                    break;
+                }
+            }
+        }
+        skel.bones.push_back(std::move(bone));
+    };
+    add("Bip01", nullptr, {0.0f, 0.76f, 0.0f});
+    add("Head", "Bip01", {0.0f, 0.46f, 0.0f});
+    add("Neck", "Bip01", {0.0f, 0.36f, 0.0f});
+    add("Chest", "Bip01", {0.0f, 0.22f, 0.0f});
+    add("Groin", "Bip01", {0.0f, -0.04f, 0.0f});
+    add("Right Clavicle", "Bip01", {0.06f, 0.28f, 0.0f});
+    add("Left Clavicle", "Bip01", {-0.06f, 0.28f, 0.0f});
+    add("Right Upper Arm", "Bip01", {0.18f, 0.24f, 0.0f});
+    add("Left Upper Arm", "Bip01", {-0.18f, 0.24f, 0.0f});
+    add("Right Forearm", "Bip01", {0.26f, 0.18f, 0.0f});
+    add("Left Forearm", "Bip01", {-0.26f, 0.18f, 0.0f});
+    add("Right Wrist", "Bip01", {0.32f, 0.14f, 0.0f});
+    add("Left Wrist", "Bip01", {-0.32f, 0.14f, 0.0f});
+    add("Right Hand", "Bip01", {0.36f, 0.10f, 0.0f});
+    add("Left Hand", "Bip01", {-0.36f, 0.10f, 0.0f});
+    add("Weapon Bone", "Right Hand", {0.0f, 0.0f, 0.0f});
+    add("Shield Bone", "Left Hand", {0.0f, 0.0f, 0.0f});
+    add("Right Upper Leg", "Bip01", {0.10f, -0.12f, 0.0f});
+    add("Left Upper Leg", "Bip01", {-0.10f, -0.12f, 0.0f});
+    add("Right Knee", "Bip01", {0.10f, -0.36f, 0.0f});
+    add("Left Knee", "Bip01", {-0.10f, -0.36f, 0.0f});
+    add("Right Ankle", "Bip01", {0.10f, -0.60f, 0.0f});
+    add("Left Ankle", "Bip01", {-0.10f, -0.60f, 0.0f});
+    add("Right Foot", "Bip01", {0.10f, -0.72f, 0.0f});
+    add("Left Foot", "Bip01", {-0.10f, -0.72f, 0.0f});
+    add("Tail", "Bip01", {0.0f, -0.06f, 0.18f});
+    skel.ComputeBindPose(nullptr);
+}
+
+bool BuildSkeletonFromNif(const NifModel &nif, anim::Skeleton &outSkeleton, std::string *error)
+{
+    if (nif.skeleton.empty()) {
+        if (error != nullptr)
+            *error = "NIF has no skeleton nodes";
+        return false;
+    }
+    if (nif.skeleton.size() > 64) {
+        if (error != nullptr)
+            *error = "skeleton exceeds 64 bones";
+        return false;
+    }
+    anim::Skeleton skel;
+    skel.bones.reserve(nif.skeleton.size());
+    for (const NifBone &nb : nif.skeleton) {
+        anim::Bone bone;
+        bone.name = nb.name;
+        bone.parentIndex = nb.parentIndex;
+        bone.localBindPose.translation = nb.translation;
+        bone.localBindPose.rotation = nb.rotation;
+        bone.localBindPose.scale = {nb.scale, nb.scale, nb.scale};
+        skel.bones.push_back(std::move(bone));
+    }
+    if (!skel.ComputeBindPose(error))
+        return false;
+    outSkeleton = std::move(skel);
+    return true;
+}
+
+bool LoadSkeletonFromWorld(const GameWorld &world, const std::string &relPath, anim::Skeleton &outSkeleton,
+                           std::string *error)
+{
+    std::vector<uint8_t> bytes;
+    std::string loadError;
+    if (!LoadBytesFromWorld(world, relPath, bytes, loadError)) {
+        if (error != nullptr)
+            *error = loadError;
+        return false;
+    }
+    NifModel nif;
+    std::string parseError;
+    if (!NifReader::Parse(bytes.data(), bytes.size(), nif, parseError)) {
+        if (error != nullptr)
+            *error = relPath + ": " + parseError;
+        return false;
+    }
+    return BuildSkeletonFromNif(nif, outSkeleton, error);
+}
+
+struct KfEvent {
+    std::string label; // lowercase
+    std::string key;   // lowercase
+    float time = 0.0f;
+};
+
+std::vector<KfEvent> ParseKfEvents(const std::vector<NifKfTextKey> &keys)
+{
+    std::vector<KfEvent> events;
+    for (const NifKfTextKey &textKey : keys) {
+        size_t start = 0;
+        while (start <= textKey.text.size()) {
+            size_t end = start;
+            while (end < textKey.text.size() && textKey.text[end] != '\r' && textKey.text[end] != '\n')
+                ++end;
+            const std::string line = TrimAscii(textKey.text.substr(start, end - start));
+            if (!line.empty()) {
+                const size_t colon = line.find(':');
+                if (colon != std::string::npos) {
+                    const std::string label = LowerAscii(TrimAscii(line.substr(0, colon)));
+                    const std::string key = LowerAscii(TrimAscii(line.substr(colon + 1)));
+                    if (label != "soundgen" && !label.empty() && !key.empty())
+                        events.push_back(KfEvent{label, key, textKey.time});
+                }
+            }
+            if (end >= textKey.text.size())
+                break;
+            start = end + 1;
+        }
+    }
+    return events;
+}
+
+bool FindEventTime(const std::vector<KfEvent> &events, const std::string &label, const std::string &key,
+                   float &outTime)
+{
+    for (const KfEvent &event : events) {
+        if (event.label == label && event.key == key) {
+            outTime = event.time;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool FindFirstEventTime(const std::vector<KfEvent> &events, const std::string &label,
+                        const std::vector<std::string> &keys, float &outTime)
+{
+    for (const std::string &key : keys) {
+        if (FindEventTime(events, label, key, outTime))
+            return true;
+    }
+    return false;
+}
+
+template <typename Key>
+std::vector<Key> TrimKeys(const std::vector<Key> &keys, float start, float end)
+{
+    std::vector<Key> out;
+    if (keys.empty())
+        return out;
+    size_t firstGe = 0;
+    while (firstGe < keys.size() && keys[firstGe].time < start)
+        ++firstGe;
+    size_t lastLe = 0;
+    bool foundLe = false;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (keys[i].time <= end) {
+            lastLe = i;
+            foundLe = true;
+        }
+    }
+    size_t begin = firstGe > 0 ? firstGe - 1 : 0;
+    if (firstGe >= keys.size())
+        begin = keys.size() - 1;
+    size_t finish = foundLe ? lastLe : 0;
+    if (foundLe && finish + 1 < keys.size())
+        ++finish;
+    if (begin > finish)
+        begin = finish;
+    out.reserve(finish - begin + 1);
+    for (size_t i = begin; i <= finish; ++i) {
+        Key key = keys[i];
+        key.time -= start;
+        out.push_back(key);
+    }
+    return out;
+}
+
+anim::AnimationClip BuildClipFromSequence(const NifSequence &seq, const anim::Skeleton &skeleton,
+                                          const std::string &name, float start, float end, bool loop)
+{
+    anim::AnimationClip clip;
+    clip.name = name;
+    clip.loop = loop;
+    clip.duration = std::max(0.0f, end - start);
+    if (!(end > start))
+        return clip;
+    for (const NifKfTrack &src : seq.tracks) {
+        const int32_t boneIndex = FindBoneIndexCI(skeleton, src.targetName);
+        if (boneIndex < 0)
+            continue;
+        anim::BoneTrack dst;
+        dst.boneIndex = boneIndex;
+        for (const NifKfTranslationKey &key : TrimKeys(src.translations, start, end)) {
+            anim::TranslationKey out;
+            out.time = key.time;
+            out.value = key.value;
+            dst.translation.push_back(out);
+        }
+        for (const NifKfRotationKey &key : TrimKeys(src.rotations, start, end)) {
+            anim::RotationKey out;
+            out.time = key.time;
+            out.value = key.value;
+            dst.rotation.push_back(out);
+        }
+        for (const NifKfScaleKey &key : TrimKeys(src.scales, start, end)) {
+            anim::ScaleKey out;
+            out.time = key.time;
+            out.value = {key.value, key.value, key.value};
+            dst.scale.push_back(out);
+        }
+        if (!dst.translation.empty() || !dst.rotation.empty() || !dst.scale.empty())
+            clip.tracks.push_back(std::move(dst));
+    }
+    return clip;
+}
+
+bool BuildNamedClip(const NifSequence &seq, const anim::Skeleton &skeleton, const std::string &label,
+                    const std::vector<std::string> &startKeys, const std::vector<std::string> &endKeys,
+                    const std::string &name, bool loop, anim::AnimationClip &out)
+{
+    const std::vector<KfEvent> events = ParseKfEvents(seq.textKeys);
+    float start = 0.0f, end = 0.0f;
+    if (!FindFirstEventTime(events, label, startKeys, start))
+        return false;
+    if (!FindFirstEventTime(events, label, endKeys, end))
+        return false;
+    if (!(end > start))
+        return false;
+    anim::AnimationClip clip = BuildClipFromSequence(seq, skeleton, name, start, end, loop);
+    if (clip.tracks.empty())
+        return false;
+    out = std::move(clip);
+    return true;
+}
+
+void FillCharacterClips(const NifSequence &seq, CharacterAnimSet &set)
+{
+    set.hasIdle = BuildNamedClip(seq, set.skeleton, "idle", {"start"}, {"stop"}, anim::AnimStateMachine::Idle, true,
+                                 set.idle);
+    set.hasWalk = BuildNamedClip(seq, set.skeleton, "walkforward", {"loop start", "start"}, {"loop stop", "stop"},
+                                 anim::AnimStateMachine::Walk, true, set.walk);
+    set.hasAttack = BuildNamedClip(seq, set.skeleton, "weapononehand", {"slash start"},
+                                   {"slash medium follow stop", "slash large follow stop", "slash small follow stop",
+                                    "slash stop", "stop"},
+                                   anim::AnimStateMachine::Attack, false, set.attack);
+    if (!set.hasAttack)
+        set.hasAttack = BuildNamedClip(seq, set.skeleton, "handtohand", {"slash start"},
+                                       {"slash medium follow stop", "slash large follow stop",
+                                        "slash small follow stop", "slash stop", "stop"},
+                                       anim::AnimStateMachine::Attack, false, set.attack);
+    set.hasDead = BuildNamedClip(seq, set.skeleton, "death1", {"start"}, {"stop"}, anim::AnimStateMachine::Dead,
+                                 false, set.dead);
+}
+
+void MergeWalkOverride(anim::AnimationClip &base, const anim::AnimationClip &overrideClip)
+{
+    std::vector<anim::BoneTrack> merged = base.tracks;
+    for (const anim::BoneTrack &ov : overrideClip.tracks) {
+        bool replaced = false;
+        for (anim::BoneTrack &bt : merged) {
+            if (bt.boneIndex == ov.boneIndex) {
+                bt = ov;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced)
+            merged.push_back(ov);
+    }
+    base.tracks = std::move(merged);
+    base.duration = overrideClip.duration;
+    base.loop = overrideClip.loop;
+}
+
+bool LoadKfFromWorld(const GameWorld &world, const std::string &relPath, NifSequence &out, std::string *error)
+{
+    std::vector<uint8_t> bytes;
+    std::string loadError;
+    if (!LoadBytesFromWorld(world, relPath, bytes, loadError)) {
+        if (error != nullptr)
+            *error = loadError;
+        return false;
+    }
+    std::string parseError;
+    if (!NifReader::ParseKf(bytes.data(), bytes.size(), out, parseError)) {
+        if (error != nullptr)
+            *error = relPath + ": " + parseError;
+        return false;
+    }
+    return true;
+}
+
+// ---- Body-part slot tables ----------------------------------------------------
+
+struct SlotBone {
+    const char *attachBone;
+    const char *filter;
+};
+
+const SlotBone kSlotBones[27] = {
+    {"Head", "Head"},                     // 0 PRT_Head
+    {"Head", "Hair"},                     // 1 PRT_Hair
+    {"Neck", "Neck"},                     // 2 PRT_Neck
+    {"Chest", "Chest"},                   // 3 PRT_Cuirass
+    {"Groin", "Groin"},                   // 4 PRT_Groin
+    {"Groin", "Groin"},                   // 5 PRT_Skirt
+    {"Right Hand", "Right Hand"},         // 6 PRT_RHand
+    {"Left Hand", "Left Hand"},           // 7 PRT_LHand
+    {"Right Wrist", "Right Wrist"},       // 8 PRT_RWrist
+    {"Left Wrist", "Left Wrist"},         // 9 PRT_LWrist
+    {"Shield Bone", "Shield Bone"},       // 10 PRT_Shield
+    {"Right Forearm", "Right Forearm"},   // 11 PRT_RForearm
+    {"Left Forearm", "Left Forearm"},     // 12 PRT_LForearm
+    {"Right Upper Arm", "Right Upper Arm"}, // 13 PRT_RUpperarm
+    {"Left Upper Arm", "Left Upper Arm"},   // 14 PRT_LUpperarm
+    {"Right Foot", "Right Foot"},         // 15 PRT_RFoot
+    {"Left Foot", "Left Foot"},           // 16 PRT_LFoot
+    {"Right Ankle", "Right Ankle"},       // 17 PRT_RAnkle
+    {"Left Ankle", "Left Ankle"},         // 18 PRT_LAnkle
+    {"Right Knee", "Right Knee"},         // 19 PRT_RKnee
+    {"Left Knee", "Left Knee"},           // 20 PRT_LKnee
+    {"Right Upper Leg", "Right Upper Leg"}, // 21 PRT_RLeg
+    {"Left Upper Leg", "Left Upper Leg"},   // 22 PRT_LLeg
+    {"Right Clavicle", "Right Clavicle"}, // 23 PRT_RPauldron
+    {"Left Clavicle", "Left Clavicle"},   // 24 PRT_LPauldron
+    {"Weapon Bone", "Weapon Bone"},       // 25 PRT_Weapon
+    {"Tail", "Tail"},                     // 26 PRT_Tail
+};
+
+// PartReferenceType (27 armor slots) -> BodyPart::MeshPart (15 body parts); -1 = no base skin.
+int MeshPartForSlot(int slot)
+{
+    static const int kMap[27] = {
+        0,  // Head
+        1,  // Hair
+        2,  // Neck
+        3,  // Cuirass -> Chest
+        4,  // Groin
+        4,  // Skirt -> Groin
+        5,  // RHand -> Hand
+        5,  // LHand -> Hand
+        6,  // RWrist -> Wrist
+        6,  // LWrist -> Wrist
+        10, // Shield (no skin part)
+        7,  // RForearm -> Forearm
+        7,  // LForearm -> Forearm
+        8,  // RUpperarm -> Upperarm
+        8,  // LUpperarm -> Upperarm
+        9,  // RFoot -> Foot
+        9,  // LFoot -> Foot
+        10, // RAnkle -> Ankle
+        10, // LAnkle -> Ankle
+        11, // RKnee -> Knee
+        11, // LKnee -> Knee
+        12, // RLeg -> Upperleg
+        12, // LLeg -> Upperleg
+        13, // RPauldron -> Clavicle
+        13, // LPauldron -> Clavicle
+        -1, // Weapon
+        14, // Tail
+    };
+    return kMap[slot];
+}
+
+bool IsBeastRace(const std::string &race)
+{
+    const std::string lower = LowerAscii(race);
+    return lower == "argonian" || lower == "khajiit";
+}
+
+const EsmBodyPart *FindSkinBodyPart(const EsmPlugin &esm, const std::string &race, bool female, int meshPart)
+{
+    const std::string wantedRace = LowerAscii(race);
+    auto matches = [&](const EsmBodyPart &bp, bool wantFemale) {
+        if (bp.type != 0 || bp.vampire != 0 || (bp.flags & 2u) != 0)
+            return false;
+        if (bp.part != meshPart)
+            return false;
+        if (LowerAscii(bp.raceEditorId) != wantedRace)
+            return false;
+        if (LowerAscii(bp.editorId).find("1st") != std::string::npos)
+            return false;
+        if (LowerAscii(bp.modelPath).find("1st") != std::string::npos)
+            return false;
+        return ((bp.flags & 1u) != 0) == wantFemale;
+    };
+    for (const EsmBodyPart &bp : esm.bodyParts) {
+        if (matches(bp, female) && !bp.modelPath.empty())
+            return &bp;
+    }
+    if (female) {
+        // Male body parts are the retail fallback for female races missing a skin part.
+        for (const EsmBodyPart &bp : esm.bodyParts) {
+            if (matches(bp, false) && !bp.modelPath.empty())
+                return &bp;
+        }
+    }
+    return nullptr;
+}
+
+bool ShapeMatchesFilter(const NifShape &shape, const std::string &filter)
+{
+    if (StartsWithCI(shape.name, filter) || StartsWithCI(shape.name, "tri " + filter))
+        return true;
+    for (const std::string &node : shape.nodePath) {
+        if (StartsWithCI(node, filter))
+            return true;
+    }
+    return false;
+}
+
+Vec3 AddVec(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+Vec3 MulVec(Vec3 a, float s) { return {a.x * s, a.y * s, a.z * s}; }
+Vec3 DivVec(Vec3 a, float s) { return s != 0.0f ? Vec3{a.x / s, a.y / s, a.z / s} : Vec3{}; }
+Vec3 NormalizeVec(Vec3 v)
+{
+    const float len = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+    if (len <= 1.0e-8f)
+        return {0.0f, 1.0f, 0.0f};
+    return {v.x / len, v.y / len, v.z / len};
+}
+
+bool MergePartModel(GameWorld &world, const CharacterAnimSet &animSet, const std::vector<anim::Mat4> &bindWorld,
+                    const std::string &modelPath, const std::string &attachBone, const std::string &filter,
+                    CharacterModel &cm, std::unordered_set<std::string> &usedModels, std::string &error)
+{
+    size_t partIndex = 0;
+    if (!LoadPartModelIndex(world, modelPath, partIndex, error))
+        return false;
+    const NifModel &part = world.partModels[partIndex];
+    const int32_t attachBoneIdx = FindBoneIndexCI(animSet.skeleton, attachBone);
+    if (attachBoneIdx < 0)
+        return true; // bone absent from this skeleton kind (e.g. Tail on humanoids)
+    const bool mirrorLeft = LowerAscii(attachBone).find("left") != std::string::npos;
+    bool partHasSkinned = false;
+    for (const NifShape &shape : part.shapes) {
+        if (shape.skinIndex >= 0)
+            partHasSkinned = true;
+    }
+    bool mergedAny = false;
+
+    auto appendShape = [&](const NifShape &shape, bool skinned) {
+        if (shape.firstVertex + shape.vertexCount > part.vertices.size())
+            return;
+        if (shape.firstIndex + shape.indexCount > part.indices.size())
+            return;
+        if (shape.indexCount == 0 || shape.indexCount % 3u != 0)
+            return;
+        // Part indices are global into part.vertices; validate before appending any vertices.
+        for (uint32_t k = 0; k < shape.indexCount; ++k) {
+            const uint32_t globalIndex = part.indices[shape.firstIndex + k];
+            if (globalIndex < shape.firstVertex || globalIndex - shape.firstVertex >= shape.vertexCount)
+                return;
+        }
+        const uint32_t baseVertex = static_cast<uint32_t>(cm.mesh.vertices.size());
+        if (skinned) {
+            const NifShapeSkin &skin = part.shapeSkins[static_cast<size_t>(shape.skinIndex)];
+            for (uint32_t vi = 0; vi < shape.vertexCount; ++vi) {
+                const NifVertex &src = part.vertices[shape.firstVertex + vi];
+                const Vec3 rawP{src.px, src.py, src.pz};
+                const Vec3 rawN{src.nx, src.ny, src.nz};
+                Vec3 modelP{};
+                Vec3 modelN{};
+                std::array<uint32_t, 4> boneIdx = {0, 0, 0, 0};
+                std::array<float, 4> boneW = {0.0f, 0.0f, 0.0f, 0.0f};
+                float weightSum = 0.0f;
+                if (vi < skin.boneIndices.size() && vi < skin.boneWeights.size()) {
+                    for (int k = 0; k < 4; ++k) {
+                        const float w = skin.boneWeights[vi][k];
+                        if (!(w > 0.0f))
+                            continue;
+                        const uint32_t localBone = skin.boneIndices[vi][k];
+                        if (localBone >= skin.bones.size())
+                            continue;
+                        const NifSkinBone &nb = skin.bones[localBone];
+                        int32_t masterBone = attachBoneIdx;
+                        if (nb.skeletonBone < part.skeleton.size()) {
+                            const int32_t found = FindBoneIndexCI(animSet.skeleton, part.skeleton[nb.skeletonBone].name);
+                            if (found >= 0)
+                                masterBone = found;
+                        }
+                        const anim::Mat4 invBind = anim::Mat4::FromTRS(
+                            nb.inverseBindTranslation, nb.inverseBindRotation,
+                            {nb.inverseBindScale, nb.inverseBindScale, nb.inverseBindScale});
+                        const anim::Mat4 m = bindWorld[static_cast<size_t>(masterBone)] * invBind;
+                        modelP = AddVec(modelP, MulVec(m.TransformPoint(rawP), w));
+                        modelN = AddVec(modelN, MulVec(m.TransformDirection(rawN), w));
+                        int slot = -1;
+                        for (int q = 0; q < 4; ++q) {
+                            if (boneW[q] > 0.0f && boneIdx[q] == static_cast<uint32_t>(masterBone)) {
+                                slot = q;
+                                break;
+                            }
+                        }
+                        if (slot < 0) {
+                            for (int q = 0; q < 4; ++q) {
+                                if (boneW[q] <= 0.0f) {
+                                    slot = q;
+                                    break;
+                                }
+                            }
+                        }
+                        if (slot >= 0) {
+                            boneIdx[static_cast<size_t>(slot)] = static_cast<uint32_t>(masterBone);
+                            boneW[static_cast<size_t>(slot)] += w;
+                        }
+                        weightSum += w;
+                    }
+                }
+                if (weightSum <= 1.0e-8f) {
+                    const anim::Mat4 m = bindWorld[static_cast<size_t>(attachBoneIdx)];
+                    modelP = m.TransformPoint(rawP);
+                    modelN = m.TransformDirection(rawN);
+                    boneIdx = {static_cast<uint32_t>(attachBoneIdx), 0, 0, 0};
+                    boneW = {1.0f, 0.0f, 0.0f, 0.0f};
+                } else {
+                    modelP = DivVec(modelP, weightSum);
+                    for (float &w : boneW)
+                        w /= weightSum;
+                }
+                const Vec3 nn = NormalizeVec(modelN);
+                NifVertex v = src;
+                v.px = modelP.x;
+                v.py = modelP.y;
+                v.pz = modelP.z;
+                v.nx = nn.x;
+                v.ny = nn.y;
+                v.nz = nn.z;
+                cm.mesh.vertices.push_back(v);
+                NifVertexSkin vs;
+                vs.bone = boneIdx;
+                vs.weight = boneW;
+                cm.mesh.vertexSkin.push_back(vs);
+            }
+        } else {
+            const anim::Mat4 m = bindWorld[static_cast<size_t>(attachBoneIdx)];
+            for (uint32_t vi = 0; vi < shape.vertexCount; ++vi) {
+                NifVertex v = part.vertices[shape.firstVertex + vi];
+                Vec3 p{v.px, v.py, v.pz};
+                Vec3 n{v.nx, v.ny, v.nz};
+                if (mirrorLeft) {
+                    p.x = -p.x;
+                    n.x = -n.x;
+                }
+                const Vec3 mp = m.TransformPoint(p);
+                const Vec3 mn = NormalizeVec(m.TransformDirection(n));
+                v.px = mp.x;
+                v.py = mp.y;
+                v.pz = mp.z;
+                v.nx = mn.x;
+                v.ny = mn.y;
+                v.nz = mn.z;
+                cm.mesh.vertices.push_back(v);
+                NifVertexSkin vs;
+                vs.bone = {static_cast<uint32_t>(attachBoneIdx), 0, 0, 0};
+                vs.weight = {1.0f, 0.0f, 0.0f, 0.0f};
+                cm.mesh.vertexSkin.push_back(vs);
+            }
+        }
+        NifShape outShape;
+        outShape.name = shape.name;
+        outShape.diffuseTexture = shape.diffuseTexture;
+        outShape.firstIndex = static_cast<uint32_t>(cm.mesh.indices.size());
+        outShape.firstVertex = baseVertex;
+        outShape.vertexCount = shape.vertexCount;
+        outShape.nodePath = shape.nodePath;
+        for (uint32_t k = 0; k < shape.indexCount; ++k) {
+            const uint32_t globalIndex = part.indices[shape.firstIndex + k];
+            cm.mesh.indices.push_back(baseVertex + (globalIndex - shape.firstVertex));
+        }
+        outShape.indexCount = static_cast<uint32_t>(cm.mesh.indices.size()) - outShape.firstIndex;
+        if (outShape.indexCount > 0) {
+            cm.mesh.shapes.push_back(std::move(outShape));
+            mergedAny = true;
+        }
+    };
+
+    for (const NifShape &shape : part.shapes) {
+        if (shape.skinIndex < 0)
+            continue;
+        if (shape.skinIndex >= static_cast<int32_t>(part.shapeSkins.size()))
+            continue;
+        if (!ShapeMatchesFilter(shape, filter))
+            continue;
+        appendShape(shape, true);
+    }
+    if (!partHasSkinned) {
+        for (const NifShape &shape : part.shapes)
+            appendShape(shape, false);
+    }
+    if (mergedAny) {
+        const std::string key = LowerAscii(NormalizeRel(modelPath));
+        if (usedModels.insert(key).second)
+            cm.partModels.push_back(modelPath);
+    }
+    return true;
+}
+
+} // namespace
+
+// ---- Public API ---------------------------------------------------------------
+
+const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::string &skeletonKind)
+{
+    const std::string kind = LowerAscii(skeletonKind);
+    const auto existing = world.characterAnimSets.find(kind);
+    if (existing != world.characterAnimSets.end())
+        return &existing->second;
+
+    if (kind == "male" || kind == "female") {
+        anim::Skeleton skeleton;
+        std::string error;
+        if (!LoadSkeletonFromWorld(world, "meshes/xbase_anim.nif", skeleton, &error))
+            BuildFallbackHumanoidSkeleton(skeleton);
+        NifSequence baseSeq;
+        const bool haveBaseKf = LoadKfFromWorld(world, "meshes/xbase_anim.kf", baseSeq, nullptr);
+
+        CharacterAnimSet maleSet;
+        maleSet.kind = "male";
+        maleSet.skeleton = skeleton;
+        if (haveBaseKf)
+            FillCharacterClips(baseSeq, maleSet);
+
+        CharacterAnimSet femaleSet;
+        femaleSet.kind = "female";
+        femaleSet.skeleton = skeleton;
+        femaleSet.idle = maleSet.idle;
+        femaleSet.walk = maleSet.walk;
+        femaleSet.attack = maleSet.attack;
+        femaleSet.dead = maleSet.dead;
+        femaleSet.hasIdle = maleSet.hasIdle;
+        femaleSet.hasWalk = maleSet.hasWalk;
+        femaleSet.hasAttack = maleSet.hasAttack;
+        femaleSet.hasDead = maleSet.hasDead;
+
+        NifSequence femaleSeq;
+        if (LoadKfFromWorld(world, "meshes/xbase_anim_female.kf", femaleSeq, nullptr)) {
+            anim::AnimationClip overrideWalk;
+            if (BuildNamedClip(femaleSeq, skeleton, "walkforward", {"loop start", "start"}, {"loop stop", "stop"},
+                               anim::AnimStateMachine::Walk, true, overrideWalk)) {
+                if (femaleSet.hasWalk)
+                    MergeWalkOverride(femaleSet.walk, overrideWalk);
+                else {
+                    femaleSet.walk = std::move(overrideWalk);
+                    femaleSet.hasWalk = true;
+                }
+            }
+        }
+        world.characterAnimSets.emplace("male", std::move(maleSet));
+        world.characterAnimSets.emplace("female", std::move(femaleSet));
+        return &world.characterAnimSets.at(kind);
+    }
+
+    CharacterAnimSet set;
+    set.kind = kind;
+    std::string error;
+    if (!LoadSkeletonFromWorld(world, "meshes/xbase_animkna.nif", set.skeleton, &error)) {
+        if (!LoadSkeletonFromWorld(world, "meshes/xbase_anim.nif", set.skeleton, &error))
+            BuildFallbackHumanoidSkeleton(set.skeleton);
+    }
+    NifSequence seq;
+    if (LoadKfFromWorld(world, "meshes/xbase_animkna.kf", seq, nullptr))
+        FillCharacterClips(seq, set);
+    const auto inserted = world.characterAnimSets.emplace(kind, std::move(set));
+    return &inserted.first->second;
+}
+
+long long EnsureCharacterModel(GameWorld &world, const EsmObject &npcBase, std::string *error)
+{
+    if (npcBase.type != "NPC_")
+        return -1;
+    const std::string cacheKey = LowerAscii(npcBase.editorId);
+    const auto cacheIt = world.characterModelCache.find(cacheKey);
+    if (cacheIt != world.characterModelCache.end() && cacheIt->second < world.characterModels.size())
+        return static_cast<long long>(cacheIt->second);
+
+    const bool female = npcBase.female;
+    const std::string skeletonKind = IsBeastRace(npcBase.raceEditorId) ? "beast" : (female ? "female" : "male");
+    const CharacterAnimSet *animSet = EnsureCharacterAnimSet(world, skeletonKind);
+    if (animSet == nullptr || animSet->skeleton.bones.empty()) {
+        if (error != nullptr)
+            *error = "no character skeleton for race '" + npcBase.raceEditorId + "'";
+        return -1;
+    }
+    std::vector<anim::Transform> bindLocal(animSet->skeleton.bones.size());
+    for (size_t i = 0; i < animSet->skeleton.bones.size(); ++i)
+        bindLocal[i] = animSet->skeleton.bones[i].localBindPose;
+    std::vector<anim::Mat4> bindWorld;
+    if (!animSet->skeleton.EvaluateWorld(bindLocal, bindWorld, nullptr)) {
+        if (error != nullptr)
+            *error = "character bind pose evaluation failed";
+        return -1;
+    }
+
+    struct SlotChoice {
+        const EsmBodyPart *body = nullptr;
+        std::string explicitModel;
+        bool cleared = false;
+    };
+    std::array<SlotChoice, 27> slots{};
+
+    for (int slot = 0; slot < 27; ++slot) {
+        if (slot == 10 || slot == 25)
+            continue;
+        const int meshPart = MeshPartForSlot(slot);
+        if (meshPart < 0)
+            continue;
+        const EsmBodyPart *bp = nullptr;
+        if (slot == 0 && !npcBase.headEditorId.empty())
+            bp = world.esm.FindBodyPart(npcBase.headEditorId);
+        else if (slot == 1 && !npcBase.hairEditorId.empty())
+            bp = world.esm.FindBodyPart(npcBase.hairEditorId);
+        if (bp == nullptr)
+            bp = FindSkinBodyPart(world.esm, npcBase.raceEditorId, female, meshPart);
+        if (bp != nullptr)
+            slots[static_cast<size_t>(slot)].body = bp;
+    }
+    // Base skin mesh parts 0..12 (head/hair/neck/chest/groin/hand/wrist/forearm/upperarm/foot/ankle/knee/upperleg)
+    // are required; a missing race/gender part falls back to the procedural placeholder.
+    for (int meshPart = 0; meshPart <= 12; ++meshPart) {
+        bool found = false;
+        for (int slot = 0; slot < 27 && !found; ++slot) {
+            if (MeshPartForSlot(slot) == meshPart && slots[static_cast<size_t>(slot)].body != nullptr)
+                found = true;
+        }
+        if (!found) {
+            if (error != nullptr)
+                *error = "missing skin body part " + std::to_string(meshPart) + " for race '" +
+                         npcBase.raceEditorId + "'";
+            return -1;
+        }
+    }
+
+    bool hasWeapon = false;
+    bool hasShield = false;
+    std::string weaponModel;
+    std::string shieldModel;
+    for (const EsmNpcItem &item : npcBase.inventory) {
+        if (item.count <= 0 || item.itemEditorId.empty())
+            continue;
+        const EsmObject *obj = world.esm.FindObjectByEditorId(item.itemEditorId);
+        if (obj == nullptr)
+            continue;
+        if (obj->type == "WEAP") {
+            if (!hasWeapon && !obj->modelPath.empty()) {
+                hasWeapon = true;
+                weaponModel = obj->modelPath;
+            }
+            continue;
+        }
+        if (obj->type != "ARMO" && obj->type != "CLOT")
+            continue;
+        for (const EsmPartRef &partRef : obj->partRefs) {
+            if (partRef.part >= 27 || partRef.part == 25)
+                continue;
+            const std::string bodyId =
+                (female && !partRef.femaleEditorId.empty()) ? partRef.femaleEditorId : partRef.maleEditorId;
+            if (partRef.part == 10) {
+                const EsmBodyPart *bp = bodyId.empty() ? nullptr : world.esm.FindBodyPart(bodyId);
+                if (bp != nullptr && !bp->modelPath.empty()) {
+                    shieldModel = bp->modelPath;
+                    hasShield = true;
+                } else if (!obj->modelPath.empty()) {
+                    shieldModel = obj->modelPath;
+                    hasShield = true;
+                }
+                continue;
+            }
+            SlotChoice &choice = slots[partRef.part];
+            if (bodyId.empty()) {
+                choice.body = nullptr;
+                choice.explicitModel.clear();
+                choice.cleared = true;
+                continue;
+            }
+            const EsmBodyPart *bp = world.esm.FindBodyPart(bodyId);
+            if (bp != nullptr && !bp->modelPath.empty()) {
+                choice.body = bp;
+                choice.explicitModel.clear();
+                choice.cleared = false;
+                if (partRef.part == 0) {
+                    // Helmets replace the hair slot.
+                    slots[1].body = nullptr;
+                    slots[1].explicitModel.clear();
+                    slots[1].cleared = true;
+                }
+            }
+        }
+    }
+
+    CharacterModel cm;
+    cm.key = "__character__:" + cacheKey;
+    cm.baseEditorId = npcBase.editorId;
+    cm.skeletonKind = skeletonKind;
+    cm.hasWeapon = hasWeapon;
+    cm.hasShield = hasShield;
+    cm.weaponModel = weaponModel;
+    cm.shieldModel = shieldModel;
+    cm.mesh.rootName = "CHARACTER_" + npcBase.editorId;
+    std::unordered_set<std::string> usedModels;
+    std::string failure;
+
+    for (int slot = 0; slot < 27; ++slot) {
+        if (slot == 10 || slot == 25)
+            continue;
+        const SlotChoice &choice = slots[static_cast<size_t>(slot)];
+        if (choice.cleared)
+            continue;
+        const std::string modelPath = choice.body != nullptr ? choice.body->modelPath : choice.explicitModel;
+        if (modelPath.empty())
+            continue;
+        const SlotBone &bones = kSlotBones[slot];
+        if (!MergePartModel(world, *animSet, bindWorld, modelPath, bones.attachBone, bones.filter, cm, usedModels,
+                            failure)) {
+            if (error != nullptr)
+                *error = failure;
+            return -1;
+        }
+    }
+    if (hasWeapon && !weaponModel.empty()) {
+        if (!MergePartModel(world, *animSet, bindWorld, weaponModel, "Weapon Bone", "Weapon Bone", cm, usedModels,
+                            failure)) {
+            if (error != nullptr)
+                *error = failure;
+            return -1;
+        }
+    }
+    if (hasShield && !shieldModel.empty()) {
+        if (!MergePartModel(world, *animSet, bindWorld, shieldModel, "Shield Bone", "Shield Bone", cm, usedModels,
+                            failure)) {
+            if (error != nullptr)
+                *error = failure;
+            return -1;
+        }
+    }
+    if (cm.mesh.vertices.empty() || cm.mesh.indices.empty() || cm.mesh.shapes.empty()) {
+        if (error != nullptr)
+            *error = "character assembly produced no geometry";
+        return -1;
+    }
+    cm.mesh.vertexCount = static_cast<uint32_t>(cm.mesh.vertices.size());
+    cm.mesh.triangleCount = static_cast<uint32_t>(cm.mesh.indices.size() / 3u);
+    cm.mesh.shapeCount = static_cast<uint32_t>(cm.mesh.shapes.size());
+    cm.mesh.nifVersion = 0x04000002u;
+    const size_t index = world.characterModels.size();
+    world.characterModels.push_back(std::move(cm));
+    world.characterModelCache[cacheKey] = index;
+    return static_cast<long long>(index);
+}
+
+std::unique_ptr<anim::AnimStateMachine> CreateCharacterAnimator(const GameWorld &world, const CharacterModel &model)
+{
+    const CharacterAnimSet *animSet = world.FindCharacterAnimSet(model.skeletonKind);
+    if (animSet == nullptr || animSet->skeleton.bones.empty())
+        return nullptr;
+    auto machine = std::make_unique<anim::AnimStateMachine>(animSet->skeleton, 0.15f);
+    if (animSet->hasIdle)
+        machine->SetClip(anim::AnimStateMachine::Idle, animSet->idle);
+    if (animSet->hasWalk)
+        machine->SetClip(anim::AnimStateMachine::Walk, animSet->walk);
+    if (animSet->hasAttack)
+        machine->SetClip(anim::AnimStateMachine::Attack, animSet->attack);
+    if (animSet->hasDead)
+        machine->SetClip(anim::AnimStateMachine::Dead, animSet->dead);
+    if (animSet->hasIdle)
+        machine->Start(anim::AnimStateMachine::Idle, 0.0f);
+    return machine;
+}
+
+void UpdateCharacterAnimations(GameWorld &world, float deltaSeconds)
+{
+    for (CharacterInstance &ci : world.characterInstances) {
+        if (!ci.anim)
+            continue;
+        anim::AnimParameters params;
+        params.speed = ci.speed;
+        params.isAttacking = ci.attacking;
+        params.isDead = ci.dead;
+        ci.anim->Update(deltaSeconds, params);
+    }
+}
+
+void PruneUnloadedCharacters(GameWorld &world)
+{
+    // Keep only character instances still referenced by loaded GameInstances.
+    std::vector<size_t> oldToNew(world.characterInstances.size(), std::numeric_limits<size_t>::max());
+    std::vector<CharacterInstance> keptInstances;
+    for (GameInstance &inst : world.cell.instances) {
+        if (!inst.assembledCharacter)
+            continue;
+        if (inst.characterIndex < 0 || static_cast<size_t>(inst.characterIndex) >= world.characterInstances.size()) {
+            inst.characterIndex = -1;
+            continue;
+        }
+        const size_t oldIndex = static_cast<size_t>(inst.characterIndex);
+        if (oldToNew[oldIndex] == std::numeric_limits<size_t>::max()) {
+            oldToNew[oldIndex] = keptInstances.size();
+            keptInstances.push_back(std::move(world.characterInstances[oldIndex]));
+        }
+        inst.characterIndex = static_cast<int32_t>(oldToNew[oldIndex]);
+    }
+    world.characterInstances = std::move(keptInstances);
+
+    // Prune character models no longer referenced by any character instance.
+    std::vector<size_t> modelRemap(world.characterModels.size(), std::numeric_limits<size_t>::max());
+    std::vector<CharacterModel> keptModels;
+    for (CharacterInstance &ci : world.characterInstances) {
+        if (ci.modelIndex >= world.characterModels.size())
+            continue;
+        if (modelRemap[ci.modelIndex] == std::numeric_limits<size_t>::max()) {
+            modelRemap[ci.modelIndex] = keptModels.size();
+            keptModels.push_back(std::move(world.characterModels[ci.modelIndex]));
+        }
+        ci.modelIndex = modelRemap[ci.modelIndex];
+    }
+    world.characterModels = std::move(keptModels);
+    world.characterModelCache.clear();
+    for (size_t i = 0; i < world.characterModels.size(); ++i)
+        world.characterModelCache[LowerAscii(world.characterModels[i].baseEditorId)] = i;
+    for (GameInstance &inst : world.cell.instances) {
+        if (!inst.assembledCharacter)
+            continue;
+        if (inst.characterModelIndex < modelRemap.size() &&
+            modelRemap[inst.characterModelIndex] != std::numeric_limits<size_t>::max()) {
+            inst.characterModelIndex = modelRemap[inst.characterModelIndex];
+        }
+    }
+
+    // Drop cached part NIFs that no remaining character model references.
+    std::unordered_set<std::string> usedPartKeys;
+    for (const CharacterModel &cm : world.characterModels) {
+        for (const std::string &path : cm.partModels)
+            usedPartKeys.insert(LowerAscii(NormalizeRel(path)));
+        if (cm.hasWeapon && !cm.weaponModel.empty())
+            usedPartKeys.insert(LowerAscii(NormalizeRel(cm.weaponModel)));
+        if (cm.hasShield && !cm.shieldModel.empty())
+            usedPartKeys.insert(LowerAscii(NormalizeRel(cm.shieldModel)));
+    }
+    std::vector<NifModel> keptParts;
+    std::unordered_map<std::string, size_t> keptPartCache;
+    for (const auto &entry : world.partModelCache) {
+        if (usedPartKeys.count(entry.first) == 0 || entry.second >= world.partModels.size())
+            continue;
+        keptPartCache[entry.first] = keptParts.size();
+        keptParts.push_back(std::move(world.partModels[entry.second]));
+    }
+    world.partModels = std::move(keptParts);
+    world.partModelCache = std::move(keptPartCache);
+}
+
+} // namespace openck

@@ -1,4 +1,5 @@
 #include "game/GameSession.hpp"
+#include "render/CharacterAssembly.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -486,6 +487,9 @@ struct NpcEntry {
     std::string baseEditorId;
     std::string name;
     size_t instanceIndex = 0;
+    size_t characterIndex = static_cast<size_t>(-1);
+    Vec3 lastCharacterPos{};
+    bool hasLastCharacterPos = false;
     NpcAgent agent;
     NpcAgentConfig config;
     bool hasAgent = false;
@@ -678,6 +682,13 @@ bool GameSession::Impl::InitNpcs(std::string *error)
 
             GameInstance &inst = world->cell.instances[instanceIndex];
             entry.staticPosition = inst.position;
+            if (inst.assembledCharacter && inst.characterIndex >= 0 &&
+                static_cast<size_t>(inst.characterIndex) < world->characterInstances.size()) {
+                entry.characterIndex = static_cast<size_t>(inst.characterIndex);
+                entry.lastCharacterPos = inst.position;
+                entry.hasLastCharacterPos = true;
+                world->characterInstances[entry.characterIndex].dead = !entry.alive;
+            }
             if (!entry.alive) {
                 if (inst.body.IsValid()) {
                     world->physics.RemoveBody(inst.body);
@@ -782,6 +793,8 @@ bool GameSession::Impl::DamageNpc(size_t index, float damage)
         }
         if (dialogue.active && dialogue.npcRefEditorId == npc.refEditorId)
             dialogue = DialogueState{};
+        if (npc.characterIndex < world->characterInstances.size())
+            world->characterInstances[npc.characterIndex].dead = true;
     }
     SyncNpcSnapshots();
     return defeated;
@@ -1238,6 +1251,38 @@ void GameSession::Update(float deltaSeconds)
                 mImpl->world->physics.SetBodyPosition(inst->body, inst->position);
         }
     }
+
+    // Drive assembled character animation state (idle / walk / attack / death).
+    for (NpcEntry &npc : mImpl->npcs) {
+        if (npc.characterIndex >= mImpl->world->characterInstances.size())
+            continue;
+        CharacterInstance &ci = mImpl->world->characterInstances[npc.characterIndex];
+        ci.dead = !npc.alive;
+        if (!npc.alive) {
+            ci.speed = 0.0f;
+            ci.attacking = false;
+            continue;
+        }
+        const Vec3 pos = NpcPosition(npc);
+        if (deltaSeconds > 1.0e-5f && npc.hasLastCharacterPos) {
+            const float dx = pos.x - npc.lastCharacterPos.x;
+            const float dz = pos.z - npc.lastCharacterPos.z;
+            ci.speed = std::sqrt(dx * dx + dz * dz) / deltaSeconds;
+        }
+        npc.lastCharacterPos = pos;
+        npc.hasLastCharacterPos = true;
+        ci.attackPulse = std::max(0.0f, ci.attackPulse - deltaSeconds);
+        ci.attackCooldown = std::max(0.0f, ci.attackCooldown - deltaSeconds);
+        const float dist = Length(Sub(playerPos, pos));
+        const NpcAgentState agentState = NpcState(npc);
+        if (ci.attackPulse <= 0.0f && ci.attackCooldown <= 0.0f && dist < 2.4f &&
+            (agentState == NpcAgentState::Chase || agentState == NpcAgentState::Strafe)) {
+            ci.attackPulse = 0.7f;
+            ci.attackCooldown = 1.6f;
+        }
+        ci.attacking = ci.attackPulse > 0.0f;
+    }
+    UpdateCharacterAnimations(*mImpl->world, deltaSeconds);
     mImpl->SyncNpcSnapshots();
 
     // Exterior streaming: when the player crosses a cell boundary, slide the 3x3 window.

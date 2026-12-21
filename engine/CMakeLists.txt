@@ -166,10 +166,11 @@ add_library(openck_world STATIC
     io/GameManifest.cpp
     render/ImageLoader.cpp
     render/GameWorld.cpp
+    render/CharacterAssembly.cpp
 )
 target_include_directories(openck_world PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(openck_world PRIVATE NOMINMAX)
-target_link_libraries(openck_world PUBLIC openck_physics)
+target_link_libraries(openck_world PUBLIC openck_physics openck_anim)
 
 target_link_libraries(openck_engine PRIVATE openck_world openck_anim openck_ai openck_audio openck_game openck_script openck_physics openck_security SDL2::SDL2-static OpenGL::GL)
 if(WIN32)
@@ -226,6 +227,13 @@ if(WIN32)
     target_link_libraries(test_engine_m11 PRIVATE psapi)
 endif()
 
+add_executable(test_engine_m12 tests/test_engine_m12.cpp)
+target_compile_definitions(test_engine_m12 PRIVATE NOMINMAX)
+target_link_libraries(test_engine_m12 PRIVATE openck_game openck_world openck_anim openck_physics openck_security)
+if(WIN32)
+    target_link_libraries(test_engine_m12 PRIVATE psapi)
+endif()
+
 if(BUILD_TESTS)
     add_test(NAME test_engine_m0 COMMAND test_engine_m0)
     add_test(NAME test_physics_jolt COMMAND test_physics_jolt)
@@ -238,4 +246,5 @@ if(BUILD_TESTS)
     add_test(NAME test_engine_m9 COMMAND test_engine_m9)
     add_test(NAME test_engine_m10 COMMAND test_engine_m10)
     add_test(NAME test_engine_m11 COMMAND test_engine_m11)
+    add_test(NAME test_engine_m12 COMMAND test_engine_m12)
 endif()

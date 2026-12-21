@@ -3,6 +3,8 @@
 
 #include "BhkToJolt.hpp"
 #include "PhysicsWorld.hpp"
+#include "anim/AnimStateMachine.hpp"
+#include "anim/Skeleton.hpp"
 #include "io/BsaReader.hpp"
 #include "io/EsmReader.hpp"
 #include "io/GameManifest.hpp"
@@ -12,7 +14,9 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace openck {
@@ -40,6 +44,9 @@ struct GameInstance {
     BodyId body;
     Vec3 bodyToModelPos{}; // local offset from body pose to model origin
     Quat bodyToModelRot{}; // local rotation from body pose to model rotation
+    bool assembledCharacter = false; // drawn through GameWorld::characterInstances
+    size_t characterModelIndex = 0;  // index into GameWorld::characterModels
+    int32_t characterIndex = -1;     // index into GameWorld::characterInstances
 };
 
 struct GameCell {
@@ -65,6 +72,51 @@ struct StreamedCell {
     size_t skippedRefCount = 0;
     size_t skippedNoModelRefs = 0;
     size_t placeholderNpcs = 0;
+    size_t assembledNpcs = 0;
+};
+
+// Shared bind skeleton + Idle/Walk/Attack/Dead clips per Morrowind skeleton kind.
+struct CharacterAnimSet {
+    std::string kind; // "male", "female", "beast"
+    anim::Skeleton skeleton;
+    anim::AnimationClip idle;
+    anim::AnimationClip walk;
+    anim::AnimationClip attack;
+    anim::AnimationClip dead;
+    bool hasIdle = false;
+    bool hasWalk = false;
+    bool hasAttack = false;
+    bool hasDead = false;
+};
+
+// Assembled Morrowind NPC body mesh: body parts + equipped armor/clothing + weapon/shield,
+// merged into one bind-pose skinned mesh whose vertex bones index the skeleton kind above.
+struct CharacterModel {
+    std::string key; // "__character__:<lowercase base editor id>"
+    std::string baseEditorId;
+    std::string skeletonKind;
+    NifModel mesh;
+    std::vector<std::string> partModels; // source NIF relative paths (unique, merge order)
+    std::string weaponModel;
+    std::string shieldModel;
+    bool hasWeapon = false;
+    bool hasShield = false;
+};
+
+// Per-placed-NPC runtime animation state.
+struct CharacterInstance {
+    size_t modelIndex = 0; // into GameWorld::characterModels
+    std::string refEditorId;
+    std::string baseEditorId;
+    bool cellExterior = false;
+    int32_t cellGridX = 0;
+    int32_t cellGridY = 0;
+    bool dead = false;
+    bool attacking = false;
+    float attackPulse = 0.0f;
+    float attackCooldown = 0.0f;
+    float speed = 0.0f;
+    std::unique_ptr<anim::AnimStateMachine> anim;
 };
 
 struct GameWorld {
@@ -86,14 +138,25 @@ struct GameWorld {
     size_t dynamicBodies = 0;
     size_t nifWithBhk = 0;
     size_t terrainCells = 0;
-    size_t placeholderNpcs = 0;
+    size_t placeholderNpcs = 0; // procedural placeholder fallbacks
+    size_t assembledNpcs = 0;   // NPC refs rendered from assembled BODY meshes
     bool hasWater = false;
     bool directPlugin = false;
     std::map<std::string, size_t> modelErrors; // summarized NIF/model failures -> count
+    // Real Morrowind character assembly (M12).
+    std::map<std::string, CharacterAnimSet> characterAnimSets; // stable addresses for AnimStateMachine
+    std::vector<CharacterModel> characterModels;
+    std::vector<CharacterInstance> characterInstances;
+    std::vector<NifModel> partModels; // parsed body-part/weapon/shield NIF cache
+    std::unordered_map<std::string, size_t> partModelCache;
+    std::unordered_map<std::string, size_t> characterModelCache;
 
     const StreamedCell *FindStreamedCell(int32_t gridX, int32_t gridY) const;
     const StreamedCell *ActiveStreamedCell() const;
     bool IsInActiveCell(const GameInstance &inst) const;
+    CharacterInstance *FindCharacterForInstance(const GameInstance &inst);
+    const CharacterInstance *FindCharacterForInstance(const GameInstance &inst) const;
+    const CharacterAnimSet *FindCharacterAnimSet(const std::string &kind) const;
 };
 
 // Spawns the cell (or 3x3 exterior neighborhood) as Jolt bodies and a character above the ground.

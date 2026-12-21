@@ -1,4 +1,5 @@
 #include "render/GameWorld.hpp"
+#include "render/CharacterAssembly.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -461,6 +462,7 @@ void RecomputeCounters(GameWorld &world)
     world.nifWithBhk = 0;
     world.terrainCells = 0;
     world.placeholderNpcs = 0;
+    world.assembledNpcs = 0;
     world.hasWater = false;
     for (const GameInstance &inst : world.cell.instances) {
         if (inst.body.IsValid()) {
@@ -469,7 +471,8 @@ void RecomputeCounters(GameWorld &world)
             else
                 ++world.staticBodies;
         }
-        if (inst.modelIndex < world.models.size() && world.models[inst.modelIndex].nif.hasCollision)
+        if (!inst.assembledCharacter && inst.modelIndex < world.models.size() &&
+            world.models[inst.modelIndex].nif.hasCollision)
             ++world.nifWithBhk;
         if (inst.isTerrain)
             ++world.terrainCells;
@@ -478,6 +481,7 @@ void RecomputeCounters(GameWorld &world)
         if (sc.exterior && sc.hasWater)
             world.hasWater = true;
         world.placeholderNpcs += sc.placeholderNpcs;
+        world.assembledNpcs += sc.assembledNpcs;
     }
 }
 
@@ -487,6 +491,8 @@ void PruneUnusedModels(GameWorld &world)
     std::vector<GameModel> kept;
     kept.reserve(world.models.size());
     for (GameInstance &inst : world.cell.instances) {
+        if (inst.assembledCharacter)
+            continue;
         if (inst.modelIndex >= world.models.size())
             continue;
         if (remap[inst.modelIndex] == std::numeric_limits<size_t>::max()) {
@@ -580,40 +586,52 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
             ++info.skippedNoModelRefs;
             continue;
         }
+        bool assembled = false;
+        size_t characterModelIndex = 0;
         bool usePlaceholder = false;
         size_t modelIndex = 0;
-        if (base->modelPath.empty()) {
-            if (base->type == "NPC_") {
-                usePlaceholder = true;
-            } else {
-                ++info.skippedRefCount;
-                ++info.skippedNoModelRefs;
-                continue;
+        if (base->type == "NPC_") {
+            bool customLoaded = false;
+            if (!base->modelPath.empty()) {
+                std::string modelError;
+                if (LoadCachedModel(base->modelPath, world.manifest.dataDirPath, world, modelCache, modelIndex,
+                                    modelError)) {
+                    modelCache[LowerAscii(base->modelPath)] = modelIndex;
+                    customLoaded = true;
+                }
             }
-        }
-        if (usePlaceholder) {
-            modelIndex = EnsureNpcPlaceholderModel(world, *base, modelCache);
-            ++info.placeholderNpcs;
-        } else {
-            std::string modelError;
-            if (!LoadCachedModel(base->modelPath, world.manifest.dataDirPath, world, modelCache, modelIndex, modelError)) {
-                if (base->type == "NPC_") {
-                    // Skeleton-only/particle NPC meshes fall back to the humanoid placeholder.
+            if (!customLoaded) {
+                std::string assemblyError;
+                const long long characterModel = EnsureCharacterModel(world, *base, &assemblyError);
+                if (characterModel >= 0) {
+                    assembled = true;
+                    characterModelIndex = static_cast<size_t>(characterModel);
+                    ++info.assembledNpcs;
+                } else {
+                    // Missing race/body-part mesh: keep the procedural humanoid placeholder.
+                    usePlaceholder = true;
                     modelIndex = EnsureNpcPlaceholderModel(world, *base, modelCache);
                     ++info.placeholderNpcs;
-                } else {
-                    RecordModelError(world, modelError);
-                    if (world.directPlugin) {
-                        ++info.skippedRefCount;
-                        continue;
-                    }
-                    return Fail(error, "REFR '" + ref.editorId + "': " + modelError);
                 }
-            } else {
-                modelCache[LowerAscii(base->modelPath)] = modelIndex;
             }
+        } else if (base->modelPath.empty()) {
+            ++info.skippedRefCount;
+            ++info.skippedNoModelRefs;
+            continue;
+        } else {
+            std::string modelError;
+            if (!LoadCachedModel(base->modelPath, world.manifest.dataDirPath, world, modelCache, modelIndex,
+                                 modelError)) {
+                RecordModelError(world, modelError);
+                if (world.directPlugin) {
+                    ++info.skippedRefCount;
+                    continue;
+                }
+                return Fail(error, "REFR '" + ref.editorId + "': " + modelError);
+            }
+            modelCache[LowerAscii(base->modelPath)] = modelIndex;
         }
-        const GameModel &model = world.models[modelIndex];
+        (void)usePlaceholder;
 
         GameInstance inst;
         inst.modelIndex = modelIndex;
@@ -625,6 +643,42 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
         inst.cellGridY = gridY;
         inst.position = GameToEnginePoint(ref.position);
         inst.rotation = EngineQuatFromGameEuler(ref.rotation);
+
+        if (assembled) {
+            const CharacterModel &character = world.characterModels[characterModelIndex];
+            inst.assembledCharacter = true;
+            inst.characterModelIndex = characterModelIndex;
+            inst.modelIndex = 0; // assembled characters render via characterModels
+            BodySettings settings;
+            settings.position = {inst.position.x, inst.position.y + 0.85f, inst.position.z};
+            settings.rotation = inst.rotation;
+            const BodyId id = world.physics.AddBox({0.28f, 0.85f, 0.28f}, settings);
+            if (!id.IsValid()) {
+                const std::string message = "character collision body failed: " + world.physics.GetLastError();
+                if (world.directPlugin) {
+                    RecordModelError(world, message);
+                    ++info.skippedRefCount;
+                    continue;
+                }
+                return Fail(error, "REFR '" + ref.editorId + "': " + message);
+            }
+            CharacterInstance ci;
+            ci.modelIndex = characterModelIndex;
+            ci.refEditorId = ref.editorId;
+            ci.baseEditorId = base->editorId;
+            ci.cellExterior = exterior;
+            ci.cellGridX = gridX;
+            ci.cellGridY = gridY;
+            ci.anim = CreateCharacterAnimator(world, character);
+            inst.characterIndex = static_cast<int32_t>(world.characterInstances.size());
+            world.characterInstances.push_back(std::move(ci));
+            inst.dynamic = false;
+            inst.body = id;
+            world.cell.instances.push_back(std::move(inst));
+            ++info.resolvedRefCount;
+            continue;
+        }
+        const GameModel &model = world.models[modelIndex];
 
         if (model.nif.hasCollision) {
             BhkBodyDesc body = model.nif.collision;
@@ -857,6 +911,28 @@ bool GameWorld::IsInActiveCell(const GameInstance &inst) const
     return inst.cellExterior && inst.cellGridX == cell.gridX && inst.cellGridY == cell.gridY;
 }
 
+CharacterInstance *GameWorld::FindCharacterForInstance(const GameInstance &inst)
+{
+    if (!inst.assembledCharacter || inst.characterIndex < 0 ||
+        static_cast<size_t>(inst.characterIndex) >= characterInstances.size())
+        return nullptr;
+    return &characterInstances[static_cast<size_t>(inst.characterIndex)];
+}
+
+const CharacterInstance *GameWorld::FindCharacterForInstance(const GameInstance &inst) const
+{
+    if (!inst.assembledCharacter || inst.characterIndex < 0 ||
+        static_cast<size_t>(inst.characterIndex) >= characterInstances.size())
+        return nullptr;
+    return &characterInstances[static_cast<size_t>(inst.characterIndex)];
+}
+
+const CharacterAnimSet *GameWorld::FindCharacterAnimSet(const std::string &kind) const
+{
+    const auto it = characterAnimSets.find(kind);
+    return it == characterAnimSets.end() ? nullptr : &it->second;
+}
+
 void EnginePositionToCellGrid(Vec3 enginePosition, int32_t &gridX, int32_t &gridY)
 {
     const float gameX = enginePosition.x / kNifGameUnitToMeters;
@@ -883,10 +959,17 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     world.nifWithBhk = 0;
     world.terrainCells = 0;
     world.placeholderNpcs = 0;
+    world.assembledNpcs = 0;
     world.hasWater = false;
     world.player = CharacterId{};
     world.directPlugin = false;
     world.modelErrors.clear();
+    world.characterInstances.clear();
+    world.characterModels.clear();
+    world.characterAnimSets.clear();
+    world.partModels.clear();
+    world.partModelCache.clear();
+    world.characterModelCache.clear();
 
     bool directPlugin = false;
     {
@@ -1059,6 +1142,7 @@ bool StreamExteriorWindow(GameWorld &world, int32_t centerGridX, int32_t centerG
         }
     }
     PruneUnusedModels(world);
+    PruneUnloadedCharacters(world);
     std::unordered_map<std::string, size_t> modelCache;
     RebuildModelCache(world, modelCache);
 

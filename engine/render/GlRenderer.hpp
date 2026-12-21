@@ -41,6 +41,12 @@ struct SkinnedDraw {
     std::vector<anim::Mat4> bonePalette; // world[i] * inverseBindPose[i]
 };
 
+struct SkinnedMeshRange {
+    uint32_t firstIndex = 0;
+    uint32_t indexCount = 0;
+    std::string diffuseTexture;
+};
+
 struct RenderCamera {
     Vec3 eye{};
     float yaw = 0.0f;   // radians, 0 looks along -Z
@@ -101,6 +107,11 @@ public:
     bool CreateSkinnedMesh(const std::vector<SkinnedVertex> &vertices, const std::vector<uint32_t> &indices,
                            const std::string &diffuseTexture, const std::string &dataDir, RenderMesh &out,
                            std::string &error, const std::vector<BsaReader> *bsaArchives = nullptr);
+    // Multi-material skinned mesh: one VAO/VBO/EBO with a texture range per body-part/equipment batch.
+    bool CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertices, const std::vector<uint32_t> &indices,
+                                const std::vector<SkinnedMeshRange> &ranges, const std::string &dataDir,
+                                RenderMesh &out, std::string &error,
+                                const std::vector<BsaReader> *bsaArchives = nullptr);
     void DestroyMesh(RenderMesh &mesh);
     void RenderFrame(const GameWorld &world, const std::vector<RenderMesh> &meshes, const RenderCamera &camera,
                      int width, int height, const std::vector<SkinnedDraw> &skinnedDraws = {});

@@ -234,6 +234,47 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                     return false;
                 out.inlineLands.push_back(std::move(land));
             }
+        } else if (type == "BODY") {
+            EsmBodyPart body;
+            bool sawName = false;
+            bool sawData = false;
+            size_t sp = 0;
+            while (sp + 8 <= recSize) {
+                const char *tag = reinterpret_cast<const char *>(payload + sp);
+                const uint32_t subSize = LeU32(payload + sp + 4);
+                sp += 8;
+                if (size_t(subSize) > recSize - sp)
+                    return Fail(error, "TES3 BODY subrecord extends past record");
+                const uint8_t *bodyData = payload + sp;
+                sp += subSize;
+                if (!sawName && std::memcmp(tag, "NAME", 4) == 0) {
+                    body.editorId = ZString(bodyData, subSize);
+                    sawName = true;
+                } else if (std::memcmp(tag, "MODL", 4) == 0) {
+                    body.modelPath = ZString(bodyData, subSize);
+                } else if (std::memcmp(tag, "FNAM", 4) == 0) {
+                    body.raceEditorId = ZString(bodyData, subSize);
+                } else if (std::memcmp(tag, "BYDT", 4) == 0) {
+                    if (subSize < 4)
+                        return Fail(error, "truncated TES3 BODY BYDT subrecord");
+                    body.part = bodyData[0];
+                    body.vampire = bodyData[1];
+                    body.flags = bodyData[2];
+                    body.type = bodyData[3];
+                    sawData = true;
+                }
+            }
+            if (sp != recSize)
+                return Fail(error, "trailing bytes in TES3 BODY record");
+            if (!sawName)
+                return Fail(error, "TES3 BODY record is missing NAME");
+            if (!sawData)
+                return Fail(error, "TES3 BODY record is missing BYDT");
+            const std::string key = LowerAscii(body.editorId);
+            if (out.bodyPartIndex.find(key) == out.bodyPartIndex.end()) {
+                out.bodyPartIndex.emplace(key, out.bodyParts.size());
+                out.bodyParts.push_back(std::move(body));
+            }
         } else if (type == "LTEX") {
             EsmLandTexture ltex;
             bool sawIndex = false;
@@ -288,10 +329,51 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                     obj.modelPath = ZString(body, subSize);
                 } else if (std::memcmp(tag, "RNAM", 4) == 0) {
                     obj.raceEditorId = ZString(body, subSize);
+                } else if (std::memcmp(tag, "BNAM", 4) == 0) {
+                    if (type == "NPC_") {
+                        obj.headEditorId = ZString(body, subSize);
+                    } else if (type == "ARMO" || type == "CLOT") {
+                        if (obj.partRefs.empty())
+                            obj.partRefs.push_back(EsmPartRef{});
+                        obj.partRefs.back().maleEditorId = ZString(body, subSize);
+                    }
+                } else if (std::memcmp(tag, "CNAM", 4) == 0) {
+                    if (type == "NPC_") {
+                        // NPC_ CNAM is the class id; only ARMO/CLOT use it as the female body part.
+                    } else if (type == "ARMO" || type == "CLOT") {
+                        if (obj.partRefs.empty())
+                            obj.partRefs.push_back(EsmPartRef{});
+                        obj.partRefs.back().femaleEditorId = ZString(body, subSize);
+                    }
+                } else if (std::memcmp(tag, "KNAM", 4) == 0) {
+                    if (type == "NPC_")
+                        obj.hairEditorId = ZString(body, subSize);
+                } else if (std::memcmp(tag, "FLAG", 4) == 0) {
+                    if (subSize < 4)
+                        return Fail(error, "truncated TES3 FLAG subrecord");
+                    if (type == "NPC_")
+                        obj.female = (LeU32(body) & 0x01u) != 0;
+                } else if (std::memcmp(tag, "NPCO", 4) == 0) {
+                    if (subSize < 4)
+                        return Fail(error, "truncated TES3 NPCO subrecord");
+                    EsmNpcItem item;
+                    item.count = static_cast<int32_t>(LeU32(body));
+                    item.itemEditorId = ZString(body + 4, subSize - 4);
+                    obj.inventory.push_back(std::move(item));
+                } else if (std::memcmp(tag, "INDX", 4) == 0) {
+                    if (type == "ARMO" || type == "CLOT") {
+                        if (subSize < 1)
+                            return Fail(error, "truncated TES3 INDX subrecord");
+                        EsmPartRef ref;
+                        ref.part = body[0];
+                        obj.partRefs.push_back(std::move(ref));
+                    }
                 }
             }
             if (sp != recSize)
                 return Fail(error, "trailing bytes in TES3 record '" + type + "'");
+            if (!obj.editorId.empty())
+                out.objectEditorIndex.emplace(LowerAscii(obj.editorId), out.objects.size());
             out.objectIndex[obj.formId] = out.objects.size();
             out.objects.push_back(std::move(obj));
         }
@@ -522,6 +604,22 @@ const EsmObject *EsmPlugin::FindObject(uint32_t formId) const
     if (it == objectIndex.end())
         return nullptr;
     return &objects[it->second];
+}
+
+const EsmObject *EsmPlugin::FindObjectByEditorId(const std::string &editorId) const
+{
+    const auto it = objectEditorIndex.find(LowerAscii(editorId));
+    if (it == objectEditorIndex.end() || it->second >= objects.size())
+        return nullptr;
+    return &objects[it->second];
+}
+
+const EsmBodyPart *EsmPlugin::FindBodyPart(const std::string &editorId) const
+{
+    const auto it = bodyPartIndex.find(LowerAscii(editorId));
+    if (it == bodyPartIndex.end() || it->second >= bodyParts.size())
+        return nullptr;
+    return &bodyParts[it->second];
 }
 
 const EsmCell *EsmPlugin::FindCell(const std::string &editorId) const

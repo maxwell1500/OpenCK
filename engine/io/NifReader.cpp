@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <unordered_map>
 #include <utility>
 
 namespace openck {
@@ -262,6 +263,7 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
 struct Xform {
     float m[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
     float t[3] = {0, 0, 0};
+    float scale = 1.0f;
 };
 
 Xform MulXform(const Xform &a, const Xform &b)
@@ -562,6 +564,44 @@ Quat EngineQuatFromGame(Quat q)
     if (len <= 1.0e-8f)
         return {};
     return {r.x / len, r.y / len, r.z / len, r.w / len};
+}
+
+Quat GameQuatFromMatrix(const float m[9])
+{
+    const float r00 = m[0], r01 = m[1], r02 = m[2];
+    const float r10 = m[3], r11 = m[4], r12 = m[5];
+    const float r20 = m[6], r21 = m[7], r22 = m[8];
+    const float trace = r00 + r11 + r22;
+    Quat q;
+    if (trace > 0.0f) {
+        const float s = std::sqrt(trace + 1.0f) * 2.0f;
+        q.w = 0.25f * s;
+        q.x = (r21 - r12) / s;
+        q.y = (r02 - r20) / s;
+        q.z = (r10 - r01) / s;
+    } else if (r00 > r11 && r00 > r22) {
+        const float s = std::sqrt(1.0f + r00 - r11 - r22) * 2.0f;
+        q.w = (r21 - r12) / s;
+        q.x = 0.25f * s;
+        q.y = (r01 + r10) / s;
+        q.z = (r02 + r20) / s;
+    } else if (r11 > r22) {
+        const float s = std::sqrt(1.0f + r11 - r00 - r22) * 2.0f;
+        q.w = (r02 - r20) / s;
+        q.x = (r01 + r10) / s;
+        q.y = 0.25f * s;
+        q.z = (r12 + r21) / s;
+    } else {
+        const float s = std::sqrt(1.0f + r22 - r00 - r11) * 2.0f;
+        q.w = (r10 - r01) / s;
+        q.x = (r02 + r20) / s;
+        q.y = (r12 + r21) / s;
+        q.z = 0.25f * s;
+    }
+    const float len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (len <= 1.0e-8f || !std::isfinite(len))
+        return {};
+    return {q.x / len, q.y / len, q.z / len, q.w / len};
 }
 
 void ConvertBhkToEngine(BhkBodyDesc &body)
@@ -883,6 +923,7 @@ bool ReadImmAVObject(Cursor &c, Xform &xform, std::vector<int32_t> &properties, 
     if (!Finite(scale) || scale == 0.0f)
         return Fail(error, "invalid NetImmerse node scale");
     xform = Xform{};
+    xform.scale = scale;
     for (int row = 0; row < 3; ++row) {
         xform.t[row] = t[row];
         for (int col = 0; col < 3; ++col)
@@ -901,8 +942,42 @@ struct ImmShapeData {
     std::vector<uint16_t> indices;
 };
 
+struct ImmSkinBoneData {
+    Vec3 inverseBindTranslation{};
+    Quat inverseBindRotation{};
+    float inverseBindScale = 1.0f;
+    std::vector<std::pair<uint16_t, float>> weights;
+};
+
+struct ImmSkinData {
+    std::vector<ImmSkinBoneData> bones;
+};
+
+struct ImmKeyframeData {
+    uint32_t rotationInterp = 0;
+    std::vector<NifKfTranslationKey> translations;
+    std::vector<NifKfRotationKey> rotations;
+    std::vector<NifKfScaleKey> scales;
+};
+
 struct ImmBlock {
-    enum class Kind { Ignored, Node, Shape, ShapeData, Texturing, Texture, Material };
+    enum class Kind {
+        Ignored,
+        Node,
+        Shape,
+        ShapeData,
+        Texturing,
+        Texture,
+        Material,
+        SkinInstance,
+        SkinData,
+        KeyframeController,
+        KeyframeData,
+        StringExtra,
+        TextKeyExtra,
+        SequenceHelper,
+        Sequence,
+    };
     Kind kind = Kind::Ignored;
     std::string name;
     Xform xform;
@@ -916,6 +991,21 @@ struct ImmBlock {
     ImmShapeData data;
     int32_t baseTextureRef = -1;
     std::string fileName;
+    // NetImmerse 4.0.0.2 extension fields.
+    int32_t parent = -1;
+    int32_t extraRef = -1;
+    int32_t controllerRef = -1;
+    int32_t skinRef = -1;
+    int32_t nextRef = -1;
+    std::string stringValue; // NiStringExtraData data
+    std::vector<NifKfTextKey> textKeys;
+    int32_t skinDataRef = -1;
+    int32_t skinRootRef = -1;
+    std::vector<int32_t> skinBones;
+    ImmSkinData skinData;
+    ImmKeyframeData keyframeData;
+    // NiSequence (pre-10 KF alternative root) controlled blocks.
+    std::vector<std::pair<std::string, int32_t>> controlledBlocks;
 };
 
 bool SkipImmExact(Cursor &c, size_t bytes, const char *what, std::string &error)
@@ -1231,45 +1321,6 @@ bool SkipImmKeyGroup(Cursor &c, size_t valueBytes, bool quatKeys, const char *wh
     return true;
 }
 
-bool SkipImmKeyframeData(Cursor &c, std::string &error)
-{
-    const uint32_t numRotations = c.U32();
-    if (!c.ok)
-        return Fail(error, "truncated NetImmerse NiKeyframeData");
-    if (numRotations != 0) {
-        const uint32_t rotationType = c.U32();
-        if (!c.ok)
-            return Fail(error, "truncated NetImmerse NiKeyframeData rotation type");
-        if (rotationType == 4) {
-            c.F32(); // axis order
-            if (!c.ok)
-                return Fail(error, "truncated NetImmerse NiKeyframeData axis order");
-            for (int i = 0; i < 3; ++i) {
-                if (!SkipImmKeyGroup(c, 4, false, "NiKeyframeData XYZ rotation", error))
-                    return false;
-            }
-        } else {
-            if (numRotations > kMaxTriangles * 4u)
-                return Fail(error, "NetImmerse NiKeyframeData rotation key count out of range");
-            size_t keyBytes = 0;
-            if (rotationType == 1 || rotationType == 5 || rotationType == 2)
-                keyBytes = 4u + 16u;
-            else if (rotationType == 3)
-                keyBytes = 4u + 16u + 12u;
-            else
-                return Fail(error, "unsupported NetImmerse NiKeyframeData rotation type " +
-                                       std::to_string(rotationType));
-            if (!c.Skip(size_t(numRotations) * keyBytes))
-                return Fail(error, "truncated NetImmerse NiKeyframeData rotation keys");
-        }
-    }
-    if (!SkipImmKeyGroup(c, 12, false, "NiKeyframeData translations", error))
-        return false;
-    if (!SkipImmKeyGroup(c, 4, false, "NiKeyframeData scales", error))
-        return false;
-    return true;
-}
-
 bool SkipImmMorphData(Cursor &c, std::string &error)
 {
     const uint32_t numMorphs = c.U32();
@@ -1310,6 +1361,8 @@ bool ReadImmNodeBody(Cursor &c, ImmBlock &block, std::string &error)
     if (!ReadImmObjectNet(c, net, error))
         return false;
     block.name = net.name;
+    block.extraRef = net.extraRef;
+    block.controllerRef = net.controllerRef;
     if (!ReadImmAVObject(c, block.xform, block.properties, error))
         return false;
     const uint32_t childCount = c.U32();
@@ -1330,12 +1383,227 @@ bool ReadImmGeometryBlock(Cursor &c, ImmBlock &block, std::string &error)
     if (!ReadImmObjectNet(c, net, error))
         return false;
     block.name = net.name;
+    block.extraRef = net.extraRef;
+    block.controllerRef = net.controllerRef;
     if (!ReadImmAVObject(c, block.xform, block.properties, error))
         return false;
     block.dataRef = c.I32();
-    c.I32(); // skin instance
+    block.skinRef = c.I32();
     if (!c.ok)
         return Fail(error, "truncated NetImmerse NiGeometry");
+    return true;
+}
+
+bool ParseImmSkinInstance(Cursor &c, ImmBlock &block, std::string &error)
+{
+    block.skinDataRef = c.I32();
+    block.skinRootRef = c.I32();
+    const uint32_t boneCount = c.U32();
+    if (!c.ok || boneCount > 100000u)
+        return Fail(error, "invalid NetImmerse NiSkinInstance bone count");
+    block.skinBones.resize(boneCount);
+    for (int32_t &bone : block.skinBones)
+        bone = c.I32();
+    if (!c.ok)
+        return Fail(error, "truncated NetImmerse NiSkinInstance bones");
+    return true;
+}
+
+bool ParseImmSkinData(Cursor &c, ImmBlock &block, std::string &error)
+{
+    if (!c.Skip(52)) // skin transform (identity in retail body parts)
+        return Fail(error, "truncated NetImmerse NiSkinData transform");
+    const uint32_t numBones = c.U32();
+    c.I32(); // skin partition ref
+    if (!c.ok || numBones > 100000u)
+        return Fail(error, "invalid NetImmerse NiSkinData bone count");
+    block.skinData.bones.resize(numBones);
+    for (uint32_t b = 0; b < numBones; ++b) {
+        float transform[13] = {};
+        for (float &v : transform)
+            v = c.F32();
+        if (!c.Skip(16)) // bounding sphere
+            return Fail(error, "truncated NetImmerse NiSkinData bounding sphere");
+        const uint16_t numVertices = c.U16();
+        if (!c.ok)
+            return Fail(error, "truncated NetImmerse NiSkinData bone weights");
+        ImmSkinBoneData &bone = block.skinData.bones[b];
+        float rot[9] = {};
+        for (int i = 0; i < 9; ++i)
+            rot[i] = Finite(transform[i]) ? transform[i] : 0.0f;
+        const float scale = Finite(transform[12]) && transform[12] != 0.0f ? transform[12] : 1.0f;
+        bone.inverseBindRotation = EngineQuatFromGame(GameQuatFromMatrix(rot));
+        bone.inverseBindTranslation =
+            GameToEnginePoint(transform[9], transform[10], transform[11]);
+        bone.inverseBindScale = scale;
+        bone.weights.reserve(numVertices);
+        for (uint16_t i = 0; i < numVertices; ++i) {
+            const uint16_t vertexIndex = c.U16();
+            const float weight = c.F32();
+            if (!c.ok)
+                return Fail(error, "truncated NetImmerse NiSkinData vertex weights");
+            if (std::isfinite(weight) && weight > 0.0f)
+                bone.weights.emplace_back(vertexIndex, weight);
+        }
+    }
+    return true;
+}
+
+bool ParseImmRotationKeyGroup(Cursor &c, ImmKeyframeData &out, std::string &error)
+{
+    const uint32_t count = c.U32();
+    if (!c.ok)
+        return Fail(error, "truncated NetImmerse NiKeyframeData rotations");
+    if (count == 0)
+        return true;
+    const uint32_t interp = c.U32();
+    if (!c.ok)
+        return Fail(error, "truncated NetImmerse NiKeyframeData rotation interpolation");
+    if (count > kMaxTriangles * 4u)
+        return Fail(error, "NetImmerse NiKeyframeData rotation key count out of range");
+    out.rotationInterp = interp;
+    if (interp == 4) // XYZ Euler rotations: consume the axis order and three float groups.
+    {
+        c.U32(); // axis order
+        for (int group = 0; group < 3; ++group) {
+            const uint32_t floatCount = c.U32();
+            if (!c.ok || floatCount > kMaxTriangles * 4u)
+                return Fail(error, "invalid NetImmerse NiKeyframeData XYZ rotation keys");
+            if (floatCount != 0) {
+                const uint32_t floatInterp = c.U32();
+                size_t keyBytes = 0;
+                if (floatInterp == 1 || floatInterp == 5)
+                    keyBytes = 8;
+                else if (floatInterp == 2)
+                    keyBytes = 16;
+                else if (floatInterp == 3)
+                    keyBytes = 20;
+                else
+                    return Fail(error, "unsupported NetImmerse NiKeyframeData XYZ interpolation " +
+                                           std::to_string(floatInterp));
+                if (!c.Skip(size_t(floatCount) * keyBytes))
+                    return Fail(error, "truncated NetImmerse NiKeyframeData XYZ rotation keys");
+            }
+        }
+        return true;
+    }
+    size_t keyBytes = 0;
+    if (interp == 1 || interp == 5 || interp == 2)
+        keyBytes = 4u + 16u; // quadratic quaternion keys carry no tangents
+    else if (interp == 3)
+        keyBytes = 4u + 16u + 12u;
+    else
+        return Fail(error, "unsupported NetImmerse NiKeyframeData rotation interpolation " +
+                               std::to_string(interp));
+    if (!c.Has(size_t(count) * keyBytes))
+        return Fail(error, "truncated NetImmerse NiKeyframeData rotation keys");
+    out.rotations.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        NifKfRotationKey key;
+        key.time = c.F32();
+        const float w = c.F32();
+        const float x = c.F32();
+        const float y = c.F32();
+        const float z = c.F32();
+        if (interp == 3)
+            c.Skip(12); // tension, continuity, bias
+        const Quat gameQ{x, y, z, w};
+        key.value = EngineQuatFromGame(gameQ);
+        if (std::isfinite(key.time))
+            out.rotations.push_back(key);
+    }
+    return true;
+}
+
+bool ParseImmVectorKeyGroup(Cursor &c, std::vector<NifKfTranslationKey> &out, const char *what, std::string &error)
+{
+    const uint32_t count = c.U32();
+    if (!c.ok)
+        return Fail(error, std::string("truncated NetImmerse NiKeyframeData ") + what);
+    if (count == 0)
+        return true;
+    const uint32_t interp = c.U32();
+    if (!c.ok)
+        return Fail(error, std::string("truncated NetImmerse NiKeyframeData ") + what + " interpolation");
+    if (count > kMaxTriangles * 4u)
+        return Fail(error, std::string("NetImmerse NiKeyframeData ") + what + " key count out of range");
+    size_t keyBytes = 0;
+    if (interp == 1 || interp == 5)
+        keyBytes = 4u + 12u;
+    else if (interp == 2)
+        keyBytes = 4u + 36u;
+    else if (interp == 3)
+        keyBytes = 4u + 12u + 12u;
+    else
+        return Fail(error, std::string("unsupported NetImmerse NiKeyframeData ") + what + " interpolation " +
+                               std::to_string(interp));
+    if (!c.Has(size_t(count) * keyBytes))
+        return Fail(error, std::string("truncated NetImmerse NiKeyframeData ") + what + " keys");
+    out.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        NifKfTranslationKey key;
+        key.time = c.F32();
+        const float x = c.F32();
+        const float y = c.F32();
+        const float z = c.F32();
+        if (interp == 2)
+            c.Skip(24); // in/out tangents
+        else if (interp == 3)
+            c.Skip(12); // tension, continuity, bias
+        key.value = GameToEnginePoint(x, y, z);
+        if (std::isfinite(key.time))
+            out.push_back(key);
+    }
+    return true;
+}
+
+bool ParseImmFloatKeyGroup(Cursor &c, std::vector<NifKfScaleKey> &out, const char *what, std::string &error)
+{
+    const uint32_t count = c.U32();
+    if (!c.ok)
+        return Fail(error, std::string("truncated NetImmerse NiKeyframeData ") + what);
+    if (count == 0)
+        return true;
+    const uint32_t interp = c.U32();
+    if (!c.ok)
+        return Fail(error, std::string("truncated NetImmerse NiKeyframeData ") + what + " interpolation");
+    if (count > kMaxTriangles * 4u)
+        return Fail(error, std::string("NetImmerse NiKeyframeData ") + what + " key count out of range");
+    size_t keyBytes = 0;
+    if (interp == 1 || interp == 5)
+        keyBytes = 4u + 4u;
+    else if (interp == 2)
+        keyBytes = 4u + 12u;
+    else if (interp == 3)
+        keyBytes = 4u + 4u + 12u;
+    else
+        return Fail(error, std::string("unsupported NetImmerse NiKeyframeData ") + what + " interpolation " +
+                               std::to_string(interp));
+    if (!c.Has(size_t(count) * keyBytes))
+        return Fail(error, std::string("truncated NetImmerse NiKeyframeData ") + what + " keys");
+    out.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        NifKfScaleKey key;
+        key.time = c.F32();
+        key.value = c.F32();
+        if (interp == 2)
+            c.Skip(8); // in/out tangents
+        else if (interp == 3)
+            c.Skip(12); // tension, continuity, bias
+        if (std::isfinite(key.time))
+            out.push_back(key);
+    }
+    return true;
+}
+
+bool ParseImmKeyframeData(Cursor &c, ImmKeyframeData &out, std::string &error)
+{
+    if (!ParseImmRotationKeyGroup(c, out, error))
+        return false;
+    if (!ParseImmVectorKeyGroup(c, out.translations, "translations", error))
+        return false;
+    if (!ParseImmFloatKeyGroup(c, out.scales, "scales", error))
+        return false;
     return true;
 }
 
@@ -1358,25 +1626,6 @@ bool SkipImmParticleController(Cursor &c, std::string &error)
         return Fail(error, "truncated NetImmerse NiParticleSystemController particles");
     if (!c.Skip(12 + 1)) // emitter modifier, particle modifier, collider refs + static target bound
         return Fail(error, "truncated NetImmerse NiParticleSystemController tail");
-    return true;
-}
-
-bool SkipImmSkinData(Cursor &c, std::string &error)
-{
-    if (!c.Skip(52)) // skin transform (rotation 9 + translation 3 + scale)
-        return Fail(error, "truncated NetImmerse NiSkinData transform");
-    const uint32_t numBones = c.U32();
-    if (!c.ok || numBones > 100000u)
-        return Fail(error, "invalid NetImmerse NiSkinData bone count");
-    if (!c.Skip(4)) // skin partition ref
-        return Fail(error, "truncated NetImmerse NiSkinData partition ref");
-    for (uint32_t b = 0; b < numBones; ++b) {
-        if (!c.Skip(52 + 16)) // bone transform + bounding sphere
-            return Fail(error, "truncated NetImmerse NiSkinData bone");
-        const uint16_t numVertices = c.U16();
-        if (!c.ok || !c.Skip(size_t(numVertices) * 6u)) // u16 vertex index + f32 weight
-            return Fail(error, "truncated NetImmerse NiSkinData vertex weights");
-    }
     return true;
 }
 
@@ -1426,7 +1675,23 @@ struct ImmBuildContext {
     const std::vector<ImmBlock> &blocks;
     NifModel &model;
     std::vector<uint8_t> state;
+    const std::unordered_map<uint32_t, uint32_t> &blockToBone;
 };
+
+std::vector<std::string> ImmNodePath(const std::vector<ImmBlock> &blocks, uint32_t blockIndex)
+{
+    std::vector<std::string> path;
+    int32_t parent = blockIndex < blocks.size() ? blocks[blockIndex].parent : -1;
+    size_t guard = 0;
+    while (parent >= 0 && static_cast<size_t>(parent) < blocks.size() && guard++ < 256) {
+        const ImmBlock &node = blocks[static_cast<size_t>(parent)];
+        if (node.kind == ImmBlock::Kind::Node)
+            path.push_back(node.name);
+        parent = node.parent;
+    }
+    std::reverse(path.begin(), path.end());
+    return path;
+}
 
 bool EqualsIgnoreCaseAscii(const std::string &a, const char *b)
 {
@@ -1453,7 +1718,7 @@ bool BuildImmGeometry(ImmBuildContext &ctx, uint32_t blockIndex, const Xform &pa
     if (ctx.state[blockIndex] == 2)
         return true;
     const ImmBlock &block = ctx.blocks[blockIndex];
-    if (block.kind == ImmBlock::Kind::Ignored) {
+    if (block.kind != ImmBlock::Kind::Node && block.kind != ImmBlock::Kind::Shape) {
         ctx.state[blockIndex] = 2;
         return true;
     }
@@ -1513,9 +1778,37 @@ bool BuildImmGeometry(ImmBuildContext &ctx, uint32_t blockIndex, const Xform &pa
     if (!error.empty())
         return false;
 
-    const Xform world = MulXform(parent, block.xform);
+    // Skinned NetImmerse shapes store vertices in skin space; the skinning palette maps them into model space.
+    const ImmBlock *skinInstance = nullptr;
+    const ImmBlock *skinData = nullptr;
+    if (block.skinRef >= 0 && static_cast<size_t>(block.skinRef) < ctx.blocks.size()) {
+        const ImmBlock &candidate = ctx.blocks[static_cast<size_t>(block.skinRef)];
+        if (candidate.kind == ImmBlock::Kind::SkinInstance && candidate.skinDataRef >= 0 &&
+            static_cast<size_t>(candidate.skinDataRef) < ctx.blocks.size() &&
+            ctx.blocks[static_cast<size_t>(candidate.skinDataRef)].kind == ImmBlock::Kind::SkinData &&
+            !candidate.skinBones.empty() &&
+            ctx.blocks[static_cast<size_t>(candidate.skinDataRef)].skinData.bones.size() >=
+                candidate.skinBones.size()) {
+            bool bonesValid = true;
+            for (int32_t boneRef : candidate.skinBones) {
+                if (boneRef < 0 || static_cast<size_t>(boneRef) >= ctx.blocks.size() ||
+                    ctx.blocks[static_cast<size_t>(boneRef)].kind != ImmBlock::Kind::Node ||
+                    ctx.blockToBone.find(static_cast<uint32_t>(boneRef)) == ctx.blockToBone.end()) {
+                    bonesValid = false;
+                    break;
+                }
+            }
+            if (bonesValid) {
+                skinInstance = &candidate;
+                skinData = &ctx.blocks[static_cast<size_t>(candidate.skinDataRef)];
+            }
+        }
+    }
+    const bool skinned = skinInstance != nullptr && skinData != nullptr;
+
+    const Xform world = skinned ? Xform{} : MulXform(parent, block.xform);
     float normalM[3][3];
-    if (!NormalMatrix(world, normalM)) {
+    if (!skinned && !NormalMatrix(world, normalM)) {
         for (int r = 0; r < 3; ++r)
             for (int col = 0; col < 3; ++col)
                 normalM[r][col] = world.m[r][col];
@@ -1556,9 +1849,12 @@ bool BuildImmGeometry(ImmBuildContext &ctx, uint32_t blockIndex, const Xform &pa
         TransformPoint(world, px, py, pz, wx, wy, wz);
         const float nx = normals[size_t(i) * 3u], ny = normals[size_t(i) * 3u + 1u],
                     nz = normals[size_t(i) * 3u + 2u];
-        float tnx = normalM[0][0] * nx + normalM[0][1] * ny + normalM[0][2] * nz;
-        float tny = normalM[1][0] * nx + normalM[1][1] * ny + normalM[1][2] * nz;
-        float tnz = normalM[2][0] * nx + normalM[2][1] * ny + normalM[2][2] * nz;
+        float tnx = nx, tny = ny, tnz = nz;
+        if (!skinned) {
+            tnx = normalM[0][0] * nx + normalM[0][1] * ny + normalM[0][2] * nz;
+            tny = normalM[1][0] * nx + normalM[1][1] * ny + normalM[1][2] * nz;
+            tnz = normalM[2][0] * nx + normalM[2][1] * ny + normalM[2][2] * nz;
+        }
         const float nlen = std::sqrt(tnx * tnx + tny * tny + tnz * tnz);
         if (nlen > 1.0e-8f) {
             tnx /= nlen;
@@ -1597,6 +1893,56 @@ bool BuildImmGeometry(ImmBuildContext &ctx, uint32_t blockIndex, const Xform &pa
     for (uint16_t idx : data.indices)
         ctx.model.indices.push_back(baseVertex + idx);
     outShape.indexCount = static_cast<uint32_t>(data.indices.size());
+    outShape.firstVertex = baseVertex;
+    outShape.vertexCount = data.vertexCount;
+    outShape.nodePath = ImmNodePath(ctx.blocks, blockIndex);
+    if (skinned) {
+        NifShapeSkin skin;
+        skin.bones.resize(skinInstance->skinBones.size());
+        for (size_t j = 0; j < skinInstance->skinBones.size(); ++j) {
+            const uint32_t boneRef = static_cast<uint32_t>(skinInstance->skinBones[j]);
+            NifSkinBone &nb = skin.bones[j];
+            nb.skeletonBone = ctx.blockToBone.at(boneRef);
+            nb.inverseBindTranslation = skinData->skinData.bones[j].inverseBindTranslation;
+            nb.inverseBindRotation = skinData->skinData.bones[j].inverseBindRotation;
+            nb.inverseBindScale = skinData->skinData.bones[j].inverseBindScale;
+        }
+        std::vector<std::vector<std::pair<uint32_t, float>>> influences(data.vertexCount);
+        for (size_t j = 0; j < skinInstance->skinBones.size(); ++j) {
+            for (const auto &entry : skinData->skinData.bones[j].weights) {
+                if (entry.first < data.vertexCount)
+                    influences[entry.first].emplace_back(static_cast<uint32_t>(j), entry.second);
+            }
+        }
+        skin.boneIndices.resize(data.vertexCount);
+        skin.boneWeights.resize(data.vertexCount);
+        for (uint32_t i = 0; i < data.vertexCount; ++i) {
+            auto &list = influences[i];
+            std::sort(list.begin(), list.end(),
+                      [](const std::pair<uint32_t, float> &a, const std::pair<uint32_t, float> &b) {
+                          return a.second > b.second;
+                      });
+            if (list.size() > 4)
+                list.resize(4);
+            float sum = 0.0f;
+            for (const auto &entry : list)
+                sum += entry.second;
+            std::array<uint32_t, 4> idx = {0, 0, 0, 0};
+            std::array<float, 4> wts = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (sum <= 1.0e-8f) {
+                wts[0] = 1.0f;
+            } else {
+                for (size_t k = 0; k < list.size(); ++k) {
+                    idx[k] = list[k].first;
+                    wts[k] = list[k].second / sum;
+                }
+            }
+            skin.boneIndices[i] = idx;
+            skin.boneWeights[i] = wts;
+        }
+        outShape.skinIndex = static_cast<int32_t>(ctx.model.shapeSkins.size());
+        ctx.model.shapeSkins.push_back(std::move(skin));
+    }
     ctx.model.shapes.push_back(std::move(outShape));
     ctx.model.shapeCount += 1;
     ctx.model.vertexCount += data.vertexCount;
@@ -1605,7 +1951,8 @@ bool BuildImmGeometry(ImmBuildContext &ctx, uint32_t blockIndex, const Xform &pa
     return true;
 }
 
-bool ParseNetImmerse4(const uint8_t *data, size_t size, NifModel &out, std::string &error)
+bool ParseImmBlocks(const uint8_t *data, size_t size, std::vector<ImmBlock> &blocks,
+                    std::vector<uint32_t> &roots, uint32_t &recordCount, std::string &error)
 {
     size_t lineEnd = 0;
     while (lineEnd < size && lineEnd < 256 && data[lineEnd] != '\n')
@@ -1625,11 +1972,11 @@ bool ParseNetImmerse4(const uint8_t *data, size_t size, NifModel &out, std::stri
         return Fail(error, "truncated NetImmerse header");
     if (version != kNifVersion4002)
         return Fail(error, "unsupported NetImmerse NIF version 0x" + std::to_string(version) + " (expected 4.0.0.2)");
-    const uint32_t recordCount = c.U32();
+    recordCount = c.U32();
     if (!c.ok || recordCount == 0 || recordCount > kMaxBlocks)
         return Fail(error, "invalid NetImmerse record count");
 
-    std::vector<ImmBlock> blocks;
+    blocks.clear();
     blocks.reserve(recordCount);
     std::string scratch;
     for (uint32_t index = 0; index < recordCount; ++index) {
@@ -1692,19 +2039,32 @@ bool ParseNetImmerse4(const uint8_t *data, size_t size, NifModel &out, std::stri
             if (!SkipImmIgnoredProperty(c, type, error))
                 return false;
         } else if (type == "NiStringExtraData") {
-            if (!SkipImmExact(c, 8, "NiStringExtraData header", error) ||
-                !ReadSizedString(c, scratch, 1u << 20, error))
+            block.kind = ImmBlock::Kind::StringExtra;
+            block.nextRef = c.I32();
+            c.U32(); // record size
+            if (!c.ok)
+                return Fail(error, "truncated NetImmerse NiStringExtraData header");
+            if (!ReadSizedString(c, block.stringValue, 1u << 20, error))
                 return false;
         } else if (type == "NiTextKeyExtraData") {
+            block.kind = ImmBlock::Kind::TextKeyExtra;
+            const size_t headerStart = c.pos;
             if (!SkipImmExact(c, 8, "NiTextKeyExtraData header", error))
                 return false;
+            Cursor hc(data, size);
+            hc.pos = headerStart;
+            block.nextRef = hc.I32();
+            hc.U32(); // record size
             const uint32_t count = c.U32();
             if (!c.ok || count > 100000u)
                 return Fail(error, "invalid NetImmerse NiTextKeyExtraData count");
+            block.textKeys.reserve(count);
             for (uint32_t i = 0; i < count; ++i) {
-                c.F32(); // time
-                if (!c.ok || !ReadSizedString(c, scratch, 1u << 20, error))
+                NifKfTextKey key;
+                key.time = c.F32();
+                if (!c.ok || !ReadSizedString(c, key.text, 1u << 20, error))
                     return c.ok ? false : Fail(error, "truncated NetImmerse NiTextKeyExtraData key");
+                block.textKeys.push_back(std::move(key));
             }
         } else if (type == "NiVertWeightsExtraData") {
             if (!SkipImmExact(c, 8, "NiVertWeightsExtraData header", error))
@@ -1728,7 +2088,16 @@ bool ParseNetImmerse4(const uint8_t *data, size_t size, NifModel &out, std::stri
                 if (!ReadSizedString(c, scratch, 1u << 20, error))
                     return false;
             }
-        } else if (type == "NiKeyframeController" || type == "NiVisController" || type == "NiAlphaController" ||
+        } else if (type == "NiKeyframeController") {
+            block.kind = ImmBlock::Kind::KeyframeController;
+            block.nextRef = c.I32();
+            c.U16(); // flags
+            c.Skip(16); // frequency, phase, start time, stop time
+            c.I32(); // target node
+            block.dataRef = c.I32();
+            if (!c.ok)
+                return Fail(error, "truncated NetImmerse NiKeyframeController");
+        } else if (type == "NiVisController" || type == "NiAlphaController" ||
                    type == "NiMaterialColorController" || type == "NiLightColorController") {
             if (!SkipImmExact(c, 30, type.c_str(), error))
                 return false;
@@ -1766,7 +2135,8 @@ bool ParseNetImmerse4(const uint8_t *data, size_t size, NifModel &out, std::stri
             if (!SkipImmExact(c, 56, "NiParticleBomb", error))
                 return false;
         } else if (type == "NiKeyframeData") {
-            if (!SkipImmKeyframeData(c, error))
+            block.kind = ImmBlock::Kind::KeyframeData;
+            if (!ParseImmKeyframeData(c, block.keyframeData, error))
                 return false;
         } else if (type == "NiVisData") {
             const uint32_t count = c.U32();
@@ -1790,13 +2160,12 @@ bool ParseNetImmerse4(const uint8_t *data, size_t size, NifModel &out, std::stri
             if (!SkipImmMorphData(c, error))
                 return false;
         } else if (type == "NiSkinInstance") {
-            if (!SkipImmExact(c, 8, "NiSkinInstance header", error))
+            block.kind = ImmBlock::Kind::SkinInstance;
+            if (!ParseImmSkinInstance(c, block, error))
                 return false;
-            const uint32_t boneCount = c.U32();
-            if (!c.ok || boneCount > 100000u || !c.Skip(size_t(boneCount) * 4u))
-                return Fail(error, "truncated NetImmerse NiSkinInstance bones");
         } else if (type == "NiSkinData") {
-            if (!SkipImmSkinData(c, error))
+            block.kind = ImmBlock::Kind::SkinData;
+            if (!ParseImmSkinData(c, block, error))
                 return false;
         } else if (type == "NiPixelData") {
             if (!SkipImmPixelData(c, error))
@@ -1829,6 +2198,33 @@ bool ParseNetImmerse4(const uint8_t *data, size_t size, NifModel &out, std::stri
                     return false;
                 }
             }
+        } else if (type == "NiSequenceStreamHelper") {
+            block.kind = ImmBlock::Kind::SequenceHelper;
+            if (!ReadSizedString(c, block.name, 1024u, error))
+                return false;
+            block.extraRef = c.I32();
+            block.controllerRef = c.I32();
+            if (!c.ok)
+                return Fail(error, "truncated NetImmerse NiSequenceStreamHelper");
+        } else if (type == "NiSequence") {
+            block.kind = ImmBlock::Kind::Sequence;
+            if (!ReadSizedString(c, block.name, 1024u, error) ||
+                !ReadSizedString(c, block.stringValue, 1024u, error))
+                return false;
+            block.extraRef = c.I32();  // text key extra data ref
+            const uint32_t count = c.U32();
+            if (!c.ok || count > 100000u)
+                return Fail(error, "invalid NetImmerse NiSequence controlled block count");
+            block.controlledBlocks.reserve(count);
+            for (uint32_t i = 0; i < count; ++i) {
+                std::string target;
+                if (!ReadSizedString(c, target, 1024u, error))
+                    return false;
+                const int32_t controller = c.I32();
+                if (!c.ok)
+                    return Fail(error, "truncated NetImmerse NiSequence controlled block");
+                block.controlledBlocks.emplace_back(std::move(target), controller);
+            }
         } else {
             return Fail(error, "unsupported NetImmerse 4.0.0.2 record type '" + type + "' at index " +
                                    std::to_string(index));
@@ -1839,7 +2235,7 @@ bool ParseNetImmerse4(const uint8_t *data, size_t size, NifModel &out, std::stri
     const uint32_t rootCount = c.U32();
     if (!c.ok || rootCount > recordCount)
         return Fail(error, "invalid NetImmerse root count");
-    std::vector<uint32_t> roots;
+    roots.clear();
     for (uint32_t i = 0; i < rootCount; ++i) {
         const int32_t root = c.I32();
         if (!c.ok)
@@ -1852,8 +2248,80 @@ bool ParseNetImmerse4(const uint8_t *data, size_t size, NifModel &out, std::stri
     }
     if (roots.empty())
         return Fail(error, "NetImmerse NIF has no root blocks");
+    return true;
+}
 
-    ImmBuildContext ctx{blocks, out, std::vector<uint8_t>(blocks.size(), 0)};
+void LinkImmParents(std::vector<ImmBlock> &blocks)
+{
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        if (blocks[i].kind != ImmBlock::Kind::Node)
+            continue;
+        for (int32_t child : blocks[i].children) {
+            if (child >= 0 && static_cast<size_t>(child) < blocks.size() && blocks[static_cast<size_t>(child)].parent < 0)
+                blocks[static_cast<size_t>(child)].parent = static_cast<int32_t>(i);
+        }
+    }
+}
+
+std::string LowerAsciiString(std::string s)
+{
+    for (char &ch : s)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+}
+
+void BuildImmSkeleton(const std::vector<ImmBlock> &blocks, NifModel &out,
+                      std::unordered_map<uint32_t, uint32_t> &blockToBone)
+{
+    blockToBone.clear();
+    out.skeleton.clear();
+    std::vector<int32_t> keep(blocks.size(), -1);
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        const ImmBlock &block = blocks[i];
+        if (block.kind != ImmBlock::Kind::Node || block.rootCollision)
+            continue;
+        const std::string lower = LowerAsciiString(block.name);
+        if (lower == "bounding box" || lower == "shield" || lower == "weapon")
+            continue;
+        if (block.parent < 0 && lower != "bip01")
+            continue; // ignore identity wrapper roots (OpenMW root-node rule)
+        keep[i] = static_cast<int32_t>(out.skeleton.size());
+        blockToBone[static_cast<uint32_t>(i)] = static_cast<uint32_t>(out.skeleton.size());
+        NifBone bone;
+        bone.name = block.name;
+        int32_t parent = block.parent;
+        size_t guard = 0;
+        while (parent >= 0 && static_cast<size_t>(parent) < blocks.size() && guard++ < 256) {
+            if (keep[static_cast<size_t>(parent)] >= 0) {
+                bone.parentIndex = keep[static_cast<size_t>(parent)];
+                break;
+            }
+            parent = blocks[static_cast<size_t>(parent)].parent;
+        }
+        const float scale = block.xform.scale != 0.0f ? block.xform.scale : 1.0f;
+        float rot[9];
+        for (int r = 0; r < 3; ++r)
+            for (int col = 0; col < 3; ++col)
+                rot[r * 3 + col] = block.xform.m[r][col] / scale;
+        bone.translation = GameToEnginePoint(block.xform.t[0], block.xform.t[1], block.xform.t[2]);
+        bone.rotation = EngineQuatFromGame(GameQuatFromMatrix(rot));
+        bone.scale = scale;
+        out.skeleton.push_back(std::move(bone));
+    }
+}
+
+bool ParseNetImmerse4(const uint8_t *data, size_t size, NifModel &out, std::string &error)
+{
+    std::vector<ImmBlock> blocks;
+    std::vector<uint32_t> roots;
+    uint32_t recordCount = 0;
+    if (!ParseImmBlocks(data, size, blocks, roots, recordCount, error))
+        return false;
+    LinkImmParents(blocks);
+    std::unordered_map<uint32_t, uint32_t> blockToBone;
+    BuildImmSkeleton(blocks, out, blockToBone);
+
+    ImmBuildContext ctx{blocks, out, std::vector<uint8_t>(blocks.size(), 0), blockToBone};
     for (uint32_t root : roots) {
         const ImmBlock::Kind kind = blocks[root].kind;
         if (kind != ImmBlock::Kind::Node && kind != ImmBlock::Kind::Shape)
@@ -1866,6 +2334,88 @@ bool ParseNetImmerse4(const uint8_t *data, size_t size, NifModel &out, std::stri
     out.blockCount = recordCount;
     out.bsVersion = 0;
     out.nifVersion = kNifVersion4002;
+    return true;
+}
+
+bool ParseKfImm4(const uint8_t *data, size_t size, NifSequence &out, std::string &error)
+{
+    std::vector<ImmBlock> blocks;
+    std::vector<uint32_t> roots;
+    uint32_t recordCount = 0;
+    if (!ParseImmBlocks(data, size, blocks, roots, recordCount, error))
+        return false;
+    LinkImmParents(blocks);
+
+    auto validIndex = [&](int32_t index) {
+        return index >= 0 && static_cast<size_t>(index) < blocks.size();
+    };
+    auto appendTrack = [&](const std::string &targetName, int32_t controllerRef) {
+        if (!validIndex(controllerRef))
+            return;
+        const ImmBlock &ctrl = blocks[static_cast<size_t>(controllerRef)];
+        if (ctrl.kind != ImmBlock::Kind::KeyframeController || !validIndex(ctrl.dataRef))
+            return;
+        const ImmBlock &dataBlock = blocks[static_cast<size_t>(ctrl.dataRef)];
+        if (dataBlock.kind != ImmBlock::Kind::KeyframeData)
+            return;
+        NifKfTrack track;
+        track.targetName = targetName;
+        track.translations = dataBlock.keyframeData.translations;
+        track.rotations = dataBlock.keyframeData.rotations;
+        track.scales = dataBlock.keyframeData.scales;
+        out.tracks.push_back(std::move(track));
+    };
+
+    for (uint32_t root : roots) {
+        if (root >= blocks.size())
+            continue;
+        const ImmBlock &rootBlock = blocks[root];
+        if (rootBlock.kind == ImmBlock::Kind::SequenceHelper) {
+            // Extra chain: first text keys, then one bone-name string per keyframe controller.
+            std::vector<std::string> boneNames;
+            std::vector<uint8_t> visited(blocks.size(), 0);
+            int32_t extra = rootBlock.extraRef;
+            size_t guard = 0;
+            while (validIndex(extra) && guard++ < 10000) {
+                if (visited[static_cast<size_t>(extra)])
+                    return Fail(error, "NetImmerse KF extra data chain contains a cycle");
+                visited[static_cast<size_t>(extra)] = 1;
+                const ImmBlock &block = blocks[static_cast<size_t>(extra)];
+                if (block.kind == ImmBlock::Kind::TextKeyExtra) {
+                    out.textKeys.insert(out.textKeys.end(), block.textKeys.begin(), block.textKeys.end());
+                } else if (block.kind == ImmBlock::Kind::StringExtra) {
+                    boneNames.push_back(block.stringValue);
+                }
+                extra = block.nextRef;
+            }
+            visited.assign(blocks.size(), 0);
+            int32_t controller = rootBlock.controllerRef;
+            size_t index = 0;
+            guard = 0;
+            while (validIndex(controller) && guard++ < 10000) {
+                if (visited[static_cast<size_t>(controller)])
+                    return Fail(error, "NetImmerse KF controller chain contains a cycle");
+                visited[static_cast<size_t>(controller)] = 1;
+                const ImmBlock &ctrl = blocks[static_cast<size_t>(controller)];
+                if (ctrl.kind != ImmBlock::Kind::KeyframeController)
+                    break;
+                if (index < boneNames.size())
+                    appendTrack(boneNames[index], controller);
+                ++index;
+                controller = ctrl.nextRef;
+            }
+        } else if (rootBlock.kind == ImmBlock::Kind::Sequence) {
+            if (validIndex(rootBlock.extraRef)) {
+                const ImmBlock &keys = blocks[static_cast<size_t>(rootBlock.extraRef)];
+                if (keys.kind == ImmBlock::Kind::TextKeyExtra)
+                    out.textKeys = keys.textKeys;
+            }
+            for (const auto &entry : rootBlock.controlledBlocks)
+                appendTrack(entry.first, entry.second);
+        }
+    }
+    if (out.tracks.empty())
+        return Fail(error, "NetImmerse KF contains no keyframe tracks");
     return true;
 }
 
@@ -1933,6 +2483,39 @@ bool NifReader::LoadFile(const std::string &path, NifModel &out, std::string &er
     if (!file.read(reinterpret_cast<char *>(bytes.data()), length))
         return Fail(error, "failed to read NIF '" + path + "'");
     if (!Parse(bytes.data(), bytes.size(), out, error)) {
+        error = path + ": " + error;
+        return false;
+    }
+    return true;
+}
+
+bool NifReader::ParseKf(const uint8_t *data, size_t size, NifSequence &out, std::string &error)
+{
+    out = NifSequence{};
+    error.clear();
+    if (data == nullptr || size < 16)
+        return Fail(error, "empty or truncated KF file");
+    if (std::memcmp(data, "NetImmerse File Format", 22) != 0)
+        return Fail(error, "not a NetImmerse 4.0.0.2 KF file");
+    return ParseKfImm4(data, size, out, error);
+}
+
+bool NifReader::LoadKfFile(const std::string &path, NifSequence &out, std::string &error)
+{
+    out = NifSequence{};
+    error.clear();
+    std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
+    if (!file)
+        return Fail(error, "cannot open KF '" + path + "'");
+    file.seekg(0, std::ios::end);
+    const std::streamoff length = file.tellg();
+    if (length <= 0 || length > 64ll * 1024ll * 1024ll)
+        return Fail(error, "KF '" + path + "' has an invalid size");
+    file.seekg(0, std::ios::beg);
+    std::vector<uint8_t> bytes(static_cast<size_t>(length));
+    if (!file.read(reinterpret_cast<char *>(bytes.data()), length))
+        return Fail(error, "failed to read KF '" + path + "'");
+    if (!ParseKf(bytes.data(), bytes.size(), out, error)) {
         error = path + ": " + error;
         return false;
     }

@@ -645,6 +645,19 @@ bool GlRenderer::CreateSkinnedMesh(const std::vector<SkinnedVertex> &vertices, c
                                    const std::string &diffuseTexture, const std::string &dataDir, RenderMesh &out,
                                    std::string &error, const std::vector<BsaReader> *bsaArchives)
 {
+    SkinnedMeshRange range;
+    range.firstIndex = 0;
+    range.indexCount = static_cast<uint32_t>(indices.size());
+    range.diffuseTexture = diffuseTexture;
+    return CreateSkinnedModelMesh(vertices, indices, {range}, dataDir, out, error, bsaArchives);
+}
+
+bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertices,
+                                        const std::vector<uint32_t> &indices,
+                                        const std::vector<SkinnedMeshRange> &ranges, const std::string &dataDir,
+                                        RenderMesh &out, std::string &error,
+                                        const std::vector<BsaReader> *bsaArchives)
+{
     out = RenderMesh{};
     error.clear();
     if (!mImpl->initialized) {
@@ -719,11 +732,21 @@ bool GlRenderer::CreateSkinnedMesh(const std::vector<SkinnedVertex> &vertices, c
     mImpl->gl.glBindBuffer(GL_ARRAY_BUFFER, 0);
     mImpl->gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 
-    RenderMesh::Range range;
-    range.firstIndex = 0;
-    range.indexCount = static_cast<unsigned int>(indices.size());
-    range.texture = mImpl->ResolveTexture(diffuseTexture, dataDir, bsaArchives);
-    out.ranges.push_back(range);
+    for (const SkinnedMeshRange &srcRange : ranges) {
+        if (srcRange.indexCount == 0 || srcRange.firstIndex >= indices.size())
+            continue;
+        RenderMesh::Range range;
+        range.firstIndex = srcRange.firstIndex;
+        range.indexCount = std::min<unsigned int>(
+            srcRange.indexCount, static_cast<unsigned int>(indices.size() - srcRange.firstIndex));
+        range.texture = mImpl->ResolveTexture(srcRange.diffuseTexture, dataDir, bsaArchives);
+        out.ranges.push_back(range);
+    }
+    if (out.ranges.empty()) {
+        error = "skinned model has no non-empty ranges";
+        DestroyMesh(out);
+        return false;
+    }
     out.skinned = true;
     out.maxBoneIndex = maxBoneIndex;
     return true;
@@ -810,7 +833,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     };
 
     for (const GameInstance &inst : world.cell.instances) {
-        if (inst.collected || inst.modelIndex >= meshes.size())
+        if (inst.collected || inst.modelIndex >= meshes.size() || inst.assembledCharacter)
             continue;
         const RenderMesh &mesh = meshes[inst.modelIndex];
         if (mesh.vao == 0 || mesh.skinned)

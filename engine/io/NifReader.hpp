@@ -4,6 +4,7 @@
 
 #include "BhkToJolt.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -24,11 +25,43 @@ struct NifVertex {
     float u = 0.0f, v = 0.0f;
 };
 
+// NetImmerse 4.0.0.2 NiNode bind-pose bone (engine-space local transform).
+struct NifBone {
+    std::string name;
+    int32_t parentIndex = -1;
+    Vec3 translation{};
+    Quat rotation{};
+    float scale = 1.0f;
+};
+
 struct NifShape {
     std::string name;
     std::string diffuseTexture;
     uint32_t firstIndex = 0;
     uint32_t indexCount = 0;
+    uint32_t firstVertex = 0;
+    uint32_t vertexCount = 0;
+    int32_t skinIndex = -1; // index into NifModel::shapeSkins, -1 = static
+    std::vector<std::string> nodePath; // ancestor NiNode names for NetImmerse 4 shapes
+};
+
+struct NifSkinBone {
+    uint32_t skeletonBone = 0; // index into NifModel::skeleton
+    Vec3 inverseBindTranslation{};
+    Quat inverseBindRotation{};
+    float inverseBindScale = 1.0f;
+};
+
+struct NifShapeSkin {
+    std::vector<NifSkinBone> bones;
+    std::vector<std::array<uint32_t, 4>> boneIndices; // per shape vertex, indices into bones
+    std::vector<std::array<float, 4>> boneWeights;
+};
+
+// Per-vertex skinning for assembled character meshes (parallel to NifModel::vertices).
+struct NifVertexSkin {
+    std::array<uint32_t, 4> bone = {0, 0, 0, 0}; // indices into the character skeleton
+    std::array<float, 4> weight = {1.0f, 0.0f, 0.0f, 0.0f};
 };
 
 struct NifModel {
@@ -43,15 +76,53 @@ struct NifModel {
     std::vector<NifVertex> vertices;
     std::vector<uint32_t> indices;
     std::vector<NifShape> shapes;
+    std::vector<NifBone> skeleton;        // NetImmerse 4 NiNode hierarchy (engine space)
+    std::vector<NifShapeSkin> shapeSkins; // skinned NetImmerse 4 shapes
+    std::vector<NifVertexSkin> vertexSkin; // assembled character skinning (parallel to vertices)
     bool hasCollision = false;
     // Bhk collision from the node collision_object graph, converted to engine space.
     BhkBodyDesc collision;
+};
+
+// NetImmerse 4.0.0.2 keyframe (.kf / NiKeyframeController) data in engine space.
+struct NifKfTranslationKey {
+    float time = 0.0f;
+    Vec3 value{};
+};
+
+struct NifKfRotationKey {
+    float time = 0.0f;
+    Quat value{};
+};
+
+struct NifKfScaleKey {
+    float time = 0.0f;
+    float value = 1.0f;
+};
+
+struct NifKfTrack {
+    std::string targetName;
+    std::vector<NifKfTranslationKey> translations;
+    std::vector<NifKfRotationKey> rotations;
+    std::vector<NifKfScaleKey> scales;
+};
+
+struct NifKfTextKey {
+    float time = 0.0f;
+    std::string text;
+};
+
+struct NifSequence {
+    std::vector<NifKfTextKey> textKeys;
+    std::vector<NifKfTrack> tracks;
 };
 
 class NifReader {
 public:
     static bool LoadFile(const std::string& path, NifModel& out, std::string& error);
     static bool Parse(const uint8_t* data, size_t size, NifModel& out, std::string& error);
+    static bool LoadKfFile(const std::string& path, NifSequence& out, std::string& error);
+    static bool ParseKf(const uint8_t* data, size_t size, NifSequence& out, std::string& error);
 };
 
 } // namespace openck
