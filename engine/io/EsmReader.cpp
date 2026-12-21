@@ -38,12 +38,15 @@ float LeF32(const uint8_t *p)
     return v;
 }
 
+int32_t LeI32(const uint8_t *p) { return static_cast<int32_t>(LeU32(p)); }
+
 bool IsSupportedObjectType(const std::string &type)
 {
     return type == "STAT" || type == "NPC_" || type == "DOOR" || type == "CONT" || type == "WEAP" || type == "ARMO" ||
            type == "ALCH" || type == "AMMO" || type == "MISC" || type == "BOOK" || type == "INGR" || type == "LIGH" ||
            type == "ACTI" || type == "CLOT" || type == "APPA" || type == "LOCK" || type == "PROB" || type == "REPA" ||
-           type == "CREA";
+           type == "CREA" || type == "RACE" || type == "CLAS" || type == "SKIL" || type == "FACT" || type == "SPEL" ||
+           type == "ENCH" || type == "MGEF";
 }
 
 bool IsTes3ObjectType(const std::string &type) { return IsSupportedObjectType(type); }
@@ -461,7 +464,12 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                 } else if (std::memcmp(tag, "MODL", 4) == 0) {
                     obj.modelPath = ZString(body, subSize);
                 } else if (std::memcmp(tag, "RNAM", 4) == 0) {
-                    obj.raceEditorId = ZString(body, subSize);
+                    if (type == "FACT") {
+                        if (obj.faction.rankNames.size() < 10)
+                            obj.faction.rankNames.push_back(ZString(body, subSize));
+                    } else {
+                        obj.raceEditorId = ZString(body, subSize);
+                    }
                 } else if (std::memcmp(tag, "BNAM", 4) == 0) {
                     if (type == "NPC_") {
                         obj.headEditorId = ZString(body, subSize);
@@ -559,11 +567,189 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                         EsmPartRef ref;
                         ref.part = body[0];
                         obj.partRefs.push_back(std::move(ref));
+                    } else if (type == "SKIL" || type == "MGEF") {
+                        if (subSize < 4)
+                            return Fail(error, "truncated TES3 " + type + " INDX subrecord");
+                        if (type == "SKIL")
+                            obj.skill.index = LeI32(body);
+                        else
+                            obj.magicEffect.index = LeI32(body);
+                    }
+                } else if (std::memcmp(tag, "WPDT", 4) == 0) {
+                    if (type == "WEAP") {
+                        if (subSize < 32)
+                            return Fail(error, "truncated TES3 WEAP WPDT subrecord");
+                        obj.weapon.present = true;
+                        obj.weapon.weight = LeF32(body);
+                        obj.weapon.value = LeI32(body + 4);
+                        obj.weapon.type = static_cast<int16_t>(LeU16(body + 8));
+                        obj.weapon.health = LeU16(body + 10);
+                        obj.weapon.speed = LeF32(body + 12);
+                        obj.weapon.reach = LeF32(body + 16);
+                        obj.weapon.enchant = LeU16(body + 20);
+                        obj.weapon.chopMin = body[22];
+                        obj.weapon.chopMax = body[23];
+                        obj.weapon.slashMin = body[24];
+                        obj.weapon.slashMax = body[25];
+                        obj.weapon.thrustMin = body[26];
+                        obj.weapon.thrustMax = body[27];
+                        obj.weapon.flags = LeI32(body + 28);
+                    }
+                } else if (std::memcmp(tag, "AODT", 4) == 0) {
+                    if (type == "ARMO") {
+                        if (subSize < 24)
+                            return Fail(error, "truncated TES3 ARMO AODT subrecord");
+                        obj.armor.present = true;
+                        obj.armor.type = LeI32(body);
+                        obj.armor.weight = LeF32(body + 4);
+                        obj.armor.value = LeI32(body + 8);
+                        obj.armor.health = LeI32(body + 12);
+                        obj.armor.enchant = LeI32(body + 16);
+                        obj.armor.armorRating = LeI32(body + 20);
+                    }
+                } else if (std::memcmp(tag, "RADT", 4) == 0) {
+                    if (type == "RACE") {
+                        if (subSize < 140)
+                            return Fail(error, "truncated TES3 RACE RADT subrecord");
+                        for (int i = 0; i < 7; ++i) {
+                            obj.race.skillBonusSkill[i] = LeI32(body + i * 8);
+                            obj.race.skillBonusValue[i] = LeI32(body + i * 8 + 4);
+                        }
+                        for (int i = 0; i < 16; ++i)
+                            obj.race.attributes[i] = LeI32(body + 56 + i * 4);
+                        obj.race.maleHeight = LeF32(body + 120);
+                        obj.race.femaleHeight = LeF32(body + 124);
+                        obj.race.maleWeight = LeF32(body + 128);
+                        obj.race.femaleWeight = LeF32(body + 132);
+                        obj.race.flags = LeI32(body + 136);
+                        obj.race.present = true;
+                    }
+                } else if (std::memcmp(tag, "CLDT", 4) == 0) {
+                    if (type == "CLAS") {
+                        if (subSize < 60)
+                            return Fail(error, "truncated TES3 CLAS CLDT subrecord");
+                        obj.cls.attributes[0] = LeI32(body);
+                        obj.cls.attributes[1] = LeI32(body + 4);
+                        obj.cls.specialization = LeI32(body + 8);
+                        for (int i = 0; i < 5; ++i) {
+                            obj.cls.skills[i][0] = LeI32(body + 12 + i * 8);
+                            obj.cls.skills[i][1] = LeI32(body + 12 + i * 8 + 4);
+                        }
+                        obj.cls.isPlayable = LeI32(body + 52);
+                        obj.cls.services = LeI32(body + 56);
+                        obj.cls.present = true;
+                    }
+                } else if (std::memcmp(tag, "SKDT", 4) == 0) {
+                    if (type == "SKIL") {
+                        if (subSize < 24)
+                            return Fail(error, "truncated TES3 SKIL SKDT subrecord");
+                        obj.skill.attribute = LeI32(body);
+                        obj.skill.specialization = LeI32(body + 4);
+                        for (int i = 0; i < 4; ++i)
+                            obj.skill.useValue[i] = LeF32(body + 8 + i * 4);
+                        obj.skill.present = true;
+                    }
+                } else if (std::memcmp(tag, "FADT", 4) == 0) {
+                    if (type == "FACT") {
+                        if (subSize < 240)
+                            return Fail(error, "truncated TES3 FACT FADT subrecord");
+                        obj.faction.attributes[0] = LeI32(body);
+                        obj.faction.attributes[1] = LeI32(body + 4);
+                        for (int r = 0; r < 10; ++r) {
+                            const uint8_t *rank = body + 8 + r * 20;
+                            obj.faction.ranks[r].attribute1 = LeI32(rank);
+                            obj.faction.ranks[r].attribute2 = LeI32(rank + 4);
+                            obj.faction.ranks[r].primarySkill = LeI32(rank + 8);
+                            obj.faction.ranks[r].favouredSkill = LeI32(rank + 12);
+                            obj.faction.ranks[r].factReputation = LeI32(rank + 16);
+                        }
+                        for (int i = 0; i < 7; ++i)
+                            obj.faction.skills[i] = LeI32(body + 208 + i * 4);
+                        obj.faction.isHidden = LeI32(body + 236);
+                        obj.faction.present = true;
+                    }
+                } else if (std::memcmp(tag, "SPDT", 4) == 0) {
+                    if (type == "SPEL") {
+                        if (subSize < 12)
+                            return Fail(error, "truncated TES3 SPEL SPDT subrecord");
+                        obj.spell.type = LeI32(body);
+                        obj.spell.cost = LeI32(body + 4);
+                        obj.spell.flags = LeI32(body + 8);
+                        obj.spell.present = true;
+                    }
+                } else if (std::memcmp(tag, "ENDT", 4) == 0) {
+                    if (type == "ENCH") {
+                        if (subSize < 16)
+                            return Fail(error, "truncated TES3 ENCH ENDT subrecord");
+                        obj.enchant.type = LeI32(body);
+                        obj.enchant.cost = LeI32(body + 4);
+                        obj.enchant.charge = LeI32(body + 8);
+                        obj.enchant.flags = LeI32(body + 12);
+                        obj.enchant.present = true;
+                    }
+                } else if (std::memcmp(tag, "MEDT", 4) == 0) {
+                    if (type == "MGEF") {
+                        if (subSize < 36)
+                            return Fail(error, "truncated TES3 MGEF MEDT subrecord");
+                        obj.magicEffect.school = LeI32(body);
+                        obj.magicEffect.baseCost = LeF32(body + 4);
+                        obj.magicEffect.flags = LeI32(body + 8);
+                        obj.magicEffect.red = LeI32(body + 12);
+                        obj.magicEffect.green = LeI32(body + 16);
+                        obj.magicEffect.blue = LeI32(body + 20);
+                        obj.magicEffect.speed = LeF32(body + 28);
+                        obj.magicEffect.present = true;
+                    }
+                } else if (std::memcmp(tag, "ENAM", 4) == 0) {
+                    if (type == "SPEL" || type == "ENCH" || type == "ALCH") {
+                        if (subSize < 24)
+                            return Fail(error, "truncated TES3 " + type + " ENAM subrecord");
+                        EsmSpellEffect effect;
+                        effect.effectIndex = static_cast<int16_t>(LeU16(body));
+                        effect.skill = static_cast<int8_t>(body[2]);
+                        effect.attribute = static_cast<int8_t>(body[3]);
+                        effect.range = LeI32(body + 4);
+                        effect.area = LeI32(body + 8);
+                        effect.duration = LeI32(body + 12);
+                        effect.magnitudeMin = LeI32(body + 16);
+                        effect.magnitudeMax = LeI32(body + 20);
+                        if (type == "SPEL")
+                            obj.spell.effects.push_back(effect);
+                        else if (type == "ENCH")
+                            obj.enchant.effects.push_back(effect);
+                        else
+                            obj.potion.effects.push_back(effect);
                     }
                 }
             }
             if (sp != recSize)
                 return Fail(error, "trailing bytes in TES3 record '" + type + "'");
+            if (type == "RACE" && !obj.race.present)
+                return Fail(error, "TES3 RACE record is missing RADT");
+            if (type == "CLAS" && !obj.cls.present)
+                return Fail(error, "TES3 CLAS record is missing CLDT");
+            if (type == "SKIL") {
+                if (!obj.skill.present)
+                    return Fail(error, "TES3 SKIL record is missing SKDT");
+                if (obj.skill.index < 0)
+                    return Fail(error, "TES3 SKIL record is missing INDX");
+                if (obj.editorId.empty())
+                    obj.editorId = "SKIL_" + std::to_string(obj.skill.index);
+            }
+            if (type == "FACT" && !obj.faction.present)
+                return Fail(error, "TES3 FACT record is missing FADT");
+            if (type == "SPEL" && !obj.spell.present)
+                return Fail(error, "TES3 SPEL record is missing SPDT");
+            if (type == "ENCH" && !obj.enchant.present)
+                return Fail(error, "TES3 ENCH record is missing ENDT");
+            if (type == "MGEF") {
+                if (!obj.magicEffect.present)
+                    return Fail(error, "TES3 MGEF record is missing MEDT");
+                if (obj.magicEffect.index < 0)
+                    return Fail(error, "TES3 MGEF record is missing INDX");
+                if (obj.editorId.empty())
+                    obj.editorId = "MGEF_" + std::to_string(obj.magicEffect.index);
+            }
             if (!obj.editorId.empty())
                 out.objectEditorIndex.emplace(LowerAscii(obj.editorId), out.objects.size());
             out.objectIndex[obj.formId] = out.objects.size();

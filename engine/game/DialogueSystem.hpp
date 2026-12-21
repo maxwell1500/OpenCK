@@ -30,8 +30,10 @@ struct DialogueWorldState {
     std::string activeCellEditorId;
     std::string playerName = "Adventurer";
     std::string playerRace = "Imperial";
+    std::string playerRaceId; // TES3 race record id (same-race SCVR checks)
     std::string playerClass = "Adventurer";
     std::string playerFaction;
+    bool playerFemale = false;
     int playerFactionRank = 0;
     int playerLevel = 1;
     int playerHealthPercent = 100;

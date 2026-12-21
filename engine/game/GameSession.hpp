@@ -3,6 +3,7 @@
 
 #include "ai/NavMesh.hpp"
 #include "ai/NpcAgent.hpp"
+#include "game/RpgSystem.hpp"
 #include "render/GameWorld.hpp"
 
 #include <cstdint>
@@ -134,6 +135,29 @@ public:
     bool MeleeAttack();
     bool Reload();
     void Update(float deltaSeconds);
+    bool Rest(std::string *error = nullptr);
+
+    // M14 RPG character sheet, identity, progression, magic and potions.
+    bool IsRpgRulesEnabled() const;
+    RpgCharacter &Character();
+    const RpgCharacter &Character() const;
+    RpgDerivedStats DerivedStats() const;
+    void SetPlayerIdentity(const std::string &raceId, const std::string &classId, bool female,
+                           const std::string &factionId = std::string(), int factionRank = 0);
+    bool AddSkillUse(int skillIndex, float amount = 1.0f);
+    bool LevelUpReady() const;
+    int LevelUpProgress() const;
+    const std::vector<std::string> &Spellbook() const;
+    const std::string &ActiveSpellId() const;
+    bool SelectSpell(const std::string &spellId);
+    bool SelectSpellByIndex(size_t index);
+    bool CycleSpell(int direction = 1);
+    bool CastActiveSpell(std::string *error = nullptr);
+    const std::vector<RpgActiveEffect> &ActiveEffects() const;
+    bool IsWaterWalking() const;
+    bool IsWaterBreathing() const;
+    float ShieldMagnitude() const;
+    bool UsePotion(const std::string &itemId, std::string *error = nullptr);
     bool Interact();
     bool TeleportThroughDoor(const std::string &doorRefEditorId, std::string *error = nullptr);
 

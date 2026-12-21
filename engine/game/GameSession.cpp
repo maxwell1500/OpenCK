@@ -517,6 +517,11 @@ struct NpcEntry {
     Vec3 staticPosition{};
     float health = 100.0f;
     float maxHealth = 100.0f;
+    float armorRating = 0.0f;
+    float agility = 40.0f;
+    float luck = 40.0f;
+    float maxFatigue = 100.0f;
+    float fatigue = 100.0f;
     bool alive = true;
 };
 
@@ -555,6 +560,11 @@ struct GameSession::Impl {
     std::set<std::string> openedContainers;
 
     PlayerStats stats;
+    RpgCharacter rpg;
+    bool rpgRules = false;
+    std::string activeSpellId;
+    std::vector<std::string> spellbook;
+    uint32_t rngState = 0x9E3779B9u;
     DialogueState dialogue;
     std::vector<std::string> notifications;
     std::string lastMessage;
@@ -572,6 +582,14 @@ struct GameSession::Impl {
     bool swimming = false;
 
     void RefreshItemTypes();
+    void RefreshSpellbook();
+    void InitRpgForWorld();
+    void SyncDerivedStats(bool refill);
+    RpgVitals ReadVitals() const;
+    void WriteVitals(const RpgVitals &vitals);
+    const EsmObject *ActiveSpellObject() const;
+    void PickDefaultSpell();
+    int AddSkillUseInternal(int skillIndex, float amount);
     void UpdateSwimming();
     const EsmCell *ActiveEsmCell() const;
     DialogueActor MakeDialogueActor(const NpcEntry &npc) const;
@@ -649,10 +667,18 @@ DialogueWorldState GameSession::Impl::MakeDialogueWorldState(const NpcEntry *npc
     if (world != nullptr) {
         state.activeCellName = world->cell.name;
         state.activeCellEditorId = world->cell.editorId;
+        state.playerRace = RpgSystem::RaceDisplayName(world->esm, rpg.raceId);
+        state.playerRaceId = rpg.raceId;
+        state.playerClass = RpgSystem::ClassDisplayName(world->esm, rpg.classId);
+    } else {
+        state.playerRace = rpg.raceId;
+        state.playerRaceId = rpg.raceId;
+        state.playerClass = rpg.classId;
     }
     state.playerName = "Outlander";
-    state.playerRace = "Imperial";
-    state.playerClass = "Adventurer";
+    state.playerFemale = rpg.female;
+    state.playerFaction = rpg.factionId;
+    state.playerFactionRank = rpg.factionRank;
     state.playerLevel = stats.level;
     state.playerHealthPercent =
         stats.maxHealth > 0.0f ? static_cast<int>(100.0f * stats.health / stats.maxHealth) : 0;
@@ -771,6 +797,127 @@ void GameSession::Impl::RefreshItemTypes()
         if (IsPickupType(obj.type))
             itemTypes[obj.editorId] = obj.type;
     }
+}
+
+void GameSession::Impl::RefreshSpellbook()
+{
+    spellbook.clear();
+    if (!world)
+        return;
+    for (const EsmObject &obj : world->esm.objects) {
+        if (obj.type != "SPEL" || !obj.spell.present || obj.editorId.empty() || obj.spell.effects.empty())
+            continue;
+        if (obj.spell.type != 0 && obj.spell.type != 5) // ST_Spell and ST_Power
+            continue;
+        bool duplicate = false;
+        for (const std::string &existing : spellbook) {
+            if (LowerAscii(existing) == LowerAscii(obj.editorId)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate)
+            spellbook.push_back(obj.editorId);
+    }
+    std::sort(spellbook.begin(), spellbook.end(),
+              [](const std::string &a, const std::string &b) { return LowerAscii(a) < LowerAscii(b); });
+}
+
+const EsmObject *GameSession::Impl::ActiveSpellObject() const
+{
+    if (!world || activeSpellId.empty())
+        return nullptr;
+    const EsmObject *obj = world->esm.FindObjectByEditorId(activeSpellId);
+    if (obj == nullptr || obj->type != "SPEL" || !obj->spell.present)
+        return nullptr;
+    return obj;
+}
+
+void GameSession::Impl::PickDefaultSpell()
+{
+    if (spellbook.empty()) {
+        activeSpellId.clear();
+        return;
+    }
+    for (const std::string &id : spellbook) {
+        if (LowerAscii(id) == LowerAscii(activeSpellId))
+            return;
+    }
+    activeSpellId.clear();
+    if (!world)
+        return;
+    for (const std::string &id : spellbook) {
+        const EsmObject *obj = world->esm.FindObjectByEditorId(id);
+        if (obj != nullptr && RpgSystem::SpellCost(*obj) <= stats.maxMagicka) {
+            activeSpellId = id;
+            return;
+        }
+    }
+    activeSpellId = spellbook.front();
+}
+
+RpgVitals GameSession::Impl::ReadVitals() const
+{
+    RpgVitals vitals;
+    vitals.health = stats.health;
+    vitals.maxHealth = stats.maxHealth;
+    vitals.magicka = stats.magicka;
+    vitals.maxMagicka = stats.maxMagicka;
+    vitals.fatigue = stats.stamina;
+    vitals.maxFatigue = stats.maxStamina;
+    return vitals;
+}
+
+void GameSession::Impl::WriteVitals(const RpgVitals &vitals)
+{
+    stats.health = vitals.health;
+    stats.maxHealth = vitals.maxHealth;
+    stats.magicka = vitals.magicka;
+    stats.maxMagicka = vitals.maxMagicka;
+    stats.stamina = vitals.fatigue;
+    stats.maxStamina = vitals.maxFatigue;
+    stats.dead = stats.health <= 0.0f;
+}
+
+void GameSession::Impl::SyncDerivedStats(bool refill)
+{
+    if (!rpgRules)
+        return;
+    const RpgDerivedStats derived = RpgSystem::Derive(rpg);
+    stats.maxHealth = derived.maxHealth;
+    stats.maxMagicka = derived.maxMagicka;
+    stats.maxStamina = derived.maxFatigue;
+    rpg.level = std::max(1, stats.level);
+    if (refill) {
+        stats.health = stats.maxHealth;
+        stats.magicka = stats.maxMagicka;
+        stats.stamina = stats.maxStamina;
+        stats.dead = false;
+    } else {
+        stats.health = std::clamp(stats.health, 0.0f, stats.maxHealth);
+        stats.magicka = std::clamp(stats.magicka, 0.0f, stats.maxMagicka);
+        stats.stamina = std::clamp(stats.stamina, 0.0f, stats.maxStamina);
+        stats.dead = stats.health <= 0.0f;
+    }
+}
+
+void GameSession::Impl::InitRpgForWorld()
+{
+    rpg = RpgCharacter{};
+    rpgRules = world && RpgSystem::WorldHasRpgData(world->esm);
+    if (rpgRules) {
+        RpgSystem::InitCharacter(rpg, world->esm, rpg.raceId, rpg.classId, rpg.female);
+        rpg.level = stats.level;
+        SyncDerivedStats(true);
+    }
+    RefreshSpellbook();
+    activeSpellId.clear();
+    PickDefaultSpell();
+}
+
+int GameSession::Impl::AddSkillUseInternal(int skillIndex, float amount)
+{
+    return RpgSystem::AddSkillUse(rpg, skillIndex, amount);
 }
 
 bool GameSession::Impl::BuildNavMesh(std::string *error)
@@ -912,6 +1059,19 @@ bool GameSession::Impl::InitNpcs(std::string *error)
                 entry.hasAgent = entry.agent.Initialize(navMesh, entry.config, &agentError);
             }
             entry.maxHealth = 100.0f;
+            entry.armorRating = RpgSystem::ArmorRatingFromInventory(world->esm, base->inventory, 30.0f);
+            if (const EsmObject *race = world->esm.FindObjectByEditorId(base->raceEditorId);
+                race != nullptr && race->type == "RACE" && race->race.present) {
+                const int genderOffset = base->female ? 1 : 0;
+                const int32_t agility = race->race.attributes[RpgAttrAgility * 2 + genderOffset];
+                const int32_t luck = race->race.attributes[RpgAttrLuck * 2 + genderOffset];
+                if (agility > 0)
+                    entry.agility = static_cast<float>(agility);
+                if (luck > 0)
+                    entry.luck = static_cast<float>(luck);
+            }
+            entry.maxFatigue = 100.0f;
+            entry.fatigue = 100.0f;
             const bool dead = defeatedNpcs.count(ref.editorId) != 0;
             entry.health = dead ? 0.0f : entry.maxHealth;
             entry.alive = !dead;
@@ -973,6 +1133,7 @@ bool GameSession::Impl::LoadCell(const std::string &cellId, std::string *error, 
     cellEditorId = world->cell.editorId;
     dialogueSystem.SetPlugin(&world->esm);
     RefreshItemTypes();
+    RefreshSpellbook();
     if (!BuildNavMesh(nullptr))
         navMesh.Clear(); // NPC-free retail cells still play when navmesh baking has no walkable area
     if (!InitNpcs(error))
@@ -1135,6 +1296,7 @@ bool GameSession::Initialize(const std::string &gameJsonPath, std::string *error
     mImpl->stats = PlayerStats{};
     mImpl->magazineSize = kDefaultMagazineSize;
     mImpl->magazineAmmo = kDefaultMagazineSize;
+    mImpl->InitRpgForWorld();
     return true;
 }
 
@@ -1208,6 +1370,210 @@ void GameSession::AddXp(int amount)
         mImpl->stats.dead = false;
         ShowMessage("Level up! Level " + std::to_string(mImpl->stats.level));
     }
+    mImpl->rpg.level = mImpl->stats.level;
+}
+
+bool GameSession::IsRpgRulesEnabled() const { return mImpl && mImpl->rpgRules; }
+
+RpgCharacter &GameSession::Character() { return mImpl->rpg; }
+const RpgCharacter &GameSession::Character() const { return mImpl->rpg; }
+
+RpgDerivedStats GameSession::DerivedStats() const { return RpgSystem::Derive(mImpl->rpg); }
+
+void GameSession::SetPlayerIdentity(const std::string &raceId, const std::string &classId, bool female,
+                                    const std::string &factionId, int factionRank)
+{
+    if (!IsInitialized())
+        return;
+    if (mImpl->rpgRules && mImpl->world != nullptr)
+        RpgSystem::InitCharacter(mImpl->rpg, mImpl->world->esm, raceId, classId, female);
+    else {
+        mImpl->rpg = RpgCharacter{};
+        mImpl->rpg.raceId = raceId.empty() ? "Imperial" : raceId;
+        mImpl->rpg.classId = classId.empty() ? "Acrobat" : classId;
+        mImpl->rpg.female = female;
+    }
+    mImpl->rpg.factionId = factionId;
+    mImpl->rpg.factionRank = std::max(0, factionRank);
+    mImpl->rpg.level = std::max(1, mImpl->stats.level);
+    if (mImpl->rpgRules)
+        mImpl->SyncDerivedStats(true);
+}
+
+bool GameSession::AddSkillUse(int skillIndex, float amount)
+{
+    if (!IsInitialized())
+        return false;
+    const int before = skillIndex >= 0 && skillIndex < kRpgSkillCount
+                           ? static_cast<int>(mImpl->rpg.skills[skillIndex])
+                           : 0;
+    const int gained = mImpl->AddSkillUseInternal(skillIndex, amount);
+    if (gained > 0) {
+        ShowMessage(std::string("Skill up: ") + RpgSystem::SkillName(skillIndex) + " " +
+                    std::to_string(static_cast<int>(mImpl->rpg.skills[skillIndex])));
+    }
+    return gained > 0 || (skillIndex >= 0 && skillIndex < kRpgSkillCount &&
+                          static_cast<int>(mImpl->rpg.skills[skillIndex]) > before);
+}
+
+bool GameSession::LevelUpReady() const { return mImpl && RpgSystem::LevelUpReady(mImpl->rpg); }
+int GameSession::LevelUpProgress() const { return mImpl ? mImpl->rpg.levelProgress : 0; }
+
+const std::vector<std::string> &GameSession::Spellbook() const { return mImpl->spellbook; }
+const std::string &GameSession::ActiveSpellId() const { return mImpl->activeSpellId; }
+
+bool GameSession::SelectSpell(const std::string &spellId)
+{
+    if (spellId.empty())
+        return false;
+    const std::string wanted = LowerAscii(spellId);
+    for (const std::string &id : mImpl->spellbook) {
+        if (LowerAscii(id) == wanted) {
+            mImpl->activeSpellId = id;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool GameSession::SelectSpellByIndex(size_t index)
+{
+    if (index >= mImpl->spellbook.size())
+        return false;
+    mImpl->activeSpellId = mImpl->spellbook[index];
+    return true;
+}
+
+bool GameSession::CycleSpell(int direction)
+{
+    if (mImpl->spellbook.empty())
+        return false;
+    size_t current = 0;
+    for (size_t i = 0; i < mImpl->spellbook.size(); ++i) {
+        if (LowerAscii(mImpl->spellbook[i]) == LowerAscii(mImpl->activeSpellId)) {
+            current = i;
+            break;
+        }
+    }
+    const int count = static_cast<int>(mImpl->spellbook.size());
+    int next = static_cast<int>(current) + (direction >= 0 ? 1 : -1);
+    next = ((next % count) + count) % count;
+    mImpl->activeSpellId = mImpl->spellbook[static_cast<size_t>(next)];
+    return true;
+}
+
+bool GameSession::CastActiveSpell(std::string *error)
+{
+    if (error != nullptr)
+        error->clear();
+    if (!IsInitialized())
+        return Fail(error, "game session is not initialized");
+    if (mImpl->stats.dead)
+        return Fail(error, "cannot cast while dead");
+    const EsmObject *spell = mImpl->ActiveSpellObject();
+    if (spell == nullptr)
+        return Fail(error, "no active spell selected");
+    const float cost = RpgSystem::SpellCost(*spell);
+    if (mImpl->stats.magicka + 1.0e-4f < cost)
+        return Fail(error, "not enough magicka");
+    mImpl->stats.magicka = std::max(0.0f, mImpl->stats.magicka - cost);
+    RpgVitals vitals = mImpl->ReadVitals();
+    float targetDamage = 0.0f;
+    const bool applied = RpgSystem::CastEffects(mImpl->rpg, vitals, spell->spell.effects, targetDamage);
+    mImpl->WriteVitals(vitals);
+    if (targetDamage > 0.0f) {
+        const Vec3 playerPos = PlayerPosition();
+        size_t best = mImpl->npcs.size();
+        float bestDist = 25.0f;
+        for (size_t i = 0; i < mImpl->npcs.size(); ++i) {
+            if (!mImpl->npcs[i].alive)
+                continue;
+            const float dist = Length(Sub(NpcPosition(mImpl->npcs[i]), playerPos));
+            if (dist < bestDist) {
+                bestDist = dist;
+                best = i;
+            }
+        }
+        if (best < mImpl->npcs.size()) {
+            const std::string targetName = mImpl->npcs[best].name;
+            const bool defeated = mImpl->DamageNpc(best, targetDamage);
+            mImpl->hitMarkerTimer = 0.25f;
+            if (defeated) {
+                AddXp(kNpcXpReward);
+                ShowMessage(targetName + " defeated (+" + std::to_string(kNpcXpReward) + " XP)");
+                mImpl->SyncNpcSnapshots();
+            }
+        }
+    }
+    if (!spell->spell.effects.empty() && mImpl->rpgRules) {
+        int school = -1;
+        for (const EsmSpellEffect &effect : spell->spell.effects) {
+            const EsmObject *mgef =
+                mImpl->world->esm.FindObjectByEditorId("MGEF_" + std::to_string(effect.effectIndex));
+            if (mgef != nullptr && mgef->type == "MGEF" && mgef->magicEffect.present) {
+                school = mgef->magicEffect.school;
+                break;
+            }
+        }
+        if (school >= 0) {
+            const int skillIndex = RpgSystem::MagicSchoolSkill(school);
+            if (skillIndex >= 0)
+                mImpl->AddSkillUseInternal(skillIndex, 0.25f);
+        }
+    }
+    const std::string spellName = spell->fullName.empty() ? spell->editorId : spell->fullName;
+    ShowMessage("Cast " + spellName + " (-" + std::to_string(static_cast<int>(cost)) + " magicka)");
+    return applied;
+}
+
+const std::vector<RpgActiveEffect> &GameSession::ActiveEffects() const { return mImpl->rpg.activeEffects; }
+bool GameSession::IsWaterWalking() const { return mImpl && RpgSystem::WaterWalking(mImpl->rpg); }
+bool GameSession::IsWaterBreathing() const { return mImpl && RpgSystem::WaterBreathing(mImpl->rpg); }
+float GameSession::ShieldMagnitude() const { return mImpl ? RpgSystem::ShieldMagnitude(mImpl->rpg) : 0.0f; }
+
+bool GameSession::UsePotion(const std::string &itemId, std::string *error)
+{
+    if (error != nullptr)
+        error->clear();
+    if (!IsInitialized())
+        return Fail(error, "game session is not initialized");
+    const EsmObject *potion = mImpl->world->esm.FindObjectByEditorId(itemId);
+    if (potion == nullptr || potion->type != "ALCH")
+        return Fail(error, "unknown potion '" + itemId + "'");
+    if (ItemCount(potion->editorId) <= 0)
+        return Fail(error, "potion '" + potion->editorId + "' is not in inventory");
+    RpgVitals vitals = mImpl->ReadVitals();
+    if (!RpgSystem::ApplyPotion(mImpl->rpg, vitals, *potion))
+        return Fail(error, "potion '" + potion->editorId + "' has no effects");
+    mImpl->WriteVitals(vitals);
+    RemoveItem(potion->editorId, 1);
+    const std::string potionName = potion->fullName.empty() ? potion->editorId : potion->fullName;
+    ShowMessage("Used " + potionName);
+    return true;
+}
+
+bool GameSession::Rest(std::string *error)
+{
+    if (error != nullptr)
+        error->clear();
+    if (!IsInitialized())
+        return Fail(error, "game session is not initialized");
+    if (mImpl->stats.dead)
+        return Fail(error, "cannot rest while dead");
+    bool leveled = false;
+    if (mImpl->rpgRules && RpgSystem::LevelUpReady(mImpl->rpg)) {
+        leveled = RpgSystem::ApplyLevelUp(mImpl->rpg);
+        if (leveled)
+            mImpl->stats.level = std::max(mImpl->stats.level, mImpl->rpg.level);
+    }
+    if (mImpl->rpgRules)
+        mImpl->SyncDerivedStats(false);
+    mImpl->stats.health = mImpl->stats.maxHealth;
+    mImpl->stats.magicka = mImpl->stats.maxMagicka;
+    mImpl->stats.stamina = mImpl->stats.maxStamina;
+    mImpl->stats.dead = false;
+    ShowMessage(leveled ? "Rested: level up! Level " + std::to_string(mImpl->stats.level) : "Rested");
+    return true;
 }
 
 std::string GameSession::ItemType(const std::string &id) const
@@ -1461,8 +1827,37 @@ bool GameSession::MeleeAttack()
     }
     if (best == mImpl->npcs.size())
         return false;
-    const std::string name = mImpl->npcs[best].name;
-    const bool defeated = mImpl->DamageNpc(best, kMeleeDamage);
+    NpcEntry &targetNpc = mImpl->npcs[best];
+    float damage = kMeleeDamage;
+    if (mImpl->rpgRules) {
+        const auto equipIt = mImpl->equipment.find("WEAP");
+        if (equipIt != mImpl->equipment.end() && !equipIt->second.empty()) {
+            const EsmObject *weapon = mImpl->world->esm.FindObjectByEditorId(equipIt->second);
+            if (weapon != nullptr && weapon->type == "WEAP" && weapon->weapon.present) {
+                const int skillIndex = RpgSystem::WeaponSkillForType(weapon->weapon.type);
+                const float skillValue = RpgSystem::EffectiveSkill(mImpl->rpg, skillIndex);
+                const float agility = RpgSystem::EffectiveAttribute(mImpl->rpg, RpgAttrAgility);
+                const float luck = RpgSystem::EffectiveAttribute(mImpl->rpg, RpgAttrLuck);
+                const float targetEvasion = RpgSystem::TargetEvasion(targetNpc.agility, targetNpc.luck,
+                                                                     targetNpc.fatigue, targetNpc.maxFatigue, 0.0f);
+                const float chance = RpgSystem::HitChance(skillValue, agility, luck, mImpl->stats.stamina,
+                                                          mImpl->stats.maxStamina, targetEvasion);
+                mImpl->rngState = mImpl->rngState * 1664525u + 1013904223u;
+                const int roll = static_cast<int>((mImpl->rngState >> 16) % 100u);
+                const bool hit = chance > 0.0f && (chance >= 100.0f || roll < chance);
+                if (!hit) {
+                    ShowMessage("Attack missed " + targetNpc.name);
+                    return true;
+                }
+                const float strength = RpgSystem::EffectiveAttribute(mImpl->rpg, RpgAttrStrength);
+                damage = RpgSystem::WeaponDamage(weapon->weapon, 0, 1.0f, strength);
+                damage = RpgSystem::MitigateDamage(damage, targetNpc.armorRating);
+                mImpl->AddSkillUseInternal(skillIndex, 0.25f);
+            }
+        }
+    }
+    const std::string name = targetNpc.name;
+    const bool defeated = mImpl->DamageNpc(best, damage);
     mImpl->hitMarkerTimer = 0.25f;
     if (defeated) {
         AddXp(kNpcXpReward);
@@ -1502,6 +1897,12 @@ void GameSession::Update(float deltaSeconds)
     mImpl->recoilOffset = std::max(0.0f, mImpl->recoilOffset - 0.18f * deltaSeconds);
     mImpl->hitMarkerTimer = std::max(0.0f, mImpl->hitMarkerTimer - deltaSeconds);
     mImpl->meleeCooldown = std::max(0.0f, mImpl->meleeCooldown - deltaSeconds);
+
+    if (!mImpl->rpg.activeEffects.empty() && deltaSeconds > 0.0f) {
+        RpgVitals vitals = mImpl->ReadVitals();
+        RpgSystem::UpdateEffects(mImpl->rpg, vitals, deltaSeconds);
+        mImpl->WriteVitals(vitals);
+    }
 
     const Vec3 playerPos = PlayerPosition();
     const bool playerAlive = !mImpl->stats.dead;
@@ -1796,6 +2197,44 @@ bool GameSession::Save(const std::string &path, std::string *error)
             << ", \"text\": \"" << JsonEscape(entry.text) << "\"}";
     }
     out << "],\n";
+    {
+        const RpgCharacter &rpg = mImpl->rpg;
+        out << "  \"rpg\": {\"race\": \"" << JsonEscape(rpg.raceId) << "\", \"class\": \"" << JsonEscape(rpg.classId)
+            << "\", \"female\": " << (rpg.female ? "true" : "false") << ", \"faction\": \""
+            << JsonEscape(rpg.factionId) << "\", \"factionRank\": " << rpg.factionRank << ", \"activeSpell\": \""
+            << JsonEscape(mImpl->activeSpellId) << "\", \"attributes\": [";
+        for (int i = 0; i < kRpgAttributeCount; ++i) {
+            if (i != 0)
+                out << ", ";
+            out << rpg.attributes[static_cast<size_t>(i)];
+        }
+        out << "], \"skills\": [";
+        for (int i = 0; i < kRpgSkillCount; ++i) {
+            if (i != 0)
+                out << ", ";
+            out << rpg.skills[static_cast<size_t>(i)];
+        }
+        out << "], \"skillProgress\": [";
+        for (int i = 0; i < kRpgSkillCount; ++i) {
+            if (i != 0)
+                out << ", ";
+            out << rpg.skillProgress[static_cast<size_t>(i)];
+        }
+        out << "], \"skillTiers\": [";
+        for (int i = 0; i < kRpgSkillCount; ++i) {
+            if (i != 0)
+                out << ", ";
+            out << static_cast<int>(rpg.skillTiers[static_cast<size_t>(i)]);
+        }
+        out << "], \"attributeProgress\": [";
+        for (int i = 0; i < kRpgAttributeCount; ++i) {
+            if (i != 0)
+                out << ", ";
+            out << rpg.attributeProgress[static_cast<size_t>(i)];
+        }
+        out << "], \"levelProgress\": " << rpg.levelProgress << ", \"levelHealthBonus\": " << rpg.levelHealthBonus
+            << "},\n";
+    }
     auto writeStringArray = [&](const char *key, const std::set<std::string> &values, bool last) {
         out << "  \"" << key << "\": [";
         bool first = true;
@@ -1958,6 +2397,90 @@ bool GameSession::Load(const std::string &path, std::string *error)
         }
     }
 
+    bool savedHasRpg = false;
+    RpgCharacter savedRpg;
+    std::string savedActiveSpell;
+    if (const JsonValue *rpgValue = root.Find("rpg")) {
+        if (rpgValue->type != JsonValue::Type::Object)
+            return Fail(error, "save 'rpg' is not an object");
+        savedHasRpg = true;
+        const JsonValue *raceValue = rpgValue->Find("race");
+        const JsonValue *classValue = rpgValue->Find("class");
+        const JsonValue *femaleValue = rpgValue->Find("female");
+        if (raceValue == nullptr || raceValue->type != JsonValue::Type::String || raceValue->string.empty() ||
+            classValue == nullptr || classValue->type != JsonValue::Type::String || classValue->string.empty() ||
+            femaleValue == nullptr || femaleValue->type != JsonValue::Type::Bool)
+            return Fail(error, "save 'rpg' has invalid identity fields");
+        savedRpg.raceId = raceValue->string;
+        savedRpg.classId = classValue->string;
+        savedRpg.female = femaleValue->boolean;
+        if (const JsonValue *factionValue = rpgValue->Find("faction")) {
+            if (factionValue->type != JsonValue::Type::String)
+                return Fail(error, "save 'rpg.faction' is not a string");
+            savedRpg.factionId = factionValue->string;
+        }
+        if (const JsonValue *rankValue = rpgValue->Find("factionRank")) {
+            int rank = 0;
+            if (!JsonInt(rankValue, rank) || rank < 0)
+                return Fail(error, "save 'rpg.factionRank' is invalid");
+            savedRpg.factionRank = rank;
+        }
+        if (const JsonValue *spellValue = rpgValue->Find("activeSpell")) {
+            if (spellValue->type != JsonValue::Type::String)
+                return Fail(error, "save 'rpg.activeSpell' is not a string");
+            savedActiveSpell = spellValue->string;
+        }
+        auto parseFloatArray = [&](const char *key, float *out, size_t count) -> bool {
+            const JsonValue *value = rpgValue->Find(key);
+            if (value == nullptr || value->type != JsonValue::Type::Array || value->array.size() != count)
+                return false;
+            for (size_t i = 0; i < count; ++i) {
+                if (!JsonFloat(&value->array[i], out[i]))
+                    return false;
+            }
+            return true;
+        };
+        auto parseIntArray = [&](const char *key, int32_t *out, size_t count, int32_t minimum, int32_t maximum) -> bool {
+            const JsonValue *value = rpgValue->Find(key);
+            if (value == nullptr || value->type != JsonValue::Type::Array || value->array.size() != count)
+                return false;
+            for (size_t i = 0; i < count; ++i) {
+                int number = 0;
+                if (!JsonInt(&value->array[i], number) || number < minimum || number > maximum)
+                    return false;
+                out[i] = static_cast<int32_t>(number);
+            }
+            return true;
+        };
+        if (!parseFloatArray("attributes", savedRpg.attributes.data(), kRpgAttributeCount) ||
+            !parseFloatArray("skills", savedRpg.skills.data(), kRpgSkillCount) ||
+            !parseFloatArray("skillProgress", savedRpg.skillProgress.data(), kRpgSkillCount))
+            return Fail(error, "save 'rpg' has invalid attribute/skill arrays");
+        std::array<int32_t, kRpgSkillCount> tiers{};
+        if (!parseIntArray("skillTiers", tiers.data(), kRpgSkillCount, 0, 2) ||
+            !parseIntArray("attributeProgress", savedRpg.attributeProgress.data(), kRpgAttributeCount, 0, 1000000))
+            return Fail(error, "save 'rpg' has invalid progression arrays");
+        for (size_t i = 0; i < tiers.size(); ++i)
+            savedRpg.skillTiers[i] = static_cast<uint8_t>(tiers[i]);
+        for (float value : savedRpg.skills) {
+            if (value < 0.0f || value > 100.0f)
+                return Fail(error, "save 'rpg.skills' is out of range");
+        }
+        for (float value : savedRpg.skillProgress) {
+            if (value < 0.0f || value > 1.0f)
+                return Fail(error, "save 'rpg.skillProgress' is out of range");
+        }
+        int levelProgress = 0;
+        const JsonValue *levelProgressValue = rpgValue->Find("levelProgress");
+        if (!JsonInt(levelProgressValue, levelProgress) || levelProgress < 0)
+            return Fail(error, "save 'rpg.levelProgress' is invalid");
+        savedRpg.levelProgress = levelProgress;
+        float healthBonus = 0.0f;
+        if (!JsonFloat(rpgValue->Find("levelHealthBonus"), healthBonus) || healthBonus < 0.0f)
+            return Fail(error, "save 'rpg.levelHealthBonus' is invalid");
+        savedRpg.levelHealthBonus = healthBonus;
+    }
+
     auto parseStringSet = [&](const char *key, std::set<std::string> &out) -> bool {
         const JsonValue *value = root.Find(key);
         if (value == nullptr)
@@ -1997,6 +2520,21 @@ bool GameSession::Load(const std::string &path, std::string *error)
     mImpl->equipment = std::move(savedEquipment);
     mImpl->questStages = std::move(savedQuests);
     mImpl->journalEntries = std::move(savedJournal);
+    if (savedHasRpg) {
+        mImpl->rpg = std::move(savedRpg);
+        mImpl->rpg.level = savedStats.level;
+        mImpl->rpg.activeEffects.clear();
+        if (!savedActiveSpell.empty() && SelectSpell(savedActiveSpell)) {
+            // selected saved spell
+        } else {
+            mImpl->PickDefaultSpell();
+        }
+    } else {
+        mImpl->rpg.level = savedStats.level;
+        mImpl->rpg.activeEffects.clear();
+        if (mImpl->activeSpellId.empty())
+            mImpl->PickDefaultSpell();
+    }
     mImpl->knownTopics.clear();
     SetPlayerPosition(savedPos);
     SetPlayerAim(savedYaw, savedPitch);

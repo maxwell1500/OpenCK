@@ -89,6 +89,119 @@ struct EsmDialogue {
     std::vector<EsmDialogueInfo> infos;       // populated by in-memory Parse()
 };
 
+// TES3 RPG record payloads (WEAP WPDT, ARMO AODT, RACE RADT, CLAS CLDT, SKIL SKDT,
+// FACT FADT/RNAM, SPEL SPDT/ENAM, ENCH ENDT/ENAM, MGEF MEDT, ALCH ENAM).
+struct EsmSpellEffect {
+    int16_t effectIndex = 0; // MagicEffect index 0..142
+    int8_t skill = -1;       // Skill index or -1
+    int8_t attribute = -1;   // Attribute index or -1
+    int32_t range = 0;
+    int32_t area = 0;
+    int32_t duration = 0;
+    int32_t magnitudeMin = 0;
+    int32_t magnitudeMax = 0;
+};
+
+struct EsmWeaponData {
+    bool present = false;
+    float weight = 0.0f;
+    int32_t value = 0;
+    int16_t type = 0;
+    uint16_t health = 0;
+    float speed = 0.0f;
+    float reach = 0.0f;
+    uint16_t enchant = 0;
+    uint8_t chopMin = 0, chopMax = 0;
+    uint8_t slashMin = 0, slashMax = 0;
+    uint8_t thrustMin = 0, thrustMax = 0;
+    int32_t flags = 0;
+};
+
+struct EsmArmorData {
+    bool present = false;
+    int32_t type = 0;
+    float weight = 0.0f;
+    int32_t value = 0;
+    int32_t health = 0;
+    int32_t enchant = 0;
+    int32_t armorRating = 0;
+};
+
+struct EsmSpellData {
+    bool present = false;
+    int32_t type = 0;
+    int32_t cost = 0;
+    int32_t flags = 0;
+    std::vector<EsmSpellEffect> effects;
+};
+
+struct EsmEnchantData {
+    bool present = false;
+    int32_t type = 0;
+    int32_t cost = 0;
+    int32_t charge = 0;
+    int32_t flags = 0;
+    std::vector<EsmSpellEffect> effects;
+};
+
+struct EsmPotionData {
+    std::vector<EsmSpellEffect> effects;
+};
+
+struct EsmMagicEffectData {
+    bool present = false;
+    int32_t index = -1;
+    int32_t school = 0;
+    float baseCost = 0.0f;
+    int32_t flags = 0;
+    int32_t red = 0, green = 0, blue = 0;
+    float speed = 1.0f;
+};
+
+struct EsmRaceData {
+    bool present = false;
+    int32_t skillBonusSkill[7] = {-1, -1, -1, -1, -1, -1, -1};
+    int32_t skillBonusValue[7] = {};
+    int32_t attributes[16] = {}; // [attribute * 2 + (female ? 1 : 0)]
+    float maleHeight = 1.0f, femaleHeight = 1.0f;
+    float maleWeight = 1.0f, femaleWeight = 1.0f;
+    int32_t flags = 0; // 0x1 playable, 0x2 beast
+};
+
+struct EsmClassData {
+    bool present = false;
+    int32_t attributes[2] = {};
+    int32_t specialization = 0;
+    int32_t skills[5][2] = {}; // [pair][0 = minor, 1 = major]
+    int32_t isPlayable = 0;
+    int32_t services = 0;
+};
+
+struct EsmSkillData {
+    bool present = false;
+    int32_t index = -1;
+    int32_t attribute = 0;
+    int32_t specialization = 0;
+    float useValue[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+};
+
+struct EsmFactionRankData {
+    int32_t attribute1 = 0;
+    int32_t attribute2 = 0;
+    int32_t primarySkill = 0;
+    int32_t favouredSkill = 0;
+    int32_t factReputation = 0;
+};
+
+struct EsmFactionData {
+    bool present = false;
+    int32_t attributes[2] = {};
+    EsmFactionRankData ranks[10] = {};
+    int32_t skills[7] = {};
+    int32_t isHidden = 0;
+    std::vector<std::string> rankNames; // RNAM
+};
+
 struct EsmObject {
     uint32_t formId = 0;
     std::string type; // STAT, NPC_, DOOR, CONT, WEAP, ARMO, ALCH, AMMO, ...
@@ -111,6 +224,17 @@ struct EsmObject {
     int npcRank = 0;
     int npcLevel = 1;
     std::vector<EsmAiPackage> aiPackages;
+    // TES3 M14 RPG record data.
+    EsmWeaponData weapon;
+    EsmArmorData armor;
+    EsmSpellData spell;
+    EsmEnchantData enchant;
+    EsmPotionData potion;
+    EsmMagicEffectData magicEffect;
+    EsmRaceData race;
+    EsmClassData cls;
+    EsmSkillData skill;
+    EsmFactionData faction;
 };
 
 struct EsmBodyPart {

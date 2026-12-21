@@ -73,10 +73,14 @@ double NumericFunctionValue(int function, const DialogueActor &actor, const Dial
     case 7: return world.playerHealthPercent;
     case 8: return world.playerMagicka;
     case 9: return world.playerFatigue;
-    case 38: return 0; // PcGender: male
+    case 38: return world.playerFemale ? 1 : 0; // PcGender: 0 male, 1 female
     case 42: return world.playerClothingMod;
     case 43: return world.playerCrimeLevel;
-    case 45: return EqualsCI(actor.raceEditorId, world.playerRace) ? 1 : 0; // SameRace
+    case 44: return actor.female == world.playerFemale ? 1 : 0; // SameSex
+    case 45: // SameRace
+        return EqualsCI(actor.raceEditorId, world.playerRaceId.empty() ? world.playerRace : world.playerRaceId)
+                   ? 1
+                   : 0;
     case 46: return (!actor.factionEditorId.empty() && EqualsCI(actor.factionEditorId, world.playerFaction)) ? 1 : 0;
     case 48: return world.detected ? 1 : 0; // Detected
     case 49: return 0; // Alarmed
@@ -277,7 +281,9 @@ std::string DialogueSystem::FormatText(const std::string &text, const DialogueAc
         } else if (token == "pcrank") {
             replacement = "rank " + std::to_string(world.playerFactionRank);
         } else if (token == "pcgender") {
-            replacement = "male";
+            replacement = world.playerFemale ? "female" : "male";
+        } else if (token == "pcfaction") {
+            replacement = world.playerFaction;
         } else if (token == "cell") {
             replacement = world.activeCellName;
         } else if (token == "pccrimelevel") {

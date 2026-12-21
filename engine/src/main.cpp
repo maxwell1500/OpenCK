@@ -611,6 +611,7 @@ namespace {
             bool running = true;
             bool jumpQueued = false;
             bool showJournal = false;
+            bool showCharacter = false;
             bool relativeMouse = false;
             double accumulator = 0.0;
             Uint64 freq = SDL_GetPerformanceFrequency();
@@ -670,6 +671,8 @@ namespace {
                             doQuickLoad();
                         } else if (sym == SDLK_j && uiState != UiState::Title) {
                             showJournal = !showJournal;
+                        } else if (sym == SDLK_TAB && uiState != UiState::Title) {
+                            showCharacter = !showCharacter;
                         } else if (uiState == UiState::Playing) {
                             if (sym == SDLK_SPACE) {
                                 jumpQueued = true;
@@ -680,6 +683,32 @@ namespace {
                                     session.EndDialogue();
                                 else
                                     session.Interact();
+                            } else if (sym == SDLK_c) {
+                                std::string castError;
+                                if (!session.CastActiveSpell(&castError))
+                                    session.ShowMessage("Cast failed: " + castError);
+                            } else if (sym == SDLK_x) {
+                                if (session.CycleSpell(1))
+                                    session.ShowMessage("Spell: " + session.ActiveSpellId());
+                            } else if (sym == SDLK_t) {
+                                std::string restError;
+                                if (!session.Rest(&restError))
+                                    session.ShowMessage("Rest failed: " + restError);
+                            } else if (sym == SDLK_p) {
+                                std::string potionId;
+                                for (const auto &item : session.Items("ALCH")) {
+                                    if (item.second > 0) {
+                                        potionId = item.first;
+                                        break;
+                                    }
+                                }
+                                if (potionId.empty()) {
+                                    session.ShowMessage("No potions in inventory");
+                                } else {
+                                    std::string potionError;
+                                    if (!session.UsePotion(potionId, &potionError))
+                                        session.ShowMessage("Potion failed: " + potionError);
+                                }
                             }
                         }
                     } else if (event.type == SDL_MOUSEMOTION && uiState == UiState::Playing && relativeMouse) {
@@ -830,7 +859,7 @@ namespace {
                                            ? std::max(0.0f, std::min(1.0f, ps.magicka / ps.maxMagicka))
                                            : 0.0f,
                                        ImVec2(210.0f, 14.0f), label);
-                    std::snprintf(label, sizeof(label), "SP %.0f / %.0f", ps.stamina, ps.maxStamina);
+                    std::snprintf(label, sizeof(label), "Fatigue %.0f / %.0f", ps.stamina, ps.maxStamina);
                     ImGui::ProgressBar(ps.maxStamina > 0.0f
                                            ? std::max(0.0f, std::min(1.0f, ps.stamina / ps.maxStamina))
                                            : 0.0f,
@@ -854,7 +883,7 @@ namespace {
                         ImGui::Separator();
                         for (const std::string &note : notes) ImGui::TextUnformatted(note.c_str());
                     }
-                    ImGui::TextDisabled("WASD move | Mouse look | LMB attack | R reload | E interact | J journal | Esc pause");
+                    ImGui::TextDisabled("WASD move | LMB attack | E interact | R reload | C cast | X spell | T rest | P potion | J journal | Tab character | Esc pause");
                     ImGui::End();
 
                     if (session.Dialogue().active && uiState == UiState::Playing) {
@@ -926,6 +955,117 @@ namespace {
                     ImGui::End();
                 }
 
+                if (showCharacter && uiState != UiState::Title) {
+                    ImGui::SetNextWindowPos(ImVec2(14.0f, 300.0f), ImGuiCond_FirstUseEver);
+                    ImGui::SetNextWindowSize(ImVec2(430.0f, 470.0f), ImGuiCond_FirstUseEver);
+                    ImGui::Begin("Character / Spells (Tab)", &showCharacter, ImGuiWindowFlags_NoCollapse);
+                    const openck::RpgCharacter &ch = session.Character();
+                    const std::string raceName =
+                        openck::RpgSystem::RaceDisplayName(world.esm, ch.raceId);
+                    const std::string className =
+                        openck::RpgSystem::ClassDisplayName(world.esm, ch.classId);
+                    ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.55f, 1.0f), "%s %s - Lv %d",
+                                       ch.female ? "Female" : "Male", raceName.c_str(), session.Stats().level);
+                    const std::string factionLabel =
+                        ch.factionId.empty()
+                            ? std::string("(none)")
+                            : ch.factionId + " (" + std::to_string(ch.factionRank) + ")";
+                    ImGui::Text("Class: %s  Faction: %s", className.c_str(), factionLabel.c_str());
+                    ImGui::Text("HP %.0f/%.0f  MP %.0f/%.0f  Fatigue %.0f/%.0f", session.Stats().health,
+                                session.Stats().maxHealth, session.Stats().magicka, session.Stats().maxMagicka,
+                                session.Stats().stamina, session.Stats().maxStamina);
+                    const int progress = std::max(0, std::min(10, session.LevelUpProgress()));
+                    char progressLabel[64];
+                    std::snprintf(progressLabel, sizeof(progressLabel), "Level progress %d / 10%s", progress,
+                                  progress >= 10 ? " (rest with T)" : "");
+                    ImGui::ProgressBar(float(progress) / 10.0f, ImVec2(280.0f, 14.0f), progressLabel);
+
+                    if (ImGui::CollapsingHeader("Attributes", ImGuiTreeNodeFlags_DefaultOpen)) {
+                        char valueLabel[64];
+                        for (int i = 0; i < openck::kRpgAttributeCount; ++i) {
+                            const float base = ch.attributes[static_cast<size_t>(i)];
+                            const float effective = openck::RpgSystem::EffectiveAttribute(ch, i);
+                            if (std::fabs(base - effective) > 1.0e-3f)
+                                std::snprintf(valueLabel, sizeof(valueLabel), "%s: %.0f (eff %.0f)",
+                                              openck::RpgSystem::AttributeName(i), base, effective);
+                            else
+                                std::snprintf(valueLabel, sizeof(valueLabel), "%s: %.0f",
+                                              openck::RpgSystem::AttributeName(i), base);
+                            ImGui::TextUnformatted(valueLabel);
+                        }
+                    }
+                    if (ImGui::CollapsingHeader("Major / Minor Skills", ImGuiTreeNodeFlags_DefaultOpen)) {
+                        char skillLabel[80];
+                        for (int i = 0; i < openck::kRpgSkillCount; ++i) {
+                            const int tier = ch.skillTiers[static_cast<size_t>(i)];
+                            if (tier <= 0)
+                                continue;
+                            const float effective = openck::RpgSystem::EffectiveSkill(ch, i);
+                            std::snprintf(skillLabel, sizeof(skillLabel), "%s %s: %.0f (%.0f%%)",
+                                          tier == 2 ? "Major" : "Minor", openck::RpgSystem::SkillName(i),
+                                          effective, ch.skillProgress[static_cast<size_t>(i)] * 100.0f);
+                            ImGui::TextUnformatted(skillLabel);
+                        }
+                    }
+                    if (ImGui::CollapsingHeader("Spells", ImGuiTreeNodeFlags_DefaultOpen)) {
+                        const std::string &active = session.ActiveSpellId();
+                        ImGui::Text("Active: %s", active.empty() ? "(none)" : active.c_str());
+                        if (ImGui::Button("Prev")) session.CycleSpell(-1);
+                        ImGui::SameLine();
+                        if (ImGui::Button("Next (X)")) session.CycleSpell(1);
+                        ImGui::SameLine();
+                        if (ImGui::Button("Cast (C)")) {
+                            std::string castError;
+                            if (!session.CastActiveSpell(&castError))
+                                session.ShowMessage("Cast failed: " + castError);
+                        }
+                        if (ImGui::BeginCombo("Active Spell", active.empty() ? "(none)" : active.c_str())) {
+                            for (const std::string &spellId : session.Spellbook()) {
+                                const bool selected = spellId == active;
+                                if (ImGui::Selectable(spellId.c_str(), selected))
+                                    session.SelectSpell(spellId);
+                                if (selected)
+                                    ImGui::SetItemDefaultFocus();
+                            }
+                            ImGui::EndCombo();
+                        }
+                    }
+                    if (ImGui::CollapsingHeader("Active Effects", ImGuiTreeNodeFlags_DefaultOpen)) {
+                        const std::vector<openck::RpgActiveEffect> &effects = session.ActiveEffects();
+                        if (effects.empty()) {
+                            ImGui::TextDisabled("None");
+                        } else {
+                            for (const openck::RpgActiveEffect &effect : effects) {
+                                ImGui::Text("%s  %.1f  (%.1fs / %.1fs)", effect.effectName.c_str(),
+                                            effect.magnitude, effect.remaining, effect.duration);
+                            }
+                        }
+                        if (session.IsWaterWalking()) ImGui::TextDisabled("Water Walking");
+                        if (session.IsWaterBreathing()) ImGui::TextDisabled("Water Breathing");
+                        if (session.ShieldMagnitude() > 0.0f)
+                            ImGui::Text("Shield: %.0f", session.ShieldMagnitude());
+                    }
+                    if (ImGui::CollapsingHeader("Potions & Rest", ImGuiTreeNodeFlags_DefaultOpen)) {
+                        for (const auto &item : session.Items("ALCH")) {
+                            if (item.second <= 0)
+                                continue;
+                            ImGui::Text("%s x%d", item.first.c_str(), item.second);
+                            ImGui::SameLine();
+                            if (ImGui::Button(("Use##" + item.first).c_str())) {
+                                std::string potionError;
+                                if (!session.UsePotion(item.first, &potionError))
+                                    session.ShowMessage("Potion failed: " + potionError);
+                            }
+                        }
+                        if (ImGui::Button("Rest (T)")) {
+                            std::string restError;
+                            if (!session.Rest(&restError))
+                                session.ShowMessage("Rest failed: " + restError);
+                        }
+                    }
+                    ImGui::End();
+                }
+
                 if (uiState == UiState::Title) {
                     ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always,
                                             ImVec2(0.5f, 0.5f));
@@ -960,6 +1100,8 @@ namespace {
                     if (ImGui::Button("Quick Save (F5)", ImVec2(280.0f, 34.0f))) doQuickSave();
                     if (ImGui::Button("Quick Load (F9)", ImVec2(280.0f, 34.0f))) doQuickLoad();
                     if (ImGui::Button("Journal (J)", ImVec2(280.0f, 34.0f))) showJournal = !showJournal;
+                    if (ImGui::Button("Character / Spells (Tab)", ImVec2(280.0f, 34.0f)))
+                        showCharacter = !showCharacter;
                     if (ImGui::CollapsingHeader("Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
                         ImGui::SliderFloat("Mouse sensitivity", &sensitivity, 0.2f, 3.0f);
                         if (ImGui::SliderFloat("Master volume", &volume, 0.0f, 1.0f) && audioInitialized)
