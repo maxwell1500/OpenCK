@@ -23,7 +23,7 @@ struct GameExportOptions
     QStringList modPlugins;                // Optional creator-owned extra .esp/.esm plugins
     bool bundleAssets = true;
     bool createPortableZip = false;
-    QString playerBinaryOverride; // Optional test/custom path to openck_player.exe
+    QString playerBinaryOverride; // Optional test/custom path to openck_engine.exe
 };
 
 struct GameExportResult

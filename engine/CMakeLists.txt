@@ -138,6 +138,7 @@ target_link_libraries(openck_script PUBLIC openck_lua openck_game)
 
 add_executable(openck_engine
     src/main.cpp
+    security/OwnershipGuard.cpp
     render/GlRenderer.cpp
     ${imgui_SOURCE_DIR}/imgui.cpp
     ${imgui_SOURCE_DIR}/imgui_draw.cpp
@@ -151,7 +152,7 @@ target_include_directories(openck_engine PRIVATE
     ${imgui_SOURCE_DIR}
     ${imgui_SOURCE_DIR}/backends
 )
-target_compile_definitions(openck_engine PRIVATE SDL_MAIN_HANDLED NOMINMAX)
+target_compile_definitions(openck_engine PRIVATE SDL_MAIN_HANDLED NOMINMAX OPENCK_VERSION="${PROJECT_VERSION}")
 
 # Pure C++17 (zero Qt/SDL/OpenGL) ESM/NIF loaders + game.json world + Jolt setup.
 add_library(openck_world STATIC

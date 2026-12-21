@@ -150,181 +150,65 @@ bool copyFileOverwrite(const QString& src, const QString& dst, QString* errorOut
     return true;
 }
 
-bool isDebugPlayerBinary(const QString& exePath)
+bool isMsvcRuntimeDllName(const QString& fileName)
 {
-    QFile f(exePath);
-    if (!f.open(QIODevice::ReadOnly))
-        return false;
-    const QByteArray head = f.peek(2);
-    if (head.size() < 2 || head[0] != 'M' || head[1] != 'Z')
-        return false;
-
-    // Scan executable binary strings for debug vs release CRT / QtCore imports.
-    constexpr qint64 kMaxScanBytes = 32LL * 1024 * 1024;
-    const QByteArray bytes = f.read(qMin(f.size(), kMaxScanBytes)).toLower();
-    const bool hasQtDebug = bytes.contains("qt6cored.dll");
-    const bool hasQtRelease = bytes.contains("qt6core.dll");
-    const bool hasCrtDebug = bytes.contains("vcruntime140d.dll") || bytes.contains("vcruntime140_1d.dll");
-    const bool hasCrtRelease = bytes.contains("vcruntime140.dll");
-
-    if (hasQtDebug && !hasQtRelease)
-        return true;
-    if (hasCrtDebug && !hasCrtRelease)
-        return true;
-    return false;
-}
-
-bool isAllowedRuntimeDllName(const QString& fileName)
-{
-    const QString lower = fileName.toLower();
-    if (!lower.endsWith(QStringLiteral(".dll")))
-        return false;
-    if (lower.startsWith(QStringLiteral("qt6test")))
-        return false;
-
-    static const QStringList kPrefixes = {
-        QStringLiteral("qt6core"),
-        QStringLiteral("qt6gui"),
-        QStringLiteral("qt6widgets"),
-        QStringLiteral("qt6opengl"),
-        QStringLiteral("qt6openglwidgets"),
-        QStringLiteral("qt6network"),
-        QStringLiteral("qt6xml"),
-        QStringLiteral("qt6svg"),
-        QStringLiteral("qt63d"),
-        QStringLiteral("qt6multimedia"),
-        QStringLiteral("qt6gamepad"),
-        QStringLiteral("qt6concurrent"),
-        QStringLiteral("qt6shadertools"),
-        QStringLiteral("qtadvanceddocking"),
-        QStringLiteral("vcruntime140"),
-        QStringLiteral("msvcp140"),
-        QStringLiteral("concrt140"),
-        QStringLiteral("d3dcompiler_"),
+    static const QStringList kCrtDlls = {
+        QStringLiteral("vcruntime140.dll"),
+        QStringLiteral("vcruntime140_1.dll"),
+        QStringLiteral("msvcp140.dll"),
+        QStringLiteral("msvcp140_1.dll"),
+        QStringLiteral("msvcp140_2.dll"),
+        QStringLiteral("msvcp140_atomic_wait.dll"),
+        QStringLiteral("msvcp140_codecvt_ids.dll"),
+        QStringLiteral("concrt140.dll"),
     };
-    for (const QString& p : kPrefixes)
-    {
-        if (lower.startsWith(p))
-            return true;
-    }
-    if (lower == QLatin1String("opengl32sw.dll"))
-        return true;
-    return false;
+    return kCrtDlls.contains(fileName.toLower());
 }
 
-bool isDebugDllForReleaseBundle(const QFileInfo& fi, bool isQtPlugin)
+QString locateDefaultEngineBinary()
 {
-    const QString base = fi.completeBaseName();
-    if (base.isEmpty())
-        return false;
-
-    const QString lower = base.toLower();
-    if (lower.startsWith(QStringLiteral("qt6test")))
-        return true;
-
-    // If a non-'d' sibling exists in the same directory and this ends with lowercase 'd',
-    // this file is unambiguously the debug counterpart (handles Qt63DCored, Qt6Gamepadd,
-    // qtadvanceddocking-qt6d, qopensslbackendd, vcruntime140d, etc.).
-    if (base.endsWith(QLatin1Char('d')))
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QStringList candidates = {
+        QDir(appDir).filePath(QStringLiteral("openck_engine.exe")),
+        QDir(appDir).filePath(QStringLiteral("../openck_engine.exe")),
+        QDir(appDir).filePath(QStringLiteral("../../bin/RelWithDebInfo/openck_engine.exe")),
+        QDir(appDir).filePath(QStringLiteral("../../bin/Release/openck_engine.exe")),
+        QDir(appDir).filePath(QStringLiteral("../../bin/Debug/openck_engine.exe")),
+        QDir::current().filePath(QStringLiteral("openck_engine.exe")),
+        QDir::current().filePath(QStringLiteral("build/bin/RelWithDebInfo/openck_engine.exe")),
+        QDir::current().filePath(QStringLiteral("build/bin/Release/openck_engine.exe")),
+    };
+    for (const QString& candidate : candidates)
     {
-        const QString releaseSibling = fi.dir().filePath(base.chopped(1) + QStringLiteral(".dll"));
-        if (QFileInfo::exists(releaseSibling))
-            return true;
+        const QFileInfo fi(QDir::cleanPath(candidate));
+        if (fi.exists() && fi.isFile())
+            return fi.absoluteFilePath();
     }
-
-    if (isQtPlugin)
-    {
-        if (lower.endsWith(QStringLiteral("backendd")))
-            return true;
-        // Release backend plugins end in "backend", direct2d ends in "2d".
-        if (base.endsWith(QLatin1Char('d'))
-            && !lower.endsWith(QStringLiteral("backend"))
-            && lower != QLatin1String("qdirect2d"))
-        {
-            return true;
-        }
-        return false;
-    }
-
-    // Top-level runtime DLLs without a release sibling present:
-    if (lower.startsWith(QStringLiteral("qt6")))
-    {
-        // Note: Qt63DQuickScene2D ends with uppercase 'D', Qt6Gamepad ends with "d".
-        if (base.endsWith(QLatin1Char('d')) && lower != QLatin1String("qt6gamepad"))
-            return true;
-        return false;
-    }
-    if (lower.startsWith(QStringLiteral("qtadvanceddocking")))
-        return base.endsWith(QLatin1Char('d'));
-
-    if (lower.startsWith(QStringLiteral("vcruntime140"))
-        || lower.startsWith(QStringLiteral("msvcp140"))
-        || lower.startsWith(QStringLiteral("concrt140"))
-        || lower.startsWith(QStringLiteral("ucrtbase")))
-    {
-        return lower.endsWith(QLatin1Char('d'));
-    }
-
-    return false;
+    return QString();
 }
 
-bool copyRuntimeDependencies(const QString& playerDirPath,
-                             const QString& outputDirPath,
-                             bool isDebugPlayer,
-                             QStringList& warnings)
+// Zero-Qt engine packaging: copy only release MSVC CRT DLLs and optional OpenAL Soft sidecar.
+bool copyEngineRuntimeDependencies(const QString& engineDirPath,
+                                   const QString& outputDirPath,
+                                   QStringList& warnings)
 {
-    const QDir playerDir(playerDirPath);
-    if (!playerDir.exists())
+    const QDir engineDir(engineDirPath);
+    if (!engineDir.exists())
         return true;
 
-    const QFileInfoList dlls = playerDir.entryInfoList({ QStringLiteral("*.dll") }, QDir::Files | QDir::NoDotAndDotDot);
+    const QFileInfoList dlls = engineDir.entryInfoList({ QStringLiteral("*.dll") }, QDir::Files | QDir::NoDotAndDotDot);
     for (const QFileInfo& fi : dlls)
     {
-        const QString name = fi.fileName();
-        if (!isAllowedRuntimeDllName(name))
-            continue;
-        if (!isDebugPlayer && isDebugDllForReleaseBundle(fi, /*isQtPlugin=*/false))
+        const QString lower = fi.fileName().toLower();
+        const bool isSoftOpenAl = lower == QLatin1String("soft_oal.dll");
+        if (!isMsvcRuntimeDllName(fi.fileName()) && !isSoftOpenAl)
             continue;
 
-        const QString dest = QDir(outputDirPath).filePath(name);
+        const QString dest = QDir(outputDirPath).filePath(fi.fileName());
         QString err;
         if (!copyFileOverwrite(fi.absoluteFilePath(), dest, &err))
             warnings.append(err);
     }
-
-    static const QStringList kPluginDirs = {
-        QStringLiteral("platforms"),
-        QStringLiteral("styles"),
-        QStringLiteral("imageformats"),
-        QStringLiteral("iconengines"),
-        QStringLiteral("tls"),
-        QStringLiteral("renderers"),
-        QStringLiteral("sceneparsers"),
-        QStringLiteral("geometryloaders"),
-        QStringLiteral("multimedia"),
-        QStringLiteral("networkinformation"),
-        QStringLiteral("generic")
-    };
-
-    for (const QString& sub : kPluginDirs)
-    {
-        const QDir srcSub(playerDir.filePath(sub));
-        if (!srcSub.exists())
-            continue;
-
-        const QDir dstSub(QDir(outputDirPath).filePath(sub));
-        const QFileInfoList pluginFiles = srcSub.entryInfoList({ QStringLiteral("*.dll") }, QDir::Files | QDir::NoDotAndDotDot);
-        for (const QFileInfo& pfi : pluginFiles)
-        {
-            if (!isDebugPlayer && isDebugDllForReleaseBundle(pfi, /*isQtPlugin=*/true))
-                continue;
-
-            QString err;
-            if (!copyFileOverwrite(pfi.absoluteFilePath(), dstSub.filePath(pfi.fileName()), &err))
-                warnings.append(err);
-        }
-    }
-
     return true;
 }
 
@@ -1108,16 +992,25 @@ GameExportResult GameExporter::exportGame(const GameExportOptions& options,
     if (gameSlug.isEmpty())
         gameSlug = slugify(gameTitle);
 
-    // 2. Locate openck_player.exe.
+    // 2. Locate openck_engine.exe (zero-Qt runtime). Override is only for tests/custom builds.
     QString playerSrc = options.playerBinaryOverride.trimmed();
     if (playerSrc.isEmpty())
-        playerSrc = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("openck_player.exe"));
+    {
+        playerSrc = locateDefaultEngineBinary();
+        if (playerSrc.isEmpty())
+        {
+            result.ok = false;
+            result.error = QStringLiteral(
+                "Standalone engine binary 'openck_engine.exe' not found beside openck.exe or in build output.");
+            return result;
+        }
+    }
 
     const QFileInfo playerFi(playerSrc);
     if (!playerFi.exists() || !playerFi.isFile())
     {
         result.ok = false;
-        result.error = QStringLiteral("Standalone player binary not found at '%1'.").arg(playerSrc);
+        result.error = QStringLiteral("Standalone engine binary not found at '%1'.").arg(playerSrc);
         return result;
     }
 
@@ -1133,7 +1026,7 @@ GameExportResult GameExporter::exportGame(const GameExportOptions& options,
     }
     result.outputDir = outputDirPath;
 
-    // Copy player executable -> <outputDir>/<GameSlug>.exe
+    // Copy executable -> <outputDir>/<GameSlug>.exe and only clean non-Qt runtime DLLs.
     const QString exeDest = QDir(outputDirPath).filePath(gameSlug + QStringLiteral(".exe"));
     if (!copyFileOverwrite(playerFi.absoluteFilePath(), exeDest, &result.error))
     {
@@ -1142,9 +1035,7 @@ GameExportResult GameExporter::exportGame(const GameExportOptions& options,
     }
     result.exePath = exeDest;
 
-    // Copy required runtime DLLs and Qt plugins (excluding Qt6Test* and mismatched debug DLLs).
-    const bool isDebugPlayer = isDebugPlayerBinary(playerFi.absoluteFilePath());
-    copyRuntimeDependencies(playerFi.absolutePath(), outputDirPath, isDebugPlayer, result.warnings);
+    copyEngineRuntimeDependencies(playerFi.absolutePath(), outputDirPath, result.warnings);
 
     QSet<QString> blockedSeenLower;
     auto recordBlocked = [&](const QString& rawName) {
@@ -1397,6 +1288,33 @@ GameExportResult GameExporter::exportGame(const GameExportOptions& options,
                 ++result.assetsCopied;
             }
         }
+
+        // Also bundle creator-authored Lua scripts (*.lua), preserving relative paths.
+        QDirIterator luaIt(srcDir.absolutePath(), QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+        while (luaIt.hasNext())
+        {
+            luaIt.next();
+            const QFileInfo lfi = luaIt.fileInfo();
+            if (lfi.isSymLink())
+                continue;
+            if (lfi.suffix().toLower() != QLatin1String("lua"))
+                continue;
+            if (isBlockedRetailPackageFile(lfi.fileName()))
+                continue;
+            const QString rel = srcDir.relativeFilePath(lfi.absoluteFilePath());
+            const QString key = rel.toLower();
+            if (copiedLower.contains(key))
+                continue;
+            const QString dstScript = QDir(outputDataDirPath).filePath(rel);
+            QString copyErr;
+            if (!copyFileOverwrite(lfi.absoluteFilePath(), dstScript, &copyErr))
+            {
+                result.warnings.append(copyErr);
+                continue;
+            }
+            copiedLower.insert(key);
+            ++result.assetsCopied;
+        }
     }
 
     // Post-copy verification: guarantee 0 .bsa, 0 .ba2, and 0 reserved retail masters exist in <outputDir>/Data/.
@@ -1413,6 +1331,26 @@ GameExportResult GameExporter::exportGame(const GameExportOptions& options,
                 result.error = QStringLiteral(
                     "Post-export verification failed: prohibited retail package '%1' found in exported Data directory.")
                                    .arg(fname);
+                return result;
+            }
+        }
+    }
+
+    // Post-copy verification: zero Qt6 runtime DLLs anywhere in the exported game folder.
+    {
+        QDirIterator verifyQt(outputDirPath, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+        while (verifyQt.hasNext())
+        {
+            verifyQt.next();
+            const QString lower = verifyQt.fileName().toLower();
+            if (lower.endsWith(QStringLiteral(".dll"))
+                && (lower.startsWith(QStringLiteral("qt6"))
+                    || lower.startsWith(QStringLiteral("qtadvanceddocking"))))
+            {
+                result.ok = false;
+                result.error = QStringLiteral(
+                    "Post-export verification failed: prohibited Qt runtime '%1' found in exported game folder.")
+                                   .arg(verifyQt.filePath());
                 return result;
             }
         }

@@ -1,8 +1,10 @@
 #include "audio/AudioEngine.hpp"
 #include "game/GameSession.hpp"
+#include "io/GameManifest.hpp"
 #include "render/GameWorld.hpp"
 #include "render/GlRenderer.hpp"
 #include "render/ImageLoader.hpp"
+#include "security/OwnershipGuard.hpp"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -11,6 +13,7 @@
 #include <imgui_impl_sdl2.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +24,12 @@
 #include <vector>
 
 namespace {
+
+#ifdef OPENCK_VERSION
+    constexpr const char *kEngineVersion = OPENCK_VERSION;
+#else
+    constexpr const char *kEngineVersion = "3.0.0";
+#endif
 
     constexpr float kGravity = openck::PhysicsWorld::Gravity;
     constexpr float kFloorHalfHeight = 1.0f;
@@ -63,7 +72,8 @@ namespace {
                 const bool fell = y < kBoxStartY - 1.0;
                 const bool restsOnFloor = std::fabs(y - kBoxRestY) < 0.02;
                 const bool stopped = std::fabs(vy) < 0.05;
-                std::printf("openck_engine 3.0.0-m6 headless: ticks=%d dt=1/60s gravity=%.2f\n", ticks, kGravity);
+                std::printf("openck_engine %s headless: ticks=%d dt=1/60s gravity=%.2f\n", kEngineVersion, ticks,
+                            kGravity);
                 std::printf("final box Y: %.4f (start %.1f, rest %.2f)\n", y, kBoxStartY, kBoxRestY);
                 std::printf("final box velocity Y: %.4f\n", vy);
                 if (fell && restsOnFloor && stopped) {
@@ -90,7 +100,7 @@ namespace {
         {
             openck::GameWorld world;
             std::string error;
-            std::printf("openck_engine 3.0.0-m6 --headless-load\n");
+            std::printf("openck_engine %s --headless-load\n", kEngineVersion);
             if (!openck::LoadGameWorld(gameJson, world, error, cellOverride)) {
                 std::fprintf(stderr, "openck_engine: headless load failed: %s\n", error.c_str());
                 exitCode = 1;
@@ -292,7 +302,7 @@ namespace {
                     std::fprintf(stderr, "openck_engine: %s\n", error.c_str());
                     break;
                 }
-                std::printf("openck_engine 3.0.0-m6 screenshot: %s (%dx%d, gl=%s, renderer=%s)\n",
+                std::printf("openck_engine %s screenshot: %s (%dx%d, gl=%s, renderer=%s)\n", kEngineVersion,
                             screenshotPath.c_str(), dw, dh, renderer.GlVersion().c_str(),
                             renderer.GlRendererName().c_str());
                 std::printf("screenshot lit pixels: %zu / %d\n", litPixels, dw * dh);
@@ -309,8 +319,8 @@ namespace {
             SDL_SetRelativeMouseMode(SDL_FALSE);
 
             const openck::GameWorld &startupWorld = session.World();
-            std::printf("openck_engine 3.0.0-m6: cell '%s' (%s), refs=%zu, models=%zu, jolt static=%zu dynamic=%zu\n",
-                        startupWorld.cell.editorId.c_str(), startupWorld.cell.name.c_str(),
+            std::printf("openck_engine %s: cell '%s' (%s), refs=%zu, models=%zu, jolt static=%zu dynamic=%zu\n",
+                        kEngineVersion, startupWorld.cell.editorId.c_str(), startupWorld.cell.name.c_str(),
                         startupWorld.resolvedRefCount, startupWorld.models.size(), startupWorld.staticBodies,
                         startupWorld.dynamicBodies);
             std::printf("GL_VERSION=%s GL_RENDERER=%s\n", renderer.GlVersion().c_str(),
@@ -635,9 +645,38 @@ namespace {
         return exitCode;
     }
 
+    bool PathEndsWithPluginExtension(const std::string &path) {
+        std::string lower = path;
+        for (char &ch : lower)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return (lower.size() >= 4 &&
+                (lower.compare(lower.size() - 4, 4, ".esm") == 0 ||
+                 lower.compare(lower.size() - 4, 4, ".esp") == 0 ||
+                 lower.compare(lower.size() - 4, 4, ".esl") == 0));
+    }
+
+    bool CheckOwnershipForTarget(const std::string &targetPath, std::string &blockReason) {
+        std::string pluginPath = targetPath;
+        if (!PathEndsWithPluginExtension(targetPath)) {
+            openck::GameManifest manifest;
+            std::string manifestError;
+            if (!openck::LoadGameManifest(targetPath, manifest, manifestError))
+                return true; // let the normal loader report invalid/missing manifests
+            pluginPath = manifest.pluginPath;
+            if (pluginPath.empty())
+                return true;
+        }
+        const openck::OwnershipResult check = openck::OwnershipGuard::VerifyExecutionAllowed(pluginPath);
+        if (!check.allowed) {
+            blockReason = check.reason;
+            return false;
+        }
+        return true;
+    }
+
     void PrintUsage() {
         std::fprintf(stderr,
-                     "usage: openck_engine [options]\n"
+                     "usage: openck_engine [options] [game.json]\n"
                      "  --game <path/to/game.json>       run the cell in an OpenGL window\n"
                      "  --headless-load <game.json>      load ESM + NIFs + Jolt collision and verify\n"
                      "  --cell <editorId>                override start cell\n"
@@ -655,7 +694,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--version") {
-            std::printf("openck_engine 3.0.0-m6\n");
+            std::printf("openck_engine %s\n", kEngineVersion);
             return 0;
         }
         if (arg == "--headless-ticks") {
@@ -679,6 +718,8 @@ int main(int argc, char **argv) {
             cellOverride = argv[++i];
         } else if (arg == "--screenshot" && i + 1 < argc) {
             screenshotPath = argv[++i];
+        } else if (!arg.empty() && arg[0] != '-' && gamePath.empty()) {
+            gamePath = arg;
         } else {
             PrintUsage();
             return 2;
@@ -689,10 +730,22 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "cannot combine --headless-load and --game\n");
             return 2;
         }
+        std::string blockReason;
+        if (!CheckOwnershipForTarget(headlessLoadPath, blockReason)) {
+            std::fprintf(stderr, "Ownership verification failed: %s\n", blockReason.c_str());
+            return 2;
+        }
         return RunHeadlessLoad(headlessLoadPath, cellOverride);
     }
     if (wantHeadlessTicks) return RunHeadless(ticks);
-    if (!gamePath.empty()) return RunGame(gamePath, cellOverride, screenshotPath);
+    if (!gamePath.empty()) {
+        std::string blockReason;
+        if (!CheckOwnershipForTarget(gamePath, blockReason)) {
+            std::fprintf(stderr, "Ownership verification failed: %s\n", blockReason.c_str());
+            return 2;
+        }
+        return RunGame(gamePath, cellOverride, screenshotPath);
+    }
     PrintUsage();
     return 2;
 }

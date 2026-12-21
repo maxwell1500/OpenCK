@@ -536,15 +536,19 @@ void TestGameExporter::testExporterFantasyRpgAndBlocking()
     QVERIFY(writeBytes(sourceDataDir + QStringLiteral("/Data.bsa"), QByteArray("BSA\0", 4)));
     QVERIFY(writeBytes(sourceDataDir + QStringLiteral("/Textures.ba2"), QByteArray("BTDX", 4)));
 
-    // 3. Create dummy release-like player binary + side-by-side DLLs (including excluded Qt6Test/Qt6Cored)
-    const QString dummyPlayerExe = playerDir + QStringLiteral("/openck_player.exe");
+    // 3. Create dummy release-like engine binary + side-by-side DLLs (Qt DLLs must be ignored, CRT/OpenAL kept)
+    const QString dummyPlayerExe = playerDir + QStringLiteral("/openck_engine.exe");
     QByteArray fakeExe("MZ");
     fakeExe.append(QByteArray(128, '\0'));
-    fakeExe.append("qt6core.dll\0vcruntime140.dll\0", 28);
+    fakeExe.append("vcruntime140.dll\0", 16);
     QVERIFY(writeBytes(dummyPlayerExe, fakeExe));
     QVERIFY(writeBytes(playerDir + QStringLiteral("/Qt6Core.dll"), QByteArray("core")));
     QVERIFY(writeBytes(playerDir + QStringLiteral("/Qt6Test.dll"), QByteArray("test")));
     QVERIFY(writeBytes(playerDir + QStringLiteral("/Qt6Cored.dll"), QByteArray("debug")));
+    QVERIFY(writeBytes(playerDir + QStringLiteral("/vcruntime140.dll"), QByteArray("crt")));
+    QVERIFY(writeBytes(playerDir + QStringLiteral("/soft_oal.dll"), QByteArray("oal")));
+    QVERIFY(writeBytes(sourceDataDir + QStringLiteral("/Scripts/hello.lua"),
+                       QByteArray("show_message('hello from lua')\n")));
 
     // 4. Export game with portable zip enabled
     GameExportOptions opts;
@@ -577,11 +581,30 @@ void TestGameExporter::testExporterFantasyRpgAndBlocking()
     QVERIFY(QDir(outputDir + QStringLiteral("/Data/Saves")).exists());
     QVERIFY(res.assetsCopied > 0);
     QVERIFY(QFile::exists(outputDir + QStringLiteral("/Data/meshes/openck_starter/keep_floor.nif")));
+    QVERIFY(QFile::exists(outputDir + QStringLiteral("/Data/Scripts/hello.lua")));
 
-    // Verify Qt6Test.dll and Qt6Cored.dll were excluded while Qt6Core.dll was copied
-    QVERIFY(QFile::exists(outputDir + QStringLiteral("/Qt6Core.dll")));
+    // Zero-Qt packaging: Qt DLLs/plugin dirs are never copied; clean CRT/OpenAL sidecars are.
+    QVERIFY(!QFile::exists(outputDir + QStringLiteral("/Qt6Core.dll")));
     QVERIFY(!QFile::exists(outputDir + QStringLiteral("/Qt6Test.dll")));
     QVERIFY(!QFile::exists(outputDir + QStringLiteral("/Qt6Cored.dll")));
+    QVERIFY(QFile::exists(outputDir + QStringLiteral("/vcruntime140.dll")));
+    QVERIFY(QFile::exists(outputDir + QStringLiteral("/soft_oal.dll")));
+    QVERIFY(!QDir(outputDir + QStringLiteral("/platforms")).exists());
+    QVERIFY(!QDir(outputDir + QStringLiteral("/styles")).exists());
+    QVERIFY(!QDir(outputDir + QStringLiteral("/imageformats")).exists());
+    QVERIFY(!QDir(outputDir + QStringLiteral("/tls")).exists());
+    {
+        QDirIterator qtIt(outputDir, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+        while (qtIt.hasNext())
+        {
+            qtIt.next();
+            const QString lower = qtIt.fileName().toLower();
+            QVERIFY2(!(lower.endsWith(QStringLiteral(".dll"))
+                       && (lower.startsWith(QStringLiteral("qt6"))
+                           || lower.startsWith(QStringLiteral("qtadvanceddocking")))),
+                     qPrintable(QStringLiteral("Qt runtime leaked into export: %1").arg(qtIt.filePath())));
+        }
+    }
 
     // Verify game.json schema
     QFile jsonFile(res.gameJsonPath);
@@ -624,9 +647,11 @@ void TestGameExporter::testExporterFantasyRpgAndBlocking()
     QVERIFY(zip.hasEntry(QStringLiteral("game.json")));
     QVERIFY(zip.hasEntry(opts.gameSlug + QStringLiteral(".exe")));
     QVERIFY(zip.hasEntry(QStringLiteral("Data/") + QFileInfo(tplRes.pluginPath).fileName()));
+    QVERIFY(zip.hasEntry(QStringLiteral("Data/Scripts/hello.lua")));
     QVERIFY(!zip.hasEntry(QStringLiteral("Data/Skyrim.esm")));
     QVERIFY(!zip.hasEntry(QStringLiteral("Data/Data.bsa")));
     QVERIFY(!zip.hasEntry(QStringLiteral("Data/Textures.ba2")));
+    QVERIFY(!zip.hasEntry(QStringLiteral("Qt6Core.dll")));
 }
 
 void TestGameExporter::testExporterRejectsUnownedRetailMod()
@@ -639,7 +664,7 @@ void TestGameExporter::testExporterRejectsUnownedRetailMod()
     const QString modPath = sourceDataDir + QStringLiteral("/UnlicensedMod.esm");
     QVERIFY(writeMinimalPlugin(modPath, /*tes3=*/false, { QStringLiteral("Skyrim.esm") }));
 
-    const QString dummyPlayerExe = tmp.path() + QStringLiteral("/openck_player.exe");
+    const QString dummyPlayerExe = tmp.path() + QStringLiteral("/openck_engine.exe");
     QVERIFY(writeBytes(dummyPlayerExe, QByteArray("MZ")));
 
     GameExportOptions opts;
@@ -680,12 +705,12 @@ void TestGameExporter::testGameplayRuntimeSimulation()
     QVERIFY2(tplRes.ok, qPrintable(tplRes.error));
 
     QString playerBinary = QDir(QCoreApplication::applicationDirPath())
-                               .filePath(QStringLiteral("openck_player.exe"));
+                               .filePath(QStringLiteral("openck_engine.exe"));
     if (!QFile::exists(playerBinary)) {
-        playerBinary = tmp.path() + QStringLiteral("/stub_player/openck_player.exe");
+        playerBinary = tmp.path() + QStringLiteral("/stub_player/openck_engine.exe");
         QByteArray fakeExe("MZ");
         fakeExe.append(QByteArray(128, '\0'));
-        fakeExe.append("qt6core.dll\0vcruntime140.dll\0", 28);
+        fakeExe.append("vcruntime140.dll\0", 16);
         QVERIFY(writeBytes(playerBinary, fakeExe));
     }
 
@@ -841,12 +866,12 @@ void TestGameExporter::testSameCellQuickloadRestoresNpcState()
     QVERIFY2(tplRes.ok, qPrintable(tplRes.error));
 
     QString playerBinary = QDir(QCoreApplication::applicationDirPath())
-                               .filePath(QStringLiteral("openck_player.exe"));
+                               .filePath(QStringLiteral("openck_engine.exe"));
     if (!QFile::exists(playerBinary)) {
-        playerBinary = tmp.path() + QStringLiteral("/stub_player/openck_player.exe");
+        playerBinary = tmp.path() + QStringLiteral("/stub_player/openck_engine.exe");
         QByteArray fakeExe("MZ");
         fakeExe.append(QByteArray(128, '\0'));
-        fakeExe.append("qt6core.dll\0vcruntime140.dll\0", 28);
+        fakeExe.append("vcruntime140.dll\0", 16);
         QVERIFY(writeBytes(playerBinary, fakeExe));
     }
 
@@ -967,20 +992,18 @@ void TestGameExporter::testRetailSmokeLoad()
 
 void TestGameExporter::testStandaloneExeAndGuardCli()
 {
-    const QString openckPlayerPath = QDir(QCoreApplication::applicationDirPath())
-                                         .filePath(QStringLiteral("openck_player.exe"));
-    QVERIFY2(QFile::exists(openckPlayerPath),
-             qPrintable(QStringLiteral("openck_player.exe not found at %1").arg(openckPlayerPath)));
+    const QString openckEnginePath = QDir(QCoreApplication::applicationDirPath())
+                                         .filePath(QStringLiteral("openck_engine.exe"));
+    QVERIFY2(QFile::exists(openckEnginePath),
+             qPrintable(QStringLiteral("openck_engine.exe not found at %1").arg(openckEnginePath)));
 
     QTemporaryDir tmp;
     QVERIFY(tmp.isValid());
 
     const QString sourceDataDir = tmp.path() + QStringLiteral("/src_data");
     const QString outputDir = tmp.path() + QStringLiteral("/standalone_export");
-    const QString logDir = tmp.path() + QStringLiteral("/player_logs");
-    QVERIFY(QDir().mkpath(logDir));
 
-    // 1. Export Fantasy RPG into isolated QTemporaryDir using real openck_player.exe
+    // 1. Export Fantasy RPG into isolated QTemporaryDir using default openck_engine.exe resolution.
     GameTemplateConfig tplCfg;
     tplCfg.kind = GameTemplateKind::FantasyRpgStarter;
     tplCfg.schemaFormat = GameFormat::Game::Skyrim;
@@ -990,6 +1013,8 @@ void TestGameExporter::testStandaloneExeAndGuardCli()
 
     const GameTemplateResult tplRes = GameTemplate::createInDirectory(tplCfg);
     QVERIFY2(tplRes.ok, qPrintable(tplRes.error));
+    QVERIFY(writeBytes(sourceDataDir + QStringLiteral("/Scripts/hello.lua"),
+                       QByteArray("show_message('hello from lua')\n")));
 
     GameExportOptions opts;
     opts.pluginPath = tplRes.pluginPath;
@@ -998,12 +1023,11 @@ void TestGameExporter::testStandaloneExeAndGuardCli()
     opts.gameTitle = tplCfg.gameTitle;
     opts.gameSlug = GameExporter::slugify(tplCfg.gameTitle);
     opts.author = tplCfg.author;
-    opts.version = QStringLiteral("2.0.0");
+    opts.version = QStringLiteral("1.0.0");
     opts.startCell = tplRes.startCellEditorId;
     opts.schemaName = QStringLiteral("Skyrim");
     opts.bundleAssets = true;
     opts.createPortableZip = false;
-    opts.playerBinaryOverride = openckPlayerPath;
 
     const auto emptyScanner = []() -> QVector<GameOwnershipGuard::DetectedRetailInstall> {
         return {};
@@ -1011,13 +1035,35 @@ void TestGameExporter::testStandaloneExeAndGuardCli()
     const GameExportResult exportRes = GameExporter::exportGame(opts, emptyScanner);
     QVERIFY2(exportRes.ok, qPrintable(exportRes.error));
     QVERIFY(QFile::exists(exportRes.exePath));
+    QCOMPARE(QFileInfo(exportRes.exePath).size(), QFileInfo(openckEnginePath).size());
+    QVERIFY(QFile::exists(outputDir + QStringLiteral("/Data/Scripts/hello.lua")));
+
+    // 2. Verify zero Qt6 runtime DLLs/plugin dirs anywhere in the exported folder.
+    {
+        QDirIterator it(outputDir, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            it.next();
+            const QString lower = it.fileName().toLower();
+            QVERIFY2(!(lower.endsWith(QStringLiteral(".dll"))
+                       && (lower.startsWith(QStringLiteral("qt6"))
+                           || lower.startsWith(QStringLiteral("qtadvanceddocking")))),
+                     qPrintable(QStringLiteral("Qt runtime leaked into export: %1").arg(it.filePath())));
+        }
+    }
+    const QStringList qtPluginDirs = {
+        QStringLiteral("platforms"),
+        QStringLiteral("styles"),
+        QStringLiteral("imageformats"),
+        QStringLiteral("tls"),
+    };
+    for (const QString& qtDir : qtPluginDirs)
+        QVERIFY2(!QDir(outputDir + QLatin1Char('/') + qtDir).exists(), qPrintable(qtDir));
 
     QProcessEnvironment isolatedEnv;
-    isolatedEnv.insert(QStringLiteral("PATH"), QStringLiteral("C:\\Windows\\System32;C:\\Windows"));
+    isolatedEnv.insert(QStringLiteral("PATH"), QStringLiteral("C:\\Windows\\System32"));
     isolatedEnv.insert(QStringLiteral("SystemRoot"), QStringLiteral("C:\\Windows"));
-    isolatedEnv.insert(QStringLiteral("OPENCK_LOG_DIR"), logDir);
 
-    // 2. Verify <GameSlug>.exe --version runs standalone with restricted PATH
+    // 3. Verify <GameSlug>.exe --version runs standalone with restricted PATH.
     {
         QProcess proc;
         proc.setWorkingDirectory(outputDir);
@@ -1027,31 +1073,36 @@ void TestGameExporter::testStandaloneExeAndGuardCli()
         QVERIFY2(proc.waitForFinished(10000), qPrintable(proc.errorString()));
         QCOMPARE(proc.exitStatus(), QProcess::NormalExit);
         QCOMPARE(proc.exitCode(), 0);
-        const QString stdOut = QString::fromUtf8(proc.readAllStandardOutput());
-        const QString expectedVersion = QStringLiteral("openck_player ") + QStringLiteral(OPENCK_VERSION);
-        QVERIFY2(stdOut.contains(expectedVersion),
-                 qPrintable(QStringLiteral("Unexpected --version output: %1 (expected %2)").arg(stdOut, expectedVersion)));
+        const QString stdOut = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+        const QString expectedVersion = QStringLiteral("openck_engine 3.0.0");
+        QVERIFY2(stdOut == expectedVersion,
+                 qPrintable(QStringLiteral("Unexpected --version output: '%1' (expected '%2')")
+                                .arg(stdOut, expectedVersion)));
     }
 
-    // 3. Launch <GameSlug>.exe on exported game.json with restricted PATH and confirm clean startup
+    // 4. Verify --headless-load passes with restricted PATH.
     {
         QProcess proc;
         proc.setWorkingDirectory(outputDir);
         proc.setProcessEnvironment(isolatedEnv);
-        proc.start(exportRes.exePath, { exportRes.gameJsonPath });
+        proc.start(exportRes.exePath, { QStringLiteral("--headless-load"), exportRes.gameJsonPath });
         QVERIFY2(proc.waitForStarted(5000), qPrintable(proc.errorString()));
-        const bool finishedEarly = proc.waitForFinished(1200);
-        if (finishedEarly) {
-            const QString stdErr = QString::fromUtf8(proc.readAllStandardError());
-            QFAIL(qPrintable(QStringLiteral("Standalone player exited prematurely (code %1): %2")
-                                 .arg(proc.exitCode())
-                                 .arg(stdErr)));
-        }
-        proc.kill();
-        proc.waitForFinished(5000);
+        QVERIFY2(proc.waitForFinished(15000), qPrintable(proc.errorString()));
+        QCOMPARE(proc.exitStatus(), QProcess::NormalExit);
+        const QString stdOut = QString::fromUtf8(proc.readAllStandardOutput());
+        const QString stdErr = QString::fromUtf8(proc.readAllStandardError());
+        QVERIFY2(proc.exitCode() == 0,
+                 qPrintable(QStringLiteral("headless-load failed (code %1): %2\n%3")
+                                .arg(proc.exitCode())
+                                .arg(stdOut, stdErr)));
+        QVERIFY2(stdOut.contains(QStringLiteral("PASS: ESM + NIFs + Jolt collision loaded with zero errors")),
+                 qPrintable(stdOut));
+        QVERIFY2(stdOut.contains(QStringLiteral("openck_engine 3.0.0 --headless-load")),
+                 qPrintable(stdOut));
     }
 
-    // 4. Verify CLI ownership rejection on an unowned reserved retail master + MAST mod
+    // 5. Verify CLI ownership rejection (exit 2) on unowned reserved retail master + MAST mod
+    //    through --game, --headless-load and positional game.json.
     const QVector<GameOwnershipGuard::DetectedRetailInstall> hostInstalls =
         GameOwnershipGuard::scanLicensedInstalls();
     auto isGameInstalled = [&](GameId required) -> bool {
@@ -1094,53 +1145,55 @@ void TestGameExporter::testStandaloneExeAndGuardCli()
     QVERIFY(writeMinimalPlugin(retailEsmPath, isTes3));
     QVERIFY(writeMinimalPlugin(dependentModPath, isTes3, { unownedMaster }));
 
-    QProcessEnvironment guardEnv = QProcessEnvironment::systemEnvironment();
-    QString offscreenPluginPath;
-    const QStringList pluginCandidates = {
-        guardEnv.value(QStringLiteral("QT_PLUGIN_PATH")),
-        QLibraryInfo::path(QLibraryInfo::PluginsPath),
-        QCoreApplication::applicationDirPath(),
-        guardEnv.value(QStringLiteral("QT_ROOT_DIR")).isEmpty()
-            ? QString()
-            : guardEnv.value(QStringLiteral("QT_ROOT_DIR")) + QStringLiteral("/plugins"),
-        QStringLiteral("C:/Qt/6.5.3/msvc2019_64/plugins")
+    auto writeGuardManifest = [&](const QString& manifestName, const QString& pluginFileName) -> QString {
+        const QString manifestPath = guardDir + QLatin1Char('/') + manifestName;
+        QJsonObject obj;
+        obj.insert(QStringLiteral("formatVersion"), 1);
+        obj.insert(QStringLiteral("title"), QStringLiteral("Guard CLI"));
+        obj.insert(QStringLiteral("plugin"), pluginFileName);
+        obj.insert(QStringLiteral("dataDir"), QStringLiteral("."));
+        obj.insert(QStringLiteral("startCell"), QStringLiteral("GuardCell"));
+        if (!writeBytes(manifestPath, QJsonDocument(obj).toJson(QJsonDocument::Compact)))
+            return QString();
+        return manifestPath;
     };
-    for (const QString& cand : pluginCandidates) {
-        if (!cand.isEmpty() && QFileInfo::exists(cand + QStringLiteral("/platforms/qoffscreen.dll"))) {
-            offscreenPluginPath = cand;
-            break;
-        }
-    }
-    if (offscreenPluginPath.isEmpty()) {
-        for (const QString& dir : guardEnv.value(QStringLiteral("PATH")).split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
-            const QString cand = QDir::cleanPath(dir + QStringLiteral("/../plugins"));
-            if (QFileInfo::exists(cand + QStringLiteral("/platforms/qoffscreen.dll"))) {
-                offscreenPluginPath = cand;
-                break;
-            }
-        }
-    }
-    QVERIFY2(!offscreenPluginPath.isEmpty(),
-             "Unable to locate Qt platforms/qoffscreen.dll for headless guard CLI test");
 
-    guardEnv.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
-    guardEnv.insert(QStringLiteral("QT_PLUGIN_PATH"), offscreenPluginPath);
-    guardEnv.insert(QStringLiteral("OPENCK_LOG_DIR"), logDir);
-
-    for (const QString& targetPlugin : { retailEsmPath, dependentModPath }) {
-        QProcess proc;
-        proc.setWorkingDirectory(QFileInfo(openckPlayerPath).absolutePath());
-        proc.setProcessEnvironment(guardEnv);
-        proc.start(openckPlayerPath, { QStringLiteral("-p"), targetPlugin, QStringLiteral("-d"), guardDir });
-        QVERIFY2(proc.waitForStarted(5000), qPrintable(proc.errorString()));
-        QVERIFY2(proc.waitForFinished(10000), qPrintable(proc.errorString()));
-        QCOMPARE(proc.exitStatus(), QProcess::NormalExit);
-        QCOMPARE(proc.exitCode(), 2);
-        const QString stdErr = QString::fromUtf8(proc.readAllStandardError());
-        QVERIFY2(stdErr.contains(QStringLiteral("Ownership"), Qt::CaseInsensitive)
-                     || stdErr.contains(QStringLiteral("owned"), Qt::CaseInsensitive)
-                     || stdErr.contains(QStringLiteral("verify"), Qt::CaseInsensitive),
-                 qPrintable(QStringLiteral("Unexpected stderr for %1: %2").arg(targetPlugin, stdErr)));
+    struct GuardCase {
+        const char* label;
+        QString pluginPath;
+    };
+    const GuardCase guardCases[] = {
+        { "reserved_master", retailEsmPath },
+        { "dependent_mod", dependentModPath },
+    };
+    for (const GuardCase& gc : guardCases) {
+        const QString jsonPath = writeGuardManifest(QStringLiteral("guard_") + QLatin1String(gc.label) + QStringLiteral(".json"),
+                                                    QFileInfo(gc.pluginPath).fileName());
+        QVERIFY(!jsonPath.isEmpty());
+        const QVector<QStringList> invocations = {
+            { QStringLiteral("--game"), jsonPath },
+            { QStringLiteral("--headless-load"), jsonPath },
+            { jsonPath },
+        };
+        for (const QStringList& args : invocations) {
+            QProcess proc;
+            proc.setWorkingDirectory(outputDir);
+            proc.setProcessEnvironment(isolatedEnv);
+            proc.start(exportRes.exePath, args);
+            QVERIFY2(proc.waitForStarted(5000), qPrintable(proc.errorString()));
+            QVERIFY2(proc.waitForFinished(10000), qPrintable(proc.errorString()));
+            QCOMPARE(proc.exitStatus(), QProcess::NormalExit);
+            const QString stdErr = QString::fromUtf8(proc.readAllStandardError());
+            QVERIFY2(proc.exitCode() == 2,
+                     qPrintable(QStringLiteral("Expected exit 2 for %1 (%2), got %3; stderr=%4")
+                                    .arg(QLatin1String(gc.label), args.join(QLatin1Char(' ')))
+                                    .arg(proc.exitCode())
+                                    .arg(stdErr)));
+            QVERIFY2(stdErr.contains(QStringLiteral("Ownership"), Qt::CaseInsensitive)
+                         || stdErr.contains(QStringLiteral("owned"), Qt::CaseInsensitive)
+                         || stdErr.contains(QStringLiteral("verify"), Qt::CaseInsensitive),
+                     qPrintable(QStringLiteral("Unexpected stderr for %1: %2").arg(QLatin1String(gc.label), stdErr)));
+        }
     }
 }
 
