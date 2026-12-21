@@ -22,7 +22,16 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
 
 namespace {
 
@@ -95,6 +104,44 @@ namespace {
         return n;
     }
 
+    double WorkingSetMb() {
+#ifdef _WIN32
+        PROCESS_MEMORY_COUNTERS counters{};
+        if (GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)))
+            return double(counters.WorkingSetSize) / (1024.0 * 1024.0);
+#endif
+        return 0.0;
+    }
+
+    void PrintWorldSummary(const openck::GameWorld &world) {
+        size_t totalVertices = 0, totalTriangles = 0;
+        for (const openck::GameModel &model : world.models) {
+            totalVertices += model.nif.vertexCount;
+            totalTriangles += model.nif.triangleCount;
+        }
+        std::printf("cell: %s (%s) refs=%zu resolved=%zu skipped=%zu instances=%zu\n", world.cell.editorId.c_str(),
+                    world.cell.name.c_str(), world.esmRefCount, world.resolvedRefCount, world.skippedRefCount,
+                    world.cell.instances.size());
+        std::printf("nifs: models=%zu vertices=%zu triangles=%zu bhk_instances=%zu\n", world.models.size(),
+                    totalVertices, totalTriangles, world.nifWithBhk);
+        std::printf("jolt: static_bodies=%zu dynamic_bodies=%zu character_spawned=%d\n", world.staticBodies,
+                    world.dynamicBodies, world.player.IsValid() ? 1 : 0);
+        size_t bsaEntries = 0;
+        for (const openck::BsaReader &archive : world.bsaArchives) bsaEntries += archive.EntryCount();
+        std::printf("bsa: archives=%zu entries=%zu\n", world.bsaArchives.size(), bsaEntries);
+        std::vector<std::pair<std::string, size_t>> errors(world.modelErrors.begin(), world.modelErrors.end());
+        std::sort(errors.begin(), errors.end(), [](const auto &a, const auto &b) {
+            if (a.second != b.second) return a.second > b.second;
+            return a.first < b.first;
+        });
+        std::printf("model_errors: unique=%zu skipped_no_model_refs=%zu\n", errors.size(), world.skippedNoModelRefs);
+        const size_t shown = std::min<size_t>(errors.size(), 8);
+        for (size_t i = 0; i < shown; ++i)
+            std::printf("  error[%zu] x%zu: %s\n", i + 1, errors[i].second, errors[i].first.c_str());
+        if (errors.size() > shown)
+            std::printf("  ... %zu more error types omitted\n", errors.size() - shown);
+    }
+
     int RunHeadlessLoad(const std::string &gameJson, const std::string &cellOverride) {
         openck::PhysicsWorld::InitializeJolt();
         int exitCode = 0;
@@ -106,72 +153,29 @@ namespace {
                 std::fprintf(stderr, "openck_engine: headless load failed: %s\n", error.c_str());
                 exitCode = 1;
             } else {
-                size_t totalVertices = 0, totalTriangles = 0;
-                for (const openck::GameModel &model : world.models) {
-                    totalVertices += model.nif.vertexCount;
-                    totalTriangles += model.nif.triangleCount;
-                }
                 std::printf("manifest: title=\"%s\" plugin=\"%s\" dataDir=\"%s\" startCell=\"%s\"\n",
                             world.manifest.title.c_str(), world.manifest.plugin.c_str(),
                             world.manifest.dataDirPath.c_str(), world.manifest.startCell.c_str());
                 std::printf("esm: objects=%zu cells=%zu refs=%zu\n", world.esm.objects.size(), world.esm.cells.size(),
                             TotalEsmRefs(world.esm));
-                std::printf("cell: %s (%s) refs=%zu instances=%zu skipped=%zu\n", world.cell.editorId.c_str(),
-                            world.cell.name.c_str(), world.esmRefCount, world.resolvedRefCount, world.skippedRefCount);
-                std::printf("nifs: models=%zu vertices=%zu triangles=%zu bhk_instances=%zu\n", world.models.size(),
-                            totalVertices, totalTriangles, world.nifWithBhk);
-                std::printf("jolt: static_bodies=%zu dynamic_bodies=%zu character_spawned=%d\n", world.staticBodies,
-                            world.dynamicBodies, world.player.IsValid() ? 1 : 0);
-                if (!openck::VerifyGameWorld(world, error)) {
+                PrintWorldSummary(world);
+                const bool verified = world.directPlugin ? openck::VerifyCellPlayer(world, error)
+                                                         : openck::VerifyGameWorld(world, error);
+                if (!verified) {
                     std::fprintf(stderr, "FAIL: %s\n", error.c_str());
                     exitCode = 1;
                 } else {
                     const openck::CharacterState st = world.physics.GetCharacterState(world.player);
-                    std::printf("verify: character=(%.3f, %.3f, %.3f) grounded=%d wall_stop_z=%.3f\n", st.position.x,
-                                st.position.y, st.position.z, st.onGround ? 1 : 0, st.position.z);
-                    std::printf("PASS: ESM + NIFs + Jolt collision loaded with zero errors\n");
+                    std::printf("verify: character=(%.3f, %.3f, %.3f) grounded=%d\n", st.position.x,
+                                st.position.y, st.position.z, st.onGround ? 1 : 0);
+                    std::printf(world.directPlugin ? "PASS: plugin cell loaded with zero fatal errors\n"
+                                                   : "PASS: ESM + NIFs + Jolt collision loaded with zero errors\n");
                 }
             }
+            std::printf("memory: working_set_mb=%.1f\n", WorkingSetMb());
         }
         openck::PhysicsWorld::ShutdownJolt();
         return exitCode;
-    }
-
-    int RunHeadlessLoadPlugin(const std::string &pluginPath) {
-        openck::EsmPlugin esm;
-        std::string error;
-        std::printf("openck_engine %s --headless-load (plugin)\n", kEngineVersion);
-        if (!openck::EsmReader::LoadFile(pluginPath, esm, error)) {
-            std::fprintf(stderr, "openck_engine: headless plugin load failed: %s\n", error.c_str());
-            return 1;
-        }
-        size_t refCount = 0;
-        for (const openck::EsmCell &cell : esm.cells)
-            refCount += cell.refs.size();
-        std::printf("plugin: objects=%zu cells=%zu refs=%zu\n", esm.objects.size(), esm.cells.size(), refCount);
-        const openck::EsmCell *shown = nullptr;
-        for (const openck::EsmCell &cell : esm.cells) {
-            if (!cell.refs.empty() && cell.editorId.rfind("Cell_", 0) != 0) {
-                shown = &cell;
-                break;
-            }
-        }
-        if (shown == nullptr) {
-            for (const openck::EsmCell &cell : esm.cells) {
-                if (!cell.refs.empty()) {
-                    shown = &cell;
-                    break;
-                }
-            }
-        }
-        if (shown == nullptr && !esm.cells.empty())
-            shown = &esm.cells.front();
-        if (shown != nullptr) {
-            std::printf("cell: %s (%s) refs=%zu\n", shown->editorId.c_str(), shown->fullName.c_str(),
-                        shown->refs.size());
-        }
-        std::printf("PASS: plugin parsed with zero errors\n");
-        return 0;
     }
 
     bool WriteScreenshotPpm(const std::string &path, int width, int height, const std::vector<unsigned char> &rgba,
@@ -332,6 +336,17 @@ namespace {
                 camera.aspect = dh > 0 ? float(dw) / float(dh) : 1.0f;
                 renderer.RenderFrame(world, meshes, camera, dw, dh);
                 glFinish();
+                const Uint64 benchFreq = SDL_GetPerformanceFrequency();
+                const Uint64 benchStart = SDL_GetPerformanceCounter();
+                constexpr int kBenchFrames = 30;
+                for (int i = 0; i < kBenchFrames; ++i)
+                    renderer.RenderFrame(world, meshes, camera, dw, dh);
+                glFinish();
+                const Uint64 benchEnd = SDL_GetPerformanceCounter();
+                const double avgFrameMs = double(benchEnd - benchStart) * 1000.0 /
+                                          double(benchFreq ? benchFreq : 1) / double(kBenchFrames);
+                renderer.RenderFrame(world, meshes, camera, dw, dh);
+                glFinish();
                 std::vector<unsigned char> pixels(size_t(dw) * size_t(dh) * 4u);
                 glPixelStorei(GL_PACK_ALIGNMENT, 1);
                 glReadBuffer(GL_BACK);
@@ -341,10 +356,16 @@ namespace {
                     std::fprintf(stderr, "openck_engine: %s\n", error.c_str());
                     break;
                 }
+                PrintWorldSummary(world);
+                std::printf("verify: character=(%.3f, %.3f, %.3f) grounded=%d\n", st.position.x, st.position.y,
+                            st.position.z, st.onGround ? 1 : 0);
                 std::printf("openck_engine %s screenshot: %s (%dx%d, gl=%s, renderer=%s)\n", kEngineVersion,
                             screenshotPath.c_str(), dw, dh, renderer.GlVersion().c_str(),
                             renderer.GlRendererName().c_str());
                 std::printf("screenshot lit pixels: %zu / %d\n", litPixels, dw * dh);
+                std::printf("render: avg_ms_per_frame=%.2f (%.1f fps over %d frames)\n", avgFrameMs,
+                            1000.0 / std::max(avgFrameMs, 0.001), kBenchFrames);
+                std::printf("memory: working_set_mb=%.1f\n", WorkingSetMb());
                 exitCode = 0;
                 break;
             }
@@ -716,8 +737,8 @@ namespace {
     void PrintUsage() {
         std::fprintf(stderr,
                      "usage: openck_engine [options] [game.json]\n"
-                     "  --game <path/to/game.json>       run the cell in an OpenGL window\n"
-                     "  --headless-load <game.json>      load ESM + NIFs + Jolt collision and verify\n"
+                     "  --game <path/to/game.json|plugin.esm>  run the cell in an OpenGL window\n"
+                     "  --headless-load <game.json|plugin.esm> load ESM + NIFs + Jolt collision and verify\n"
                      "  --cell <editorId>                override start cell\n"
                      "  --screenshot <file.ppm>          capture one rendered frame and exit\n"
                      "  --headless-ticks <n>             legacy M0 box drop check\n"
@@ -774,8 +795,6 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "Ownership verification failed: %s\n", blockReason.c_str());
             return 2;
         }
-        if (PathEndsWithPluginExtension(headlessLoadPath))
-            return RunHeadlessLoadPlugin(headlessLoadPath);
         return RunHeadlessLoad(headlessLoadPath, cellOverride);
     }
     if (wantHeadlessTicks) return RunHeadless(ticks);

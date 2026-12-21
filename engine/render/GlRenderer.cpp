@@ -363,22 +363,49 @@ struct GlRenderer::Impl {
         auto it = textureCache.find(key);
         if (it != textureCache.end())
             return it->second;
+        // Morrowind NIFs reference bare TGA names; retail BSAs store textures/<name>.dds.
+        auto withDds = [](const std::string &name) {
+            if (name.size() >= 4) {
+                std::string ext = name.substr(name.size() - 4);
+                for (char &ch : ext)
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (ext == ".tga" || ext == ".bmp")
+                    return name.substr(0, name.size() - 4) + ".dds";
+            }
+            return name;
+        };
+        std::vector<std::string> candidates;
+        candidates.push_back(rel);
+        candidates.push_back("textures/" + rel);
+        if (withDds(rel) != rel) {
+            candidates.push_back(withDds(rel));
+            candidates.push_back("textures/" + withDds(rel));
+        }
         RgbaImage image;
         std::string error;
-        bool loaded = LoadTextureImage(full, image, error);
+        bool loaded = false;
+        for (const std::string &candidate : candidates) {
+            if (LoadTextureImage(dataDir + "/" + candidate, image, error)) {
+                loaded = true;
+                break;
+            }
+        }
         if (!loaded && bsaArchives != nullptr) {
             for (const BsaReader &archive : *bsaArchives) {
-                std::vector<uint8_t> bytes;
-                if (!archive.Extract(rel, bytes, nullptr))
-                    continue;
-                std::string decodeError;
-                if (DecodeTextureMemory(bytes.data(), bytes.size(), image, decodeError)) {
-                    loaded = true;
-                    error.clear();
-                } else {
-                    error = archive.Path() + ":" + rel + ": " + decodeError;
+                for (const std::string &candidate : candidates) {
+                    std::vector<uint8_t> bytes;
+                    if (!archive.Extract(candidate, bytes, nullptr))
+                        continue;
+                    std::string decodeError;
+                    if (DecodeTextureMemory(bytes.data(), bytes.size(), image, decodeError)) {
+                        loaded = true;
+                        error.clear();
+                        break;
+                    }
+                    error = archive.Path() + ":" + candidate + ": " + decodeError;
                 }
-                break;
+                if (loaded)
+                    break;
             }
         }
         if (!loaded) {

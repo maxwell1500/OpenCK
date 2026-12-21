@@ -785,7 +785,7 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
     return true;
 }
 
-// ---- NetImmerse 4.0.0.2 (Morrowind) NIF parsing ------------------------------------------------
+// ---- NetImmerse 4.0.0.2 (Morrowind) NIF parsing --------------------------------
 
 constexpr uint32_t kNifVersion4002 = 0x04000002u;
 
@@ -908,84 +908,103 @@ struct ImmBlock {
     Xform xform;
     std::vector<int32_t> properties;
     std::vector<int32_t> children;
+    bool isSwitch = false;
+    bool rootCollision = false;
+    bool strips = false;
+    uint32_t switchIndex = 0;
     int32_t dataRef = -1;
     ImmShapeData data;
     int32_t baseTextureRef = -1;
     std::string fileName;
 };
 
-bool ParseImmShapeData(Cursor &c, ImmShapeData &out, std::string &error)
+bool SkipImmExact(Cursor &c, size_t bytes, const char *what, std::string &error)
+{
+    if (!c.Skip(bytes))
+        return Fail(error, std::string("truncated NetImmerse ") + what);
+    return true;
+}
+
+bool ParseImmGeometryData(Cursor &c, ImmShapeData &out, std::string &error)
 {
     out = ImmShapeData{};
     const uint16_t numVertices = c.U16();
-    if (!c.ok || numVertices > kMaxVertices)
-        return Fail(error, "invalid NetImmerse NiTriShapeData vertex count");
     const int32_t hasVertices = c.I32();
     if (!c.ok)
-        return Fail(error, "truncated NetImmerse NiTriShapeData header");
+        return Fail(error, "truncated NetImmerse NiGeometryData header");
+    if (numVertices > kMaxVertices)
+        return Fail(error, "NetImmerse NiGeometryData vertex count out of range");
     if (hasVertices == 0)
-        return Fail(error, "NetImmerse NiTriShapeData has no stored vertices");
+        return Fail(error, "NetImmerse NiGeometryData has no stored vertices");
     out.vertexCount = numVertices;
     out.positions.resize(size_t(numVertices) * 3u);
     for (float &v : out.positions) {
         v = c.F32();
         if (!c.ok)
-            return Fail(error, "truncated NetImmerse NiTriShapeData vertices");
+            return Fail(error, "truncated NetImmerse NiGeometryData vertices");
         if (!Finite(v))
-            return Fail(error, "non-finite NetImmerse NiTriShapeData vertex");
+            return Fail(error, "non-finite NetImmerse NiGeometryData vertex");
     }
     const int32_t hasNormals = c.I32();
     if (!c.ok)
-        return Fail(error, "truncated NetImmerse NiTriShapeData normals flag");
+        return Fail(error, "truncated NetImmerse NiGeometryData normals flag");
     out.normals.assign(size_t(numVertices) * 3u, 0.0f);
     if (hasNormals != 0) {
         for (float &v : out.normals) {
             v = c.F32();
             if (!c.ok)
-                return Fail(error, "truncated NetImmerse NiTriShapeData normals");
+                return Fail(error, "truncated NetImmerse NiGeometryData normals");
             if (!Finite(v))
-                return Fail(error, "non-finite NetImmerse NiTriShapeData normal");
+                v = 0.0f; // retail NIFs occasionally carry NaN normals on unused vertices
         }
     }
     if (!c.Skip(16)) // bounding sphere: center + radius
-        return Fail(error, "truncated NetImmerse NiTriShapeData bounds");
+        return Fail(error, "truncated NetImmerse NiGeometryData bounds");
     const int32_t hasColors = c.I32();
     if (!c.ok)
-        return Fail(error, "truncated NetImmerse NiTriShapeData colors flag");
+        return Fail(error, "truncated NetImmerse NiGeometryData colors flag");
     out.colors.assign(size_t(numVertices) * 4u, 1.0f);
     if (hasColors != 0) {
         for (float &v : out.colors) {
             v = c.F32();
             if (!c.ok)
-                return Fail(error, "truncated NetImmerse NiTriShapeData colors");
+                return Fail(error, "truncated NetImmerse NiGeometryData colors");
             if (!Finite(v))
-                return Fail(error, "non-finite NetImmerse NiTriShapeData color");
+                v = 1.0f;
         }
     }
     const uint16_t dataFlags = c.U16();
     const int32_t hasUV = c.I32();
     if (!c.ok)
-        return Fail(error, "truncated NetImmerse NiTriShapeData UV flags");
+        return Fail(error, "truncated NetImmerse NiGeometryData UV flags");
     // In 4.0.0.2 dataFlags holds the UV set count; hasUV gates whether any are stored.
-    const uint32_t uvSets = hasUV != 0 ? static_cast<uint32_t>(dataFlags) : 0u;
+    const uint32_t uvSets = hasUV != 0 ? static_cast<uint32_t>(dataFlags & 0x3fu) : 0u;
     if (uvSets > 8u)
-        return Fail(error, "NetImmerse NiTriShapeData UV set count out of range");
+        return Fail(error, "NetImmerse NiGeometryData UV set count out of range");
     out.uvs.assign(size_t(numVertices) * 2u, 0.0f);
     for (uint32_t set = 0; set < uvSets; ++set) {
         for (uint32_t i = 0; i < numVertices; ++i) {
-            const float u = c.F32();
-            const float v = c.F32();
+            float u = c.F32();
+            float v = c.F32();
             if (!c.ok)
-                return Fail(error, "truncated NetImmerse NiTriShapeData UVs");
-            if (!Finite(u) || !Finite(v))
-                return Fail(error, "non-finite NetImmerse NiTriShapeData UV");
+                return Fail(error, "truncated NetImmerse NiGeometryData UVs");
+            if (!Finite(u))
+                u = 0.0f;
+            if (!Finite(v))
+                v = 0.0f;
             if (set == 0) {
                 out.uvs[size_t(i) * 2u] = u;
                 out.uvs[size_t(i) * 2u + 1u] = v;
             }
         }
     }
-    // 4.0.0.2 has no consistency-flags field (it starts in 10.0.1.0).
+    return true;
+}
+
+bool ParseImmTriShapeData(Cursor &c, ImmShapeData &out, std::string &error)
+{
+    if (!ParseImmGeometryData(c, out, error))
+        return false;
     const uint16_t numTriangles = c.U16();
     const uint32_t numIndices = c.U32();
     if (!c.ok)
@@ -999,7 +1018,7 @@ bool ParseImmShapeData(Cursor &c, ImmShapeData &out, std::string &error)
         index = c.U16();
         if (!c.ok)
             return Fail(error, "truncated NetImmerse NiTriShapeData triangles");
-        if (index >= numVertices)
+        if (index >= out.vertexCount)
             return Fail(error, "NetImmerse NiTriShapeData triangle index out of range");
     }
     const uint16_t matchGroups = c.U16();
@@ -1009,6 +1028,78 @@ bool ParseImmShapeData(Cursor &c, ImmShapeData &out, std::string &error)
         const uint16_t count = c.U16();
         if (!c.ok || !c.Skip(size_t(count) * 2u))
             return Fail(error, "truncated NetImmerse NiTriShapeData match group");
+    }
+    return true;
+}
+
+bool ParseImmTriStripsData(Cursor &c, ImmShapeData &out, std::string &error)
+{
+    if (!ParseImmGeometryData(c, out, error))
+        return false;
+    c.U16(); // declared triangle count (recomputed from the strips)
+    const uint16_t numStrips = c.U16();
+    if (!c.ok)
+        return Fail(error, "truncated NetImmerse NiTriStripsData header");
+    std::vector<uint16_t> lengths(numStrips);
+    for (uint16_t &len : lengths) {
+        len = c.U16();
+        if (!c.ok)
+            return Fail(error, "truncated NetImmerse NiTriStripsData strip lengths");
+    }
+    out.indices.clear();
+    uint32_t triangles = 0;
+    for (uint16_t len : lengths) {
+        if (len > 0 && len < 3)
+            return Fail(error, "NetImmerse NiTriStripsData strip is too short");
+        std::vector<uint16_t> strip(len);
+        for (uint16_t &idx : strip) {
+            idx = c.U16();
+            if (!c.ok)
+                return Fail(error, "truncated NetImmerse NiTriStripsData points");
+            if (idx >= out.vertexCount)
+                return Fail(error, "NetImmerse NiTriStripsData index out of range");
+        }
+        for (size_t i = 2; i < strip.size(); ++i) {
+            const uint16_t a = strip[i - 2];
+            const uint16_t b = strip[i - 1];
+            const uint16_t d = strip[i];
+            if (a == b || b == d || a == d)
+                continue;
+            if ((i & 1u) == 0u) {
+                out.indices.push_back(a);
+                out.indices.push_back(b);
+                out.indices.push_back(d);
+            } else {
+                out.indices.push_back(a);
+                out.indices.push_back(d);
+                out.indices.push_back(b);
+            }
+            ++triangles;
+        }
+    }
+    out.triangleCount = triangles;
+    return true;
+}
+
+bool SkipImmParticlesData(Cursor &c, bool rotating, std::string &error)
+{
+    ImmShapeData ignored;
+    if (!ParseImmGeometryData(c, ignored, error))
+        return false;
+    c.U16(); // num particles
+    c.F32(); // particle radius
+    c.U16(); // num active
+    const int32_t hasSizes = c.I32();
+    if (!c.ok)
+        return Fail(error, "truncated NetImmerse NiParticlesData");
+    if (hasSizes != 0 && !c.Skip(size_t(ignored.vertexCount) * 4u))
+        return Fail(error, "truncated NetImmerse NiParticlesData sizes");
+    if (rotating) {
+        const int32_t hasRotations = c.I32();
+        if (!c.ok)
+            return Fail(error, "truncated NetImmerse NiRotatingParticlesData");
+        if (hasRotations != 0 && !c.Skip(size_t(ignored.vertexCount) * 16u))
+            return Fail(error, "truncated NetImmerse NiRotatingParticlesData rotations");
     }
     return true;
 }
@@ -1041,7 +1132,7 @@ bool ParseImmTexturingProperty(Cursor &c, int32_t &baseTextureRef, std::string &
         if (i == 0)
             baseTextureRef = sourceRef;
         if (i == 5) {
-            if (!c.Skip(24)) // envMapLumaBias vec2 + bumpMapMatrix vec4
+            if (!c.Skip(24)) // bump map luma bias + bump map matrix
                 return Fail(error, "truncated NetImmerse NiTexturingProperty bump fields");
         }
     }
@@ -1067,6 +1158,9 @@ bool ParseImmSourceTexture(Cursor &c, std::string &fileName, std::string &error)
     if (external != 0) {
         if (!ReadSizedString(c, fileName, 1024u, error))
             return false;
+        const size_t nul = fileName.find('\0');
+        if (nul != std::string::npos)
+            fileName.resize(nul);
     }
     if (hasData)
         c.I32(); // pixel data ref
@@ -1107,6 +1201,199 @@ bool SkipImmIgnoredProperty(Cursor &c, const std::string &type, std::string &err
         return Fail(error, "unsupported NetImmerse property type '" + type + "'");
     if (!c.Skip(tail))
         return Fail(error, "truncated NetImmerse " + type);
+    return true;
+}
+
+bool SkipImmKeyGroup(Cursor &c, size_t valueBytes, bool quatKeys, const char *what, std::string &error)
+{
+    const uint32_t count = c.U32();
+    if (!c.ok)
+        return Fail(error, std::string("truncated NetImmerse ") + what);
+    if (count == 0)
+        return true;
+    const uint32_t interp = c.U32();
+    if (!c.ok)
+        return Fail(error, std::string("truncated NetImmerse ") + what + " interpolation");
+    if (count > kMaxTriangles * 4u)
+        return Fail(error, std::string("NetImmerse ") + what + " key count out of range");
+    size_t keyBytes = 0;
+    if (interp == 1 || interp == 5)
+        keyBytes = 4u + (quatKeys ? 16u : valueBytes);
+    else if (interp == 2)
+        keyBytes = 4u + (quatKeys ? 16u : valueBytes * 3u);
+    else if (interp == 3)
+        keyBytes = 4u + (quatKeys ? 16u : valueBytes) + 12u;
+    else
+        return Fail(error, std::string("unsupported NetImmerse ") + what + " key interpolation " +
+                               std::to_string(interp));
+    if (!c.Skip(size_t(count) * keyBytes))
+        return Fail(error, std::string("truncated NetImmerse ") + what + " keys");
+    return true;
+}
+
+bool SkipImmKeyframeData(Cursor &c, std::string &error)
+{
+    const uint32_t numRotations = c.U32();
+    if (!c.ok)
+        return Fail(error, "truncated NetImmerse NiKeyframeData");
+    if (numRotations != 0) {
+        const uint32_t rotationType = c.U32();
+        if (!c.ok)
+            return Fail(error, "truncated NetImmerse NiKeyframeData rotation type");
+        if (rotationType == 4) {
+            c.F32(); // axis order
+            if (!c.ok)
+                return Fail(error, "truncated NetImmerse NiKeyframeData axis order");
+            for (int i = 0; i < 3; ++i) {
+                if (!SkipImmKeyGroup(c, 4, false, "NiKeyframeData XYZ rotation", error))
+                    return false;
+            }
+        } else {
+            if (numRotations > kMaxTriangles * 4u)
+                return Fail(error, "NetImmerse NiKeyframeData rotation key count out of range");
+            size_t keyBytes = 0;
+            if (rotationType == 1 || rotationType == 5 || rotationType == 2)
+                keyBytes = 4u + 16u;
+            else if (rotationType == 3)
+                keyBytes = 4u + 16u + 12u;
+            else
+                return Fail(error, "unsupported NetImmerse NiKeyframeData rotation type " +
+                                       std::to_string(rotationType));
+            if (!c.Skip(size_t(numRotations) * keyBytes))
+                return Fail(error, "truncated NetImmerse NiKeyframeData rotation keys");
+        }
+    }
+    if (!SkipImmKeyGroup(c, 12, false, "NiKeyframeData translations", error))
+        return false;
+    if (!SkipImmKeyGroup(c, 4, false, "NiKeyframeData scales", error))
+        return false;
+    return true;
+}
+
+bool SkipImmMorphData(Cursor &c, std::string &error)
+{
+    const uint32_t numMorphs = c.U32();
+    const uint32_t numVertices = c.U32();
+    c.U8(); // relative targets
+    if (!c.ok || numMorphs > 1024u || numVertices > kMaxVertices)
+        return Fail(error, "invalid NetImmerse NiMorphData header");
+    for (uint32_t m = 0; m < numMorphs; ++m) {
+        const uint32_t numKeys = c.U32();
+        const uint32_t interp = c.U32();
+        if (!c.ok)
+            return Fail(error, "truncated NetImmerse NiMorphData morph");
+        if (numKeys > kMaxTriangles * 4u)
+            return Fail(error, "NetImmerse NiMorphData key count out of range");
+        size_t keyBytes = 0;
+        if (numKeys != 0) {
+            if (interp == 1 || interp == 5)
+                keyBytes = 4u + 4u;
+            else if (interp == 2)
+                keyBytes = 4u + 12u;
+            else if (interp == 3)
+                keyBytes = 4u + 4u + 12u;
+            else
+                return Fail(error, "unsupported NetImmerse NiMorphData key interpolation " +
+                                       std::to_string(interp));
+        }
+        if (!c.Skip(size_t(numKeys) * keyBytes))
+            return Fail(error, "truncated NetImmerse NiMorphData keys");
+        if (!c.Skip(size_t(numVertices) * 12u))
+            return Fail(error, "truncated NetImmerse NiMorphData vertices");
+    }
+    return true;
+}
+
+bool ReadImmNodeBody(Cursor &c, ImmBlock &block, std::string &error)
+{
+    ImmObjectNet net;
+    if (!ReadImmObjectNet(c, net, error))
+        return false;
+    block.name = net.name;
+    if (!ReadImmAVObject(c, block.xform, block.properties, error))
+        return false;
+    const uint32_t childCount = c.U32();
+    if (!c.ok || childCount > 100000u)
+        return Fail(error, "invalid NetImmerse NiNode child count");
+    block.children.resize(childCount);
+    for (int32_t &child : block.children)
+        child = c.I32();
+    const uint32_t effectCount = c.U32();
+    if (!c.ok || effectCount > 100000u || !c.Skip(size_t(effectCount) * 4u))
+        return Fail(error, "truncated NetImmerse NiNode effects");
+    return true;
+}
+
+bool ReadImmGeometryBlock(Cursor &c, ImmBlock &block, std::string &error)
+{
+    ImmObjectNet net;
+    if (!ReadImmObjectNet(c, net, error))
+        return false;
+    block.name = net.name;
+    if (!ReadImmAVObject(c, block.xform, block.properties, error))
+        return false;
+    block.dataRef = c.I32();
+    c.I32(); // skin instance
+    if (!c.ok)
+        return Fail(error, "truncated NetImmerse NiGeometry");
+    return true;
+}
+
+bool SkipImmParticleController(Cursor &c, std::string &error)
+{
+    if (!c.Skip(26)) // NiTimeController
+        return Fail(error, "truncated NetImmerse NiParticleSystemController");
+    if (!c.Skip(24 + 40 + 15 + 16)) // emitter params, color/size/times, flags, dimensions, emitter ref
+        return Fail(error, "truncated NetImmerse NiParticleSystemController");
+    const uint16_t numSpawnGenerations = c.U16();
+    c.F32(); // percentage spawned
+    const uint16_t spawnMultiplier = c.U16();
+    c.F32(); // spawn speed chaos
+    c.F32(); // spawn dir chaos
+    const uint16_t numParticles = c.U16();
+    c.U16(); // num valid
+    if (!c.ok || numSpawnGenerations > 10000u || spawnMultiplier > 10000u)
+        return Fail(error, "invalid NetImmerse NiParticleSystemController counts");
+    if (!c.Skip(size_t(numParticles) * 40u)) // NiParticleInfo records
+        return Fail(error, "truncated NetImmerse NiParticleSystemController particles");
+    if (!c.Skip(12 + 1)) // emitter modifier, particle modifier, collider refs + static target bound
+        return Fail(error, "truncated NetImmerse NiParticleSystemController tail");
+    return true;
+}
+
+bool SkipImmSkinData(Cursor &c, std::string &error)
+{
+    if (!c.Skip(52)) // skin transform (rotation 9 + translation 3 + scale)
+        return Fail(error, "truncated NetImmerse NiSkinData transform");
+    const uint32_t numBones = c.U32();
+    if (!c.ok || numBones > 100000u)
+        return Fail(error, "invalid NetImmerse NiSkinData bone count");
+    if (!c.Skip(4)) // skin partition ref
+        return Fail(error, "truncated NetImmerse NiSkinData partition ref");
+    for (uint32_t b = 0; b < numBones; ++b) {
+        if (!c.Skip(52 + 16)) // bone transform + bounding sphere
+            return Fail(error, "truncated NetImmerse NiSkinData bone");
+        const uint16_t numVertices = c.U16();
+        if (!c.ok || !c.Skip(size_t(numVertices) * 6u)) // u16 vertex index + f32 weight
+            return Fail(error, "truncated NetImmerse NiSkinData vertex weights");
+    }
+    return true;
+}
+
+bool SkipImmPixelData(Cursor &c, std::string &error)
+{
+    if (!c.Skip(32)) // pixel format: format, 4 color masks, bpp, 2 compare words
+        return Fail(error, "truncated NetImmerse NiPixelData format");
+    c.I32(); // palette ref
+    const uint32_t numMipmaps = c.U32();
+    c.U32(); // bytes per pixel
+    if (!c.ok || numMipmaps > 64u)
+        return Fail(error, "invalid NetImmerse NiPixelData header");
+    if (!c.Skip(size_t(numMipmaps) * 12u)) // width, height, offset
+        return Fail(error, "truncated NetImmerse NiPixelData mipmaps");
+    const uint32_t numPixels = c.U32();
+    if (!c.ok || numPixels > 256u * 1024u * 1024u || !c.Skip(numPixels))
+        return Fail(error, "truncated NetImmerse NiPixelData payload");
     return true;
 }
 
@@ -1165,10 +1452,19 @@ bool BuildImmGeometry(ImmBuildContext &ctx, uint32_t blockIndex, const Xform &pa
         return Fail(error, "NetImmerse NIF hierarchy contains a cycle");
     if (ctx.state[blockIndex] == 2)
         return true;
-    ctx.state[blockIndex] = 1;
     const ImmBlock &block = ctx.blocks[blockIndex];
+    if (block.kind == ImmBlock::Kind::Ignored) {
+        ctx.state[blockIndex] = 2;
+        return true;
+    }
+    ctx.state[blockIndex] = 1;
 
     if (block.kind == ImmBlock::Kind::Node) {
+        if (block.rootCollision) {
+            // RootCollisionNode holds invisible collision hulls; visual geometry comes from the other branches.
+            ctx.state[blockIndex] = 2;
+            return true;
+        }
         if (ctx.model.rootName.empty())
             ctx.model.rootName = block.name;
         Xform local = block.xform;
@@ -1179,13 +1475,23 @@ bool BuildImmGeometry(ImmBuildContext &ctx, uint32_t blockIndex, const Xform &pa
         const std::string texture = ImmFindDiffuseTexture(ctx.blocks, block.properties, inheritedTexture, error);
         if (!error.empty())
             return false;
-        for (int32_t child : block.children) {
-            if (child < 0)
-                continue;
-            if (static_cast<uint32_t>(child) >= ctx.blocks.size())
-                return Fail(error, "NetImmerse NiNode child reference out of range");
-            if (!BuildImmGeometry(ctx, static_cast<uint32_t>(child), world, texture, depth + 1, error))
-                return false;
+        if (block.isSwitch && block.switchIndex < block.children.size()) {
+            const int32_t child = block.children[block.switchIndex];
+            if (child >= 0) {
+                if (static_cast<uint32_t>(child) >= ctx.blocks.size())
+                    return Fail(error, "NetImmerse NiNode child reference out of range");
+                if (!BuildImmGeometry(ctx, static_cast<uint32_t>(child), world, texture, depth + 1, error))
+                    return false;
+            }
+        } else {
+            for (int32_t child : block.children) {
+                if (child < 0)
+                    continue;
+                if (static_cast<uint32_t>(child) >= ctx.blocks.size())
+                    return Fail(error, "NetImmerse NiNode child reference out of range");
+                if (!BuildImmGeometry(ctx, static_cast<uint32_t>(child), world, texture, depth + 1, error))
+                    return false;
+            }
         }
         ctx.state[blockIndex] = 2;
         return true;
@@ -1198,7 +1504,9 @@ bool BuildImmGeometry(ImmBuildContext &ctx, uint32_t blockIndex, const Xform &pa
         return Fail(error, "NetImmerse NiTriShape data reference out of range");
     const ImmBlock &dataBlock = ctx.blocks[static_cast<size_t>(block.dataRef)];
     if (dataBlock.kind != ImmBlock::Kind::ShapeData)
-        return Fail(error, "NetImmerse NiTriShape references a non-NiTriShapeData block");
+        return Fail(error, "NetImmerse NiTriShape references a non-geometry-data block");
+    if (dataBlock.strips != block.strips)
+        return Fail(error, "NetImmerse geometry block and data block types do not match");
     const ImmShapeData &data = dataBlock.data;
 
     const std::string diffuse = ImmFindDiffuseTexture(ctx.blocks, block.properties, inheritedTexture, error);
@@ -1323,6 +1631,7 @@ bool ParseNetImmerse4(const uint8_t *data, size_t size, NifModel &out, std::stri
 
     std::vector<ImmBlock> blocks;
     blocks.reserve(recordCount);
+    std::string scratch;
     for (uint32_t index = 0; index < recordCount; ++index) {
         std::string type;
         if (!ReadSizedString(c, type, 256u, error))
@@ -1330,38 +1639,40 @@ bool ParseNetImmerse4(const uint8_t *data, size_t size, NifModel &out, std::stri
         if (type.empty())
             return Fail(error, "blank NetImmerse record type at index " + std::to_string(index));
         ImmBlock block;
-        if (type == "NiNode") {
+        if (type == "NiNode" || type == "RootCollisionNode" || type == "AvoidNode" || type == "NiBSAnimationNode" ||
+            type == "NiBSParticleNode" || type == "NiBillboardNode" || type == "NiSwitchNode") {
             block.kind = ImmBlock::Kind::Node;
-            ImmObjectNet net;
-            if (!ReadImmObjectNet(c, net, error))
+            block.rootCollision = type == "RootCollisionNode";
+            block.isSwitch = type == "NiSwitchNode";
+            if (!ReadImmNodeBody(c, block, error))
                 return false;
-            block.name = net.name;
-            if (!ReadImmAVObject(c, block.xform, block.properties, error))
-                return false;
-            const uint32_t childCount = c.U32();
-            if (!c.ok || childCount > 100000u)
-                return Fail(error, "invalid NetImmerse NiNode child count");
-            block.children.resize(childCount);
-            for (int32_t &child : block.children)
-                child = c.I32();
-            const uint32_t effectCount = c.U32();
-            if (!c.ok || effectCount > 100000u || !c.Skip(size_t(effectCount) * 4u))
-                return Fail(error, "truncated NetImmerse NiNode effects");
-        } else if (type == "NiTriShape") {
+            if (block.isSwitch) {
+                block.switchIndex = c.U32();
+                if (!c.ok)
+                    return Fail(error, "truncated NetImmerse NiSwitchNode index");
+            }
+        } else if (type == "NiTriShape" || type == "NiTriStrips") {
             block.kind = ImmBlock::Kind::Shape;
-            ImmObjectNet net;
-            if (!ReadImmObjectNet(c, net, error))
+            block.strips = type == "NiTriStrips";
+            if (!ReadImmGeometryBlock(c, block, error))
                 return false;
-            block.name = net.name;
-            if (!ReadImmAVObject(c, block.xform, block.properties, error))
-                return false;
-            block.dataRef = c.I32();
-            c.I32(); // skin instance
-            if (!c.ok)
-                return Fail(error, "truncated NetImmerse NiTriShape");
         } else if (type == "NiTriShapeData") {
             block.kind = ImmBlock::Kind::ShapeData;
-            if (!ParseImmShapeData(c, block.data, error))
+            if (!ParseImmTriShapeData(c, block.data, error))
+                return false;
+        } else if (type == "NiTriStripsData") {
+            block.kind = ImmBlock::Kind::ShapeData;
+            block.strips = true;
+            if (!ParseImmTriStripsData(c, block.data, error))
+                return false;
+        } else if (type == "NiParticles" || type == "NiRotatingParticles" || type == "NiAutoNormalParticles") {
+            if (!ReadImmGeometryBlock(c, block, error))
+                return false;
+        } else if (type == "NiParticlesData" || type == "NiAutoNormalParticlesData") {
+            if (!SkipImmParticlesData(c, false, error))
+                return false;
+        } else if (type == "NiRotatingParticlesData") {
+            if (!SkipImmParticlesData(c, true, error))
                 return false;
         } else if (type == "NiTexturingProperty") {
             block.kind = ImmBlock::Kind::Texturing;
@@ -1378,9 +1689,146 @@ bool ParseNetImmerse4(const uint8_t *data, size_t size, NifModel &out, std::stri
         } else if (type == "NiAlphaProperty" || type == "NiDitherProperty" || type == "NiFogProperty" ||
                    type == "NiShadeProperty" || type == "NiSpecularProperty" || type == "NiWireframeProperty" ||
                    type == "NiZBufferProperty" || type == "NiVertexColorProperty") {
-            block.kind = ImmBlock::Kind::Ignored;
             if (!SkipImmIgnoredProperty(c, type, error))
                 return false;
+        } else if (type == "NiStringExtraData") {
+            if (!SkipImmExact(c, 8, "NiStringExtraData header", error) ||
+                !ReadSizedString(c, scratch, 1u << 20, error))
+                return false;
+        } else if (type == "NiTextKeyExtraData") {
+            if (!SkipImmExact(c, 8, "NiTextKeyExtraData header", error))
+                return false;
+            const uint32_t count = c.U32();
+            if (!c.ok || count > 100000u)
+                return Fail(error, "invalid NetImmerse NiTextKeyExtraData count");
+            for (uint32_t i = 0; i < count; ++i) {
+                c.F32(); // time
+                if (!c.ok || !ReadSizedString(c, scratch, 1u << 20, error))
+                    return c.ok ? false : Fail(error, "truncated NetImmerse NiTextKeyExtraData key");
+            }
+        } else if (type == "NiVertWeightsExtraData") {
+            if (!SkipImmExact(c, 8, "NiVertWeightsExtraData header", error))
+                return false;
+            const uint16_t count = c.U16();
+            if (!c.ok || !c.Skip(size_t(count) * 4u))
+                return Fail(error, "truncated NetImmerse NiVertWeightsExtraData");
+        } else if (type == "NiFloatExtraData" || type == "NiIntegerExtraData" || type == "NiBooleanExtraData") {
+            if (!SkipImmExact(c, 12, type.c_str(), error))
+                return false;
+        } else if (type == "NiVectorExtraData") {
+            if (!SkipImmExact(c, 24, "NiVectorExtraData", error))
+                return false;
+        } else if (type == "NiStringsExtraData") {
+            if (!SkipImmExact(c, 8, "NiStringsExtraData header", error))
+                return false;
+            const uint32_t count = c.U32();
+            if (!c.ok || count > 100000u)
+                return Fail(error, "invalid NetImmerse NiStringsExtraData count");
+            for (uint32_t i = 0; i < count; ++i) {
+                if (!ReadSizedString(c, scratch, 1u << 20, error))
+                    return false;
+            }
+        } else if (type == "NiKeyframeController" || type == "NiVisController" || type == "NiAlphaController" ||
+                   type == "NiMaterialColorController" || type == "NiLightColorController") {
+            if (!SkipImmExact(c, 30, type.c_str(), error))
+                return false;
+        } else if (type == "NiUVController") {
+            if (!SkipImmExact(c, 32, "NiUVController", error))
+                return false;
+        } else if (type == "NiGeomMorpherController") {
+            if (!SkipImmExact(c, 31, "NiGeomMorpherController", error))
+                return false;
+        } else if (type == "NiPathController") {
+            if (!SkipImmExact(c, 48, "NiPathController", error))
+                return false;
+        } else if (type == "NiParticleSystemController" || type == "NiBSPArrayController") {
+            if (!SkipImmParticleController(c, error))
+                return false;
+        } else if (type == "NiParticleGrowFade") {
+            if (!SkipImmExact(c, 16, "NiParticleGrowFade", error))
+                return false;
+        } else if (type == "NiParticleColorModifier") {
+            if (!SkipImmExact(c, 12, "NiParticleColorModifier", error))
+                return false;
+        } else if (type == "NiGravity") {
+            if (!SkipImmExact(c, 44, "NiGravity", error))
+                return false;
+        } else if (type == "NiParticleRotation") {
+            if (!SkipImmExact(c, 25, "NiParticleRotation", error))
+                return false;
+        } else if (type == "NiPlanarCollider") {
+            if (!SkipImmExact(c, 72, "NiPlanarCollider", error))
+                return false;
+        } else if (type == "NiSphericalCollider") {
+            if (!SkipImmExact(c, 28, "NiSphericalCollider", error))
+                return false;
+        } else if (type == "NiParticleBomb") {
+            if (!SkipImmExact(c, 56, "NiParticleBomb", error))
+                return false;
+        } else if (type == "NiKeyframeData") {
+            if (!SkipImmKeyframeData(c, error))
+                return false;
+        } else if (type == "NiVisData") {
+            const uint32_t count = c.U32();
+            if (!c.ok || count > kMaxTriangles * 4u || !c.Skip(size_t(count) * 5u))
+                return Fail(error, "truncated NetImmerse NiVisData");
+        } else if (type == "NiFloatData") {
+            if (!SkipImmKeyGroup(c, 4, false, "NiFloatData", error))
+                return false;
+        } else if (type == "NiPosData") {
+            if (!SkipImmKeyGroup(c, 12, false, "NiPosData", error))
+                return false;
+        } else if (type == "NiColorData") {
+            if (!SkipImmKeyGroup(c, 16, false, "NiColorData", error))
+                return false;
+        } else if (type == "NiUVData") {
+            for (int i = 0; i < 4; ++i) {
+                if (!SkipImmKeyGroup(c, 4, false, "NiUVData", error))
+                    return false;
+            }
+        } else if (type == "NiMorphData") {
+            if (!SkipImmMorphData(c, error))
+                return false;
+        } else if (type == "NiSkinInstance") {
+            if (!SkipImmExact(c, 8, "NiSkinInstance header", error))
+                return false;
+            const uint32_t boneCount = c.U32();
+            if (!c.ok || boneCount > 100000u || !c.Skip(size_t(boneCount) * 4u))
+                return Fail(error, "truncated NetImmerse NiSkinInstance bones");
+        } else if (type == "NiSkinData") {
+            if (!SkipImmSkinData(c, error))
+                return false;
+        } else if (type == "NiPixelData") {
+            if (!SkipImmPixelData(c, error))
+                return false;
+        } else if (type == "NiPalette") {
+            if (!SkipImmExact(c, 1, "NiPalette header", error))
+                return false;
+            const uint32_t count = c.U32();
+            if (!c.ok || count > 4096u || !c.Skip(size_t(count) * 4u))
+                return Fail(error, "truncated NetImmerse NiPalette");
+        } else if (type == "NiPointLight" || type == "NiTextureEffect" || type == "NiCamera") {
+            ImmObjectNet net;
+            if (!ReadImmObjectNet(c, net, error))
+                return false;
+            Xform ignoredXform;
+            std::vector<int32_t> ignoredProperties;
+            if (!ReadImmAVObject(c, ignoredXform, ignoredProperties, error))
+                return false;
+            if (type == "NiCamera") {
+                if (!SkipImmExact(c, 52, "NiCamera", error))
+                    return false;
+            } else {
+                const uint32_t affectedCount = c.U32();
+                if (!c.ok || affectedCount > 100000u || !c.Skip(size_t(affectedCount) * 4u))
+                    return Fail(error, "truncated NetImmerse " + type + " affected nodes");
+                if (type == "NiPointLight") {
+                    if (!SkipImmExact(c, 52, "NiPointLight", error))
+                        return false;
+                } else if (!SkipImmExact(c, 91, "NiTextureEffect", error)) {
+                    return false;
+                }
+            }
         } else {
             return Fail(error, "unsupported NetImmerse 4.0.0.2 record type '" + type + "' at index " +
                                    std::to_string(index));
@@ -1409,7 +1857,7 @@ bool ParseNetImmerse4(const uint8_t *data, size_t size, NifModel &out, std::stri
     for (uint32_t root : roots) {
         const ImmBlock::Kind kind = blocks[root].kind;
         if (kind != ImmBlock::Kind::Node && kind != ImmBlock::Kind::Shape)
-            return Fail(error, "unsupported NetImmerse NIF root block");
+            continue;
         if (!BuildImmGeometry(ctx, root, Xform{}, std::string(), 0, error))
             return false;
     }

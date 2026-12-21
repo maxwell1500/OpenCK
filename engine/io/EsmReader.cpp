@@ -39,7 +39,9 @@ float LeF32(const uint8_t *p)
 bool IsSupportedObjectType(const std::string &type)
 {
     return type == "STAT" || type == "NPC_" || type == "DOOR" || type == "CONT" || type == "WEAP" || type == "ARMO" ||
-           type == "ALCH" || type == "AMMO";
+           type == "ALCH" || type == "AMMO" || type == "MISC" || type == "BOOK" || type == "INGR" || type == "LIGH" ||
+           type == "ACTI" || type == "CLOT" || type == "APPA" || type == "LOCK" || type == "PROB" || type == "REPA" ||
+           type == "CREA";
 }
 
 bool IsTes3ObjectType(const std::string &type) { return IsSupportedObjectType(type); }

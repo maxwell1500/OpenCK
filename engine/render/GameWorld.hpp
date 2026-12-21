@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -53,12 +54,15 @@ struct GameWorld {
     size_t esmRefCount = 0;
     size_t resolvedRefCount = 0;
     size_t skippedRefCount = 0;
+    size_t skippedNoModelRefs = 0;
     size_t staticBodies = 0;
     size_t dynamicBodies = 0;
     size_t nifWithBhk = 0;
+    bool directPlugin = false;
+    std::map<std::string, size_t> modelErrors; // summarized NIF/model failures -> count
 };
 
-// Spawns the cell's REFRs as Jolt bodies and a character at the cell origin.
+// Spawns the cell's REFRs as Jolt bodies and a character above the cell's floor.
 // PhysicsWorld::InitializeJolt() must have been called first.
 bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::string &error,
                    const std::string &cellOverride = std::string());
@@ -68,5 +72,8 @@ void SyncDynamicInstances(GameWorld &world);
 
 // Steps the loaded world and checks floor/wall collision and character grounding.
 bool VerifyGameWorld(GameWorld &world, std::string &error);
+
+// Settles the player on whatever collision is under the spawn point and checks grounding.
+bool VerifyCellPlayer(GameWorld &world, std::string &error);
 
 } // namespace openck

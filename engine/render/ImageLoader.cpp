@@ -24,6 +24,124 @@ uint32_t LeU32(const uint8_t *p)
     return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
 }
 
+void ExpandRgb565(uint16_t color, uint8_t out[3])
+{
+    const uint8_t r = static_cast<uint8_t>((color >> 11) & 0x1fu);
+    const uint8_t g = static_cast<uint8_t>((color >> 5) & 0x3fu);
+    const uint8_t b = static_cast<uint8_t>(color & 0x1fu);
+    out[0] = static_cast<uint8_t>((r << 3) | (r >> 2));
+    out[1] = static_cast<uint8_t>((g << 2) | (g >> 4));
+    out[2] = static_cast<uint8_t>((b << 3) | (b >> 2));
+}
+
+void DecodeDxtColorBlock(const uint8_t *block, bool dxt1, uint8_t pixels[16][4])
+{
+    const uint16_t c0 = LeU16(block);
+    const uint16_t c1 = LeU16(block + 2);
+    const uint32_t bits = LeU32(block + 4);
+    uint8_t palette[4][4];
+    ExpandRgb565(c0, palette[0]);
+    ExpandRgb565(c1, palette[1]);
+    palette[0][3] = 255;
+    palette[1][3] = 255;
+    if (!dxt1 || c0 > c1) {
+        for (int i = 0; i < 3; ++i) {
+            palette[2][i] = static_cast<uint8_t>((2 * palette[0][i] + palette[1][i]) / 3);
+            palette[3][i] = static_cast<uint8_t>((palette[0][i] + 2 * palette[1][i]) / 3);
+        }
+        palette[2][3] = 255;
+        palette[3][3] = 255;
+    } else {
+        for (int i = 0; i < 3; ++i)
+            palette[2][i] = static_cast<uint8_t>((palette[0][i] + palette[1][i]) / 2);
+        palette[2][3] = 255;
+        palette[3][0] = palette[3][1] = palette[3][2] = palette[3][3] = 0;
+    }
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t index = (bits >> (2 * i)) & 3u;
+        for (int c = 0; c < 4; ++c)
+            pixels[i][c] = palette[index][c];
+    }
+}
+
+bool DecodeDdsDxt(const uint8_t *data, size_t size, uint32_t fourCC, uint32_t width, uint32_t height, RgbaImage &out,
+                  std::string &error)
+{
+    const bool dxt1 = fourCC == 0x31545844u; // "DXT1"
+    const bool dxt3 = fourCC == 0x33545844u; // "DXT3"
+    const bool dxt5 = fourCC == 0x35545844u; // "DXT5"
+    const size_t blockBytes = dxt1 ? 8u : 16u;
+    const uint64_t blocksX = (uint64_t(width) + 3u) / 4u;
+    const uint64_t blocksY = (uint64_t(height) + 3u) / 4u;
+    const uint64_t payload = blocksX * blocksY * blockBytes;
+    if (payload > kMaxTextureBytes || payload > size - 128u)
+        return Fail(error, "truncated DDS DXT pixel data");
+    out.width = width;
+    out.height = height;
+    out.pixels.assign(size_t(width) * size_t(height) * 4u, 255u);
+    const uint8_t *src = data + 128;
+    for (uint64_t by = 0; by < blocksY; ++by) {
+        for (uint64_t bx = 0; bx < blocksX; ++bx) {
+            const uint8_t *block = src + size_t((by * blocksX + bx) * blockBytes);
+            uint8_t pixels[16][4];
+            const uint8_t *colorBlock = block;
+            if (dxt3) {
+                colorBlock = block + 8;
+                DecodeDxtColorBlock(colorBlock, false, pixels);
+                for (int i = 0; i < 16; ++i) {
+                    const uint8_t nibble = (i % 2 == 0) ? (block[i / 2] & 0x0fu) : (block[i / 2] >> 4);
+                    pixels[i][3] = static_cast<uint8_t>(nibble * 17u);
+                }
+            } else if (dxt5) {
+                colorBlock = block + 8;
+                DecodeDxtColorBlock(colorBlock, false, pixels);
+                const uint8_t a0 = block[0];
+                const uint8_t a1 = block[1];
+                uint8_t alphaPalette[8];
+                alphaPalette[0] = a0;
+                alphaPalette[1] = a1;
+                if (a0 > a1) {
+                    for (int i = 1; i <= 6; ++i)
+                        alphaPalette[1 + i] =
+                            static_cast<uint8_t>(((7 - i) * a0 + i * a1) / 7);
+                } else {
+                    for (int i = 1; i <= 4; ++i)
+                        alphaPalette[1 + i] =
+                            static_cast<uint8_t>(((5 - i) * a0 + i * a1) / 5);
+                    alphaPalette[6] = 0;
+                    alphaPalette[7] = 255;
+                }
+                uint64_t alphaIndices = 0;
+                for (int i = 0; i < 6; ++i)
+                    alphaIndices |= uint64_t(block[2 + i]) << (8 * i);
+                for (int i = 0; i < 16; ++i) {
+                    const uint32_t index = static_cast<uint32_t>((alphaIndices >> (3 * i)) & 7u);
+                    pixels[i][3] = alphaPalette[index];
+                }
+            } else {
+                DecodeDxtColorBlock(colorBlock, true, pixels);
+            }
+            for (int py = 0; py < 4; ++py) {
+                const uint64_t y = by * 4u + uint64_t(py);
+                if (y >= height)
+                    continue;
+                for (int px = 0; px < 4; ++px) {
+                    const uint64_t x = bx * 4u + uint64_t(px);
+                    if (x >= width)
+                        continue;
+                    const uint8_t *p = pixels[py * 4 + px];
+                    uint8_t *dst = out.pixels.data() + (size_t(y) * width + size_t(x)) * 4u;
+                    dst[0] = p[0];
+                    dst[1] = p[1];
+                    dst[2] = p[2];
+                    dst[3] = p[3];
+                }
+            }
+        }
+    }
+    return true;
+}
+
 uint8_t ChannelFromMask(uint32_t pixel, uint32_t mask, uint32_t defaultAlpha)
 {
     if (mask == 0)
@@ -108,13 +226,15 @@ bool DecodeDds(const uint8_t *data, size_t size, RgbaImage &out, std::string &er
         return Fail(error, "unsupported DDS pixel format size");
     const uint32_t pfFlags = LeU32(data + 80);
     const uint32_t fourCC = LeU32(data + 84);
+    if ((pfFlags & 0x4u) != 0 && (fourCC == 0x31545844u || fourCC == 0x33545844u || fourCC == 0x35545844u))
+        return DecodeDdsDxt(data, size, fourCC, width, height, out, error);
     const uint32_t bitCount = LeU32(data + 88);
     const uint32_t rMask = LeU32(data + 92);
     const uint32_t gMask = LeU32(data + 96);
     const uint32_t bMask = LeU32(data + 100);
     const uint32_t aMask = LeU32(data + 104);
     if ((pfFlags & 0x40u) == 0 || fourCC != 0 || bitCount != 32)
-        return Fail(error, "only uncompressed 32-bit RGB(A) DDS textures are supported");
+        return Fail(error, "only uncompressed 32-bit RGB(A) DDS and DXT1/DXT3/DXT5 textures are supported");
     const uint64_t pixelBytes = uint64_t(width) * uint64_t(height) * 4u;
     if (pixelBytes > kMaxTextureBytes || pixelBytes > size - 128u)
         return Fail(error, "truncated DDS pixel data");

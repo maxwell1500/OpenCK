@@ -100,25 +100,36 @@ bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, Ga
     std::replace(rel.begin(), rel.end(), '\\', '/');
     while (!rel.empty() && rel.front() == '/')
         rel.erase(rel.begin());
-    const std::string absPath = dataDir + "/" + rel;
     GameModel model;
     model.relativePath = modelRel;
-    if (FileExists(absPath)) {
-        model.path = absPath;
-        if (!NifReader::LoadFile(absPath, model.nif, error))
+    std::string loosePath;
+    for (const std::string &candidate : {dataDir + "/" + rel, dataDir + "/meshes/" + rel}) {
+        if (FileExists(candidate)) {
+            loosePath = candidate;
+            break;
+        }
+    }
+    if (!loosePath.empty()) {
+        model.path = loosePath;
+        if (!NifReader::LoadFile(loosePath, model.nif, error))
             return false;
     } else {
         std::vector<uint8_t> bytes;
         bool found = false;
+        // Morrowind ESM MODL paths are relative to Meshes/; BSAs store them as meshes/<path>.
         for (const BsaReader &archive : world.bsaArchives) {
-            if (archive.Extract(rel, bytes, nullptr)) {
-                found = true;
-                model.path = archive.Path() + ":" + rel;
-                break;
+            for (const std::string &candidate : {rel, std::string("meshes/") + rel}) {
+                if (archive.Extract(candidate, bytes, nullptr)) {
+                    found = true;
+                    model.path = archive.Path() + ":" + candidate;
+                    break;
+                }
             }
+            if (found)
+                break;
         }
         if (!found) {
-            return Fail(error, "missing NIF for model '" + modelRel + "' at '" + absPath +
+            return Fail(error, "missing NIF for model '" + modelRel +
                                    "' (not found loose or in BSA archives)");
         }
         if (!NifReader::Parse(bytes.data(), bytes.size(), model.nif, error)) {
@@ -129,6 +140,31 @@ bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, Ga
     outIndex = world.models.size();
     world.models.push_back(std::move(model));
     return true;
+}
+
+std::string SummarizeModelError(const std::string &error)
+{
+    const std::string marker = "unsupported NetImmerse 4.0.0.2 record type '";
+    const size_t pos = error.find(marker);
+    if (pos != std::string::npos) {
+        const size_t start = pos + marker.size();
+        const size_t end = error.find('\'', start);
+        if (end != std::string::npos)
+            return "unsupported NIF block '" + error.substr(start, end - start) + "'";
+    }
+    if (error.find("no NiTriShape geometry") != std::string::npos)
+        return "no renderable geometry (particles/effects only)";
+    if (error.find("missing NIF for model") != std::string::npos)
+        return "missing NIF file";
+    std::string summary = error;
+    if (summary.size() > 110)
+        summary = summary.substr(0, 107) + "...";
+    return summary;
+}
+
+void RecordModelError(GameWorld &world, const std::string &error)
+{
+    world.modelErrors[SummarizeModelError(error)] += 1;
 }
 
 bool LoadBsaArchives(GameWorld &world)
@@ -172,6 +208,116 @@ std::vector<Vec3> ModelPositions(const NifModel &model)
     return positions;
 }
 
+struct SpawnCandidate {
+    float x = 0.0f;
+    float z = 0.0f;
+    float startY = 0.0f;
+    float minY = 0.0f;
+};
+
+void FindSpawnPosition(GameWorld &world, Vec3 &out)
+{
+    out = {0.0f, 0.0f, 0.0f};
+    if (world.cell.instances.empty())
+        return;
+    float minX = std::numeric_limits<float>::max();
+    float maxX = -std::numeric_limits<float>::max();
+    float minY = std::numeric_limits<float>::max();
+    float maxY = -std::numeric_limits<float>::max();
+    float minZ = std::numeric_limits<float>::max();
+    float maxZ = -std::numeric_limits<float>::max();
+    float minRefY = std::numeric_limits<float>::max();
+    float maxRefY = -std::numeric_limits<float>::max();
+    for (const GameInstance &inst : world.cell.instances) {
+        minX = std::min(minX, inst.position.x);
+        maxX = std::max(maxX, inst.position.x);
+        minY = std::min(minY, inst.position.y);
+        maxY = std::max(maxY, inst.position.y);
+        minZ = std::min(minZ, inst.position.z);
+        maxZ = std::max(maxZ, inst.position.z);
+        if (!inst.dynamic) {
+            minRefY = std::min(minRefY, inst.position.y);
+            maxRefY = std::max(maxRefY, inst.position.y);
+        }
+    }
+    if (!(minRefY <= maxRefY)) {
+        minRefY = minY;
+        maxRefY = maxY;
+    }
+    const Vec3 bboxCenter{0.5f * (minX + maxX), 0.5f * (minY + maxY), 0.5f * (minZ + maxZ)};
+    Vec3 target = bboxCenter;
+    std::vector<SpawnCandidate> candidates;
+    const EsmCell *cell = world.esm.FindCell(world.cell.editorId);
+    if (cell != nullptr && !cell->IsInterior()) {
+        const float cx = (static_cast<float>(cell->gridX) * 8192.0f + 4096.0f) * kNifGameUnitToMeters;
+        const float cy = (static_cast<float>(cell->gridY) * 8192.0f + 4096.0f) * kNifGameUnitToMeters;
+        const Vec3 exteriorCenter{cx, 0.0f, -cy};
+        target = exteriorCenter;
+        SpawnCandidate center;
+        center.x = exteriorCenter.x;
+        center.z = exteriorCenter.z;
+        center.startY = maxRefY + 5.0f;
+        center.minY = minRefY - 20.0f;
+        candidates.push_back(center);
+    }
+    std::vector<const GameInstance *> statics;
+    statics.reserve(world.cell.instances.size());
+    std::vector<float> staticHeights;
+    for (const GameInstance &inst : world.cell.instances) {
+        if (!inst.dynamic && !inst.collected) {
+            statics.push_back(&inst);
+            staticHeights.push_back(inst.position.y);
+        }
+    }
+    float medianHeight = 0.0f;
+    if (!staticHeights.empty()) {
+        std::sort(staticHeights.begin(), staticHeights.end());
+        medianHeight = staticHeights[staticHeights.size() / 2];
+    }
+    std::sort(statics.begin(), statics.end(), [&](const GameInstance *a, const GameInstance *b) {
+        const float adx = a->position.x - target.x, adz = a->position.z - target.z;
+        const float bdx = b->position.x - target.x, bdz = b->position.z - target.z;
+        return adx * adx + adz * adz < bdx * bdx + bdz * bdz;
+    });
+    const size_t limit = std::min<size_t>(statics.size(), 96);
+    for (size_t i = 0; i < limit; ++i) {
+        const GameInstance &inst = *statics[i];
+        SpawnCandidate candidate;
+        candidate.x = inst.position.x;
+        candidate.z = inst.position.z;
+        // Start 2 m above the ref origin so interior ceilings stay above the ray while floors stay below.
+        candidate.startY = inst.position.y + 2.0f;
+        candidate.minY = inst.position.y - 6.0f;
+        candidates.push_back(candidate);
+    }
+    bool found = false;
+    float bestScore = std::numeric_limits<float>::max();
+    Vec3 best{};
+    for (const SpawnCandidate &candidate : candidates) {
+        if (!(candidate.startY > candidate.minY + 0.5f))
+            continue;
+        const Vec3 origin{candidate.x, candidate.startY, candidate.z};
+        const Vec3 direction{0.0f, -(candidate.startY - candidate.minY), 0.0f};
+        const RayHit hit = world.physics.CastRay(origin, direction);
+        if (!hit.hit || hit.normal.y < 0.6f)
+            continue;
+        if (hit.point.y > candidate.startY - 0.05f)
+            continue;
+        // Prefer surfaces near the cell's typical ref height (ground/dock/floor over rooftops and ceilings).
+        const float score = std::fabs(hit.point.y - medianHeight);
+        if (!found || score < bestScore) {
+            found = true;
+            bestScore = score;
+            best = {hit.point.x, hit.point.y + 0.05f, hit.point.z};
+        }
+    }
+    if (found) {
+        out = best;
+        return;
+    }
+    out = {bboxCenter.x, minRefY + 1.0f, bboxCenter.z};
+}
+
 } // namespace
 
 bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::string &error,
@@ -185,10 +331,13 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     world.esmRefCount = 0;
     world.resolvedRefCount = 0;
     world.skippedRefCount = 0;
+    world.skippedNoModelRefs = 0;
     world.staticBodies = 0;
     world.dynamicBodies = 0;
     world.nifWithBhk = 0;
     world.player = CharacterId{};
+    world.directPlugin = false;
+    world.modelErrors.clear();
 
     bool directPlugin = false;
     {
@@ -197,6 +346,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
             ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         directPlugin = (ext == ".esm" || ext == ".esp");
     }
+    world.directPlugin = directPlugin;
     if (directPlugin) {
         const std::filesystem::path pluginFsPath = std::filesystem::u8path(gameJsonPath);
         world.manifest = GameManifest{};
@@ -240,11 +390,13 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         const EsmObject *base = world.esm.FindObject(ref.baseFormId);
         if (base == nullptr || base->modelPath.empty()) {
             ++world.skippedRefCount;
+            ++world.skippedNoModelRefs;
             continue;
         }
         size_t modelIndex = 0;
         std::string modelError;
         if (!LoadCachedModel(base->modelPath, world.manifest.dataDirPath, world, modelCache, modelIndex, modelError)) {
+            RecordModelError(world, modelError);
             if (directPlugin) {
                 ++world.skippedRefCount;
                 continue;
@@ -274,8 +426,15 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
             body.angularVelocity = Rotate(inst.rotation, body.angularVelocity);
             std::string spawnError;
             const BodyId id = SpawnBhkBody(world.physics, body, spawnError);
-            if (!id.IsValid())
-                return Fail(error, "REFR '" + ref.editorId + "': bhk body spawn failed: " + spawnError);
+            if (!id.IsValid()) {
+                const std::string message = "bhk body spawn failed: " + spawnError;
+                if (directPlugin) {
+                    RecordModelError(world, message);
+                    ++world.skippedRefCount;
+                    continue;
+                }
+                return Fail(error, "REFR '" + ref.editorId + "': " + message);
+            }
             inst.dynamic = body.dynamic;
             inst.bhkCollision = true;
             inst.body = id;
@@ -304,9 +463,15 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
             settings.linearDamping = 0.05f;
             settings.angularDamping = 0.2f;
             const BodyId id = world.physics.AddBox(halfExtents, settings);
-            if (!id.IsValid())
-                return Fail(error, "REFR '" + ref.editorId + "': dynamic body failed: " +
-                                       world.physics.GetLastError());
+            if (!id.IsValid()) {
+                const std::string message = "dynamic body failed: " + world.physics.GetLastError();
+                if (directPlugin) {
+                    RecordModelError(world, message);
+                    ++world.skippedRefCount;
+                    continue;
+                }
+                return Fail(error, "REFR '" + ref.editorId + "': " + message);
+            }
             inst.dynamic = true;
             inst.body = id;
         } else {
@@ -315,9 +480,15 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
             settings.rotation = inst.rotation;
             const std::vector<Vec3> positions = ModelPositions(model.nif);
             const BodyId id = world.physics.AddTriangleMesh(positions, model.nif.indices, settings);
-            if (!id.IsValid())
-                return Fail(error, "REFR '" + ref.editorId + "': static mesh body failed: " +
-                                       world.physics.GetLastError());
+            if (!id.IsValid()) {
+                const std::string message = "static mesh body failed: " + world.physics.GetLastError();
+                if (directPlugin) {
+                    RecordModelError(world, message);
+                    ++world.skippedRefCount;
+                    continue;
+                }
+                return Fail(error, "REFR '" + ref.editorId + "': " + message);
+            }
             inst.dynamic = false;
             inst.body = id;
         }
@@ -335,9 +506,11 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         ++world.resolvedRefCount;
     }
 
-    // Spawn a player character at the (0,0,0) floor origin of the cell.
+    // Spawn the player above solid collision near the cell center (or the nearest static ref).
+    Vec3 spawnPosition{};
+    FindSpawnPosition(world, spawnPosition);
     CharacterSettings character;
-    character.position = {0.0f, 0.0f, 0.0f};
+    character.position = spawnPosition;
     character.radius = 0.25f;
     character.standingHeight = 1.2f;
     character.crouchHeight = 0.7f;
@@ -359,6 +532,25 @@ void SyncDynamicInstances(GameWorld &world)
         inst.position = Add(bodyPos, Rotate(bodyRot, inst.bodyToModelPos));
         inst.rotation = Multiply(bodyRot, inst.bodyToModelRot);
     }
+}
+
+bool VerifyCellPlayer(GameWorld &world, std::string &error)
+{
+    error.clear();
+    if (world.cell.instances.empty())
+        return Fail(error, "cell has no spawned REFR instances");
+    if (!world.player.IsValid())
+        return Fail(error, "player character is invalid");
+    CharacterInput idle;
+    for (int i = 0; i < 30; ++i) {
+        world.physics.SetCharacterInput(world.player, idle);
+        world.physics.StepFixed();
+    }
+    SyncDynamicInstances(world);
+    const CharacterState settled = world.physics.GetCharacterState(world.player);
+    if (!settled.onGround)
+        return Fail(error, "character is not grounded after load");
+    return true;
 }
 
 bool VerifyGameWorld(GameWorld &world, std::string &error)

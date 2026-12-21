@@ -667,8 +667,8 @@ bool GameSession::Impl::LoadCell(const std::string &cellId, std::string *error)
     world = std::move(newWorld);
     cellEditorId = world->cell.editorId;
     RefreshItemTypes();
-    if (!BuildNavMesh(error))
-        return false;
+    if (!BuildNavMesh(nullptr))
+        navMesh.Clear(); // NPC-free retail cells still play when navmesh baking has no walkable area
     if (!InitNpcs(error))
         return false;
     dialogue = DialogueState{};
@@ -768,6 +768,21 @@ bool GameSession::Impl::FindDoorTarget(const std::string &doorRefEditorId, std::
         targetPos = GameToEnginePoint(targetGamePos);
         targetYaw = targetGameRot.z;
         return true;
+    }
+    if (door->xtelDoorRef == 0) {
+        // TES3 exterior destination: DODT carries world coordinates; cells are 8192 units square.
+        const int gx = static_cast<int>(std::floor(door->xtelPosition.x / 8192.0f));
+        const int gy = static_cast<int>(std::floor(door->xtelPosition.y / 8192.0f));
+        for (const EsmCell &candidate : world->esm.cells) {
+            if (!candidate.IsInterior() && candidate.gridX == gx && candidate.gridY == gy) {
+                targetCell = candidate.editorId;
+                targetPos = GameToEnginePoint(targetGamePos);
+                targetYaw = targetGameRot.z;
+                return true;
+            }
+        }
+        return Fail(error, "TES3 door REFR '" + doorRefEditorId + "' targets exterior cell (" +
+                               std::to_string(gx) + "," + std::to_string(gy) + ") not found in plugin");
     }
     for (const EsmCell &candidate : world->esm.cells) {
         for (const EsmRef &ref : candidate.refs) {
@@ -1267,6 +1282,12 @@ bool GameSession::TeleportThroughDoor(const std::string &doorRefEditorId, std::s
         return false;
     if (!mImpl->LoadCell(targetCell, error))
         return false;
+    {
+        const RayHit hit = mImpl->world->physics.CastRay({targetPos.x, targetPos.y + 1.5f, targetPos.z},
+                                                         {0.0f, -4.0f, 0.0f});
+        if (hit.hit && hit.normal.y > 0.5f)
+            targetPos.y = hit.point.y + 0.05f;
+    }
     SetPlayerPosition(targetPos);
     SetPlayerAim(targetYaw, 0.0f);
     ShowMessage("Entered " + mImpl->world->cell.name);

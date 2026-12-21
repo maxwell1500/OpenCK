@@ -44,6 +44,7 @@ struct EsmCell {
     int32_t gridX = 0; // TES3 exterior grid X
     int32_t gridY = 0; // TES3 exterior grid Y
     std::vector<EsmRef> refs;
+    bool IsInterior() const { return (flags & 0x01u) != 0; }
 };
 
 struct EsmPlugin {
