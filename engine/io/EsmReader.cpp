@@ -6,7 +6,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
+#include <vector>
 
 namespace openck {
 namespace {
@@ -59,6 +61,38 @@ std::string ZString(const uint8_t *data, size_t size)
     while (len < size && data[len] != 0)
         ++len;
     return std::string(reinterpret_cast<const char *>(data), len);
+}
+
+uint64_t LandKey(int32_t gridX, int32_t gridY)
+{
+    return (uint64_t(static_cast<uint32_t>(gridX)) << 32) | uint64_t(static_cast<uint32_t>(gridY));
+}
+
+bool IndexTes3Land(const uint8_t *payload, size_t size, int32_t &gridX, int32_t &gridY, std::string &error)
+{
+    bool sawIntv = false;
+    size_t sp = 0;
+    while (sp + 8 <= size) {
+        const char *tag = reinterpret_cast<const char *>(payload + sp);
+        const uint32_t subSize = LeU32(payload + sp + 4);
+        sp += 8;
+        if (size_t(subSize) > size - sp)
+            return Fail(error, "TES3 LAND subrecord extends past record");
+        const uint8_t *body = payload + sp;
+        sp += subSize;
+        if (std::memcmp(tag, "INTV", 4) == 0) {
+            if (subSize < 8)
+                return Fail(error, "truncated TES3 LAND INTV subrecord");
+            gridX = static_cast<int32_t>(LeU32(body));
+            gridY = static_cast<int32_t>(LeU32(body + 4));
+            sawIntv = true;
+        }
+    }
+    if (sp != size)
+        return Fail(error, "trailing bytes in TES3 LAND record");
+    if (!sawIntv)
+        return Fail(error, "TES3 LAND record is missing INTV");
+    return true;
 }
 
 bool ParseTes3Cell(const uint8_t *payload, size_t size, EsmPlugin &out, uint32_t &nextCellFormId,
@@ -157,7 +191,7 @@ bool ParseTes3Cell(const uint8_t *payload, size_t size, EsmPlugin &out, uint32_t
     return true;
 }
 
-bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &error)
+bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &error, bool indexLandByOffset)
 {
     if (size < 16 || std::memcmp(data, "TES3", 4) != 0)
         return Fail(error, "not a TES3 plugin (missing TES3 header)");
@@ -179,10 +213,27 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
         if (size_t(recSize) > size - pos)
             return Fail(error, "TES3 record '" + type + "' extends past file");
         const uint8_t *payload = data + pos;
+        const uint64_t payloadOffset = pos;
 
         if (type == "CELL") {
             if (!ParseTes3Cell(payload, recSize, out, nextCellFormId, nextRefFormId, error))
                 return false;
+        } else if (type == "LAND") {
+            if (indexLandByOffset) {
+                int32_t gx = 0, gy = 0;
+                if (!IndexTes3Land(payload, recSize, gx, gy, error))
+                    return false;
+                const uint64_t key = LandKey(gx, gy);
+                if (out.landIndex.find(key) == out.landIndex.end()) {
+                    out.landIndex.emplace(key, out.lands.size());
+                    out.lands.push_back(EsmLandRef{gx, gy, payloadOffset, recSize});
+                }
+            } else {
+                EsmLandData land;
+                if (!EsmReader::ParseLand(payload, recSize, land, error))
+                    return false;
+                out.inlineLands.push_back(std::move(land));
+            }
         } else if (IsTes3ObjectType(type)) {
             EsmObject obj;
             obj.formId = nextObjectFormId++;
@@ -204,6 +255,8 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                     obj.fullName = ZString(body, subSize);
                 } else if (std::memcmp(tag, "MODL", 4) == 0) {
                     obj.modelPath = ZString(body, subSize);
+                } else if (std::memcmp(tag, "RNAM", 4) == 0) {
+                    obj.raceEditorId = ZString(body, subSize);
                 }
             }
             if (sp != recSize)
@@ -456,6 +509,166 @@ const EsmCell *EsmPlugin::FindCell(const std::string &editorId) const
     return nullptr;
 }
 
+const EsmCell *EsmPlugin::FindExteriorCell(int32_t gridX, int32_t gridY) const
+{
+    for (const EsmCell &c : cells) {
+        if (!c.IsInterior() && c.gridX == gridX && c.gridY == gridY)
+            return &c;
+    }
+    return nullptr;
+}
+
+const EsmLandRef *EsmPlugin::FindLandRef(int32_t gridX, int32_t gridY) const
+{
+    const auto it = landIndex.find(LandKey(gridX, gridY));
+    if (it == landIndex.end() || it->second >= lands.size())
+        return nullptr;
+    return &lands[it->second];
+}
+
+const EsmLandData *EsmPlugin::FindInlineLand(int32_t gridX, int32_t gridY) const
+{
+    for (const EsmLandData &land : inlineLands) {
+        if (land.gridX == gridX && land.gridY == gridY)
+            return &land;
+    }
+    return nullptr;
+}
+
+bool EsmReader::ParseLand(const uint8_t *data, size_t size, EsmLandData &out, std::string &error)
+{
+    out = EsmLandData{};
+    error.clear();
+    if (data == nullptr || size < 8)
+        return Fail(error, "empty or truncated TES3 LAND record");
+    bool sawIntv = false;
+    size_t pos = 0;
+    while (pos + 8 <= size) {
+        const char *tag = reinterpret_cast<const char *>(data + pos);
+        const uint32_t subSize = LeU32(data + pos + 4);
+        pos += 8;
+        if (size_t(subSize) > size - pos)
+            return Fail(error, "TES3 LAND subrecord extends past record");
+        const uint8_t *body = data + pos;
+        pos += subSize;
+        if (std::memcmp(tag, "INTV", 4) == 0) {
+            if (subSize < 8)
+                return Fail(error, "truncated TES3 LAND INTV subrecord");
+            out.gridX = static_cast<int32_t>(LeU32(body));
+            out.gridY = static_cast<int32_t>(LeU32(body + 4));
+            sawIntv = true;
+        } else if (std::memcmp(tag, "DATA", 4) == 0) {
+            if (subSize < 4)
+                return Fail(error, "truncated TES3 LAND DATA subrecord");
+            out.flags = LeU32(body);
+        } else if (std::memcmp(tag, "VNML", 4) == 0) {
+            if (subSize < EsmLandData::kNumVerts * 3u)
+                return Fail(error, "truncated TES3 LAND VNML subrecord");
+            out.normals.resize(EsmLandData::kNumVerts * 3u);
+            std::memcpy(out.normals.data(), body, out.normals.size());
+            out.hasNormals = true;
+        } else if (std::memcmp(tag, "VHGT", 4) == 0) {
+            if (subSize < 4u + EsmLandData::kNumVerts)
+                return Fail(error, "truncated TES3 LAND VHGT subrecord");
+            const float offset = LeF32(body);
+            if (!std::isfinite(offset))
+                return Fail(error, "TES3 LAND VHGT height offset is not finite");
+            out.heightOffset = offset;
+            out.heights.resize(EsmLandData::kNumVerts);
+            float minHeight = std::numeric_limits<float>::max();
+            float maxHeight = -std::numeric_limits<float>::max();
+            float rowOffset = offset;
+            for (int y = 0; y < EsmLandData::kSize; ++y) {
+                rowOffset += static_cast<float>(static_cast<int8_t>(body[4 + y * EsmLandData::kSize]));
+                float colOffset = rowOffset;
+                out.heights[size_t(y) * EsmLandData::kSize] = colOffset * 8.0f;
+                minHeight = std::min(minHeight, colOffset * 8.0f);
+                maxHeight = std::max(maxHeight, colOffset * 8.0f);
+                for (int x = 1; x < EsmLandData::kSize; ++x) {
+                    colOffset += static_cast<float>(static_cast<int8_t>(body[4 + y * EsmLandData::kSize + x]));
+                    const float height = colOffset * 8.0f;
+                    out.heights[size_t(y) * EsmLandData::kSize + x] = height;
+                    minHeight = std::min(minHeight, height);
+                    maxHeight = std::max(maxHeight, height);
+                }
+            }
+            out.hasHeights = true;
+            out.minHeight = minHeight;
+            out.maxHeight = maxHeight;
+        } else if (std::memcmp(tag, "VCLR", 4) == 0) {
+            if (subSize < EsmLandData::kNumVerts * 3u)
+                return Fail(error, "truncated TES3 LAND VCLR subrecord");
+            out.colors.resize(EsmLandData::kNumVerts * 3u);
+            std::memcpy(out.colors.data(), body, out.colors.size());
+            out.hasColors = true;
+        }
+        // WNAM, VTEX, DELE and unknown subrecords are skipped.
+    }
+    if (pos != size)
+        return Fail(error, "trailing bytes in TES3 LAND record");
+    if (!sawIntv)
+        return Fail(error, "TES3 LAND record is missing INTV");
+    return true;
+}
+
+bool EsmReader::LoadLand(const EsmPlugin &plugin, int32_t gridX, int32_t gridY, EsmLandData &out,
+                         std::string *error)
+{
+    out = EsmLandData{};
+    if (error != nullptr)
+        error->clear();
+    if (const EsmLandData *inlineLand = plugin.FindInlineLand(gridX, gridY)) {
+        out = *inlineLand;
+        return true;
+    }
+    const EsmLandRef *ref = plugin.FindLandRef(gridX, gridY);
+    if (ref == nullptr) {
+        if (error != nullptr)
+            *error = "no TES3 LAND record for cell (" + std::to_string(gridX) + "," + std::to_string(gridY) + ")";
+        return false;
+    }
+    if (plugin.sourcePath.empty()) {
+        if (error != nullptr)
+            *error = "ESM has no source path for lazy LAND read";
+        return false;
+    }
+    if (ref->payloadSize == 0 || ref->payloadSize > 4u * 1024u * 1024u) {
+        if (error != nullptr)
+            *error = "TES3 LAND payload size is out of range";
+        return false;
+    }
+    std::ifstream file(std::filesystem::u8path(plugin.sourcePath), std::ios::binary);
+    if (!file) {
+        if (error != nullptr)
+            *error = "cannot open ESM '" + plugin.sourcePath + "' for LAND read";
+        return false;
+    }
+    file.seekg(static_cast<std::streamoff>(ref->fileOffset), std::ios::beg);
+    if (!file) {
+        if (error != nullptr)
+            *error = "failed to seek to TES3 LAND payload";
+        return false;
+    }
+    std::vector<uint8_t> payload(ref->payloadSize);
+    if (!file.read(reinterpret_cast<char *>(payload.data()), static_cast<std::streamsize>(payload.size()))) {
+        if (error != nullptr)
+            *error = "failed to read TES3 LAND payload";
+        return false;
+    }
+    std::string parseError;
+    if (!ParseLand(payload.data(), payload.size(), out, parseError)) {
+        if (error != nullptr)
+            *error = parseError;
+        return false;
+    }
+    if (out.gridX != gridX || out.gridY != gridY) {
+        if (error != nullptr)
+            *error = "TES3 LAND INTV grid does not match its index";
+        return false;
+    }
+    return true;
+}
+
 bool EsmReader::Parse(const uint8_t *data, size_t size, EsmPlugin &out, std::string &error)
 {
     out = EsmPlugin{};
@@ -463,7 +676,7 @@ bool EsmReader::Parse(const uint8_t *data, size_t size, EsmPlugin &out, std::str
     if (data == nullptr || size < 16)
         return Fail(error, "empty or truncated ESM file");
     if (std::memcmp(data, "TES3", 4) == 0)
-        return ParseTes3(data, size, out, error);
+        return ParseTes3(data, size, out, error, false);
     if (size < kRecordHeaderSize)
         return Fail(error, "empty or truncated ESM file");
     if (std::memcmp(data, "TES4", 4) != 0)
@@ -496,10 +709,16 @@ bool EsmReader::LoadFile(const std::string &path, EsmPlugin &out, std::string &e
     std::vector<uint8_t> bytes(static_cast<size_t>(length));
     if (!file.read(reinterpret_cast<char *>(bytes.data()), length))
         return Fail(error, "failed to read ESM '" + path + "'");
-    if (!Parse(bytes.data(), bytes.size(), out, error)) {
+    if (bytes.size() >= 4 && std::memcmp(bytes.data(), "TES3", 4) == 0) {
+        if (!ParseTes3(bytes.data(), bytes.size(), out, error, true)) {
+            error = path + ": " + error;
+            return false;
+        }
+    } else if (!Parse(bytes.data(), bytes.size(), out, error)) {
         error = path + ": " + error;
         return false;
     }
+    out.sourcePath = path;
     return true;
 }
 

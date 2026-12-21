@@ -126,7 +126,7 @@ struct PhysicsWorld::Impl {
     Impl()
         : jobSystem(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers,
                     std::thread::hardware_concurrency() > 1 ? int(std::thread::hardware_concurrency()) - 1 : 1) {
-        system.Init(1024, 0, 1024, 1024, broadPhaseLayers, objectVsBroadPhase, objectPairs);
+        system.Init(16384, 0, 32768, 4096, broadPhaseLayers, objectVsBroadPhase, objectPairs);
         system.SetGravity(JPH::Vec3(0.0f, PhysicsWorld::Gravity, 0.0f));
     }
 };

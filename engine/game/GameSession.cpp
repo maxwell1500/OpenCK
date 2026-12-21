@@ -488,10 +488,22 @@ struct NpcEntry {
     size_t instanceIndex = 0;
     NpcAgent agent;
     NpcAgentConfig config;
+    bool hasAgent = false;
+    Vec3 staticPosition{};
     float health = 100.0f;
     float maxHealth = 100.0f;
     bool alive = true;
 };
+
+Vec3 NpcPosition(const NpcEntry &entry)
+{
+    return entry.hasAgent ? entry.agent.Position() : entry.staticPosition;
+}
+
+NpcAgentState NpcState(const NpcEntry &entry)
+{
+    return entry.hasAgent ? entry.agent.State() : NpcAgentState::Patrol;
+}
 
 struct GameSession::Impl {
     std::string gameJsonPath;
@@ -531,15 +543,27 @@ struct GameSession::Impl {
     float meleeCooldown = 0.0f;
 
     void RefreshItemTypes();
+    const EsmCell *ActiveEsmCell() const;
     bool BuildNavMesh(std::string *error);
     bool InitNpcs(std::string *error);
-    bool LoadCell(const std::string &cellId, std::string *error);
+    bool LoadCell(const std::string &cellId, std::string *error, bool exterior = false, int32_t gridX = 0,
+                  int32_t gridY = 0);
     void SyncNpcSnapshots();
     bool DamageNpc(size_t index, float damage);
     bool HasClearLineToNpc(Vec3 origin, Vec3 target, size_t npcIndex) const;
     bool FindDoorTarget(const std::string &doorRefEditorId, std::string &targetCell, Vec3 &targetPos,
-                        float &targetYaw, std::string *error) const;
+                        float &targetYaw, bool &targetExterior, int32_t &targetGridX, int32_t &targetGridY,
+                        std::string *error) const;
 };
+
+const EsmCell *GameSession::Impl::ActiveEsmCell() const
+{
+    if (!world)
+        return nullptr;
+    if (world->cell.exterior)
+        return world->esm.FindExteriorCell(world->cell.gridX, world->cell.gridY);
+    return world->esm.FindCell(cellEditorId);
+}
 
 void GameSession::Impl::RefreshItemTypes()
 {
@@ -560,6 +584,8 @@ bool GameSession::Impl::BuildNavMesh(std::string *error)
     std::vector<Vec3> vertices;
     std::vector<uint32_t> indices;
     for (const GameInstance &inst : world->cell.instances) {
+        if (!world->IsInActiveCell(inst))
+            continue;
         if (inst.collected || inst.dynamic || inst.baseType == "NPC_")
             continue;
         if (inst.modelIndex >= world->models.size())
@@ -592,58 +618,66 @@ bool GameSession::Impl::InitNpcs(std::string *error)
     npcByRef.clear();
     if (!world)
         return Fail(error, "no world loaded for NPC init");
-    const EsmCell *cell = world->esm.FindCell(cellEditorId);
-    if (cell == nullptr)
-        return Fail(error, "cell '" + cellEditorId + "' not found while spawning NPCs");
-
-    for (const EsmRef &ref : cell->refs) {
-        const EsmObject *base = world->esm.FindObject(ref.baseFormId);
-        if (base == nullptr || base->type != "NPC_")
-            continue;
-        size_t instanceIndex = world->cell.instances.size();
-        for (size_t i = 0; i < world->cell.instances.size(); ++i) {
-            if (world->cell.instances[i].refEditorId == ref.editorId) {
-                instanceIndex = i;
-                break;
+    const EsmCell *cell = ActiveEsmCell();
+    if (cell != nullptr) {
+        for (const EsmRef &ref : cell->refs) {
+            const EsmObject *base = world->esm.FindObject(ref.baseFormId);
+            if (base == nullptr || base->type != "NPC_")
+                continue;
+            size_t instanceIndex = world->cell.instances.size();
+            for (size_t i = 0; i < world->cell.instances.size(); ++i) {
+                const GameInstance &inst = world->cell.instances[i];
+                if (world->IsInActiveCell(inst) && inst.refEditorId == ref.editorId) {
+                    instanceIndex = i;
+                    break;
+                }
             }
-        }
-        if (instanceIndex >= world->cell.instances.size())
-            continue;
+            if (instanceIndex >= world->cell.instances.size())
+                continue;
 
-        NpcEntry entry;
-        entry.refEditorId = ref.editorId;
-        entry.baseEditorId = base->editorId;
-        entry.name = base->fullName.empty() ? base->editorId : base->fullName;
-        entry.instanceIndex = instanceIndex;
-        entry.config.startPosition = GameToEnginePoint(ref.position);
-        entry.config.visionRange = 15.0f;
-        entry.config.loseTargetRange = 25.0f;
-        entry.config.eyeHeight = 1.5f;
-        entry.config.targetHeight = 1.2f;
-        std::string agentError;
-        if (!entry.agent.Initialize(navMesh, entry.config, &agentError))
-            return Fail(error, "NPC '" + ref.editorId + "' init failed: " + agentError);
-        entry.maxHealth = 100.0f;
-        const bool dead = defeatedNpcs.count(ref.editorId) != 0;
-        entry.health = dead ? 0.0f : entry.maxHealth;
-        entry.alive = !dead;
-
-        GameInstance &inst = world->cell.instances[instanceIndex];
-        if (!entry.alive) {
-            if (inst.body.IsValid()) {
-                world->physics.RemoveBody(inst.body);
-                inst.body = BodyId{};
+            NpcEntry entry;
+            entry.refEditorId = ref.editorId;
+            entry.baseEditorId = base->editorId;
+            entry.name = base->fullName.empty() ? base->editorId : base->fullName;
+            entry.instanceIndex = instanceIndex;
+            entry.config.startPosition = GameToEnginePoint(ref.position);
+            entry.config.visionRange = 15.0f;
+            entry.config.loseTargetRange = 25.0f;
+            entry.config.eyeHeight = 1.5f;
+            entry.config.targetHeight = 1.2f;
+            entry.hasAgent = false;
+            if (navMesh.IsBaked()) {
+                std::string agentError;
+                entry.hasAgent = entry.agent.Initialize(navMesh, entry.config, &agentError);
             }
-        } else {
-            inst.position = entry.agent.Position();
-            if (inst.body.IsValid())
-                bodyToNpc[inst.body.value] = npcs.size();
+            entry.maxHealth = 100.0f;
+            const bool dead = defeatedNpcs.count(ref.editorId) != 0;
+            entry.health = dead ? 0.0f : entry.maxHealth;
+            entry.alive = !dead;
+
+            GameInstance &inst = world->cell.instances[instanceIndex];
+            entry.staticPosition = inst.position;
+            if (!entry.alive) {
+                if (inst.body.IsValid()) {
+                    world->physics.RemoveBody(inst.body);
+                    inst.body = BodyId{};
+                }
+            } else {
+                if (entry.hasAgent) {
+                    inst.position = entry.agent.Position();
+                    entry.staticPosition = inst.position;
+                }
+                if (inst.body.IsValid())
+                    bodyToNpc[inst.body.value] = npcs.size();
+            }
+            npcByRef[entry.refEditorId] = npcs.size();
+            npcs.push_back(std::move(entry));
         }
-        npcByRef[entry.refEditorId] = npcs.size();
-        npcs.push_back(std::move(entry));
     }
 
     for (GameInstance &inst : world->cell.instances) {
+        if (!world->IsInActiveCell(inst))
+            continue;
         if (inst.collected || !IsPickupType(inst.baseType))
             continue;
         if (collectedPickups.count(inst.refEditorId) == 0)
@@ -658,11 +692,14 @@ bool GameSession::Impl::InitNpcs(std::string *error)
     return true;
 }
 
-bool GameSession::Impl::LoadCell(const std::string &cellId, std::string *error)
+bool GameSession::Impl::LoadCell(const std::string &cellId, std::string *error, bool exterior, int32_t gridX,
+                                 int32_t gridY)
 {
     auto newWorld = std::make_unique<GameWorld>();
     std::string loadError;
-    if (!LoadGameWorld(gameJsonPath, *newWorld, loadError, cellId))
+    const bool loaded = exterior ? LoadGameWorld(gameJsonPath, *newWorld, loadError, cellId, gridX, gridY)
+                                 : LoadGameWorld(gameJsonPath, *newWorld, loadError, cellId);
+    if (!loaded)
         return Fail(error, loadError);
     world = std::move(newWorld);
     cellEditorId = world->cell.editorId;
@@ -689,14 +726,14 @@ void GameSession::Impl::SyncNpcSnapshots()
         snap.baseEditorId = entry.baseEditorId;
         snap.name = entry.name;
         if (entry.alive) {
-            snap.position = entry.agent.Position();
+            snap.position = NpcPosition(entry);
         } else if (world && entry.instanceIndex < world->cell.instances.size()) {
             snap.position = world->cell.instances[entry.instanceIndex].position;
         }
         snap.health = entry.health;
         snap.maxHealth = entry.maxHealth;
         snap.alive = entry.alive;
-        snap.state = entry.agent.State();
+        snap.state = NpcState(entry);
         npcSnapshots.push_back(std::move(snap));
     }
 }
@@ -715,7 +752,7 @@ bool GameSession::Impl::DamageNpc(size_t index, float damage)
         defeatedNpcs.insert(npc.refEditorId);
         if (world && npc.instanceIndex < world->cell.instances.size()) {
             GameInstance &inst = world->cell.instances[npc.instanceIndex];
-            inst.position = npc.agent.Position();
+            inst.position = NpcPosition(npc);
             if (inst.body.IsValid()) {
                 world->physics.RemoveBody(inst.body);
                 inst.body = BodyId{};
@@ -741,11 +778,15 @@ bool GameSession::Impl::HasClearLineToNpc(Vec3 origin, Vec3 target, size_t npcIn
 }
 
 bool GameSession::Impl::FindDoorTarget(const std::string &doorRefEditorId, std::string &targetCell, Vec3 &targetPos,
-                                       float &targetYaw, std::string *error) const
+                                       float &targetYaw, bool &targetExterior, int32_t &targetGridX,
+                                       int32_t &targetGridY, std::string *error) const
 {
+    targetExterior = false;
+    targetGridX = 0;
+    targetGridY = 0;
     if (!world)
         return Fail(error, "no world loaded");
-    const EsmCell *cell = world->esm.FindCell(cellEditorId);
+    const EsmCell *cell = ActiveEsmCell();
     if (cell == nullptr)
         return Fail(error, "current cell '" + cellEditorId + "' not found");
     const EsmRef *door = nullptr;
@@ -771,18 +812,20 @@ bool GameSession::Impl::FindDoorTarget(const std::string &doorRefEditorId, std::
     }
     if (door->xtelDoorRef == 0) {
         // TES3 exterior destination: DODT carries world coordinates; cells are 8192 units square.
-        const int gx = static_cast<int>(std::floor(door->xtelPosition.x / 8192.0f));
-        const int gy = static_cast<int>(std::floor(door->xtelPosition.y / 8192.0f));
-        for (const EsmCell &candidate : world->esm.cells) {
-            if (!candidate.IsInterior() && candidate.gridX == gx && candidate.gridY == gy) {
-                targetCell = candidate.editorId;
-                targetPos = GameToEnginePoint(targetGamePos);
-                targetYaw = targetGameRot.z;
-                return true;
-            }
-        }
-        return Fail(error, "TES3 door REFR '" + doorRefEditorId + "' targets exterior cell (" +
-                               std::to_string(gx) + "," + std::to_string(gy) + ") not found in plugin");
+        const int32_t gx = static_cast<int32_t>(std::floor(door->xtelPosition.x / 8192.0f));
+        const int32_t gy = static_cast<int32_t>(std::floor(door->xtelPosition.y / 8192.0f));
+        const EsmCell *candidate = world->esm.FindExteriorCell(gx, gy);
+        if (candidate == nullptr && world->esm.FindLandRef(gx, gy) == nullptr)
+            return Fail(error, "TES3 door REFR '" + doorRefEditorId + "' targets exterior cell (" +
+                                   std::to_string(gx) + "," + std::to_string(gy) + ") not found in plugin");
+        targetCell = candidate != nullptr ? candidate->editorId
+                                          : "Cell_" + std::to_string(gx) + "_" + std::to_string(gy);
+        targetPos = GameToEnginePoint(targetGamePos);
+        targetYaw = targetGameRot.z;
+        targetExterior = true;
+        targetGridX = gx;
+        targetGridY = gy;
+        return true;
     }
     for (const EsmCell &candidate : world->esm.cells) {
         for (const EsmRef &ref : candidate.refs) {
@@ -790,6 +833,11 @@ bool GameSession::Impl::FindDoorTarget(const std::string &doorRefEditorId, std::
                 targetCell = candidate.editorId;
                 targetPos = GameToEnginePoint(targetGamePos);
                 targetYaw = targetGameRot.z;
+                if (!candidate.IsInterior()) {
+                    targetExterior = true;
+                    targetGridX = candidate.gridX;
+                    targetGridY = candidate.gridY;
+                }
                 return true;
             }
         }
@@ -1051,7 +1099,7 @@ bool GameSession::FireWeapon()
         for (size_t i = 0; i < mImpl->npcs.size(); ++i) {
             if (!mImpl->npcs[i].alive)
                 continue;
-            const Vec3 pos = mImpl->npcs[i].agent.Position();
+            const Vec3 pos = NpcPosition(mImpl->npcs[i]);
             const Vec3 mn{pos.x - kNpcRadius, pos.y, pos.z - kNpcRadius};
             const Vec3 mx{pos.x + kNpcRadius, pos.y + kNpcHeight, pos.z + kNpcRadius};
             float t = 0.0f;
@@ -1088,7 +1136,7 @@ bool GameSession::MeleeAttack()
     for (size_t i = 0; i < mImpl->npcs.size(); ++i) {
         if (!mImpl->npcs[i].alive)
             continue;
-        const Vec3 pos = mImpl->npcs[i].agent.Position();
+        const Vec3 pos = NpcPosition(mImpl->npcs[i]);
         const Vec3 delta{pos.x - playerPos.x, 0.0f, pos.z - playerPos.z};
         const float dist = Length(delta);
         if (dist > kMeleeRange || std::fabs(pos.y - playerPos.y) > 1.0f)
@@ -1153,7 +1201,7 @@ void GameSession::Update(float deltaSeconds)
     const Vec3 playerPos = PlayerPosition();
     const bool playerAlive = !mImpl->stats.dead;
     for (NpcEntry &npc : mImpl->npcs) {
-        if (!npc.alive)
+        if (!npc.alive || !npc.hasAgent)
             continue;
         GameInstance *inst = npc.instanceIndex < mImpl->world->cell.instances.size()
                                  ? &mImpl->world->cell.instances[npc.instanceIndex]
@@ -1162,11 +1210,37 @@ void GameSession::Update(float deltaSeconds)
         npc.agent.Update(deltaSeconds, playerPos, playerAlive, mImpl->world->physics, ignoreBody);
         if (inst != nullptr) {
             inst->position = npc.agent.Position();
+            npc.staticPosition = inst->position;
             if (inst->body.IsValid())
                 mImpl->world->physics.SetBodyPosition(inst->body, inst->position);
         }
     }
     mImpl->SyncNpcSnapshots();
+
+    // Exterior streaming: when the player crosses a cell boundary, slide the 3x3 window.
+    if (mImpl->world && mImpl->world->cell.exterior && mImpl->world->player.IsValid()) {
+        const CharacterState st = mImpl->world->physics.GetCharacterState(mImpl->world->player);
+        int32_t gx = 0, gy = 0;
+        EnginePositionToCellGrid(st.position, gx, gy);
+        if (gx != mImpl->world->cell.gridX || gy != mImpl->world->cell.gridY) {
+            bool changed = false;
+            std::string streamError;
+            if (StreamExteriorWindow(*mImpl->world, gx, gy, changed, streamError) && changed) {
+                mImpl->cellEditorId = mImpl->world->cell.editorId;
+                mImpl->dialogue = DialogueState{};
+                mImpl->navMesh.Clear();
+                if (!mImpl->InitNpcs(nullptr)) {
+                    mImpl->npcs.clear();
+                    mImpl->npcSnapshots.clear();
+                    mImpl->bodyToNpc.clear();
+                    mImpl->npcByRef.clear();
+                }
+                ++mImpl->worldRevision;
+            } else if (!streamError.empty()) {
+                ShowMessage("Streaming error: " + streamError);
+            }
+        }
+    }
 }
 
 bool GameSession::Interact()
@@ -1178,9 +1252,11 @@ bool GameSession::Interact()
     const Vec3 playerPos = PlayerPosition();
     size_t bestIndex = mImpl->world->cell.instances.size();
     float bestDist = kInteractRange + 1.0e-4f;
-    const EsmCell *cell = mImpl->world->esm.FindCell(mImpl->cellEditorId);
+    const EsmCell *cell = mImpl->ActiveEsmCell();
     for (size_t i = 0; i < mImpl->world->cell.instances.size(); ++i) {
         const GameInstance &inst = mImpl->world->cell.instances[i];
+        if (!mImpl->world->IsInActiveCell(inst))
+            continue;
         if (inst.collected || !IsInteractableType(inst.baseType))
             continue;
         Vec3 pos = inst.position;
@@ -1188,7 +1264,7 @@ bool GameSession::Interact()
             const auto npcIt = mImpl->npcByRef.find(inst.refEditorId);
             if (npcIt == mImpl->npcByRef.end() || !mImpl->npcs[npcIt->second].alive)
                 continue;
-            pos = mImpl->npcs[npcIt->second].agent.Position();
+            pos = NpcPosition(mImpl->npcs[npcIt->second]);
         } else if (inst.baseType == "DOOR") {
             bool hasXtel = false;
             if (cell != nullptr) {
@@ -1278,13 +1354,16 @@ bool GameSession::TeleportThroughDoor(const std::string &doorRefEditorId, std::s
     std::string targetCell;
     Vec3 targetPos;
     float targetYaw = 0.0f;
-    if (!mImpl->FindDoorTarget(doorRefEditorId, targetCell, targetPos, targetYaw, error))
+    bool targetExterior = false;
+    int32_t targetGridX = 0, targetGridY = 0;
+    if (!mImpl->FindDoorTarget(doorRefEditorId, targetCell, targetPos, targetYaw, targetExterior, targetGridX,
+                               targetGridY, error))
         return false;
-    if (!mImpl->LoadCell(targetCell, error))
+    if (!mImpl->LoadCell(targetCell, error, targetExterior, targetGridX, targetGridY))
         return false;
     {
         const RayHit hit = mImpl->world->physics.CastRay({targetPos.x, targetPos.y + 1.5f, targetPos.z},
-                                                         {0.0f, -4.0f, 0.0f});
+                                                         {0.0f, -10.0f, 0.0f});
         if (hit.hit && hit.normal.y > 0.5f)
             targetPos.y = hit.point.y + 0.05f;
     }

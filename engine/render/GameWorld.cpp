@@ -13,6 +13,9 @@
 namespace openck {
 namespace {
 
+constexpr float kCellUnits = 8192.0f;
+constexpr float kCellCenterOffset = 4096.0f;
+
 bool Fail(std::string &error, const std::string &message)
 {
     error = message;
@@ -79,6 +82,16 @@ std::string LowerAscii(std::string s)
     for (char &c : s)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
+}
+
+uint32_t HashString(const std::string &s)
+{
+    uint32_t h = 2166136261u;
+    for (const unsigned char c : s) {
+        h ^= c;
+        h *= 16777619u;
+    }
+    return h;
 }
 
 bool FileExists(const std::string &path)
@@ -208,6 +221,468 @@ std::vector<Vec3> ModelPositions(const NifModel &model)
     return positions;
 }
 
+// ---- Procedural terrain & NPC placeholder meshes ------------------------------
+
+NifModel BuildTerrainModel(const EsmLandData &land)
+{
+    constexpr int kSize = EsmLandData::kSize;
+    constexpr int kQuads = kSize - 1;
+    const float step = kCellUnits / float(kQuads);
+    const float baseX = static_cast<float>(land.gridX) * kCellUnits;
+    const float baseY = static_cast<float>(land.gridY) * kCellUnits;
+
+    NifModel model;
+    model.rootName = "TERRAIN";
+    model.vertexCount = kSize * kSize;
+    model.triangleCount = kQuads * kQuads * 2;
+    model.shapeCount = 1;
+    model.vertices.resize(size_t(kSize) * kSize);
+    model.indices.resize(size_t(kQuads) * kQuads * 6u);
+
+    for (int iy = 0; iy < kSize; ++iy) {
+        for (int ix = 0; ix < kSize; ++ix) {
+            const size_t idx = size_t(iy) * kSize + size_t(ix);
+            const float height = land.heights[idx];
+            const Vec3 enginePos = GameToEnginePoint({baseX + float(ix) * step, baseY + float(iy) * step, height});
+            NifVertex v;
+            v.px = enginePos.x;
+            v.py = enginePos.y;
+            v.pz = enginePos.z;
+
+            Vec3 gameNormal{0.0f, 0.0f, 1.0f};
+            if (land.hasNormals && land.normals.size() >= EsmLandData::kNumVerts * 3u) {
+                const float nx = static_cast<float>(land.normals[idx * 3u]) / 127.0f;
+                const float ny = static_cast<float>(land.normals[idx * 3u + 1u]) / 127.0f;
+                const float nz = static_cast<float>(land.normals[idx * 3u + 2u]) / 127.0f;
+                const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                if (len > 1.0e-4f)
+                    gameNormal = {nx / len, ny / len, nz / len};
+            } else {
+                const int xm = std::max(0, ix - 1), xp = std::min(kSize - 1, ix + 1);
+                const int ym = std::max(0, iy - 1), yp = std::min(kSize - 1, iy + 1);
+                const float dhdx =
+                    (land.heights[size_t(iy) * kSize + size_t(xp)] - land.heights[size_t(iy) * kSize + size_t(xm)]) /
+                    (float(xp - xm) * step);
+                const float dhdy =
+                    (land.heights[size_t(yp) * kSize + size_t(ix)] - land.heights[size_t(ym) * kSize + size_t(ix)]) /
+                    (float(yp - ym) * step);
+                const float len = std::sqrt(dhdx * dhdx + dhdy * dhdy + 1.0f);
+                gameNormal = {-dhdx / len, -dhdy / len, 1.0f / len};
+            }
+            Vec3 en = GameToEnginePoint(gameNormal);
+            const float nlen = std::sqrt(en.x * en.x + en.y * en.y + en.z * en.z);
+            if (nlen > 1.0e-6f) {
+                en.x /= nlen;
+                en.y /= nlen;
+                en.z /= nlen;
+            } else {
+                en = {0.0f, 1.0f, 0.0f};
+            }
+            v.nx = en.x;
+            v.ny = en.y;
+            v.nz = en.z;
+
+            if (land.hasColors && land.colors.size() >= EsmLandData::kNumVerts * 3u) {
+                v.r = static_cast<float>(land.colors[idx * 3u]) / 255.0f;
+                v.g = static_cast<float>(land.colors[idx * 3u + 1u]) / 255.0f;
+                v.b = static_cast<float>(land.colors[idx * 3u + 2u]) / 255.0f;
+            } else {
+                // Subtle grassy/earthy default when VCLR is absent.
+                v.r = 0.36f;
+                v.g = 0.46f;
+                v.b = 0.27f;
+            }
+            v.a = 1.0f;
+            v.u = float(ix) / float(kQuads);
+            v.v = float(iy) / float(kQuads);
+            model.vertices[idx] = v;
+        }
+    }
+
+    size_t out = 0;
+    for (int iy = 0; iy < kQuads; ++iy) {
+        for (int ix = 0; ix < kQuads; ++ix) {
+            const uint32_t v00 = static_cast<uint32_t>(iy * kSize + ix);
+            const uint32_t v10 = v00 + 1u;
+            const uint32_t v01 = v00 + static_cast<uint32_t>(kSize);
+            const uint32_t v11 = v01 + 1u;
+            model.indices[out++] = v00;
+            model.indices[out++] = v10;
+            model.indices[out++] = v01;
+            model.indices[out++] = v10;
+            model.indices[out++] = v11;
+            model.indices[out++] = v01;
+        }
+    }
+
+    NifShape shape;
+    shape.name = "terrain_" + std::to_string(land.gridX) + "_" + std::to_string(land.gridY);
+    shape.firstIndex = 0;
+    shape.indexCount = static_cast<uint32_t>(model.indices.size());
+    model.shapes.push_back(std::move(shape));
+    return model;
+}
+
+void AppendBox(NifModel &model, Vec3 center, Vec3 half, float r, float g, float b)
+{
+    auto comp = [&](Vec3 dir) {
+        return std::fabs(dir.x) * half.x + std::fabs(dir.y) * half.y + std::fabs(dir.z) * half.z;
+    };
+    auto addFace = [&](Vec3 n, Vec3 u, Vec3 v) {
+        const Vec3 nc = Add(center, {n.x * comp(n), n.y * comp(n), n.z * comp(n)});
+        const Vec3 uc{u.x * comp(u), u.y * comp(u), u.z * comp(u)};
+        const Vec3 vc{v.x * comp(v), v.y * comp(v), v.z * comp(v)};
+        const Vec3 pts[4] = {Sub(Sub(nc, uc), vc), Add(Sub(nc, uc), vc), Add(Add(nc, uc), vc), Sub(Add(nc, uc), vc)};
+        const uint32_t base = static_cast<uint32_t>(model.vertices.size());
+        for (const Vec3 &p : pts) {
+            NifVertex vert;
+            vert.px = p.x;
+            vert.py = p.y;
+            vert.pz = p.z;
+            vert.nx = n.x;
+            vert.ny = n.y;
+            vert.nz = n.z;
+            vert.r = r;
+            vert.g = g;
+            vert.b = b;
+            vert.a = 1.0f;
+            model.vertices.push_back(vert);
+        }
+        const uint32_t idx[6] = {base, base + 1u, base + 2u, base, base + 2u, base + 3u};
+        model.indices.insert(model.indices.end(), idx, idx + 6);
+    };
+    addFace({1, 0, 0}, {0, 1, 0}, {0, 0, 1});
+    addFace({-1, 0, 0}, {0, 0, 1}, {0, 1, 0});
+    addFace({0, 1, 0}, {0, 0, 1}, {1, 0, 0});
+    addFace({0, -1, 0}, {1, 0, 0}, {0, 0, 1});
+    addFace({0, 0, 1}, {1, 0, 0}, {0, 1, 0});
+    addFace({0, 0, -1}, {0, 1, 0}, {1, 0, 0});
+}
+
+NifModel BuildNpcPlaceholderModel(uint32_t colorIndex, int scaleIndex)
+{
+    static const float kTunics[6][3] = {
+        {0.20f, 0.38f, 0.62f}, {0.22f, 0.50f, 0.30f}, {0.58f, 0.24f, 0.22f},
+        {0.42f, 0.28f, 0.56f}, {0.16f, 0.48f, 0.50f}, {0.48f, 0.36f, 0.22f},
+    };
+    static const float kScales[3] = {0.94f, 1.0f, 1.06f};
+    const float s = kScales[std::min(2, std::max(0, scaleIndex))];
+    const float *tunic = kTunics[colorIndex % 6u];
+    const float skin[3] = {0.78f, 0.62f, 0.48f};
+    const float pants[3] = {0.24f, 0.22f, 0.20f};
+
+    NifModel model;
+    model.rootName = "NPC_PLACEHOLDER";
+    AppendBox(model, {0.0f, 1.05f * s, 0.0f}, {0.22f * s, 0.35f * s, 0.14f * s}, tunic[0], tunic[1], tunic[2]);
+    AppendBox(model, {0.0f, 1.56f * s, 0.0f}, {0.11f * s, 0.13f * s, 0.11f * s}, skin[0], skin[1], skin[2]);
+    AppendBox(model, {-0.10f * s, 0.35f * s, 0.0f}, {0.085f * s, 0.35f * s, 0.10f * s}, pants[0], pants[1], pants[2]);
+    AppendBox(model, {0.10f * s, 0.35f * s, 0.0f}, {0.085f * s, 0.35f * s, 0.10f * s}, pants[0], pants[1], pants[2]);
+    AppendBox(model, {-0.29f * s, 1.05f * s, 0.0f}, {0.065f * s, 0.30f * s, 0.09f * s}, tunic[0], tunic[1], tunic[2]);
+    AppendBox(model, {0.29f * s, 1.05f * s, 0.0f}, {0.065f * s, 0.30f * s, 0.09f * s}, tunic[0], tunic[1], tunic[2]);
+    model.vertexCount = static_cast<uint32_t>(model.vertices.size());
+    model.triangleCount = static_cast<uint32_t>(model.indices.size() / 3u);
+    model.shapeCount = 1;
+    NifShape shape;
+    shape.name = "npc_placeholder";
+    shape.firstIndex = 0;
+    shape.indexCount = static_cast<uint32_t>(model.indices.size());
+    model.shapes.push_back(std::move(shape));
+    return model;
+}
+
+size_t EnsureNpcPlaceholderModel(GameWorld &world, const EsmObject &base, std::unordered_map<std::string, size_t> &cache)
+{
+    const std::string race = base.raceEditorId.empty() ? base.type : base.raceEditorId;
+    const uint32_t colorIndex = HashString(race) % 6u;
+    const int scaleIndex = static_cast<int>(HashString(base.editorId) % 3u);
+    const std::string key = "__npc_placeholder__:" + std::to_string(colorIndex) + ":" + std::to_string(scaleIndex);
+    const std::string cacheKey = LowerAscii(key);
+    auto it = cache.find(cacheKey);
+    if (it != cache.end())
+        return it->second;
+    GameModel model;
+    model.relativePath = key;
+    model.path = "procedural:" + key;
+    model.nif = BuildNpcPlaceholderModel(colorIndex, scaleIndex);
+    const size_t index = world.models.size();
+    world.models.push_back(std::move(model));
+    cache[cacheKey] = index;
+    return index;
+}
+
+// ---- World bookkeeping --------------------------------------------------------
+
+void ApplyActiveCounts(GameWorld &world, const StreamedCell &active)
+{
+    world.esmRefCount = active.esmRefCount;
+    world.resolvedRefCount = active.resolvedRefCount;
+    world.skippedRefCount = active.skippedRefCount;
+    world.skippedNoModelRefs = active.skippedNoModelRefs;
+}
+
+void RecomputeCounters(GameWorld &world)
+{
+    world.staticBodies = 0;
+    world.dynamicBodies = 0;
+    world.nifWithBhk = 0;
+    world.terrainCells = 0;
+    world.placeholderNpcs = 0;
+    world.hasWater = false;
+    for (const GameInstance &inst : world.cell.instances) {
+        if (inst.body.IsValid()) {
+            if (inst.dynamic)
+                ++world.dynamicBodies;
+            else
+                ++world.staticBodies;
+        }
+        if (inst.modelIndex < world.models.size() && world.models[inst.modelIndex].nif.hasCollision)
+            ++world.nifWithBhk;
+        if (inst.isTerrain)
+            ++world.terrainCells;
+    }
+    for (const StreamedCell &sc : world.streamedCells) {
+        if (sc.exterior && sc.hasWater)
+            world.hasWater = true;
+        world.placeholderNpcs += sc.placeholderNpcs;
+    }
+}
+
+void PruneUnusedModels(GameWorld &world)
+{
+    std::vector<size_t> remap(world.models.size(), std::numeric_limits<size_t>::max());
+    std::vector<GameModel> kept;
+    kept.reserve(world.models.size());
+    for (GameInstance &inst : world.cell.instances) {
+        if (inst.modelIndex >= world.models.size())
+            continue;
+        if (remap[inst.modelIndex] == std::numeric_limits<size_t>::max()) {
+            remap[inst.modelIndex] = kept.size();
+            kept.push_back(std::move(world.models[inst.modelIndex]));
+        }
+        inst.modelIndex = remap[inst.modelIndex];
+    }
+    world.models = std::move(kept);
+}
+
+void RebuildModelCache(const GameWorld &world, std::unordered_map<std::string, size_t> &cache)
+{
+    cache.clear();
+    for (size_t i = 0; i < world.models.size(); ++i) {
+        const std::string &rel = world.models[i].relativePath;
+        if (rel.rfind("__terrain__:", 0) == 0)
+            continue;
+        cache[LowerAscii(rel)] = i;
+    }
+}
+
+bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, int32_t gridY, bool exterior,
+                       std::unordered_map<std::string, size_t> &modelCache, StreamedCell &info, std::string &error)
+{
+    info = StreamedCell{};
+    info.gridX = gridX;
+    info.gridY = gridY;
+    info.exterior = exterior;
+    if (esmCell != nullptr) {
+        info.editorId = esmCell->editorId;
+        info.name = esmCell->fullName.empty() ? esmCell->editorId : esmCell->fullName;
+    } else {
+        info.editorId = "Cell_" + std::to_string(gridX) + "_" + std::to_string(gridY);
+        info.name = info.editorId;
+    }
+
+    if (exterior) {
+        EsmLandData land;
+        std::string landError;
+        if (EsmReader::LoadLand(world.esm, gridX, gridY, land, &landError)) {
+            if (land.hasHeights && land.heights.size() == EsmLandData::kNumVerts) {
+                GameModel model;
+                model.relativePath = "__terrain__:" + std::to_string(gridX) + "," + std::to_string(gridY);
+                model.path = "land://" + std::to_string(gridX) + "," + std::to_string(gridY);
+                model.nif = BuildTerrainModel(land);
+                const size_t modelIndex = world.models.size();
+                world.models.push_back(std::move(model));
+
+                GameInstance inst;
+                inst.modelIndex = modelIndex;
+                inst.refEditorId = "TERRAIN_" + std::to_string(gridX) + "_" + std::to_string(gridY);
+                inst.baseEditorId = "TERRAIN";
+                inst.baseType = "LAND";
+                inst.cellExterior = true;
+                inst.cellGridX = gridX;
+                inst.cellGridY = gridY;
+                inst.isTerrain = true;
+                inst.position = {0.0f, 0.0f, 0.0f};
+                inst.rotation = Quat{};
+                BodySettings settings;
+                settings.position = inst.position;
+                settings.rotation = inst.rotation;
+                const std::vector<Vec3> positions = ModelPositions(world.models[modelIndex].nif);
+                const BodyId id = world.physics.AddTriangleMesh(positions, world.models[modelIndex].nif.indices, settings);
+                if (!id.IsValid()) {
+                    return Fail(error, "terrain collision failed for cell (" + std::to_string(gridX) + "," +
+                                           std::to_string(gridY) + "): " + world.physics.GetLastError());
+                }
+                inst.body = id;
+                world.cell.instances.push_back(std::move(inst));
+                info.hasTerrain = true;
+                info.centerTerrainHeight = land.heights[32u + 32u * EsmLandData::kSize] * kNifGameUnitToMeters;
+                info.hasWater = land.minHeight < 0.0f;
+            } else {
+                info.hasWater = true; // flat ocean LAND record without VHGT
+            }
+        } else {
+            info.hasWater = true; // no LAND record: open ocean
+        }
+    }
+
+    if (esmCell == nullptr)
+        return true;
+
+    for (const EsmRef &ref : esmCell->refs) {
+        ++info.esmRefCount;
+        const EsmObject *base = world.esm.FindObject(ref.baseFormId);
+        if (base == nullptr) {
+            ++info.skippedRefCount;
+            ++info.skippedNoModelRefs;
+            continue;
+        }
+        bool usePlaceholder = false;
+        size_t modelIndex = 0;
+        if (base->modelPath.empty()) {
+            if (base->type == "NPC_") {
+                usePlaceholder = true;
+            } else {
+                ++info.skippedRefCount;
+                ++info.skippedNoModelRefs;
+                continue;
+            }
+        }
+        if (usePlaceholder) {
+            modelIndex = EnsureNpcPlaceholderModel(world, *base, modelCache);
+            ++info.placeholderNpcs;
+        } else {
+            std::string modelError;
+            if (!LoadCachedModel(base->modelPath, world.manifest.dataDirPath, world, modelCache, modelIndex, modelError)) {
+                if (base->type == "NPC_") {
+                    // Skeleton-only/particle NPC meshes fall back to the humanoid placeholder.
+                    modelIndex = EnsureNpcPlaceholderModel(world, *base, modelCache);
+                    ++info.placeholderNpcs;
+                } else {
+                    RecordModelError(world, modelError);
+                    if (world.directPlugin) {
+                        ++info.skippedRefCount;
+                        continue;
+                    }
+                    return Fail(error, "REFR '" + ref.editorId + "': " + modelError);
+                }
+            } else {
+                modelCache[LowerAscii(base->modelPath)] = modelIndex;
+            }
+        }
+        const GameModel &model = world.models[modelIndex];
+
+        GameInstance inst;
+        inst.modelIndex = modelIndex;
+        inst.refEditorId = ref.editorId;
+        inst.baseEditorId = base->editorId;
+        inst.baseType = base->type;
+        inst.cellExterior = exterior;
+        inst.cellGridX = gridX;
+        inst.cellGridY = gridY;
+        inst.position = GameToEnginePoint(ref.position);
+        inst.rotation = EngineQuatFromGameEuler(ref.rotation);
+
+        if (model.nif.hasCollision) {
+            BhkBodyDesc body = model.nif.collision;
+            if (IsDynamicPickupType(base->type))
+                body.dynamic = true; // loose pickups are simulated even if their NIF authors a fixed box
+            body.position = Add(inst.position, Rotate(inst.rotation, body.position));
+            body.rotation = Multiply(inst.rotation, body.rotation);
+            body.linearVelocity = Rotate(inst.rotation, body.linearVelocity);
+            body.angularVelocity = Rotate(inst.rotation, body.angularVelocity);
+            std::string spawnError;
+            const BodyId id = SpawnBhkBody(world.physics, body, spawnError);
+            if (!id.IsValid()) {
+                const std::string message = "bhk body spawn failed: " + spawnError;
+                if (world.directPlugin) {
+                    RecordModelError(world, message);
+                    ++info.skippedRefCount;
+                    continue;
+                }
+                return Fail(error, "REFR '" + ref.editorId + "': " + message);
+            }
+            inst.dynamic = body.dynamic;
+            inst.bhkCollision = true;
+            inst.body = id;
+        } else if (IsDynamicPickupType(base->type)) {
+            float mn[3] = {std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
+                           std::numeric_limits<float>::max()};
+            float mx[3] = {-std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(),
+                           -std::numeric_limits<float>::max()};
+            for (const NifVertex &v : model.nif.vertices) {
+                mn[0] = std::min(mn[0], v.px); mx[0] = std::max(mx[0], v.px);
+                mn[1] = std::min(mn[1], v.py); mx[1] = std::max(mx[1], v.py);
+                mn[2] = std::min(mn[2], v.pz); mx[2] = std::max(mx[2], v.pz);
+            }
+            const Vec3 localCenter{0.5f * (mn[0] + mx[0]), 0.5f * (mn[1] + mx[1]), 0.5f * (mn[2] + mx[2])};
+            // Jolt's default box convex radius is 0.05 m; keep every half extent above it.
+            const float minHalfExtent = 0.06f;
+            const Vec3 halfExtents{std::max(0.5f * (mx[0] - mn[0]), minHalfExtent),
+                                   std::max(0.5f * (mx[1] - mn[1]), minHalfExtent),
+                                   std::max(0.5f * (mx[2] - mn[2]), minHalfExtent)};
+            BodySettings settings;
+            settings.dynamic = true;
+            settings.position = Add(inst.position, Rotate(inst.rotation, localCenter));
+            settings.rotation = inst.rotation;
+            settings.friction = 0.6f;
+            settings.restitution = 0.05f;
+            settings.linearDamping = 0.05f;
+            settings.angularDamping = 0.2f;
+            const BodyId id = world.physics.AddBox(halfExtents, settings);
+            if (!id.IsValid()) {
+                const std::string message = "dynamic body failed: " + world.physics.GetLastError();
+                if (world.directPlugin) {
+                    RecordModelError(world, message);
+                    ++info.skippedRefCount;
+                    continue;
+                }
+                return Fail(error, "REFR '" + ref.editorId + "': " + message);
+            }
+            inst.dynamic = true;
+            inst.body = id;
+        } else {
+            BodySettings settings;
+            settings.position = inst.position;
+            settings.rotation = inst.rotation;
+            const std::vector<Vec3> positions = ModelPositions(model.nif);
+            const BodyId id = world.physics.AddTriangleMesh(positions, model.nif.indices, settings);
+            if (!id.IsValid()) {
+                const std::string message = "static mesh body failed: " + world.physics.GetLastError();
+                if (world.directPlugin) {
+                    RecordModelError(world, message);
+                    ++info.skippedRefCount;
+                    continue;
+                }
+                return Fail(error, "REFR '" + ref.editorId + "': " + message);
+            }
+            inst.dynamic = false;
+            inst.body = id;
+        }
+
+        if (inst.dynamic) {
+            const Vec3 bodyPos = world.physics.GetPosition(inst.body);
+            const Quat bodyRot = world.physics.GetRotation(inst.body);
+            inst.bodyToModelPos = Rotate(Conjugate(bodyRot), Sub(inst.position, bodyPos));
+            inst.bodyToModelRot = Multiply(Conjugate(bodyRot), inst.rotation);
+        }
+        world.cell.instances.push_back(std::move(inst));
+        ++info.resolvedRefCount;
+    }
+    return true;
+}
+
+// ---- Spawn selection ----------------------------------------------------------
+
 struct SpawnCandidate {
     float x = 0.0f;
     float z = 0.0f;
@@ -228,7 +703,11 @@ void FindSpawnPosition(GameWorld &world, Vec3 &out)
     float maxZ = -std::numeric_limits<float>::max();
     float minRefY = std::numeric_limits<float>::max();
     float maxRefY = -std::numeric_limits<float>::max();
+    bool any = false;
     for (const GameInstance &inst : world.cell.instances) {
+        if (!world.IsInActiveCell(inst) || inst.isTerrain)
+            continue;
+        any = true;
         minX = std::min(minX, inst.position.x);
         maxX = std::max(maxX, inst.position.x);
         minY = std::min(minY, inst.position.y);
@@ -240,6 +719,8 @@ void FindSpawnPosition(GameWorld &world, Vec3 &out)
             maxRefY = std::max(maxRefY, inst.position.y);
         }
     }
+    if (!any)
+        return;
     if (!(minRefY <= maxRefY)) {
         minRefY = minY;
         maxRefY = maxY;
@@ -247,10 +728,9 @@ void FindSpawnPosition(GameWorld &world, Vec3 &out)
     const Vec3 bboxCenter{0.5f * (minX + maxX), 0.5f * (minY + maxY), 0.5f * (minZ + maxZ)};
     Vec3 target = bboxCenter;
     std::vector<SpawnCandidate> candidates;
-    const EsmCell *cell = world.esm.FindCell(world.cell.editorId);
-    if (cell != nullptr && !cell->IsInterior()) {
-        const float cx = (static_cast<float>(cell->gridX) * 8192.0f + 4096.0f) * kNifGameUnitToMeters;
-        const float cy = (static_cast<float>(cell->gridY) * 8192.0f + 4096.0f) * kNifGameUnitToMeters;
+    if (world.cell.exterior) {
+        const float cx = (static_cast<float>(world.cell.gridX) * kCellUnits + kCellCenterOffset) * kNifGameUnitToMeters;
+        const float cy = (static_cast<float>(world.cell.gridY) * kCellUnits + kCellCenterOffset) * kNifGameUnitToMeters;
         const Vec3 exteriorCenter{cx, 0.0f, -cy};
         target = exteriorCenter;
         SpawnCandidate center;
@@ -264,6 +744,8 @@ void FindSpawnPosition(GameWorld &world, Vec3 &out)
     statics.reserve(world.cell.instances.size());
     std::vector<float> staticHeights;
     for (const GameInstance &inst : world.cell.instances) {
+        if (!world.IsInActiveCell(inst) || inst.isTerrain)
+            continue;
         if (!inst.dynamic && !inst.collected) {
             statics.push_back(&inst);
             staticHeights.push_back(inst.position.y);
@@ -320,14 +802,44 @@ void FindSpawnPosition(GameWorld &world, Vec3 &out)
 
 } // namespace
 
+const StreamedCell *GameWorld::FindStreamedCell(int32_t gridX, int32_t gridY) const
+{
+    for (const StreamedCell &c : streamedCells) {
+        if (c.gridX == gridX && c.gridY == gridY)
+            return &c;
+    }
+    return nullptr;
+}
+
+const StreamedCell *GameWorld::ActiveStreamedCell() const
+{
+    return FindStreamedCell(cell.gridX, cell.gridY);
+}
+
+bool GameWorld::IsInActiveCell(const GameInstance &inst) const
+{
+    if (!cell.exterior)
+        return !inst.cellExterior;
+    return inst.cellExterior && inst.cellGridX == cell.gridX && inst.cellGridY == cell.gridY;
+}
+
+void EnginePositionToCellGrid(Vec3 enginePosition, int32_t &gridX, int32_t &gridY)
+{
+    const float gameX = enginePosition.x / kNifGameUnitToMeters;
+    const float gameY = -enginePosition.z / kNifGameUnitToMeters;
+    gridX = static_cast<int32_t>(std::floor(gameX / kCellUnits));
+    gridY = static_cast<int32_t>(std::floor(gameY / kCellUnits));
+}
+
 bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::string &error,
-                   const std::string &cellOverride)
+                   const std::string &cellOverride, int32_t cellGridX, int32_t cellGridY)
 {
     error.clear();
     world.esm = EsmPlugin{};
     world.bsaArchives.clear();
     world.models.clear();
     world.cell = GameCell{};
+    world.streamedCells.clear();
     world.esmRefCount = 0;
     world.resolvedRefCount = 0;
     world.skippedRefCount = 0;
@@ -335,6 +847,9 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     world.staticBodies = 0;
     world.dynamicBodies = 0;
     world.nifWithBhk = 0;
+    world.terrainCells = 0;
+    world.placeholderNpcs = 0;
+    world.hasWater = false;
     world.player = CharacterId{};
     world.directPlugin = false;
     world.modelErrors.clear();
@@ -362,153 +877,107 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     if (!EsmReader::LoadFile(world.manifest.pluginPath, world.esm, error))
         return false;
 
+    const bool hasGridOverride = cellGridX != std::numeric_limits<int32_t>::min() &&
+                                 cellGridY != std::numeric_limits<int32_t>::min();
     const std::string wantedCell = !cellOverride.empty() ? cellOverride : world.manifest.startCell;
     const EsmCell *sourceCell = nullptr;
-    if (!wantedCell.empty()) {
-        sourceCell = world.esm.FindCell(wantedCell);
-        if (sourceCell == nullptr && !directPlugin)
-            return Fail(error, "cell '" + wantedCell + "' not found in '" + world.manifest.pluginPath + "'");
-    }
-    if (sourceCell == nullptr && !world.esm.cells.empty()) {
-        for (const EsmCell &candidate : world.esm.cells) {
-            if (!candidate.refs.empty()) {
-                sourceCell = &candidate;
-                break;
-            }
+    if (hasGridOverride) {
+        sourceCell = world.esm.FindExteriorCell(cellGridX, cellGridY);
+    } else {
+        if (!wantedCell.empty()) {
+            sourceCell = world.esm.FindCell(wantedCell);
+            if (sourceCell == nullptr && !directPlugin)
+                return Fail(error, "cell '" + wantedCell + "' not found in '" + world.manifest.pluginPath + "'");
         }
-        if (sourceCell == nullptr)
-            sourceCell = &world.esm.cells.front();
+        if (sourceCell == nullptr && !world.esm.cells.empty()) {
+            for (const EsmCell &candidate : world.esm.cells) {
+                if (!candidate.refs.empty()) {
+                    sourceCell = &candidate;
+                    break;
+                }
+            }
+            if (sourceCell == nullptr)
+                sourceCell = &world.esm.cells.front();
+        }
     }
-    if (sourceCell == nullptr)
+    if (!hasGridOverride && sourceCell == nullptr)
         return Fail(error, "plugin contains no cells");
-    world.cell.editorId = sourceCell->editorId;
-    world.cell.name = sourceCell->fullName;
+
+    const bool activeExterior = hasGridOverride ? true : (sourceCell != nullptr ? !sourceCell->IsInterior() : true);
+    const int32_t activeGridX = hasGridOverride ? cellGridX : (sourceCell != nullptr ? sourceCell->gridX : 0);
+    const int32_t activeGridY = hasGridOverride ? cellGridY : (sourceCell != nullptr ? sourceCell->gridY : 0);
 
     std::unordered_map<std::string, size_t> modelCache;
-    for (const EsmRef &ref : sourceCell->refs) {
-        ++world.esmRefCount;
-        const EsmObject *base = world.esm.FindObject(ref.baseFormId);
-        if (base == nullptr || base->modelPath.empty()) {
-            ++world.skippedRefCount;
-            ++world.skippedNoModelRefs;
-            continue;
-        }
-        size_t modelIndex = 0;
-        std::string modelError;
-        if (!LoadCachedModel(base->modelPath, world.manifest.dataDirPath, world, modelCache, modelIndex, modelError)) {
-            RecordModelError(world, modelError);
-            if (directPlugin) {
-                ++world.skippedRefCount;
-                continue;
-            }
-            return Fail(error, "REFR '" + ref.editorId + "': " + modelError);
-        }
-        modelCache[LowerAscii(base->modelPath)] = modelIndex;
-        const GameModel &model = world.models[modelIndex];
-        if (model.nif.hasCollision)
-            ++world.nifWithBhk;
-
-        GameInstance inst;
-        inst.modelIndex = modelIndex;
-        inst.refEditorId = ref.editorId;
-        inst.baseEditorId = base->editorId;
-        inst.baseType = base->type;
-        inst.position = GameToEnginePoint(ref.position);
-        inst.rotation = EngineQuatFromGameEuler(ref.rotation);
-
-        if (model.nif.hasCollision) {
-            BhkBodyDesc body = model.nif.collision;
-            if (IsDynamicPickupType(base->type))
-                body.dynamic = true; // loose pickups are simulated even if their NIF authors a fixed box
-            body.position = Add(inst.position, Rotate(inst.rotation, body.position));
-            body.rotation = Multiply(inst.rotation, body.rotation);
-            body.linearVelocity = Rotate(inst.rotation, body.linearVelocity);
-            body.angularVelocity = Rotate(inst.rotation, body.angularVelocity);
-            std::string spawnError;
-            const BodyId id = SpawnBhkBody(world.physics, body, spawnError);
-            if (!id.IsValid()) {
-                const std::string message = "bhk body spawn failed: " + spawnError;
-                if (directPlugin) {
-                    RecordModelError(world, message);
-                    ++world.skippedRefCount;
+    if (!activeExterior) {
+        StreamedCell info;
+        if (!LoadCellIntoWorld(world, sourceCell, 0, 0, false, modelCache, info, error))
+            return false;
+        world.streamedCells.push_back(info);
+        world.cell.editorId = info.editorId;
+        world.cell.name = info.name;
+        world.cell.gridX = 0;
+        world.cell.gridY = 0;
+        world.cell.exterior = false;
+        ApplyActiveCounts(world, world.streamedCells.front());
+    } else {
+        for (int32_t dy = -1; dy <= 1; ++dy) {
+            for (int32_t dx = -1; dx <= 1; ++dx) {
+                const int32_t gx = activeGridX + dx;
+                const int32_t gy = activeGridY + dy;
+                const EsmCell *c = world.esm.FindExteriorCell(gx, gy);
+                const bool hasLand = world.esm.FindLandRef(gx, gy) != nullptr;
+                if (c == nullptr && !hasLand)
                     continue;
-                }
-                return Fail(error, "REFR '" + ref.editorId + "': " + message);
+                StreamedCell info;
+                if (!LoadCellIntoWorld(world, c, gx, gy, true, modelCache, info, error))
+                    return false;
+                world.streamedCells.push_back(info);
             }
-            inst.dynamic = body.dynamic;
-            inst.bhkCollision = true;
-            inst.body = id;
-        } else if (IsDynamicPickupType(base->type)) {
-            float mn[3] = {std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
-                           std::numeric_limits<float>::max()};
-            float mx[3] = {-std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(),
-                           -std::numeric_limits<float>::max()};
-            for (const NifVertex &v : model.nif.vertices) {
-                mn[0] = std::min(mn[0], v.px); mx[0] = std::max(mx[0], v.px);
-                mn[1] = std::min(mn[1], v.py); mx[1] = std::max(mx[1], v.py);
-                mn[2] = std::min(mn[2], v.pz); mx[2] = std::max(mx[2], v.pz);
-            }
-            const Vec3 localCenter{0.5f * (mn[0] + mx[0]), 0.5f * (mn[1] + mx[1]), 0.5f * (mn[2] + mx[2])};
-            // Jolt's default box convex radius is 0.05 m; keep every half extent above it.
-            const float minHalfExtent = 0.06f;
-            const Vec3 halfExtents{std::max(0.5f * (mx[0] - mn[0]), minHalfExtent),
-                                   std::max(0.5f * (mx[1] - mn[1]), minHalfExtent),
-                                   std::max(0.5f * (mx[2] - mn[2]), minHalfExtent)};
-            BodySettings settings;
-            settings.dynamic = true;
-            settings.position = Add(inst.position, Rotate(inst.rotation, localCenter));
-            settings.rotation = inst.rotation;
-            settings.friction = 0.6f;
-            settings.restitution = 0.05f;
-            settings.linearDamping = 0.05f;
-            settings.angularDamping = 0.2f;
-            const BodyId id = world.physics.AddBox(halfExtents, settings);
-            if (!id.IsValid()) {
-                const std::string message = "dynamic body failed: " + world.physics.GetLastError();
-                if (directPlugin) {
-                    RecordModelError(world, message);
-                    ++world.skippedRefCount;
-                    continue;
-                }
-                return Fail(error, "REFR '" + ref.editorId + "': " + message);
-            }
-            inst.dynamic = true;
-            inst.body = id;
-        } else {
-            BodySettings settings;
-            settings.position = inst.position;
-            settings.rotation = inst.rotation;
-            const std::vector<Vec3> positions = ModelPositions(model.nif);
-            const BodyId id = world.physics.AddTriangleMesh(positions, model.nif.indices, settings);
-            if (!id.IsValid()) {
-                const std::string message = "static mesh body failed: " + world.physics.GetLastError();
-                if (directPlugin) {
-                    RecordModelError(world, message);
-                    ++world.skippedRefCount;
-                    continue;
-                }
-                return Fail(error, "REFR '" + ref.editorId + "': " + message);
-            }
-            inst.dynamic = false;
-            inst.body = id;
         }
-
-        if (inst.dynamic) {
-            const Vec3 bodyPos = world.physics.GetPosition(inst.body);
-            const Quat bodyRot = world.physics.GetRotation(inst.body);
-            inst.bodyToModelPos = Rotate(Conjugate(bodyRot), Sub(inst.position, bodyPos));
-            inst.bodyToModelRot = Multiply(Conjugate(bodyRot), inst.rotation);
-            ++world.dynamicBodies;
-        } else {
-            ++world.staticBodies;
+        if (world.FindStreamedCell(activeGridX, activeGridY) == nullptr) {
+            StreamedCell info;
+            info.gridX = activeGridX;
+            info.gridY = activeGridY;
+            info.exterior = true;
+            info.hasWater = true;
+            info.editorId = "Cell_" + std::to_string(activeGridX) + "_" + std::to_string(activeGridY);
+            info.name = info.editorId;
+            world.streamedCells.push_back(info);
         }
-        world.cell.instances.push_back(std::move(inst));
-        ++world.resolvedRefCount;
+        std::sort(world.streamedCells.begin(), world.streamedCells.end(),
+                  [](const StreamedCell &a, const StreamedCell &b) {
+                      if (a.gridX != b.gridX)
+                          return a.gridX < b.gridX;
+                      return a.gridY < b.gridY;
+                  });
+        const StreamedCell *active = world.FindStreamedCell(activeGridX, activeGridY);
+        if (active != nullptr) {
+            world.cell.editorId = active->editorId;
+            world.cell.name = active->name;
+            ApplyActiveCounts(world, *active);
+        }
+        world.cell.gridX = activeGridX;
+        world.cell.gridY = activeGridY;
+        world.cell.exterior = true;
     }
+    RecomputeCounters(world);
 
-    // Spawn the player above solid collision near the cell center (or the nearest static ref).
+    // Spawn the player on terrain at the cell center when available, otherwise above nearby collision.
     Vec3 spawnPosition{};
-    FindSpawnPosition(world, spawnPosition);
+    if (world.cell.exterior) {
+        const StreamedCell *active = world.ActiveStreamedCell();
+        if (active != nullptr && active->hasTerrain) {
+            const float cx =
+                (static_cast<float>(world.cell.gridX) * kCellUnits + kCellCenterOffset) * kNifGameUnitToMeters;
+            const float cy =
+                (static_cast<float>(world.cell.gridY) * kCellUnits + kCellCenterOffset) * kNifGameUnitToMeters;
+            spawnPosition = {cx, active->centerTerrainHeight + 0.05f, -cy};
+        } else {
+            FindSpawnPosition(world, spawnPosition);
+        }
+    } else {
+        FindSpawnPosition(world, spawnPosition);
+    }
     CharacterSettings character;
     character.position = spawnPosition;
     character.radius = 0.25f;
@@ -519,6 +988,90 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     world.player = world.physics.AddCharacter(character);
     if (!world.player.IsValid())
         return Fail(error, "character spawn failed: " + world.physics.GetLastError());
+    return true;
+}
+
+bool StreamExteriorWindow(GameWorld &world, int32_t centerGridX, int32_t centerGridY, bool &changed,
+                          std::string &error)
+{
+    changed = false;
+    error.clear();
+    if (!world.cell.exterior)
+        return true;
+    if (world.cell.gridX == centerGridX && world.cell.gridY == centerGridY)
+        return true;
+
+    auto inWindow = [](int32_t gx, int32_t gy, int32_t cx, int32_t cy) {
+        return std::abs(gx - cx) <= 1 && std::abs(gy - cy) <= 1;
+    };
+
+    // Unload cells outside the new 3x3 window and remove their Jolt bodies.
+    for (auto it = world.streamedCells.begin(); it != world.streamedCells.end();) {
+        if (!inWindow(it->gridX, it->gridY, centerGridX, centerGridY)) {
+            const int32_t ugx = it->gridX;
+            const int32_t ugy = it->gridY;
+            for (auto iit = world.cell.instances.begin(); iit != world.cell.instances.end();) {
+                if (iit->cellExterior && iit->cellGridX == ugx && iit->cellGridY == ugy) {
+                    if (iit->body.IsValid())
+                        world.physics.RemoveBody(iit->body);
+                    iit = world.cell.instances.erase(iit);
+                } else {
+                    ++iit;
+                }
+            }
+            it = world.streamedCells.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    PruneUnusedModels(world);
+    std::unordered_map<std::string, size_t> modelCache;
+    RebuildModelCache(world, modelCache);
+
+    // Load only the newly entered neighbor cells.
+    for (int32_t dy = -1; dy <= 1; ++dy) {
+        for (int32_t dx = -1; dx <= 1; ++dx) {
+            const int32_t gx = centerGridX + dx;
+            const int32_t gy = centerGridY + dy;
+            if (world.FindStreamedCell(gx, gy) != nullptr)
+                continue;
+            const EsmCell *c = world.esm.FindExteriorCell(gx, gy);
+            const bool hasLand = world.esm.FindLandRef(gx, gy) != nullptr;
+            if (c == nullptr && !hasLand)
+                continue;
+            StreamedCell info;
+            if (!LoadCellIntoWorld(world, c, gx, gy, true, modelCache, info, error))
+                return false;
+            world.streamedCells.push_back(info);
+        }
+    }
+    if (world.FindStreamedCell(centerGridX, centerGridY) == nullptr) {
+        StreamedCell info;
+        info.gridX = centerGridX;
+        info.gridY = centerGridY;
+        info.exterior = true;
+        info.hasWater = true;
+        info.editorId = "Cell_" + std::to_string(centerGridX) + "_" + std::to_string(centerGridY);
+        info.name = info.editorId;
+        world.streamedCells.push_back(info);
+    }
+    std::sort(world.streamedCells.begin(), world.streamedCells.end(),
+              [](const StreamedCell &a, const StreamedCell &b) {
+                  if (a.gridX != b.gridX)
+                      return a.gridX < b.gridX;
+                  return a.gridY < b.gridY;
+              });
+    const StreamedCell *active = world.FindStreamedCell(centerGridX, centerGridY);
+    if (active != nullptr) {
+        world.cell.editorId = active->editorId;
+        world.cell.name = active->name;
+        ApplyActiveCounts(world, *active);
+    }
+    world.cell.gridX = centerGridX;
+    world.cell.gridY = centerGridY;
+    world.cell.exterior = true;
+    RecomputeCounters(world);
+    changed = true;
     return true;
 }
 

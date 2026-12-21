@@ -269,6 +269,38 @@ void main() {
 }
 )GLSL";
 
+const char *kWaterVertexShader = R"GLSL(#version 330 core
+uniform mat4 uViewProj;
+uniform vec3 uCenter;
+uniform float uHalfExtent;
+uniform float uWaterY;
+out vec3 vWorldPos;
+void main() {
+    vec2 p = vec2(
+        (gl_VertexID == 1 || gl_VertexID == 4 || gl_VertexID == 5) ? 1.0 : -1.0,
+        (gl_VertexID == 2 || gl_VertexID == 3 || gl_VertexID == 5) ? 1.0 : -1.0);
+    vec3 world = vec3(uCenter.x + p.x * uHalfExtent, uWaterY, uCenter.z + p.y * uHalfExtent);
+    vWorldPos = world;
+    gl_Position = uViewProj * vec4(world, 1.0);
+}
+)GLSL";
+
+const char *kWaterFragmentShader = R"GLSL(#version 330 core
+in vec3 vWorldPos;
+uniform vec3 uCameraPos;
+uniform vec3 uWaterColor;
+uniform vec3 uFogColor;
+uniform float uFogStart;
+uniform float uFogEnd;
+out vec4 fragColor;
+void main() {
+    float dist = distance(vWorldPos, uCameraPos);
+    float fog = clamp((dist - uFogStart) / max(uFogEnd - uFogStart, 0.001), 0.0, 1.0);
+    vec3 color = mix(uWaterColor, uFogColor, fog * fog * (3.0 - 2.0 * fog));
+    fragColor = vec4(color, 0.72);
+}
+)GLSL";
+
 constexpr float kFogColor[3] = {0.66f, 0.72f, 0.80f};
 constexpr float kFogStart = 10.0f;
 constexpr float kFogEnd = 55.0f;
@@ -279,6 +311,7 @@ struct GlRenderer::Impl {
     GlApi gl;
     unsigned int litProgram = 0;
     unsigned int skyProgram = 0;
+    unsigned int waterProgram = 0;
     unsigned int skyVao = 0;
     unsigned int whiteTexture = 0;
 
@@ -287,6 +320,8 @@ struct GlRenderer::Impl {
     int uLitBones = -1, uLitSkinned = -1;
     int uSkyForward = -1, uSkyRight = -1, uSkyUp = -1, uSkyTanHalfFov = -1, uSkyAspect = -1;
     int uSkyZenith = -1, uSkyHorizon = -1, uSkyGround = -1;
+    int uWaterViewProj = -1, uWaterCenter = -1, uWaterHalfExtent = -1, uWaterY = -1, uWaterCameraPos = -1;
+    int uWaterColor = -1, uWaterFogColor = -1, uWaterFogStart = -1, uWaterFogEnd = -1;
 
     std::unordered_map<std::string, unsigned int> textureCache;
     std::string glVersion;
@@ -454,6 +489,13 @@ bool GlRenderer::Initialize(std::string &error)
         mImpl->litProgram = 0;
         return false;
     }
+    if (!mImpl->CompileProgram(kWaterVertexShader, kWaterFragmentShader, mImpl->waterProgram, error)) {
+        mImpl->gl.glDeleteProgram(mImpl->litProgram);
+        mImpl->litProgram = 0;
+        mImpl->gl.glDeleteProgram(mImpl->skyProgram);
+        mImpl->skyProgram = 0;
+        return false;
+    }
     mImpl->gl.glGenVertexArrays(1, &mImpl->skyVao);
 
     mImpl->uLitModel = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uModel");
@@ -477,6 +519,15 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uSkyZenith = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uSkyZenith");
     mImpl->uSkyHorizon = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uSkyHorizon");
     mImpl->uSkyGround = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uSkyGround");
+    mImpl->uWaterViewProj = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uViewProj");
+    mImpl->uWaterCenter = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uCenter");
+    mImpl->uWaterHalfExtent = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uHalfExtent");
+    mImpl->uWaterY = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uWaterY");
+    mImpl->uWaterCameraPos = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uCameraPos");
+    mImpl->uWaterColor = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uWaterColor");
+    mImpl->uWaterFogColor = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uFogColor");
+    mImpl->uWaterFogStart = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uFogStart");
+    mImpl->uWaterFogEnd = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uFogEnd");
 
     // 1x1 white texture for untextured ranges.
     const uint8_t white[4] = {255, 255, 255, 255};
@@ -520,6 +571,10 @@ void GlRenderer::Shutdown()
     if (mImpl->skyProgram != 0) {
         mImpl->gl.glDeleteProgram(mImpl->skyProgram);
         mImpl->skyProgram = 0;
+    }
+    if (mImpl->waterProgram != 0) {
+        mImpl->gl.glDeleteProgram(mImpl->waterProgram);
+        mImpl->waterProgram = 0;
     }
     mImpl->initialized = false;
 }
@@ -782,6 +837,27 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         drawMeshRanges(*draw.mesh);
     }
     mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
+
+    if (world.hasWater) {
+        // Exterior sea level: game z = 0 -> engine y = 0, depth-tested against terrain and refs.
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_FALSE);
+        mImpl->gl.glUseProgram(mImpl->waterProgram);
+        mImpl->gl.glUniformMatrix4fv(mImpl->uWaterViewProj, 1, GL_FALSE, viewProj.m);
+        mImpl->gl.glUniform3f(mImpl->uWaterCenter, camera.eye.x, 0.0f, camera.eye.z);
+        mImpl->gl.glUniform1f(mImpl->uWaterHalfExtent, 2048.0f);
+        mImpl->gl.glUniform1f(mImpl->uWaterY, 0.0f);
+        mImpl->gl.glUniform3f(mImpl->uWaterCameraPos, camera.eye.x, camera.eye.y, camera.eye.z);
+        mImpl->gl.glUniform3f(mImpl->uWaterColor, 0.13f, 0.34f, 0.42f);
+        mImpl->gl.glUniform3f(mImpl->uWaterFogColor, kFogColor[0], kFogColor[1], kFogColor[2]);
+        mImpl->gl.glUniform1f(mImpl->uWaterFogStart, kFogStart);
+        mImpl->gl.glUniform1f(mImpl->uWaterFogEnd, kFogEnd);
+        mImpl->gl.glBindVertexArray(mImpl->skyVao);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glDepthMask(GL_TRUE);
+        glDisable(GL_BLEND);
+    }
 
     mImpl->gl.glBindVertexArray(0);
     mImpl->gl.glUseProgram(0);

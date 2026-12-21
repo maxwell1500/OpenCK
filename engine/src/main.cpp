@@ -119,9 +119,19 @@ namespace {
             totalVertices += model.nif.vertexCount;
             totalTriangles += model.nif.triangleCount;
         }
-        std::printf("cell: %s (%s) refs=%zu resolved=%zu skipped=%zu instances=%zu\n", world.cell.editorId.c_str(),
-                    world.cell.name.c_str(), world.esmRefCount, world.resolvedRefCount, world.skippedRefCount,
-                    world.cell.instances.size());
+        std::printf("cell: %s (%s) grid=(%d,%d) refs=%zu resolved=%zu skipped=%zu instances=%zu\n",
+                    world.cell.editorId.c_str(), world.cell.name.c_str(), world.cell.gridX, world.cell.gridY,
+                    world.esmRefCount, world.resolvedRefCount, world.skippedRefCount, world.cell.instances.size());
+        size_t streamedRefs = 0, streamedResolved = 0, streamedSkipped = 0;
+        for (const openck::StreamedCell &sc : world.streamedCells) {
+            streamedRefs += sc.esmRefCount;
+            streamedResolved += sc.resolvedRefCount;
+            streamedSkipped += sc.skippedRefCount;
+        }
+        std::printf("streamed: cells=%zu terrain_cells=%zu water=%d placeholder_npcs=%zu refs=%zu resolved=%zu "
+                    "skipped=%zu\n",
+                    world.streamedCells.size(), world.terrainCells, world.hasWater ? 1 : 0, world.placeholderNpcs,
+                    streamedRefs, streamedResolved, streamedSkipped);
         std::printf("nifs: models=%zu vertices=%zu triangles=%zu bhk_instances=%zu\n", world.models.size(),
                     totalVertices, totalTriangles, world.nifWithBhk);
         std::printf("jolt: static_bodies=%zu dynamic_bodies=%zu character_spawned=%d\n", world.staticBodies,
