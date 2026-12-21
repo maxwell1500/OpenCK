@@ -46,7 +46,7 @@ bool IsSupportedObjectType(const std::string &type)
            type == "ALCH" || type == "AMMO" || type == "MISC" || type == "BOOK" || type == "INGR" || type == "LIGH" ||
            type == "ACTI" || type == "CLOT" || type == "APPA" || type == "LOCK" || type == "PROB" || type == "REPA" ||
            type == "CREA" || type == "RACE" || type == "CLAS" || type == "SKIL" || type == "FACT" || type == "SPEL" ||
-           type == "ENCH" || type == "MGEF";
+           type == "ENCH" || type == "MGEF" || type == "REGN";
 }
 
 bool IsTes3ObjectType(const std::string &type) { return IsSupportedObjectType(type); }
@@ -223,6 +223,8 @@ bool ParseTes3Cell(const uint8_t *payload, size_t size, EsmPlugin &out, uint32_t
                 sawName = true;
             } else if (std::memcmp(tag, "FNAM", 4) == 0) {
                 cell.fullName = ZString(body, subSize);
+            } else if (std::memcmp(tag, "RGNN", 4) == 0) {
+                cell.regionEditorId = ZString(body, subSize);
             } else if (std::memcmp(tag, "DATA", 4) == 0 && subSize >= 12) {
                 const uint32_t flags = LeU32(body);
                 cell.flags = static_cast<uint8_t>(flags & 0xffu);
@@ -444,6 +446,17 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                 return Fail(error, "TES3 LTEX record is missing INTV");
             out.landTextureIndex[ltex.index] = out.landTextures.size();
             out.landTextures.push_back(std::move(ltex));
+        } else if (type == "SCPT") {
+            EsmObject obj;
+            obj.formId = nextObjectFormId++;
+            obj.type = type;
+            if (!ParseMwScriptRecord(payload, recSize, obj.mwScript, error))
+                return false;
+            obj.editorId = obj.mwScript.id;
+            if (!obj.editorId.empty())
+                out.objectEditorIndex.emplace(LowerAscii(obj.editorId), out.objects.size());
+            out.objectIndex[obj.formId] = out.objects.size();
+            out.objects.push_back(std::move(obj));
         } else if (IsTes3ObjectType(type)) {
             EsmObject obj;
             obj.formId = nextObjectFormId++;
@@ -487,6 +500,19 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                         if (obj.partRefs.empty())
                             obj.partRefs.push_back(EsmPartRef{});
                         obj.partRefs.back().femaleEditorId = ZString(body, subSize);
+                    } else if (type == "REGN") {
+                        if (subSize < 4)
+                            return Fail(error, "truncated TES3 REGN CNAM subrecord");
+                        obj.region.mapColor = LeI32(body);
+                        obj.region.present = true;
+                    }
+                } else if (std::memcmp(tag, "WEAT", 4) == 0) {
+                    if (type == "REGN") {
+                        if (subSize != 8 && subSize != 10)
+                            return Fail(error, "invalid TES3 REGN WEAT subrecord size");
+                        std::memset(obj.region.weatherProbabilities, 0, sizeof(obj.region.weatherProbabilities));
+                        std::memcpy(obj.region.weatherProbabilities, body, subSize);
+                        obj.region.present = true;
                     }
                 } else if (std::memcmp(tag, "KNAM", 4) == 0) {
                     if (type == "NPC_")
@@ -876,6 +902,8 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
             }
             if (type == "CONT")
                 obj.container.present = true;
+            if (type == "REGN")
+                obj.region.present = true;
             if (!obj.editorId.empty())
                 out.objectEditorIndex.emplace(LowerAscii(obj.editorId), out.objects.size());
             out.objectIndex[obj.formId] = out.objects.size();

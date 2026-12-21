@@ -114,7 +114,8 @@ public:
                                 const std::vector<BsaReader> *bsaArchives = nullptr);
     void DestroyMesh(RenderMesh &mesh);
     void RenderFrame(const GameWorld &world, const std::vector<RenderMesh> &meshes, const RenderCamera &camera,
-                     int width, int height, const std::vector<SkinnedDraw> &skinnedDraws = {});
+                     int width, int height, const std::vector<SkinnedDraw> &skinnedDraws = {},
+                     const RenderEnvironment *environment = nullptr);
 
     const std::string &GlVersion() const;
     const std::string &GlRendererName() const;

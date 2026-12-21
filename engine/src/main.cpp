@@ -448,6 +448,16 @@ namespace {
         std::string audioStatus;
         audioInitialized = audio.Initialize(&audioStatus);
         if (audioInitialized) audio.SetMasterVolume(1.0f);
+        audio.ScanMusicLibrary(session.World().manifest.dataDirPath);
+        std::printf("audio: backend=%s music=%s\n", audio.BackendName().c_str(), audio.MusicStatus().c_str());
+        auto triggerSfx = [&](const char *relative) {
+            if (!audioInitialized)
+                return;
+            const std::string &dataDir = session.World().manifest.dataDirPath;
+            if (dataDir.empty())
+                return;
+            audio.TriggerSfx(dataDir + "/" + relative);
+        };
 
         do {
             SDL_SetMainReady();
@@ -549,18 +559,19 @@ namespace {
                 }
                 camera.aspect = dh > 0 ? float(dw) / float(dh) : 1.0f;
                 const std::vector<openck::SkinnedDraw> skinnedDraws = buildSkinnedDraws();
-                renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws);
+                const openck::RenderEnvironment screenshotEnvironment = session.CurrentEnvironment();
+                renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &screenshotEnvironment);
                 glFinish();
                 const Uint64 benchFreq = SDL_GetPerformanceFrequency();
                 const Uint64 benchStart = SDL_GetPerformanceCounter();
                 constexpr int kBenchFrames = 30;
                 for (int i = 0; i < kBenchFrames; ++i)
-                    renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws);
+                    renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &screenshotEnvironment);
                 glFinish();
                 const Uint64 benchEnd = SDL_GetPerformanceCounter();
                 const double avgFrameMs = double(benchEnd - benchStart) * 1000.0 /
                                           double(benchFreq ? benchFreq : 1) / double(kBenchFrames);
-                renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws);
+                renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &screenshotEnvironment);
                 glFinish();
                 std::vector<unsigned char> pixels(size_t(dw) * size_t(dh) * 4u);
                 glPixelStorei(GL_PACK_ALIGNMENT, 1);
@@ -674,10 +685,13 @@ namespace {
                             doQuickLoad();
                         } else if (sym == SDLK_j && uiState != UiState::Title) {
                             showJournal = !showJournal;
+                            triggerSfx("Sound/OpenCK/UI/Click");
                         } else if (sym == SDLK_TAB && uiState != UiState::Title) {
                             showCharacter = !showCharacter;
+                            triggerSfx("Sound/OpenCK/UI/Click");
                         } else if (sym == SDLK_i && uiState != UiState::Title) {
                             showInventory = !showInventory;
+                            triggerSfx("Sound/OpenCK/UI/Click");
                         } else if (uiState == UiState::Playing) {
                             if (sym == SDLK_SPACE) {
                                 jumpQueued = true;
@@ -688,17 +702,24 @@ namespace {
                                     session.EndDialogue();
                                 else
                                     session.Interact();
+                                triggerSfx("Sound/OpenCK/UI/Interact");
                             } else if (sym == SDLK_c) {
                                 std::string castError;
-                                if (!session.CastActiveSpell(&castError))
+                                if (session.CastActiveSpell(&castError))
+                                    triggerSfx("Sound/OpenCK/Combat/Cast");
+                                else
                                     session.ShowMessage("Cast failed: " + castError);
                             } else if (sym == SDLK_x) {
-                                if (session.CycleSpell(1))
+                                if (session.CycleSpell(1)) {
                                     session.ShowMessage("Spell: " + session.ActiveSpellId());
+                                    triggerSfx("Sound/OpenCK/UI/Click");
+                                }
                             } else if (sym == SDLK_t) {
                                 std::string restError;
                                 if (!session.Rest(&restError))
                                     session.ShowMessage("Rest failed: " + restError);
+                                else
+                                    triggerSfx("Sound/OpenCK/UI/Rest");
                             } else if (sym == SDLK_p) {
                                 std::string potionId;
                                 for (const auto &item : session.Items("ALCH")) {
@@ -727,6 +748,7 @@ namespace {
                             session.MeleeAttack();
                         else
                             session.FireWeapon();
+                        triggerSfx("Sound/OpenCK/Combat/Hit");
                     }
                 }
 
@@ -803,7 +825,10 @@ namespace {
                 camera.pitch = std::max(-1.5f, std::min(1.5f, pitch + session.RecoilOffset()));
                 camera.aspect = dh > 0 ? float(dw) / float(dh) : 1.0f;
                 const std::vector<openck::SkinnedDraw> skinnedDraws = buildSkinnedDraws();
-                renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws);
+                if (audioInitialized)
+                    audio.SetListenerPosition({st.position.x, st.position.y + 1.5f, st.position.z});
+                const openck::RenderEnvironment environment = session.CurrentEnvironment();
+                renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &environment);
 
                 ImGui_ImplOpenGL3_NewFrame();
                 ImGui_ImplSDL2_NewFrame();
@@ -914,6 +939,8 @@ namespace {
                                     std::string topicError;
                                     if (!session.SelectDialogueTopic(topic, &topicError))
                                         session.ShowMessage(topicError);
+                                    else
+                                        triggerSfx("Sound/OpenCK/UI/Click");
                                 }
                             }
                         }

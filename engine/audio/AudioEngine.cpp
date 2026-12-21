@@ -9,6 +9,7 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -393,6 +394,12 @@ struct AudioEngine::Impl {
     Vec3 listenerUp{0.0f, 1.0f, 0.0f};
     std::vector<Sound> sounds;
     std::vector<Voice> voices;
+    MusicLibrary music;
+    std::string musicStatus = "not scanned";
+    std::unordered_map<std::string, SoundHandle> sfxCache;
+    int sfxTriggers = 0;
+    int sfxPlayed = 0;
+    int sfxMissing = 0;
 
     void ApplyListener()
     {
@@ -699,5 +706,88 @@ void AudioEngine::SetMasterVolume(float volume)
 }
 
 float AudioEngine::MasterVolume() const { return mImpl->masterVolume; }
+
+void AudioEngine::ScanMusicLibrary(const std::string &dataDirPath)
+{
+    mImpl->music = MusicLibrary{};
+    auto scan = [](const std::filesystem::path &dir, std::vector<std::string> &out) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(dir, ec))
+            return;
+        for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code fileEc;
+            if (!it->is_regular_file(fileEc))
+                continue;
+            std::string ext = it->path().extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (ext == ".mp3")
+                out.push_back(it->path().generic_u8string());
+        }
+        std::sort(out.begin(), out.end());
+    };
+    if (!dataDirPath.empty()) {
+        const std::filesystem::path base = std::filesystem::u8path(dataDirPath);
+        scan(base / "Music" / "Explore", mImpl->music.exploreTracks);
+        scan(base / "Music" / "Battle", mImpl->music.battleTracks);
+    }
+    mImpl->musicStatus = "explore=" + std::to_string(mImpl->music.exploreTracks.size()) +
+                         " battle=" + std::to_string(mImpl->music.battleTracks.size()) +
+                         " mp3_decoder=unavailable(discovery only)";
+}
+
+const AudioEngine::MusicLibrary &AudioEngine::MusicLibraryInfo() const { return mImpl->music; }
+const std::string &AudioEngine::MusicStatus() const { return mImpl->musicStatus; }
+
+bool AudioEngine::TriggerSfx(const std::string &basePath, Vec3 position, float volume)
+{
+    ++mImpl->sfxTriggers;
+    if (!mImpl->initialized || !mImpl->hasDevice || basePath.empty())
+        return false;
+    std::error_code ec;
+    std::vector<std::filesystem::path> candidates;
+    const std::filesystem::path base = std::filesystem::u8path(basePath);
+    const std::string ext = base.extension().string();
+    if (!ext.empty()) {
+        candidates.push_back(base);
+    } else {
+        candidates.push_back(std::filesystem::path(base.u8string() + ".wav"));
+        candidates.push_back(std::filesystem::path(base.u8string() + ".ogg"));
+    }
+    std::string found;
+    for (const auto &candidate : candidates) {
+        if (std::filesystem::is_regular_file(candidate, ec)) {
+            found = candidate.u8string();
+            break;
+        }
+    }
+    if (found.empty()) {
+        ++mImpl->sfxMissing;
+        return false;
+    }
+    SoundHandle handle = 0;
+    const auto cacheIt = mImpl->sfxCache.find(found);
+    if (cacheIt != mImpl->sfxCache.end()) {
+        handle = cacheIt->second;
+    } else {
+        std::string error;
+        handle = LoadSoundFile(found, &error);
+        if (handle == 0) {
+            ++mImpl->sfxMissing;
+            return false;
+        }
+        mImpl->sfxCache[found] = handle;
+    }
+    if (Play(handle, position, volume, false) == 0) {
+        ++mImpl->sfxMissing;
+        return false;
+    }
+    ++mImpl->sfxPlayed;
+    return true;
+}
+
+int AudioEngine::SfxTriggerCount() const { return mImpl->sfxTriggers; }
+int AudioEngine::SfxPlayedCount() const { return mImpl->sfxPlayed; }
+int AudioEngine::SfxMissingCount() const { return mImpl->sfxMissing; }
 
 } // namespace openck

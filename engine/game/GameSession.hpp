@@ -53,6 +53,19 @@ struct JournalEntry {
     std::string text;
 };
 
+enum class WeatherType {
+    Clear,
+    Cloudy,
+    Foggy,
+    Overcast,
+    Rain,
+    Thunder,
+    Ashstorm,
+};
+
+const char *WeatherTypeName(WeatherType weather);
+RenderEnvironment ComputeEnvironmentLighting(float gameHour, WeatherType weather);
+
 struct ContainerPanel {
     bool active = false;
     std::string refEditorId;
@@ -153,6 +166,17 @@ public:
     bool TravelToDestination(const std::string &destination, std::string *error = nullptr);
     bool PayBounty(std::string *error = nullptr);
     bool ResistArrest(std::string *error = nullptr);
+
+    // M16 SCPT runtime, game clock, region weather and day-night environment.
+    bool ExecuteScriptSource(const std::string &source, std::string *error = nullptr);
+    bool IsRefDisabled(const std::string &refEditorId) const;
+    bool IsRefUnlocked(const std::string &refEditorId) const;
+    float GameHour() const;
+    void SetGameHour(float hour);
+    void AdvanceGameHours(float hours);
+    WeatherType CurrentWeather() const;
+    void SetWeather(WeatherType weather);
+    RenderEnvironment CurrentEnvironment() const;
 
     void SetQuestStage(const std::string &id, int stage);
     int GetQuestStage(const std::string &id) const;

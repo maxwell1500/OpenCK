@@ -4,6 +4,7 @@
 #pragma once
 
 #include "PhysicsWorld.hpp"
+#include "script/MwScript.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -224,6 +225,12 @@ struct EsmFactionRankData {
     int32_t factReputation = 0;
 };
 
+struct EsmRegionData {
+    bool present = false;
+    uint8_t weatherProbabilities[10] = {}; // Clear, Cloudy, Foggy, Overcast, Rain, Thunder, Ash, Blight, Snow, Blizzard
+    int32_t mapColor = 0;
+};
+
 struct EsmFactionData {
     bool present = false;
     int32_t attributes[2] = {};
@@ -271,6 +278,8 @@ struct EsmObject {
     EsmClassData cls;
     EsmSkillData skill;
     EsmFactionData faction;
+    EsmRegionData region;
+    MwScriptRecord mwScript;
 };
 
 struct EsmBodyPart {
@@ -303,6 +312,7 @@ struct EsmCell {
     uint32_t formId = 0;
     std::string editorId;
     std::string fullName;
+    std::string regionEditorId; // TES3 RGNN
     uint8_t flags = 0;
     int32_t gridX = 0; // TES3 exterior grid X
     int32_t gridY = 0; // TES3 exterior grid Y

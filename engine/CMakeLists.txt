@@ -164,6 +164,7 @@ add_library(openck_world STATIC
     io/EsmReader.cpp
     io/BsaReader.cpp
     io/GameManifest.cpp
+    script/MwScript.cpp
     render/ImageLoader.cpp
     render/GameWorld.cpp
     render/CharacterAssembly.cpp
@@ -255,6 +256,13 @@ if(WIN32)
     target_link_libraries(test_engine_m15 PRIVATE psapi)
 endif()
 
+add_executable(test_engine_m16 tests/test_engine_m16.cpp)
+target_compile_definitions(test_engine_m16 PRIVATE NOMINMAX)
+target_link_libraries(test_engine_m16 PRIVATE openck_game openck_world openck_anim openck_audio openck_physics openck_security)
+if(WIN32)
+    target_link_libraries(test_engine_m16 PRIVATE psapi)
+endif()
+
 if(BUILD_TESTS)
     add_test(NAME test_engine_m0 COMMAND test_engine_m0)
     add_test(NAME test_physics_jolt COMMAND test_physics_jolt)
@@ -271,4 +279,5 @@ if(BUILD_TESTS)
     add_test(NAME test_engine_m13 COMMAND test_engine_m13)
     add_test(NAME test_engine_m14 COMMAND test_engine_m14)
     add_test(NAME test_engine_m15 COMMAND test_engine_m15)
+    add_test(NAME test_engine_m16 COMMAND test_engine_m16)
 endif()

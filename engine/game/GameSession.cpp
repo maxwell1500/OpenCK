@@ -1,6 +1,7 @@
 #include "game/GameSession.hpp"
 #include "game/DialogueSystem.hpp"
 #include "render/CharacterAssembly.hpp"
+#include "script/MwScript.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -64,6 +65,47 @@ std::string TrimAscii(const std::string &s)
 Vec3 Add(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 Vec3 Sub(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 Vec3 Scale(Vec3 v, float s) { return {v.x * s, v.y * s, v.z * s}; }
+Vec3 Mix(Vec3 a, Vec3 b, float t) { return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t}; }
+
+float NormalizeHour(float hour)
+{
+    if (!std::isfinite(hour))
+        return 0.0f;
+    float out = std::fmod(hour, 24.0f);
+    if (out < 0.0f)
+        out += 24.0f;
+    return out;
+}
+
+bool ParseWeatherName(const std::string &name, WeatherType &out)
+{
+    const std::string lower = LowerAscii(name);
+    if (lower == "clear") { out = WeatherType::Clear; return true; }
+    if (lower == "cloudy") { out = WeatherType::Cloudy; return true; }
+    if (lower == "foggy") { out = WeatherType::Foggy; return true; }
+    if (lower == "overcast") { out = WeatherType::Overcast; return true; }
+    if (lower == "rain") { out = WeatherType::Rain; return true; }
+    if (lower == "thunder") { out = WeatherType::Thunder; return true; }
+    if (lower == "ashstorm" || lower == "ash") { out = WeatherType::Ashstorm; return true; }
+    return false;
+}
+
+WeatherType WeatherFromRegionIndex(int index)
+{
+    switch (index) {
+    case 0: return WeatherType::Clear;
+    case 1: return WeatherType::Cloudy;
+    case 2: return WeatherType::Foggy;
+    case 3: return WeatherType::Overcast;
+    case 4: return WeatherType::Rain;
+    case 5: return WeatherType::Thunder;
+    case 6: return WeatherType::Ashstorm;
+    case 7: return WeatherType::Ashstorm;
+    case 8: return WeatherType::Overcast;
+    case 9: return WeatherType::Ashstorm;
+    default: return WeatherType::Clear;
+    }
+}
 
 float Length(Vec3 v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); }
 
@@ -506,6 +548,103 @@ GenreMode ParseGenreMode(const std::string &genre)
     return GenreMode::Rpg;
 }
 
+const char *WeatherTypeName(WeatherType weather)
+{
+    switch (weather) {
+    case WeatherType::Clear: return "clear";
+    case WeatherType::Cloudy: return "cloudy";
+    case WeatherType::Foggy: return "foggy";
+    case WeatherType::Overcast: return "overcast";
+    case WeatherType::Rain: return "rain";
+    case WeatherType::Thunder: return "thunder";
+    case WeatherType::Ashstorm: return "ashstorm";
+    }
+    return "clear";
+}
+
+RenderEnvironment ComputeEnvironmentLighting(float gameHour, WeatherType weather)
+{
+    constexpr float kPi = 3.14159265358979323846f;
+    const float hour = NormalizeHour(gameHour);
+    const float theta = (hour - 6.0f) / 12.0f * kPi;
+    const float elevation = std::sin(theta);
+    const float horizon = std::cos(theta);
+    const float day = std::clamp((elevation + 0.18f) / 0.42f, 0.0f, 1.0f);
+    const float halfDay = std::clamp((elevation + 0.25f) / 0.50f, 0.0f, 1.0f);
+
+    RenderEnvironment env;
+    env.sunDirection = Normalize({horizon * 0.75f, elevation, 0.35f});
+    env.sunColor = Mix({0.08f, 0.10f, 0.18f}, {1.10f, 1.02f, 0.88f}, day);
+    const float sunset = std::clamp(1.0f - std::fabs(elevation) / 0.30f, 0.0f, 1.0f);
+    if (elevation > -0.08f)
+        env.sunColor = Mix(env.sunColor, {1.02f, 0.45f, 0.20f}, sunset * 0.40f * (1.0f - 0.4f * day));
+    env.ambient = Mix({0.06f, 0.08f, 0.15f}, {0.30f, 0.33f, 0.40f}, halfDay);
+    env.fogColor = Mix({0.04f, 0.06f, 0.12f}, {0.66f, 0.72f, 0.80f}, halfDay);
+    env.skyZenith = Mix({0.01f, 0.02f, 0.06f}, {0.16f, 0.30f, 0.55f}, halfDay);
+    env.groundColor = Mix({0.02f, 0.025f, 0.04f}, {0.23f, 0.23f, 0.24f}, halfDay);
+    env.waterColor = Mix({0.015f, 0.03f, 0.06f}, {0.13f, 0.34f, 0.42f}, halfDay);
+    const float nightScale = 0.25f + 0.75f * halfDay;
+
+    switch (weather) {
+    case WeatherType::Clear:
+        break;
+    case WeatherType::Cloudy:
+        env.sunColor = Scale(env.sunColor, 0.80f);
+        env.ambient = Scale(env.ambient, 0.94f);
+        env.fogColor = Mix(env.fogColor, Scale({0.52f, 0.57f, 0.63f}, nightScale), 0.30f);
+        env.skyZenith = Scale(env.skyZenith, 0.82f);
+        env.fogStart = 8.0f;
+        env.fogEnd = 50.0f;
+        break;
+    case WeatherType::Foggy:
+        env.sunColor = Scale(env.sunColor, 0.58f);
+        env.ambient = Scale(env.ambient, 0.86f);
+        env.fogColor = Mix(env.fogColor, Scale({0.60f, 0.62f, 0.64f}, nightScale), 0.78f);
+        env.skyZenith = Mix(env.skyZenith, Scale({0.42f, 0.46f, 0.50f}, nightScale), 0.55f);
+        env.fogStart = 2.0f;
+        env.fogEnd = 24.0f;
+        break;
+    case WeatherType::Overcast:
+        env.sunColor = Scale(env.sunColor, 0.48f);
+        env.ambient = Scale(env.ambient, 0.78f);
+        env.fogColor = Mix(env.fogColor, Scale({0.42f, 0.45f, 0.50f}, nightScale), 0.72f);
+        env.skyZenith = Mix(env.skyZenith, Scale({0.28f, 0.32f, 0.38f}, nightScale), 0.65f);
+        env.fogStart = 5.0f;
+        env.fogEnd = 36.0f;
+        break;
+    case WeatherType::Rain:
+        env.sunColor = Scale(env.sunColor, 0.34f);
+        env.ambient = Scale(env.ambient, 0.62f);
+        env.fogColor = Mix(env.fogColor, Scale({0.26f, 0.32f, 0.40f}, nightScale), 0.78f);
+        env.skyZenith = Mix(env.skyZenith, Scale({0.15f, 0.20f, 0.28f}, nightScale), 0.75f);
+        env.waterColor = Scale(env.waterColor, 0.75f);
+        env.fogStart = 3.0f;
+        env.fogEnd = 28.0f;
+        break;
+    case WeatherType::Thunder:
+        env.sunColor = Scale(env.sunColor, 0.22f);
+        env.ambient = Scale(env.ambient, 0.48f);
+        env.fogColor = Mix(env.fogColor, Scale({0.18f, 0.21f, 0.28f}, nightScale), 0.82f);
+        env.skyZenith = Mix(env.skyZenith, Scale({0.08f, 0.10f, 0.16f}, nightScale), 0.85f);
+        env.waterColor = Scale(env.waterColor, 0.60f);
+        env.fogStart = 2.0f;
+        env.fogEnd = 24.0f;
+        break;
+    case WeatherType::Ashstorm:
+        env.sunColor = Mix({0.22f, 0.10f, 0.05f}, {0.86f, 0.42f, 0.20f}, day);
+        env.ambient = Mix({0.10f, 0.065f, 0.04f}, {0.38f, 0.22f, 0.12f}, halfDay);
+        env.fogColor = Mix({0.09f, 0.05f, 0.03f}, {0.58f, 0.32f, 0.18f}, halfDay);
+        env.skyZenith = Mix({0.05f, 0.025f, 0.02f}, {0.24f, 0.12f, 0.07f}, halfDay);
+        env.groundColor = Mix({0.05f, 0.03f, 0.02f}, {0.26f, 0.16f, 0.10f}, halfDay);
+        env.waterColor = Mix({0.05f, 0.03f, 0.02f}, {0.20f, 0.13f, 0.08f}, halfDay);
+        env.fogStart = 1.0f;
+        env.fogEnd = 16.0f;
+        break;
+    }
+    env.skyHorizon = env.fogColor;
+    return env;
+}
+
 struct NpcEntry {
     std::string refEditorId;
     std::string baseEditorId;
@@ -575,6 +714,11 @@ struct GameSession::Impl {
     std::set<std::string> defeatedNpcs;
     std::set<std::string> collectedPickups;
     std::set<std::string> openedContainers;
+    std::set<std::string> disabledRefs;
+    std::set<std::string> unlockedRefs;
+    float gameHour = 9.0f;
+    WeatherType weather = WeatherType::Clear;
+    bool weatherManual = false;
 
     PlayerStats stats;
     RpgCharacter rpg;
@@ -600,6 +744,7 @@ struct GameSession::Impl {
 
     void RefreshItemTypes();
     void RefreshSpellbook();
+    void RefreshWeatherFromRegion(bool force);
     void InitRpgForWorld();
     void SyncDerivedStats(bool refill);
     RpgVitals ReadVitals() const;
@@ -764,51 +909,88 @@ bool GameSession::Impl::ApplyJournalStage(const std::string &id, int stage)
 
 void GameSession::Impl::RunDialogueScript(const std::string &script)
 {
-    // Small subset of Morrowind result-script commands needed by dialogue/journal flow.
-    auto nextToken = [](const std::string &line, size_t &pos) -> std::string {
-        while (pos < line.size() && std::isspace(static_cast<unsigned char>(line[pos])))
-            ++pos;
-        if (pos >= line.size())
-            return std::string();
-        if (line[pos] == '"' || line[pos] == '\'') {
-            const char quote = line[pos++];
-            const size_t start = pos;
-            while (pos < line.size() && line[pos] != quote)
-                ++pos;
-            std::string token = line.substr(start, pos - start);
-            if (pos < line.size())
-                ++pos;
-            return token;
-        }
-        const size_t start = pos;
-        while (pos < line.size() && !std::isspace(static_cast<unsigned char>(line[pos])))
-            ++pos;
-        return line.substr(start, pos - start);
+    if (script.empty())
+        return;
+    MwScriptHost host;
+    host.journal = [this](const std::string &id, int stage) {
+        ApplyJournalStage(id, stage);
+        return true;
     };
-    size_t lineStart = 0;
-    while (lineStart <= script.size()) {
-        size_t lineEnd = lineStart;
-        while (lineEnd < script.size() && script[lineEnd] != '\n' && script[lineEnd] != '\r')
-            ++lineEnd;
-        const std::string line = TrimAscii(script.substr(lineStart, lineEnd - lineStart));
-        if (!line.empty() && line[0] != ';') {
-            size_t pos = 0;
-            const std::string command = LowerAscii(nextToken(line, pos));
-            if (command == "journal") {
-                const std::string questId = nextToken(line, pos);
-                const std::string stageToken = nextToken(line, pos);
-                if (!questId.empty() && !stageToken.empty())
-                    ApplyJournalStage(questId, std::atoi(stageToken.c_str()));
-            } else if (command == "addtopic") {
-                AddKnownTopic(nextToken(line, pos));
-            } else if (command == "goodbye") {
-                dialogue.goodbye = true;
-            }
+    host.addTopic = [this](const std::string &topic) {
+        AddKnownTopic(topic);
+        return true;
+    };
+    host.messageBox = [this](const std::string &text) {
+        if (text.empty())
+            return;
+        lastMessage = text;
+        notifications.push_back(text);
+        if (notifications.size() > kMaxNotifications)
+            notifications.erase(notifications.begin());
+    };
+    host.addItem = [this](const std::string &id, int count) {
+        if (id.empty() || count <= 0)
+            return false;
+        std::string type;
+        const auto it = itemTypes.find(id);
+        if (it != itemTypes.end())
+            type = it->second;
+        else if (world != nullptr) {
+            const EsmObject *obj = world->esm.FindObjectByEditorId(id);
+            if (obj != nullptr)
+                type = obj->type;
         }
-        if (lineEnd >= script.size())
-            break;
-        lineStart = lineEnd + 1;
-    }
+        if (type.empty())
+            type = "MISC";
+        inventory[type][id] += count;
+        return true;
+    };
+    host.removeItem = [this](const std::string &id, int count) {
+        if (id.empty() || count <= 0)
+            return false;
+        for (auto &category : inventory) {
+            const auto it = category.second.find(id);
+            if (it == category.second.end())
+                continue;
+            if (it->second < count)
+                return false;
+            it->second -= count;
+            if (it->second == 0)
+                category.second.erase(it);
+            return true;
+        }
+        return false;
+    };
+    host.getItemCount = [this](const std::string &id) {
+        int total = 0;
+        for (const auto &category : inventory) {
+            const auto it = category.second.find(id);
+            if (it != category.second.end())
+                total += it->second;
+        }
+        return total;
+    };
+    host.getJournalIndex = [this](const std::string &id) {
+        const auto it = questStages.find(id);
+        return it == questStages.end() ? 0 : it->second;
+    };
+    host.menuMode = []() { return 0; };
+    host.setRefEnabled = [this](const std::string &ref, bool enabled) {
+        if (ref.empty())
+            return true;
+        if (enabled)
+            disabledRefs.erase(ref);
+        else
+            disabledRefs.insert(ref);
+        return true;
+    };
+    host.unlockRef = [this](const std::string &ref) {
+        if (!ref.empty())
+            unlockedRefs.insert(ref);
+        return true;
+    };
+    host.goodbye = [this]() { dialogue.goodbye = true; };
+    MwScript::Execute(script, host);
 }
 
 void GameSession::Impl::RefreshItemTypes()
@@ -909,6 +1091,40 @@ void GameSession::Impl::NormalizeLoadedEquipment()
         else
             ++it;
     }
+}
+
+void GameSession::Impl::RefreshWeatherFromRegion(bool force)
+{
+    if (!force && weatherManual)
+        return;
+    WeatherType selected = WeatherType::Clear;
+    if (world && world->cell.exterior) {
+        const EsmCell *cell = ActiveEsmCell();
+        if (cell != nullptr && !cell->regionEditorId.empty()) {
+            const EsmObject *region = world->esm.FindObjectByEditorId(cell->regionEditorId);
+            if (region != nullptr && region->type == "REGN" && region->region.present) {
+                int total = 0;
+                for (int i = 0; i < 10; ++i)
+                    total += region->region.weatherProbabilities[i];
+                if (total > 0) {
+                    const int hourSlot = static_cast<int>(std::floor(gameHour / 2.0f));
+                    int seed = hourSlot * 37 + cell->gridX * 11 + cell->gridY * 17;
+                    seed %= total;
+                    if (seed < 0)
+                        seed += total;
+                    int acc = 0;
+                    for (int i = 0; i < 10; ++i) {
+                        acc += region->region.weatherProbabilities[i];
+                        if (seed < acc) {
+                            selected = WeatherFromRegionIndex(i);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    weather = selected;
 }
 
 void GameSession::Impl::RefreshSpellbook()
@@ -1261,6 +1477,8 @@ bool GameSession::Impl::LoadCell(const std::string &cellId, std::string *error, 
     recoilOffset = 0.0f;
     meleeCooldown = 0.0f;
     swimming = false;
+    weatherManual = false;
+    RefreshWeatherFromRegion(true);
     ++worldRevision;
     return true;
 }
@@ -1684,6 +1902,7 @@ bool GameSession::Rest(std::string *error)
         return Fail(error, "game session is not initialized");
     if (mImpl->stats.dead)
         return Fail(error, "cannot rest while dead");
+    AdvanceGameHours(8.0f);
     bool leveled = false;
     if (mImpl->rpgRules && RpgSystem::LevelUpReady(mImpl->rpg)) {
         leveled = RpgSystem::ApplyLevelUp(mImpl->rpg);
@@ -1698,6 +1917,97 @@ bool GameSession::Rest(std::string *error)
     mImpl->stats.dead = false;
     ShowMessage(leveled ? "Rested: level up! Level " + std::to_string(mImpl->stats.level) : "Rested");
     return true;
+}
+
+bool GameSession::ExecuteScriptSource(const std::string &source, std::string *error)
+{
+    if (error != nullptr)
+        error->clear();
+    if (!IsInitialized())
+        return Fail(error, "game session is not initialized");
+    MwScriptHost host;
+    host.journal = [this](const std::string &id, int stage) {
+        SetJournalStage(id, stage);
+        return true;
+    };
+    host.addTopic = [this](const std::string &topic) {
+        mImpl->AddKnownTopic(topic);
+        return true;
+    };
+    host.messageBox = [this](const std::string &text) { ShowMessage(text); };
+    host.addItem = [this](const std::string &id, int count) { return AddItem(id, count); };
+    host.removeItem = [this](const std::string &id, int count) { return RemoveItem(id, count); };
+    host.getItemCount = [this](const std::string &id) { return ItemCount(id); };
+    host.getJournalIndex = [this](const std::string &id) { return GetJournalStage(id); };
+    host.menuMode = []() { return 0; };
+    host.setRefEnabled = [this](const std::string &ref, bool enabled) {
+        if (ref.empty())
+            return true;
+        if (enabled)
+            mImpl->disabledRefs.erase(ref);
+        else
+            mImpl->disabledRefs.insert(ref);
+        return true;
+    };
+    host.unlockRef = [this](const std::string &ref) {
+        if (!ref.empty())
+            mImpl->unlockedRefs.insert(ref);
+        return true;
+    };
+    host.goodbye = [this]() {
+        if (mImpl->dialogue.active)
+            mImpl->dialogue.goodbye = true;
+    };
+    MwScriptResult result = MwScript::Execute(source, host);
+    if (!result.ok && error != nullptr)
+        *error = result.error;
+    return result.ok;
+}
+
+bool GameSession::IsRefDisabled(const std::string &refEditorId) const
+{
+    return mImpl && mImpl->disabledRefs.count(refEditorId) != 0;
+}
+
+bool GameSession::IsRefUnlocked(const std::string &refEditorId) const
+{
+    return mImpl && mImpl->unlockedRefs.count(refEditorId) != 0;
+}
+
+float GameSession::GameHour() const { return mImpl ? mImpl->gameHour : 0.0f; }
+
+void GameSession::SetGameHour(float hour)
+{
+    if (!mImpl || !std::isfinite(hour))
+        return;
+    mImpl->gameHour = NormalizeHour(hour);
+    if (!mImpl->weatherManual)
+        mImpl->RefreshWeatherFromRegion(false);
+}
+
+void GameSession::AdvanceGameHours(float hours)
+{
+    if (!mImpl || !std::isfinite(hours))
+        return;
+    mImpl->gameHour = NormalizeHour(mImpl->gameHour + hours);
+    if (!mImpl->weatherManual)
+        mImpl->RefreshWeatherFromRegion(false);
+}
+
+WeatherType GameSession::CurrentWeather() const { return mImpl ? mImpl->weather : WeatherType::Clear; }
+
+void GameSession::SetWeather(WeatherType weather)
+{
+    if (!mImpl)
+        return;
+    mImpl->weather = weather;
+    mImpl->weatherManual = true;
+}
+
+RenderEnvironment GameSession::CurrentEnvironment() const
+{
+    return ComputeEnvironmentLighting(mImpl ? mImpl->gameHour : 12.0f,
+                                      mImpl ? mImpl->weather : WeatherType::Clear);
 }
 
 std::string GameSession::ItemType(const std::string &id) const
@@ -2445,6 +2755,13 @@ void GameSession::Update(float deltaSeconds)
         return;
     if (!Finite(deltaSeconds) || deltaSeconds < 0.0f)
         deltaSeconds = 0.0f;
+    const float prevHour = mImpl->gameHour;
+    if (deltaSeconds > 0.0f)
+        mImpl->gameHour = NormalizeHour(mImpl->gameHour + deltaSeconds / 60.0f);
+    if (!mImpl->weatherManual &&
+        static_cast<int>(std::floor(mImpl->gameHour / 2.0f)) != static_cast<int>(std::floor(prevHour / 2.0f)))
+        mImpl->RefreshWeatherFromRegion(false);
+
     if (mImpl->reloading) {
         mImpl->reloadTimer -= deltaSeconds;
         if (mImpl->reloadTimer <= 0.0f) {
@@ -2803,6 +3120,8 @@ bool GameSession::Save(const std::string &path, std::string *error)
         out << "}";
     }
     out << "},\n";
+    out << "  \"gameHour\": " << mImpl->gameHour << ",\n";
+    out << "  \"weather\": \"" << WeatherTypeName(mImpl->weather) << "\",\n";
     out << "  \"quests\": {";
     bool firstQuest = true;
     for (const auto &quest : mImpl->questStages) {
@@ -3013,6 +3332,21 @@ bool GameSession::Load(const std::string &path, std::string *error)
         }
     }
 
+    float savedGameHour = mImpl->gameHour;
+    if (const JsonValue *hourValue = root.Find("gameHour")) {
+        if (!JsonFloat(hourValue, savedGameHour) || !std::isfinite(savedGameHour) || savedGameHour < 0.0f ||
+            savedGameHour >= 24.0f)
+            return Fail(error, "save has invalid 'gameHour'");
+    }
+    bool savedHasWeather = false;
+    WeatherType savedWeather = WeatherType::Clear;
+    if (const JsonValue *weatherValue = root.Find("weather")) {
+        if (weatherValue->type != JsonValue::Type::String ||
+            !ParseWeatherName(weatherValue->string, savedWeather))
+            return Fail(error, "save has invalid 'weather'");
+        savedHasWeather = true;
+    }
+
     std::map<std::string, int> savedQuests;
     const JsonValue *questsValue = root.Find("quests");
     if (questsValue == nullptr || questsValue->type != JsonValue::Type::Object)
@@ -3173,6 +3507,14 @@ bool GameSession::Load(const std::string &path, std::string *error)
     mImpl->bounty = savedBounty;
     mImpl->containerContents = std::move(savedContainerContents);
     mImpl->openContainer = ContainerPanel{};
+    mImpl->gameHour = NormalizeHour(savedGameHour);
+    if (savedHasWeather) {
+        mImpl->weather = savedWeather;
+        mImpl->weatherManual = true;
+    } else {
+        mImpl->weatherManual = false;
+        mImpl->RefreshWeatherFromRegion(true);
+    }
     mImpl->questStages = std::move(savedQuests);
     mImpl->journalEntries = std::move(savedJournal);
     if (savedHasRpg) {

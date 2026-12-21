@@ -301,10 +301,6 @@ void main() {
 }
 )GLSL";
 
-constexpr float kFogColor[3] = {0.66f, 0.72f, 0.80f};
-constexpr float kFogStart = 10.0f;
-constexpr float kFogEnd = 55.0f;
-
 } // namespace
 
 struct GlRenderer::Impl {
@@ -768,10 +764,12 @@ void GlRenderer::DestroyMesh(RenderMesh &mesh)
 }
 
 void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMesh> &meshes, const RenderCamera &camera,
-                             int width, int height, const std::vector<SkinnedDraw> &skinnedDraws)
+                             int width, int height, const std::vector<SkinnedDraw> &skinnedDraws,
+                             const RenderEnvironment *environment)
 {
     if (!mImpl->initialized || width <= 0 || height <= 0)
         return;
+    const RenderEnvironment env = environment != nullptr ? *environment : RenderEnvironment{};
     const float aspect = height > 0 ? float(width) / float(height) : 1.0f;
     const float fovY = camera.fovY;
     const Vec3 forward = ForwardFromYawPitch(camera.yaw, camera.pitch);
@@ -779,7 +777,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     const Vec3 up = Normalize(Cross(right, forward));
 
     glViewport(0, 0, width, height);
-    glClearColor(kFogColor[0], kFogColor[1], kFogColor[2], 1.0f);
+    glClearColor(env.fogColor.x, env.fogColor.y, env.fogColor.z, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     // Sky gradient.
@@ -791,9 +789,9 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     mImpl->gl.glUniform3f(mImpl->uSkyUp, up.x, up.y, up.z);
     mImpl->gl.glUniform1f(mImpl->uSkyTanHalfFov, std::tan(fovY * 0.5f));
     mImpl->gl.glUniform1f(mImpl->uSkyAspect, aspect);
-    mImpl->gl.glUniform3f(mImpl->uSkyZenith, 0.16f, 0.30f, 0.55f);
-    mImpl->gl.glUniform3f(mImpl->uSkyHorizon, kFogColor[0], kFogColor[1], kFogColor[2]);
-    mImpl->gl.glUniform3f(mImpl->uSkyGround, 0.23f, 0.23f, 0.24f);
+    mImpl->gl.glUniform3f(mImpl->uSkyZenith, env.skyZenith.x, env.skyZenith.y, env.skyZenith.z);
+    mImpl->gl.glUniform3f(mImpl->uSkyHorizon, env.skyHorizon.x, env.skyHorizon.y, env.skyHorizon.z);
+    mImpl->gl.glUniform3f(mImpl->uSkyGround, env.groundColor.x, env.groundColor.y, env.groundColor.z);
     mImpl->gl.glBindVertexArray(mImpl->skyVao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
@@ -807,13 +805,13 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     mImpl->gl.glUseProgram(mImpl->litProgram);
     mImpl->gl.glUniformMatrix4fv(mImpl->uLitViewProj, 1, GL_FALSE, viewProj.m);
     mImpl->gl.glUniform3f(mImpl->uLitCameraPos, camera.eye.x, camera.eye.y, camera.eye.z);
-    const Vec3 sunDir = Normalize({0.35f, 0.80f, 0.45f});
+    const Vec3 sunDir = Normalize(env.sunDirection);
     mImpl->gl.glUniform3f(mImpl->uLitSunDir, sunDir.x, sunDir.y, sunDir.z);
-    mImpl->gl.glUniform3f(mImpl->uLitSunColor, 1.10f, 1.02f, 0.88f);
-    mImpl->gl.glUniform3f(mImpl->uLitAmbient, 0.30f, 0.33f, 0.40f);
-    mImpl->gl.glUniform3f(mImpl->uLitFogColor, kFogColor[0], kFogColor[1], kFogColor[2]);
-    mImpl->gl.glUniform1f(mImpl->uLitFogStart, kFogStart);
-    mImpl->gl.glUniform1f(mImpl->uLitFogEnd, kFogEnd);
+    mImpl->gl.glUniform3f(mImpl->uLitSunColor, env.sunColor.x, env.sunColor.y, env.sunColor.z);
+    mImpl->gl.glUniform3f(mImpl->uLitAmbient, env.ambient.x, env.ambient.y, env.ambient.z);
+    mImpl->gl.glUniform3f(mImpl->uLitFogColor, env.fogColor.x, env.fogColor.y, env.fogColor.z);
+    mImpl->gl.glUniform1f(mImpl->uLitFogStart, env.fogStart);
+    mImpl->gl.glUniform1f(mImpl->uLitFogEnd, env.fogEnd);
     mImpl->gl.glUniform1i(mImpl->uLitDiffuse, 0);
     mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
     mImpl->gl.glActiveTexture(GL_TEXTURE0);
@@ -872,10 +870,10 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         mImpl->gl.glUniform1f(mImpl->uWaterHalfExtent, 2048.0f);
         mImpl->gl.glUniform1f(mImpl->uWaterY, 0.0f);
         mImpl->gl.glUniform3f(mImpl->uWaterCameraPos, camera.eye.x, camera.eye.y, camera.eye.z);
-        mImpl->gl.glUniform3f(mImpl->uWaterColor, 0.13f, 0.34f, 0.42f);
-        mImpl->gl.glUniform3f(mImpl->uWaterFogColor, kFogColor[0], kFogColor[1], kFogColor[2]);
-        mImpl->gl.glUniform1f(mImpl->uWaterFogStart, kFogStart);
-        mImpl->gl.glUniform1f(mImpl->uWaterFogEnd, kFogEnd);
+        mImpl->gl.glUniform3f(mImpl->uWaterColor, env.waterColor.x, env.waterColor.y, env.waterColor.z);
+        mImpl->gl.glUniform3f(mImpl->uWaterFogColor, env.fogColor.x, env.fogColor.y, env.fogColor.z);
+        mImpl->gl.glUniform1f(mImpl->uWaterFogStart, env.fogStart);
+        mImpl->gl.glUniform1f(mImpl->uWaterFogEnd, env.fogEnd);
         mImpl->gl.glBindVertexArray(mImpl->skyVao);
         glDrawArrays(GL_TRIANGLES, 0, 6);
         glDepthMask(GL_TRUE);

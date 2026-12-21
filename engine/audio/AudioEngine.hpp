@@ -48,6 +48,20 @@ public:
     const std::string &BackendName() const;
     const std::string &LastError() const;
 
+    struct MusicLibrary {
+        std::vector<std::string> exploreTracks;
+        std::vector<std::string> battleTracks;
+    };
+    // Discovers Data Files/Music/{Explore,Battle}/*.mp3 without needing a decoder/device.
+    void ScanMusicLibrary(const std::string &dataDirPath);
+    const MusicLibrary &MusicLibraryInfo() const;
+    const std::string &MusicStatus() const;
+    // Optional WAV/OGG SFX hook: basePath or basePath + .wav/.ogg. Graceful false when unavailable.
+    bool TriggerSfx(const std::string &basePath, Vec3 position = {}, float volume = 1.0f);
+    int SfxTriggerCount() const;
+    int SfxPlayedCount() const;
+    int SfxMissingCount() const;
+
     void SetListenerPosition(Vec3 position);
     void SetListenerOrientation(Vec3 forward, Vec3 up);
 

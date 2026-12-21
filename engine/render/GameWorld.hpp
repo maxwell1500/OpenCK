@@ -21,6 +21,19 @@
 
 namespace openck {
 
+struct RenderEnvironment {
+    Vec3 sunDirection{0.35f, 0.80f, 0.45f};
+    Vec3 sunColor{1.10f, 1.02f, 0.88f};
+    Vec3 ambient{0.30f, 0.33f, 0.40f};
+    Vec3 fogColor{0.66f, 0.72f, 0.80f};
+    float fogStart = 10.0f;
+    float fogEnd = 55.0f;
+    Vec3 skyZenith{0.16f, 0.30f, 0.55f};
+    Vec3 skyHorizon{0.66f, 0.72f, 0.80f};
+    Vec3 groundColor{0.23f, 0.23f, 0.24f};
+    Vec3 waterColor{0.13f, 0.34f, 0.42f};
+};
+
 struct GameModel {
     std::string path;         // resolved absolute path
     std::string relativePath; // MODL path from ESM
