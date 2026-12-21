@@ -612,6 +612,9 @@ namespace {
             bool jumpQueued = false;
             bool showJournal = false;
             bool showCharacter = false;
+            bool showInventory = false;
+            bool showBarterWindow = false;
+            bool showTravelWindow = false;
             bool relativeMouse = false;
             double accumulator = 0.0;
             Uint64 freq = SDL_GetPerformanceFrequency();
@@ -673,6 +676,8 @@ namespace {
                             showJournal = !showJournal;
                         } else if (sym == SDLK_TAB && uiState != UiState::Title) {
                             showCharacter = !showCharacter;
+                        } else if (sym == SDLK_i && uiState != UiState::Title) {
+                            showInventory = !showInventory;
                         } else if (uiState == UiState::Playing) {
                             if (sym == SDLK_SPACE) {
                                 jumpQueued = true;
@@ -883,7 +888,7 @@ namespace {
                         ImGui::Separator();
                         for (const std::string &note : notes) ImGui::TextUnformatted(note.c_str());
                     }
-                    ImGui::TextDisabled("WASD move | LMB attack | E interact | R reload | C cast | X spell | T rest | P potion | J journal | Tab character | Esc pause");
+                    ImGui::TextDisabled("WASD move | LMB attack | R reload | E interact | C cast | X spell | T rest | P potion | J journal | I inventory | Tab character | Esc pause");
                     ImGui::End();
 
                     if (session.Dialogue().active && uiState == UiState::Playing) {
@@ -912,11 +917,226 @@ namespace {
                                 }
                             }
                         }
+                        if (session.DialogueCanBarter()) {
+                            if (ImGui::Button("Barter"))
+                                showBarterWindow = !showBarterWindow;
+                            if (session.DialogueHasTravel())
+                                ImGui::SameLine();
+                        }
+                        if (session.DialogueHasTravel()) {
+                            if (ImGui::Button("Travel"))
+                                showTravelWindow = !showTravelWindow;
+                        }
+                        if (session.DialogueIsGuard() && session.Bounty() > 0) {
+                            ImGui::Separator();
+                            ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.35f, 1.0f), "Bounty: %d gold",
+                                               session.Bounty());
+                            if (ImGui::Button("Pay Bounty")) {
+                                std::string bountyError;
+                                if (!session.PayBounty(&bountyError))
+                                    session.ShowMessage(bountyError);
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::Button("Resist Arrest")) {
+                                std::string arrestError;
+                                if (!session.ResistArrest(&arrestError))
+                                    session.ShowMessage(arrestError);
+                            }
+                        }
                         ImGui::Separator();
                         if (ImGui::Button("End conversation (E)"))
                             session.EndDialogue();
                         ImGui::End();
                     }
+                }
+
+                if (showInventory && uiState != UiState::Title) {
+                    ImGui::SetNextWindowPos(ImVec2(14.0f, 300.0f), ImGuiCond_FirstUseEver);
+                    ImGui::SetNextWindowSize(ImVec2(430.0f, 470.0f), ImGuiCond_FirstUseEver);
+                    ImGui::Begin("Inventory & Equipment (I)", &showInventory, ImGuiWindowFlags_NoCollapse);
+                    const auto itemName = [&world](const std::string &id) {
+                        const openck::EsmObject *obj = world.esm.FindObjectByEditorId(id);
+                        return obj != nullptr && !obj->fullName.empty() ? obj->fullName : id;
+                    };
+                    ImGui::Text("Gold: %d", session.PlayerGold());
+                    ImGui::Text("Weight: %.1f / %.1f", session.CurrentWeight(), session.MaxEncumbrance());
+                    const float loadFraction = session.MaxEncumbrance() > 0.0f
+                                                   ? session.CurrentWeight() / session.MaxEncumbrance()
+                                                   : 0.0f;
+                    ImGui::ProgressBar(std::max(0.0f, std::min(1.0f, loadFraction)), ImVec2(300.0f, 14.0f));
+                    if (ImGui::CollapsingHeader("Equipped", ImGuiTreeNodeFlags_DefaultOpen)) {
+                        bool anyEquipped = false;
+                        for (const std::string &slot : openck::EconomySystem::AllEquipSlots()) {
+                            const std::string &equipped = session.Equipped(slot);
+                            if (equipped.empty())
+                                continue;
+                            anyEquipped = true;
+                            ImGui::Text("%s: %s", openck::EconomySystem::SlotDisplayName(slot),
+                                        itemName(equipped).c_str());
+                            ImGui::SameLine();
+                            if (ImGui::Button(("Unequip##" + slot).c_str()))
+                                session.Unequip(slot);
+                        }
+                        if (!anyEquipped)
+                            ImGui::TextDisabled("Nothing equipped");
+                    }
+                    if (ImGui::CollapsingHeader("Inventory", ImGuiTreeNodeFlags_DefaultOpen)) {
+                        static const char *kCategories[] = {"WEAP", "ARMO", "CLOT", "ALCH", "MISC", "BOOK",
+                                                            "INGR", "LOCK", "PROB", "REPA", "AMMO", "LIGH",
+                                                            "APPA"};
+                        bool anyItems = false;
+                        for (const char *category : kCategories) {
+                            const std::map<std::string, int> items = session.Items(category);
+                            for (const auto &item : items) {
+                                if (item.second <= 0)
+                                    continue;
+                                anyItems = true;
+                                ImGui::Text("%s x%d (%.1f, %d gold)", itemName(item.first).c_str(), item.second,
+                                            session.ItemWeight(item.first), session.ItemValue(item.first));
+                                const std::string equipSlot = session.EquipSlotForItem(item.first);
+                                const std::string categoryName(category);
+                                const std::string buttonSuffix = "##" + categoryName + item.first;
+                                ImGui::SameLine();
+                                if (!equipSlot.empty()) {
+                                    if (session.Equipped(equipSlot) == item.first) {
+                                        if (ImGui::Button(("Unequip" + buttonSuffix).c_str()))
+                                            session.Unequip(equipSlot);
+                                    } else {
+                                        if (ImGui::Button(("Equip" + buttonSuffix).c_str()))
+                                            session.Equip(item.first);
+                                    }
+                                    ImGui::SameLine();
+                                }
+                                if (categoryName == "ALCH") {
+                                    if (ImGui::Button(("Use" + buttonSuffix).c_str())) {
+                                        std::string potionError;
+                                        if (!session.UsePotion(item.first, &potionError))
+                                            session.ShowMessage(potionError);
+                                    }
+                                    ImGui::SameLine();
+                                }
+                                if (ImGui::Button(("Drop" + buttonSuffix).c_str())) {
+                                    const int dropped = item.second;
+                                    if (session.RemoveItem(item.first, dropped))
+                                        session.ShowMessage("Dropped " + itemName(item.first) + " x" +
+                                                            std::to_string(dropped));
+                                }
+                            }
+                        }
+                        if (!anyItems)
+                            ImGui::TextDisabled("Inventory is empty");
+                    }
+                    ImGui::End();
+                }
+
+                if (session.OpenContainer().active && uiState != UiState::Title) {
+                    ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always,
+                                            ImVec2(0.5f, 0.5f));
+                    ImGui::SetNextWindowSize(ImVec2(440.0f, 320.0f), ImGuiCond_Always);
+                    ImGui::SetNextWindowBgAlpha(0.92f);
+                    ImGui::Begin("Container", nullptr,
+                                 ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
+                    const openck::ContainerPanel &panel = session.OpenContainer();
+                    ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.55f, 1.0f), "%s", panel.name.c_str());
+                    if (panel.maxWeight > 0.0f)
+                        ImGui::TextDisabled("Max weight: %.0f", panel.maxWeight);
+                    ImGui::Separator();
+                    const std::map<std::string, int> items = panel.items;
+                    if (items.empty()) {
+                        ImGui::TextDisabled("Container is empty");
+                    } else {
+                        for (const auto &item : items) {
+                            const openck::EsmObject *obj = world.esm.FindObjectByEditorId(item.first);
+                            const std::string label = obj != nullptr && !obj->fullName.empty() ? obj->fullName
+                                                                                               : item.first;
+                            ImGui::Text("%s x%d (%.1f, %d gold)", label.c_str(), item.second,
+                                        session.ItemWeight(item.first), session.ItemValue(item.first));
+                            ImGui::SameLine();
+                            if (ImGui::Button(("Take##" + item.first).c_str())) {
+                                std::string takeError;
+                                if (!session.TakeContainerItem(item.first, -1, &takeError))
+                                    session.ShowMessage(takeError);
+                            }
+                        }
+                    }
+                    ImGui::Separator();
+                    if (ImGui::Button("Take All"))
+                        session.TakeAllContainerItems();
+                    ImGui::SameLine();
+                    if (ImGui::Button("Close (E)"))
+                        session.CloseContainer();
+                    ImGui::End();
+                }
+
+                if (showBarterWindow && session.Dialogue().active && session.DialogueCanBarter()) {
+                    ImGui::SetNextWindowPos(ImVec2(display.x - 480.0f, 140.0f), ImGuiCond_FirstUseEver);
+                    ImGui::SetNextWindowSize(ImVec2(460.0f, 420.0f), ImGuiCond_FirstUseEver);
+                    ImGui::Begin("Barter", &showBarterWindow, ImGuiWindowFlags_NoCollapse);
+                    ImGui::Text("Player gold: %d   Merchant gold: %d", session.PlayerGold(),
+                                session.MerchantGold());
+                    ImGui::Separator();
+                    if (ImGui::CollapsingHeader("Merchant Stock", ImGuiTreeNodeFlags_DefaultOpen)) {
+                        const std::map<std::string, int> stock = session.MerchantStock();
+                        if (stock.empty())
+                            ImGui::TextDisabled("No stock");
+                        for (const auto &item : stock) {
+                            const openck::EsmObject *obj = world.esm.FindObjectByEditorId(item.first);
+                            const std::string label = obj != nullptr && !obj->fullName.empty() ? obj->fullName
+                                                                                               : item.first;
+                            const int price = session.DialogueBuyPrice(item.first);
+                            ImGui::Text("%s x%d - %d gold", label.c_str(), item.second, std::max(0, price));
+                            ImGui::SameLine();
+                            if (ImGui::Button(("Buy##" + item.first).c_str())) {
+                                std::string buyError;
+                                if (!session.BuyFromMerchant(item.first, 1, &buyError))
+                                    session.ShowMessage(buyError);
+                            }
+                        }
+                    }
+                    if (ImGui::CollapsingHeader("Sell Inventory", ImGuiTreeNodeFlags_DefaultOpen)) {
+                        static const char *kCategories[] = {"WEAP", "ARMO", "CLOT", "ALCH", "MISC", "BOOK",
+                                                            "INGR", "LOCK", "PROB", "REPA", "AMMO"};
+                        for (const char *category : kCategories) {
+                            const std::map<std::string, int> items = session.Items(category);
+                            for (const auto &item : items) {
+                                if (item.second <= 0)
+                                    continue;
+                                const openck::EsmObject *obj = world.esm.FindObjectByEditorId(item.first);
+                                const std::string label = obj != nullptr && !obj->fullName.empty()
+                                                              ? obj->fullName
+                                                              : item.first;
+                                const int price = session.DialogueSellPrice(item.first);
+                                ImGui::Text("%s x%d - %d gold", label.c_str(), item.second,
+                                            std::max(0, price));
+                                ImGui::SameLine();
+                                if (price >= 0 && ImGui::Button(("Sell##" + item.first).c_str())) {
+                                    std::string sellError;
+                                    if (!session.SellToMerchant(item.first, 1, &sellError))
+                                        session.ShowMessage(sellError);
+                                }
+                            }
+                        }
+                    }
+                    ImGui::End();
+                }
+
+                if (showTravelWindow && session.Dialogue().active && session.DialogueHasTravel()) {
+                    ImGui::SetNextWindowPos(ImVec2(display.x - 460.0f, 140.0f), ImGuiCond_FirstUseEver);
+                    ImGui::SetNextWindowSize(ImVec2(360.0f, 280.0f), ImGuiCond_FirstUseEver);
+                    ImGui::Begin("Travel", &showTravelWindow, ImGuiWindowFlags_NoCollapse);
+                    const std::vector<std::string> destinations = session.TravelDestinations();
+                    for (const std::string &destination : destinations) {
+                        if (ImGui::Button(destination.c_str())) {
+                            std::string travelError;
+                            if (!session.TravelToDestination(destination, &travelError)) {
+                                session.ShowMessage("Travel failed: " + travelError);
+                            } else {
+                                showTravelWindow = false;
+                                showBarterWindow = false;
+                            }
+                        }
+                    }
+                    ImGui::End();
                 }
 
                 if (showJournal && uiState != UiState::Title) {
@@ -1100,6 +1320,7 @@ namespace {
                     if (ImGui::Button("Quick Save (F5)", ImVec2(280.0f, 34.0f))) doQuickSave();
                     if (ImGui::Button("Quick Load (F9)", ImVec2(280.0f, 34.0f))) doQuickLoad();
                     if (ImGui::Button("Journal (J)", ImVec2(280.0f, 34.0f))) showJournal = !showJournal;
+                    if (ImGui::Button("Inventory (I)", ImVec2(280.0f, 34.0f))) showInventory = !showInventory;
                     if (ImGui::Button("Character / Spells (Tab)", ImVec2(280.0f, 34.0f)))
                         showCharacter = !showCharacter;
                     if (ImGui::CollapsingHeader("Settings", ImGuiTreeNodeFlags_DefaultOpen)) {

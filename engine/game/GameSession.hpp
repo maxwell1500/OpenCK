@@ -3,6 +3,7 @@
 
 #include "ai/NavMesh.hpp"
 #include "ai/NpcAgent.hpp"
+#include "game/EconomySystem.hpp"
 #include "game/RpgSystem.hpp"
 #include "render/GameWorld.hpp"
 
@@ -50,6 +51,15 @@ struct JournalEntry {
     std::string questId;
     int stage = 0;
     std::string text;
+};
+
+struct ContainerPanel {
+    bool active = false;
+    std::string refEditorId;
+    std::string baseEditorId;
+    std::string name;
+    float maxWeight = 0.0f;
+    std::map<std::string, int> items;
 };
 
 struct NpcSnapshot {
@@ -111,8 +121,38 @@ public:
     int CategoryCount(const std::string &type) const;
     const std::map<std::string, int> &Items(const std::string &type) const;
     std::string ItemType(const std::string &id) const;
+    float ItemWeight(const std::string &id) const;
+    int ItemValue(const std::string &id) const;
+    float CurrentWeight() const;
+    float MaxEncumbrance() const;
+    int PlayerGold() const;
+    void SetPlayerGold(int gold);
     bool Equip(const std::string &id);
+    bool Unequip(const std::string &slot);
+    std::string EquipSlotForItem(const std::string &id) const;
     const std::string &Equipped(const std::string &slot) const;
+    const std::map<std::string, std::string> &Equipment() const;
+
+    // M15 container loot, barter/travel, crime/bounty.
+    const ContainerPanel &OpenContainer() const;
+    bool TakeContainerItem(const std::string &itemId, int count = -1, std::string *error = nullptr);
+    bool TakeAllContainerItems();
+    bool CloseContainer();
+    int Bounty() const;
+    void AddBounty(int amount, const std::string &reason = std::string());
+    bool DialogueIsGuard() const;
+    bool DialogueCanBarter() const;
+    bool DialogueHasTravel() const;
+    const std::map<std::string, int> &MerchantStock() const;
+    int MerchantGold() const;
+    int DialogueBuyPrice(const std::string &itemId) const;
+    int DialogueSellPrice(const std::string &itemId) const;
+    bool BuyFromMerchant(const std::string &itemId, int count = 1, std::string *error = nullptr);
+    bool SellToMerchant(const std::string &itemId, int count = 1, std::string *error = nullptr);
+    const std::vector<std::string> &TravelDestinations() const;
+    bool TravelToDestination(const std::string &destination, std::string *error = nullptr);
+    bool PayBounty(std::string *error = nullptr);
+    bool ResistArrest(std::string *error = nullptr);
 
     void SetQuestStage(const std::string &id, int stage);
     int GetQuestStage(const std::string &id) const;

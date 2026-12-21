@@ -110,6 +110,12 @@ bool IsPickupType(const std::string &type)
     return type == "WEAP" || type == "ARMO" || type == "ALCH" || type == "AMMO";
 }
 
+bool IsInventoryType(const std::string &type)
+{
+    return IsPickupType(type) || type == "MISC" || type == "BOOK" || type == "INGR" || type == "CLOT" ||
+           type == "LOCK" || type == "PROB" || type == "REPA" || type == "LIGH" || type == "APPA";
+}
+
 bool IsInteractableType(const std::string &type)
 {
     return type == "NPC_" || type == "DOOR" || type == "CONT" || IsPickupType(type);
@@ -523,6 +529,8 @@ struct NpcEntry {
     float maxFatigue = 100.0f;
     float fatigue = 100.0f;
     bool alive = true;
+    bool hostile = false;
+    bool assaultReported = false;
 };
 
 Vec3 NpcPosition(const NpcEntry &entry)
@@ -554,6 +562,15 @@ struct GameSession::Impl {
     std::map<std::string, int> questStages;
     std::vector<JournalEntry> journalEntries;
     std::vector<std::string> knownTopics;
+    int playerGold = 0;
+    int bounty = 0;
+    std::map<std::string, std::map<std::string, int>> containerContents;
+    ContainerPanel openContainer;
+    std::map<std::string, std::map<std::string, int>> merchantStocks;
+    std::map<std::string, int> merchantGold;
+    int dialogueServices = 0;
+    std::vector<std::string> dialogueTravelNames;
+    std::vector<EsmTransportDest> dialogueTravelDests;
     DialogueSystem dialogueSystem;
     std::set<std::string> defeatedNpcs;
     std::set<std::string> collectedPickups;
@@ -590,6 +607,12 @@ struct GameSession::Impl {
     const EsmObject *ActiveSpellObject() const;
     void PickDefaultSpell();
     int AddSkillUseInternal(int skillIndex, float amount);
+    const EsmRef *FindActiveRef(const std::string &refEditorId) const;
+    bool HasWitness(Vec3 position, float radius, int excludeNpcIndex = -1) const;
+    const EsmObject *CurrentDialogueBase() const;
+    void EnsureMerchantState(const std::string &refEditorId, const EsmObject *base);
+    BarterContext MakeBarterContext(const EsmObject *base) const;
+    void NormalizeLoadedEquipment();
     void UpdateSwimming();
     const EsmCell *ActiveEsmCell() const;
     DialogueActor MakeDialogueActor(const NpcEntry &npc) const;
@@ -794,8 +817,97 @@ void GameSession::Impl::RefreshItemTypes()
     if (!world)
         return;
     for (const EsmObject &obj : world->esm.objects) {
-        if (IsPickupType(obj.type))
+        if (IsInventoryType(obj.type))
             itemTypes[obj.editorId] = obj.type;
+    }
+}
+
+const EsmRef *GameSession::Impl::FindActiveRef(const std::string &refEditorId) const
+{
+    const EsmCell *cell = ActiveEsmCell();
+    if (cell == nullptr)
+        return nullptr;
+    for (const EsmRef &ref : cell->refs) {
+        if (ref.editorId == refEditorId)
+            return &ref;
+    }
+    return nullptr;
+}
+
+bool GameSession::Impl::HasWitness(Vec3 position, float radius, int excludeNpcIndex) const
+{
+    for (size_t i = 0; i < npcs.size(); ++i) {
+        if (static_cast<int>(i) == excludeNpcIndex || !npcs[i].alive)
+            continue;
+        if (Length(Sub(NpcPosition(npcs[i]), position)) <= radius)
+            return true;
+    }
+    return false;
+}
+
+const EsmObject *GameSession::Impl::CurrentDialogueBase() const
+{
+    if (!world || !dialogue.active || dialogue.npcRefEditorId.empty())
+        return nullptr;
+    const auto it = npcByRef.find(dialogue.npcRefEditorId);
+    if (it == npcByRef.end() || it->second >= npcs.size())
+        return nullptr;
+    return world->esm.FindObjectByEditorId(npcs[it->second].baseEditorId);
+}
+
+void GameSession::Impl::EnsureMerchantState(const std::string &refEditorId, const EsmObject *base)
+{
+    if (merchantStocks.find(refEditorId) != merchantStocks.end())
+        return;
+    std::map<std::string, int> stock;
+    if (base != nullptr) {
+        for (const EsmNpcItem &item : base->inventory) {
+            if (item.count > 0 && !item.itemEditorId.empty())
+                stock[item.itemEditorId] += item.count;
+        }
+    }
+    merchantStocks[refEditorId] = std::move(stock);
+    merchantGold[refEditorId] = base != nullptr ? std::max(0, base->npcGold) : 0;
+}
+
+BarterContext GameSession::Impl::MakeBarterContext(const EsmObject *base) const
+{
+    BarterContext context;
+    context.disposition = base != nullptr && base->npcDisposition >= 0 ? base->npcDisposition : 50;
+    context.mercantile =
+        static_cast<int>(std::lround(RpgSystem::EffectiveSkill(rpg, RpgSkillMercantile)));
+    context.luck = static_cast<int>(std::lround(RpgSystem::EffectiveAttribute(rpg, RpgAttrLuck)));
+    context.personality =
+        static_cast<int>(std::lround(RpgSystem::EffectiveAttribute(rpg, RpgAttrPersonality)));
+    context.fatigueTerm = RpgSystem::FatigueTerm(stats.stamina, stats.maxStamina);
+    context.merchantMercantile = 0;
+    context.merchantLuck = 40;
+    context.merchantPersonality = 40;
+    context.merchantFatigueTerm = 1.0f;
+    return context;
+}
+
+void GameSession::Impl::NormalizeLoadedEquipment()
+{
+    if (!world)
+        return;
+    const auto weaponLegacy = equipment.find("WEAP");
+    if (weaponLegacy != equipment.end() && !weaponLegacy->second.empty() &&
+        equipment.find("weapon") == equipment.end()) {
+        equipment["weapon"] = weaponLegacy->second;
+    }
+    const auto armorLegacy = equipment.find("ARMO");
+    if (armorLegacy != equipment.end() && !armorLegacy->second.empty()) {
+        const std::string slot =
+            EconomySystem::SlotForItem(world->esm, armorLegacy->second, "ARMO");
+        if (!slot.empty() && equipment.find(slot) == equipment.end())
+            equipment[slot] = armorLegacy->second;
+    }
+    for (auto it = equipment.begin(); it != equipment.end();) {
+        if (it->second.empty())
+            it = equipment.erase(it);
+        else
+            ++it;
     }
 }
 
@@ -1139,6 +1251,12 @@ bool GameSession::Impl::LoadCell(const std::string &cellId, std::string *error, 
     if (!InitNpcs(error))
         return false;
     dialogue = DialogueState{};
+    openContainer = ContainerPanel{};
+    merchantStocks.clear();
+    merchantGold.clear();
+    dialogueServices = 0;
+    dialogueTravelNames.clear();
+    dialogueTravelDests.clear();
     hitMarkerTimer = 0.0f;
     recoilOffset = 0.0f;
     meleeCooldown = 0.0f;
@@ -1495,7 +1613,13 @@ bool GameSession::CastActiveSpell(std::string *error)
             }
         }
         if (best < mImpl->npcs.size()) {
-            const std::string targetName = mImpl->npcs[best].name;
+            NpcEntry &spellTarget = mImpl->npcs[best];
+            if (!spellTarget.hostile && !spellTarget.assaultReported) {
+                spellTarget.assaultReported = true;
+                if (mImpl->HasWitness(NpcPosition(spellTarget), 15.0f))
+                    AddBounty(40, "assault");
+            }
+            const std::string targetName = spellTarget.name;
             const bool defeated = mImpl->DamageNpc(best, targetDamage);
             mImpl->hitMarkerTimer = 0.25f;
             if (defeated) {
@@ -1583,8 +1707,45 @@ std::string GameSession::ItemType(const std::string &id) const
             return category.first;
     }
     const auto it = mImpl->itemTypes.find(id);
-    return it == mImpl->itemTypes.end() ? std::string() : it->second;
+    if (it != mImpl->itemTypes.end())
+        return it->second;
+    if (mImpl->world != nullptr) {
+        const EsmObject *obj = mImpl->world->esm.FindObjectByEditorId(id);
+        if (obj != nullptr)
+            return obj->type;
+    }
+    return std::string();
 }
+
+float GameSession::ItemWeight(const std::string &id) const
+{
+    if (!mImpl->world || id.empty())
+        return 0.0f;
+    return EconomySystem::ItemWeight(mImpl->world->esm, id);
+}
+
+int GameSession::ItemValue(const std::string &id) const
+{
+    if (!mImpl->world || id.empty())
+        return 0;
+    return EconomySystem::ItemValue(mImpl->world->esm, id);
+}
+
+float GameSession::CurrentWeight() const
+{
+    if (!mImpl->world)
+        return 0.0f;
+    return EconomySystem::InventoryWeight(mImpl->world->esm, mImpl->inventory);
+}
+
+float GameSession::MaxEncumbrance() const
+{
+    return RpgSystem::EffectiveAttribute(mImpl->rpg, RpgAttrStrength) * 5.0f;
+}
+
+int GameSession::PlayerGold() const { return mImpl->playerGold; }
+
+void GameSession::SetPlayerGold(int gold) { mImpl->playerGold = std::max(0, gold); }
 
 bool GameSession::AddItem(const std::string &id, int count, const std::string &type)
 {
@@ -1596,8 +1757,11 @@ bool GameSession::AddItem(const std::string &id, int count, const std::string &t
     if (category.empty())
         category = "MISC";
     mImpl->inventory[category][id] += count;
-    if ((category == "WEAP" || category == "ARMO") && mImpl->equipment[category].empty())
-        mImpl->equipment[category] = id;
+    const std::string slot = EquipSlotForItem(id);
+    if ((category == "WEAP" || category == "ARMO" || category == "CLOT" || category == "AMMO") &&
+        !slot.empty() && Equipped(slot).empty()) {
+        Equip(id);
+    }
     return true;
 }
 
@@ -1614,9 +1778,12 @@ bool GameSession::RemoveItem(const std::string &id, int count)
         it->second -= count;
         if (it->second == 0) {
             category.second.erase(it);
-            const auto eq = mImpl->equipment.find(category.first);
-            if (eq != mImpl->equipment.end() && eq->second == id)
-                mImpl->equipment.erase(eq);
+            for (auto eq = mImpl->equipment.begin(); eq != mImpl->equipment.end();) {
+                if (eq->second == id)
+                    eq = mImpl->equipment.erase(eq);
+                else
+                    ++eq;
+            }
         }
         return true;
     }
@@ -1652,14 +1819,67 @@ const std::map<std::string, int> &GameSession::Items(const std::string &type) co
     return it == mImpl->inventory.end() ? kEmpty : it->second;
 }
 
+std::string GameSession::EquipSlotForItem(const std::string &id) const
+{
+    if (id.empty())
+        return std::string();
+    if (mImpl->world != nullptr)
+        return EconomySystem::SlotForItem(mImpl->world->esm, id, ItemType(id));
+    return EconomySystem::SlotForObject(nullptr, ItemType(id));
+}
+
 bool GameSession::Equip(const std::string &id)
 {
     const std::string type = ItemType(id);
-    if (type != "WEAP" && type != "ARMO" && type != "AMMO")
+    if (type != "WEAP" && type != "ARMO" && type != "CLOT" && type != "AMMO")
         return false;
     if (ItemCount(id) <= 0)
         return false;
-    mImpl->equipment[type] = id;
+    const std::string slot = EquipSlotForItem(id);
+    if (slot.empty())
+        return false;
+    mImpl->equipment[slot] = id;
+    if (type == "WEAP")
+        mImpl->equipment["WEAP"] = id;
+    else if (type == "ARMO")
+        mImpl->equipment["ARMO"] = id;
+    else if (type == "AMMO")
+        mImpl->equipment["AMMO"] = id;
+    return true;
+}
+
+bool GameSession::Unequip(const std::string &slot)
+{
+    if (slot.empty())
+        return false;
+    std::string targetSlot = slot;
+    std::string legacyKey;
+    if (slot == "WEAP") {
+        targetSlot = "weapon";
+        legacyKey = "WEAP";
+    } else if (slot == "ARMO") {
+        legacyKey = "ARMO";
+        const auto legacyIt = mImpl->equipment.find("ARMO");
+        if (legacyIt == mImpl->equipment.end() || legacyIt->second.empty())
+            return false;
+        targetSlot = EquipSlotForItem(legacyIt->second);
+    } else if (slot == "AMMO") {
+        targetSlot = "ammo";
+        legacyKey = "AMMO";
+    }
+    const auto it = mImpl->equipment.find(targetSlot);
+    if (it == mImpl->equipment.end() || it->second.empty())
+        return false;
+    const std::string removedId = it->second;
+    mImpl->equipment.erase(it);
+    if (!legacyKey.empty()) {
+        const auto legacy = mImpl->equipment.find(legacyKey);
+        if (legacy != mImpl->equipment.end() && legacy->second == removedId)
+            mImpl->equipment.erase(legacy);
+    }
+    const auto legacyArmor = mImpl->equipment.find("ARMO");
+    if (legacyArmor != mImpl->equipment.end() && legacyArmor->second == removedId)
+        mImpl->equipment.erase(legacyArmor);
     return true;
 }
 
@@ -1668,6 +1888,338 @@ const std::string &GameSession::Equipped(const std::string &slot) const
     static const std::string kEmpty;
     const auto it = mImpl->equipment.find(slot);
     return it == mImpl->equipment.end() ? kEmpty : it->second;
+}
+
+const std::map<std::string, std::string> &GameSession::Equipment() const { return mImpl->equipment; }
+
+const ContainerPanel &GameSession::OpenContainer() const { return mImpl->openContainer; }
+
+bool GameSession::CloseContainer()
+{
+    if (!mImpl->openContainer.active)
+        return false;
+    mImpl->openContainer = ContainerPanel{};
+    return true;
+}
+
+bool GameSession::TakeContainerItem(const std::string &itemId, int count, std::string *error)
+{
+    if (error != nullptr)
+        error->clear();
+    if (!IsInitialized() || !mImpl->openContainer.active)
+        return Fail(error, "no container is open");
+    const auto it = mImpl->openContainer.items.find(itemId);
+    if (it == mImpl->openContainer.items.end() || it->second <= 0)
+        return Fail(error, "item '" + itemId + "' is not in the container");
+    if (count <= 0)
+        count = it->second;
+    if (count > it->second)
+        return Fail(error, "not enough of '" + itemId + "' in the container");
+    std::string type = ItemType(itemId);
+    if (type.empty())
+        type = "MISC";
+    if (!AddItem(itemId, count, type))
+        return Fail(error, "could not add '" + itemId + "' to inventory");
+    it->second -= count;
+    if (it->second <= 0)
+        mImpl->openContainer.items.erase(it);
+    const std::string refEditorId = mImpl->openContainer.refEditorId;
+    mImpl->containerContents[refEditorId] = mImpl->openContainer.items;
+    const EsmRef *ref = mImpl->FindActiveRef(refEditorId);
+    if (ref != nullptr && !ref->ownerEditorId.empty() && mImpl->HasWitness(PlayerPosition(), 15.0f)) {
+        const int value = EconomySystem::ItemValue(mImpl->world->esm, itemId);
+        AddBounty(std::max(1, value * count), "theft");
+    }
+    ShowMessage("Took " + itemId + " x" + std::to_string(count));
+    return true;
+}
+
+bool GameSession::TakeAllContainerItems()
+{
+    if (!IsInitialized() || !mImpl->openContainer.active)
+        return false;
+    const std::map<std::string, int> items = mImpl->openContainer.items;
+    if (items.empty()) {
+        ShowMessage("Container is empty");
+        return false;
+    }
+    bool takenAny = false;
+    for (const auto &item : items) {
+        if (item.second <= 0)
+            continue;
+        std::string error;
+        if (TakeContainerItem(item.first, item.second, &error))
+            takenAny = true;
+    }
+    return takenAny;
+}
+
+int GameSession::Bounty() const { return mImpl->bounty; }
+
+void GameSession::AddBounty(int amount, const std::string &reason)
+{
+    if (amount <= 0)
+        return;
+    mImpl->bounty += amount;
+    ShowMessage("Bounty +" + std::to_string(amount) + (reason.empty() ? "" : " (" + reason + ")"));
+}
+
+bool GameSession::DialogueIsGuard() const
+{
+    if (!IsInitialized() || !mImpl->dialogue.active)
+        return false;
+    const auto npcIt = mImpl->npcByRef.find(mImpl->dialogue.npcRefEditorId);
+    if (npcIt == mImpl->npcByRef.end() || npcIt->second >= mImpl->npcs.size())
+        return false;
+    const NpcEntry &npc = mImpl->npcs[npcIt->second];
+    const auto mentionsGuard = [](const std::string &value) {
+        return LowerAscii(value).find("guard") != std::string::npos;
+    };
+    if (mentionsGuard(npc.name) || mentionsGuard(npc.baseEditorId) || mentionsGuard(npc.refEditorId))
+        return true;
+    const EsmObject *base = mImpl->world->esm.FindObjectByEditorId(npc.baseEditorId);
+    return base != nullptr && (mentionsGuard(base->factionEditorId) || mentionsGuard(base->editorId));
+}
+
+bool GameSession::DialogueCanBarter() const
+{
+    return IsInitialized() && mImpl->dialogue.active && EconomySystem::IsMerchant(mImpl->dialogueServices);
+}
+
+bool GameSession::DialogueHasTravel() const
+{
+    return IsInitialized() && mImpl->dialogue.active && !mImpl->dialogueTravelNames.empty();
+}
+
+const std::map<std::string, int> &GameSession::MerchantStock() const
+{
+    static const std::map<std::string, int> kEmpty;
+    if (!IsInitialized() || !mImpl->dialogue.active)
+        return kEmpty;
+    const auto it = mImpl->merchantStocks.find(mImpl->dialogue.npcRefEditorId);
+    return it == mImpl->merchantStocks.end() ? kEmpty : it->second;
+}
+
+int GameSession::MerchantGold() const
+{
+    if (!IsInitialized() || !mImpl->dialogue.active)
+        return 0;
+    const auto it = mImpl->merchantGold.find(mImpl->dialogue.npcRefEditorId);
+    return it == mImpl->merchantGold.end() ? 0 : it->second;
+}
+
+int GameSession::DialogueBuyPrice(const std::string &itemId) const
+{
+    if (!DialogueCanBarter() || !mImpl->world)
+        return -1;
+    const std::map<std::string, int> &stock = MerchantStock();
+    const auto stockIt = stock.find(itemId);
+    if (stockIt == stock.end() || stockIt->second <= 0)
+        return -1;
+    const EsmObject *object = mImpl->world->esm.FindObjectByEditorId(itemId);
+    if (object == nullptr)
+        return -1;
+    return EconomySystem::BuyPrice(EconomySystem::ObjectValue(*object),
+                                   mImpl->MakeBarterContext(mImpl->CurrentDialogueBase()));
+}
+
+int GameSession::DialogueSellPrice(const std::string &itemId) const
+{
+    if (!DialogueCanBarter() || !mImpl->world || ItemCount(itemId) <= 0)
+        return -1;
+    const EsmObject *object = mImpl->world->esm.FindObjectByEditorId(itemId);
+    if (object == nullptr || !EconomySystem::MerchantTradesType(mImpl->dialogueServices, object->type))
+        return -1;
+    return EconomySystem::SellPrice(EconomySystem::ObjectValue(*object),
+                                    mImpl->MakeBarterContext(mImpl->CurrentDialogueBase()));
+}
+
+bool GameSession::BuyFromMerchant(const std::string &itemId, int count, std::string *error)
+{
+    if (error != nullptr)
+        error->clear();
+    if (!IsInitialized() || !mImpl->dialogue.active)
+        return Fail(error, "no active dialogue for barter");
+    if (!DialogueCanBarter())
+        return Fail(error, "this speaker does not trade");
+    if (itemId.empty() || count <= 0)
+        return Fail(error, "invalid purchase");
+    const std::string ref = mImpl->dialogue.npcRefEditorId;
+    auto stockMapIt = mImpl->merchantStocks.find(ref);
+    if (stockMapIt == mImpl->merchantStocks.end())
+        return Fail(error, "merchant has no stock");
+    auto stockIt = stockMapIt->second.find(itemId);
+    if (stockIt == stockMapIt->second.end() || stockIt->second < count)
+        return Fail(error, "merchant does not have enough of '" + itemId + "'");
+    const EsmObject *object = mImpl->world->esm.FindObjectByEditorId(itemId);
+    if (object == nullptr)
+        return Fail(error, "unknown item '" + itemId + "'");
+    if (!EconomySystem::MerchantTradesType(mImpl->dialogueServices, object->type))
+        return Fail(error, "merchant does not trade this item type");
+    const int unitPrice = DialogueBuyPrice(itemId);
+    if (unitPrice < 0)
+        return Fail(error, "item is not for sale");
+    const int totalPrice = unitPrice * count;
+    if (mImpl->playerGold < totalPrice)
+        return Fail(error, "not enough gold");
+    mImpl->playerGold -= totalPrice;
+    mImpl->merchantGold[ref] += totalPrice;
+    stockIt->second -= count;
+    if (stockIt->second <= 0)
+        stockMapIt->second.erase(stockIt);
+    if (!AddItem(itemId, count, object->type))
+        return Fail(error, "could not add purchased item");
+    ShowMessage("Bought " + itemId + " x" + std::to_string(count) + " (-" + std::to_string(totalPrice) +
+                " gold)");
+    return true;
+}
+
+bool GameSession::SellToMerchant(const std::string &itemId, int count, std::string *error)
+{
+    if (error != nullptr)
+        error->clear();
+    if (!IsInitialized() || !mImpl->dialogue.active)
+        return Fail(error, "no active dialogue for barter");
+    if (!DialogueCanBarter())
+        return Fail(error, "this speaker does not trade");
+    if (itemId.empty() || count <= 0)
+        return Fail(error, "invalid sale");
+    if (ItemCount(itemId) < count)
+        return Fail(error, "not enough of '" + itemId + "' in inventory");
+    const EsmObject *object = mImpl->world->esm.FindObjectByEditorId(itemId);
+    if (object == nullptr)
+        return Fail(error, "unknown item '" + itemId + "'");
+    if (!EconomySystem::MerchantTradesType(mImpl->dialogueServices, object->type))
+        return Fail(error, "merchant does not trade this item type");
+    const int unitPrice = DialogueSellPrice(itemId);
+    if (unitPrice < 0)
+        return Fail(error, "item cannot be sold");
+    const int totalPrice = unitPrice * count;
+    const std::string ref = mImpl->dialogue.npcRefEditorId;
+    if (mImpl->merchantGold[ref] < totalPrice)
+        return Fail(error, "merchant cannot afford this");
+    if (!RemoveItem(itemId, count))
+        return Fail(error, "could not remove sold item");
+    mImpl->merchantGold[ref] -= totalPrice;
+    mImpl->playerGold += totalPrice;
+    mImpl->merchantStocks[ref][itemId] += count;
+    ShowMessage("Sold " + itemId + " x" + std::to_string(count) + " (+" + std::to_string(totalPrice) +
+                " gold)");
+    return true;
+}
+
+const std::vector<std::string> &GameSession::TravelDestinations() const
+{
+    return mImpl->dialogueTravelNames;
+}
+
+bool GameSession::TravelToDestination(const std::string &destination, std::string *error)
+{
+    if (error != nullptr)
+        error->clear();
+    if (!IsInitialized() || !mImpl->dialogue.active)
+        return Fail(error, "no active dialogue for travel");
+    if (mImpl->dialogueTravelNames.empty() || mImpl->dialogueTravelDests.empty())
+        return Fail(error, "this speaker offers no travel destinations");
+    size_t index = mImpl->dialogueTravelNames.size();
+    for (size_t i = 0; i < mImpl->dialogueTravelNames.size(); ++i) {
+        if (LowerAscii(mImpl->dialogueTravelNames[i]) == LowerAscii(destination)) {
+            index = i;
+            break;
+        }
+    }
+    if (index >= mImpl->dialogueTravelDests.size())
+        return Fail(error, "unknown travel destination '" + destination + "'");
+    const EsmTransportDest dest = mImpl->dialogueTravelDests[index];
+    const std::string label = mImpl->dialogueTravelNames[index];
+
+    const EsmCell *targetCell = nullptr;
+    if (!dest.cellName.empty()) {
+        targetCell = mImpl->world->esm.FindCell(dest.cellName);
+        if (targetCell == nullptr) {
+            for (const EsmCell &cell : mImpl->world->esm.cells) {
+                if (LowerAscii(cell.editorId) == LowerAscii(dest.cellName) ||
+                    LowerAscii(cell.fullName) == LowerAscii(dest.cellName)) {
+                    targetCell = &cell;
+                    break;
+                }
+            }
+        }
+    }
+    std::string targetCellId;
+    bool targetExterior = false;
+    int32_t targetGridX = 0;
+    int32_t targetGridY = 0;
+    if (targetCell != nullptr && targetCell->IsInterior()) {
+        targetCellId = targetCell->editorId;
+    } else {
+        if (targetCell != nullptr) {
+            targetGridX = targetCell->gridX;
+            targetGridY = targetCell->gridY;
+        } else {
+            targetGridX = static_cast<int32_t>(std::floor(dest.position.x / 8192.0f));
+            targetGridY = static_cast<int32_t>(std::floor(dest.position.y / 8192.0f));
+        }
+        const EsmCell *exterior = targetCell != nullptr
+                                      ? targetCell
+                                      : mImpl->world->esm.FindExteriorCell(targetGridX, targetGridY);
+        if (exterior == nullptr && mImpl->world->esm.FindLandRef(targetGridX, targetGridY) == nullptr)
+            return Fail(error, "travel destination cell '" + dest.cellName + "' not found");
+        targetExterior = true;
+        targetCellId = exterior != nullptr ? exterior->editorId
+                                           : "Cell_" + std::to_string(targetGridX) + "_" +
+                                                 std::to_string(targetGridY);
+    }
+    if (!mImpl->LoadCell(targetCellId, error, targetExterior, targetGridX, targetGridY))
+        return false;
+    Vec3 targetPos = GameToEnginePoint(dest.position);
+    const RayHit hit = mImpl->world->physics.CastRay({targetPos.x, targetPos.y + 1.5f, targetPos.z},
+                                                     {0.0f, -10.0f, 0.0f});
+    if (hit.hit && hit.normal.y > 0.5f)
+        targetPos.y = hit.point.y + 0.05f;
+    SetPlayerPosition(targetPos);
+    SetPlayerAim(dest.rotation.z, 0.0f);
+    ShowMessage("Traveled to " + label);
+    return true;
+}
+
+bool GameSession::PayBounty(std::string *error)
+{
+    if (error != nullptr)
+        error->clear();
+    if (!IsInitialized() || !mImpl->dialogue.active)
+        return Fail(error, "no active dialogue");
+    if (!DialogueIsGuard())
+        return Fail(error, "this speaker cannot collect a bounty");
+    if (mImpl->bounty <= 0)
+        return Fail(error, "you have no bounty to pay");
+    if (mImpl->playerGold < mImpl->bounty)
+        return Fail(error, "not enough gold to pay the bounty");
+    const int paid = mImpl->bounty;
+    mImpl->playerGold -= paid;
+    mImpl->bounty = 0;
+    ShowMessage("Paid bounty of " + std::to_string(paid) + " gold");
+    return true;
+}
+
+bool GameSession::ResistArrest(std::string *error)
+{
+    if (error != nullptr)
+        error->clear();
+    if (!IsInitialized() || !mImpl->dialogue.active)
+        return Fail(error, "no active dialogue");
+    if (!DialogueIsGuard())
+        return Fail(error, "this speaker is not a guard");
+    if (mImpl->bounty <= 0)
+        return Fail(error, "you have no bounty to answer for");
+    const auto npcIt = mImpl->npcByRef.find(mImpl->dialogue.npcRefEditorId);
+    if (npcIt != mImpl->npcByRef.end() && npcIt->second < mImpl->npcs.size()) {
+        mImpl->npcs[npcIt->second].hostile = true;
+        mImpl->npcs[npcIt->second].assaultReported = true;
+    }
+    mImpl->dialogue.goodbye = true;
+    ShowMessage("You resisted arrest");
+    return true;
 }
 
 void GameSession::SetJournalStage(const std::string &id, int stage)
@@ -1711,6 +2263,9 @@ bool GameSession::EndDialogue()
     if (!mImpl->dialogue.active)
         return false;
     mImpl->dialogue = DialogueState{};
+    mImpl->dialogueServices = 0;
+    mImpl->dialogueTravelNames.clear();
+    mImpl->dialogueTravelDests.clear();
     return true;
 }
 
@@ -1857,6 +2412,11 @@ bool GameSession::MeleeAttack()
         }
     }
     const std::string name = targetNpc.name;
+    if (!targetNpc.hostile && !targetNpc.assaultReported) {
+        targetNpc.assaultReported = true;
+        if (mImpl->HasWitness(NpcPosition(targetNpc), 15.0f))
+            AddBounty(40, "assault");
+    }
     const bool defeated = mImpl->DamageNpc(best, damage);
     mImpl->hitMarkerTimer = 0.25f;
     if (defeated) {
@@ -1990,6 +2550,8 @@ bool GameSession::Interact()
         return false;
     if (mImpl->dialogue.active)
         return EndDialogue();
+    if (mImpl->openContainer.active)
+        return CloseContainer();
     const Vec3 playerPos = PlayerPosition();
     size_t bestIndex = mImpl->world->cell.instances.size();
     float bestDist = kInteractRange + 1.0e-4f;
@@ -2043,6 +2605,18 @@ bool GameSession::Interact()
         mImpl->dialogue.active = true;
         mImpl->dialogue.npcRefEditorId = refEditorId;
         mImpl->dialogue.npcName = npc.name;
+        const EsmObject *npcBase = mImpl->world->esm.FindObjectByEditorId(npc.baseEditorId);
+        mImpl->dialogueServices = npcBase != nullptr ? npcBase->aiData.services : 0;
+        mImpl->dialogueTravelNames.clear();
+        mImpl->dialogueTravelDests.clear();
+        if (npcBase != nullptr) {
+            for (size_t i = 0; i < npcBase->transport.size(); ++i) {
+                mImpl->dialogueTravelDests.push_back(npcBase->transport[i]);
+                mImpl->dialogueTravelNames.push_back(
+                    EconomySystem::TravelDestinationLabel(mImpl->world->esm, npcBase->transport[i], i));
+            }
+        }
+        mImpl->EnsureMerchantState(refEditorId, npcBase);
         const DialogueActor actor = mImpl->MakeDialogueActor(npc);
         DialogueWorldState ws = mImpl->MakeDialogueWorldState(&npc);
         std::string greetingTopic;
@@ -2070,23 +2644,54 @@ bool GameSession::Interact()
         return true;
     }
     if (baseType == "CONT") {
-        if (mImpl->openedContainers.count(refEditorId) != 0) {
-            ShowMessage("Container is empty");
+        const EsmObject *containerBase = mImpl->world->esm.FindObjectByEditorId(baseEditorId);
+        if (containerBase == nullptr || !containerBase->container.present) {
+            // Non-TES3 / legacy sandbox fallback (keeps older save worlds functional).
+            if (mImpl->openedContainers.count(refEditorId) != 0) {
+                ShowMessage("Container is empty");
+                return true;
+            }
+            mImpl->openedContainers.insert(refEditorId);
+            if (baseEditorId == "Starter_ArmoryChest") {
+                AddItem("Starter_SunwardCuirass", 1, "ARMO");
+                AddItem("Starter_VitalityDraught", 2, "ALCH");
+                ShowMessage("Opened Armory Chest: Sunward Cuirass + 2 Vitality Draught");
+            } else {
+                AddItem("Starter_VitalityDraught", 1, "ALCH");
+                ShowMessage("Opened " + baseEditorId);
+            }
             return true;
         }
-        mImpl->openedContainers.insert(refEditorId);
-        if (baseEditorId == "Starter_ArmoryChest") {
-            AddItem("Starter_SunwardCuirass", 1, "ARMO");
-            AddItem("Starter_VitalityDraught", 2, "ALCH");
-            ShowMessage("Opened Armory Chest: Sunward Cuirass + 2 Vitality Draught");
-        } else {
-            AddItem("Starter_VitalityDraught", 1, "ALCH");
-            ShowMessage("Opened " + baseEditorId);
+        auto contentsIt = mImpl->containerContents.find(refEditorId);
+        if (contentsIt == mImpl->containerContents.end()) {
+            std::map<std::string, int> contents;
+            if (mImpl->openedContainers.count(refEditorId) == 0) {
+                for (const EsmNpcItem &item : containerBase->inventory) {
+                    if (item.count > 0 && !item.itemEditorId.empty())
+                        contents[item.itemEditorId] += item.count;
+                }
+            }
+            contentsIt = mImpl->containerContents.emplace(refEditorId, std::move(contents)).first;
         }
+        mImpl->openedContainers.insert(refEditorId);
+        mImpl->openContainer = ContainerPanel{};
+        mImpl->openContainer.active = true;
+        mImpl->openContainer.refEditorId = refEditorId;
+        mImpl->openContainer.baseEditorId = baseEditorId;
+        mImpl->openContainer.name =
+            containerBase->fullName.empty() ? containerBase->editorId : containerBase->fullName;
+        mImpl->openContainer.maxWeight = containerBase->container.maxWeight;
+        mImpl->openContainer.items = contentsIt->second;
+        ShowMessage("Opened " + mImpl->openContainer.name);
         return true;
     }
     if (IsPickupType(baseType)) {
         const int count = baseType == "AMMO" ? 12 : 1;
+        const EsmRef *ref = mImpl->FindActiveRef(refEditorId);
+        if (ref != nullptr && !ref->ownerEditorId.empty() && mImpl->HasWitness(playerPos, 15.0f)) {
+            const int value = EconomySystem::ItemValue(mImpl->world->esm, baseEditorId);
+            AddBounty(std::max(1, value * count), "theft");
+        }
         AddItem(baseEditorId, count, baseType);
         GameInstance &inst = mImpl->world->cell.instances[bestIndex];
         inst.collected = true;
@@ -2177,6 +2782,25 @@ bool GameSession::Save(const std::string &path, std::string *error)
             out << ", ";
         firstEquip = false;
         out << "\"" << JsonEscape(slot.first) << "\": \"" << JsonEscape(slot.second) << "\"";
+    }
+    out << "},\n";
+    out << "  \"gold\": " << mImpl->playerGold << ",\n";
+    out << "  \"bounty\": " << mImpl->bounty << ",\n";
+    out << "  \"containerContents\": {";
+    bool firstContainer = true;
+    for (const auto &container : mImpl->containerContents) {
+        if (!firstContainer)
+            out << ", ";
+        firstContainer = false;
+        out << "\"" << JsonEscape(container.first) << "\": {";
+        bool firstItem = true;
+        for (const auto &item : container.second) {
+            if (!firstItem)
+                out << ", ";
+            firstItem = false;
+            out << "\"" << JsonEscape(item.first) << "\": " << item.second;
+        }
+        out << "}";
     }
     out << "},\n";
     out << "  \"quests\": {";
@@ -2363,6 +2987,32 @@ bool GameSession::Load(const std::string &path, std::string *error)
         }
     }
 
+    int savedGold = 0;
+    if (const JsonValue *goldValue = root.Find("gold")) {
+        if (!JsonInt(goldValue, savedGold) || savedGold < 0)
+            return Fail(error, "save has invalid 'gold'");
+    }
+    int savedBounty = 0;
+    if (const JsonValue *bountyValue = root.Find("bounty")) {
+        if (!JsonInt(bountyValue, savedBounty) || savedBounty < 0)
+            return Fail(error, "save has invalid 'bounty'");
+    }
+    std::map<std::string, std::map<std::string, int>> savedContainerContents;
+    if (const JsonValue *containerValue = root.Find("containerContents")) {
+        if (containerValue->type != JsonValue::Type::Object)
+            return Fail(error, "save 'containerContents' is not an object");
+        for (const auto &container : containerValue->object) {
+            if (container.second.type != JsonValue::Type::Object)
+                return Fail(error, "save container '" + container.first + "' is not an object");
+            for (const auto &item : container.second.object) {
+                int count = 0;
+                if (!JsonInt(&item.second, count) || count <= 0)
+                    return Fail(error, "save container item '" + item.first + "' has invalid count");
+                savedContainerContents[container.first][item.first] = count;
+            }
+        }
+    }
+
     std::map<std::string, int> savedQuests;
     const JsonValue *questsValue = root.Find("quests");
     if (questsValue == nullptr || questsValue->type != JsonValue::Type::Object)
@@ -2518,6 +3168,11 @@ bool GameSession::Load(const std::string &path, std::string *error)
     mImpl->stats = savedStats;
     mImpl->inventory = std::move(savedInventory);
     mImpl->equipment = std::move(savedEquipment);
+    mImpl->NormalizeLoadedEquipment();
+    mImpl->playerGold = savedGold;
+    mImpl->bounty = savedBounty;
+    mImpl->containerContents = std::move(savedContainerContents);
+    mImpl->openContainer = ContainerPanel{};
     mImpl->questStages = std::move(savedQuests);
     mImpl->journalEntries = std::move(savedJournal);
     if (savedHasRpg) {

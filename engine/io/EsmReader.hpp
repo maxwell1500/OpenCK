@@ -40,6 +40,37 @@ struct EsmAiPackage {
     std::string cellName;       // CNDT
 };
 
+struct EsmItemData {
+    bool present = false;
+    float weight = 0.0f;
+    int32_t value = 0;
+    int32_t type = 0; // CLOT slot type / BOOK scroll flag / MISC flags
+    int32_t flags = 0;
+    int32_t uses = 0;
+    float quality = 0.0f;
+};
+
+struct EsmAiData {
+    bool present = false;
+    uint16_t hello = 0;
+    uint8_t fight = 30;
+    uint8_t flee = 30;
+    uint8_t alarm = 0;
+    int32_t services = 0; // NPC_ Services bitmask (AIDT)
+};
+
+struct EsmTransportDest {
+    Vec3 position{}; // game units (cm, Z-up)
+    Vec3 rotation{}; // radians
+    std::string cellName; // DNAM destination cell
+};
+
+struct EsmContainerData {
+    bool present = false;
+    float maxWeight = 0.0f; // CNDT
+    int32_t flags = 0;      // FLAG
+};
+
 struct EsmDialogueCondition {
     std::string rule; // raw SCVR rule text
     uint8_t index = 0;
@@ -223,8 +254,13 @@ struct EsmObject {
     int npcDisposition = -1;
     int npcRank = 0;
     int npcLevel = 1;
+    int npcGold = 0;
     std::vector<EsmAiPackage> aiPackages;
-    // TES3 M14 RPG record data.
+    EsmAiData aiData;
+    std::vector<EsmTransportDest> transport;
+    EsmContainerData container;
+    // TES3 M14/M15 RPG/item record data.
+    EsmItemData item;
     EsmWeaponData weapon;
     EsmArmorData armor;
     EsmSpellData spell;
@@ -255,6 +291,7 @@ struct EsmRef {
     Vec3 position{}; // game units (cm), Z-up
     Vec3 rotation{}; // radians
     float scale = 1.0f; // TES3 XSCL
+    std::string ownerEditorId; // TES3 ANAM owner reference (crime/theft)
     bool hasXtel = false;
     uint32_t xtelDoorRef = 0; // TES4 XTEL target door form id
     std::string xtelCellEditorId; // TES3 DNAM destination cell editor id
