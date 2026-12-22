@@ -1,4 +1,4 @@
-// OpenCK v3.0: zero-Qt Gamebryo 20.2.0.7 (Skyrim bsVersion 83) and NetImmerse 4.0.0.2 NIF reader.
+// OpenCK v3.0: zero-Qt Gamebryo 20.2.0.7 (Skyrim bsVersion 83/100) and NetImmerse 4.0.0.2 NIF reader.
 // Only real Gamebryo/NetImmerse containers are accepted; custom NNIF files are rejected.
 #pragma once
 

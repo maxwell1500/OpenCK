@@ -242,13 +242,24 @@ bool LoadBsaArchives(GameWorld &world)
         if (ext == ".bsa")
             paths.push_back(it->path());
     }
-    std::sort(paths.begin(), paths.end(), [](const std::filesystem::path &a, const std::filesystem::path &b) {
+    auto archiveRank = [](const std::string &name) {
+        if (name == "morrowind.bsa")
+            return 0;
+        if (name.rfind("skyrim - meshes", 0) == 0)
+            return 1;
+        if (name.rfind("skyrim - textures", 0) == 0)
+            return 2;
+        if (name.rfind("skyrim - voices", 0) == 0 || name.rfind("skyrim - sounds", 0) == 0)
+            return 4;
+        return 3;
+    };
+    std::sort(paths.begin(), paths.end(), [&](const std::filesystem::path &a, const std::filesystem::path &b) {
         const std::string an = LowerAscii(a.filename().u8string());
         const std::string bn = LowerAscii(b.filename().u8string());
-        const bool aMain = an == "morrowind.bsa";
-        const bool bMain = bn == "morrowind.bsa";
-        if (aMain != bMain)
-            return aMain;
+        const int ar = archiveRank(an);
+        const int br = archiveRank(bn);
+        if (ar != br)
+            return ar < br;
         return an < bn;
     });
     for (const std::filesystem::path &path : paths) {
@@ -877,30 +888,12 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
             continue;
         }
 
-        if (model.nif.hasCollision) {
-            BhkBodyDesc body = model.nif.collision;
-            if (IsDynamicPickupType(base->type))
-                body.dynamic = true; // loose pickups are simulated even if their NIF authors a fixed box
-            ScaleBhkBody(body, scale);
-            body.position = Add(inst.position, Rotate(inst.rotation, body.position));
-            body.rotation = Multiply(inst.rotation, body.rotation);
-            body.linearVelocity = Rotate(inst.rotation, body.linearVelocity);
-            body.angularVelocity = Rotate(inst.rotation, body.angularVelocity);
-            std::string spawnError;
-            const BodyId id = SpawnBhkBody(world.physics, body, spawnError);
-            if (!id.IsValid()) {
-                const std::string message = "bhk body spawn failed: " + spawnError;
-                if (world.directPlugin) {
-                    RecordModelError(world, message);
-                    ++info.skippedRefCount;
-                    continue;
-                }
-                return Fail(error, "REFR '" + ref.editorId + "': " + message);
+        const bool pickup = IsDynamicPickupType(base->type);
+        auto spawnPickupBox = [&](std::string &errorOut) -> BodyId {
+            if (model.nif.vertices.empty()) {
+                errorOut = "pickup has no geometry";
+                return BodyId{};
             }
-            inst.dynamic = body.dynamic;
-            inst.bhkCollision = true;
-            inst.body = id;
-        } else if (IsDynamicPickupType(base->type)) {
             float mn[3] = {std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
                            std::numeric_limits<float>::max()};
             float mx[3] = {-std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(),
@@ -927,8 +920,85 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
             settings.linearDamping = 0.05f;
             settings.angularDamping = 0.2f;
             const BodyId id = world.physics.AddBox(halfExtents, settings);
+            if (!id.IsValid())
+                errorOut = world.physics.GetLastError();
+            return id;
+        };
+        auto spawnStaticMesh = [&](std::string &errorOut) -> BodyId {
+            if (model.nif.vertices.empty() || model.nif.indices.empty()) {
+                errorOut = "mesh has no geometry";
+                return BodyId{};
+            }
+            BodySettings settings;
+            settings.position = inst.position;
+            settings.rotation = inst.rotation;
+            std::vector<Vec3> positions = ModelPositions(model.nif);
+            if (scale != 1.0f) {
+                for (Vec3 &p : positions)
+                    p = {p.x * scale, p.y * scale, p.z * scale};
+            }
+            const BodyId id = world.physics.AddTriangleMesh(positions, model.nif.indices, settings);
+            if (!id.IsValid())
+                errorOut = world.physics.GetLastError();
+            return id;
+        };
+
+        if (model.nif.hasCollision) {
+            BhkBodyDesc body = model.nif.collision;
+            if (pickup)
+                body.dynamic = true; // loose pickups are simulated even if their NIF authors a fixed box
+            else if (world.esm.format == EsmPlugin::Tes4Tes5)
+                body.dynamic = false; // placed Skyrim fixtures stay static even if the NIF authors a movable body
+            ScaleBhkBody(body, scale);
+            body.position = Add(inst.position, Rotate(inst.rotation, body.position));
+            body.rotation = Multiply(inst.rotation, body.rotation);
+            body.linearVelocity = Rotate(inst.rotation, body.linearVelocity);
+            body.angularVelocity = Rotate(inst.rotation, body.angularVelocity);
+            std::string spawnError;
+            BodyId id = SpawnBhkBody(world.physics, body, spawnError);
+            if (id.IsValid()) {
+                inst.dynamic = body.dynamic;
+                inst.bhkCollision = true;
+                inst.body = id;
+            } else if (pickup) {
+                // Static-only bhk mesh/convex hulls cannot be dynamic; use a bounds box for pickups.
+                std::string pickupError;
+                id = spawnPickupBox(pickupError);
+                if (id.IsValid()) {
+                    inst.dynamic = true;
+                    inst.body = id;
+                } else {
+                    const std::string message = "dynamic pickup body failed: " + pickupError;
+                    if (world.directPlugin) {
+                        RecordModelError(world, message);
+                        ++info.skippedRefCount;
+                        continue;
+                    }
+                    return Fail(error, "REFR '" + ref.editorId + "': " + message);
+                }
+            } else {
+                // Unsupported/degenerate bhk shape: keep the visible mesh with a static triangle-mesh body.
+                std::string meshError;
+                id = spawnStaticMesh(meshError);
+                if (id.IsValid()) {
+                    inst.dynamic = false;
+                    inst.body = id;
+                } else {
+                    const std::string message = "bhk body spawn failed: " + spawnError + "; static mesh fallback: " +
+                                                meshError;
+                    if (world.directPlugin) {
+                        RecordModelError(world, message);
+                        ++info.skippedRefCount;
+                        continue;
+                    }
+                    return Fail(error, "REFR '" + ref.editorId + "': " + message);
+                }
+            }
+        } else if (pickup) {
+            std::string pickupError;
+            const BodyId id = spawnPickupBox(pickupError);
             if (!id.IsValid()) {
-                const std::string message = "dynamic body failed: " + world.physics.GetLastError();
+                const std::string message = "dynamic body failed: " + pickupError;
                 if (world.directPlugin) {
                     RecordModelError(world, message);
                     ++info.skippedRefCount;
@@ -939,17 +1009,10 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
             inst.dynamic = true;
             inst.body = id;
         } else {
-            BodySettings settings;
-            settings.position = inst.position;
-            settings.rotation = inst.rotation;
-            std::vector<Vec3> positions = ModelPositions(model.nif);
-            if (scale != 1.0f) {
-                for (Vec3 &p : positions)
-                    p = {p.x * scale, p.y * scale, p.z * scale};
-            }
-            const BodyId id = world.physics.AddTriangleMesh(positions, model.nif.indices, settings);
+            std::string meshError;
+            const BodyId id = spawnStaticMesh(meshError);
             if (!id.IsValid()) {
-                const std::string message = "static mesh body failed: " + world.physics.GetLastError();
+                const std::string message = "static mesh body failed: " + meshError;
                 if (world.directPlugin) {
                     RecordModelError(world, message);
                     ++info.skippedRefCount;

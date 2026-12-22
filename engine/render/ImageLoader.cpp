@@ -64,37 +64,58 @@ void DecodeDxtColorBlock(const uint8_t *block, bool dxt1, uint8_t pixels[16][4])
     }
 }
 
-bool DecodeDdsDxt(const uint8_t *data, size_t size, uint32_t fourCC, uint32_t width, uint32_t height, RgbaImage &out,
-                  std::string &error)
+void DecodeBc4Block(const uint8_t *block, uint8_t out[16])
 {
-    const bool dxt1 = fourCC == 0x31545844u; // "DXT1"
-    const bool dxt3 = fourCC == 0x33545844u; // "DXT3"
-    const bool dxt5 = fourCC == 0x35545844u; // "DXT5"
-    const size_t blockBytes = dxt1 ? 8u : 16u;
+    uint8_t palette[8];
+    palette[0] = block[0];
+    palette[1] = block[1];
+    if (palette[0] > palette[1]) {
+        for (int i = 1; i <= 6; ++i)
+            palette[1 + i] = static_cast<uint8_t>(((7 - i) * palette[0] + i * palette[1]) / 7);
+    } else {
+        for (int i = 1; i <= 4; ++i)
+            palette[1 + i] = static_cast<uint8_t>(((5 - i) * palette[0] + i * palette[1]) / 5);
+        palette[6] = 0;
+        palette[7] = 255;
+    }
+    uint64_t bits = 0;
+    for (int i = 0; i < 6; ++i)
+        bits |= uint64_t(block[2 + i]) << (8 * i);
+    for (int i = 0; i < 16; ++i)
+        out[i] = palette[(bits >> (3 * i)) & 7u];
+}
+
+enum class DdsBlockFormat { Dxt1, Dxt3, Dxt5, Bc4, Bc5 };
+
+bool DecodeDdsBlocks(const uint8_t *data, size_t size, size_t dataOffset, DdsBlockFormat format, uint32_t width,
+                     uint32_t height, RgbaImage &out, std::string &error)
+{
+    if (dataOffset > size)
+        return Fail(error, "truncated DDS pixel data");
+    const size_t blockBytes = (format == DdsBlockFormat::Dxt1 || format == DdsBlockFormat::Bc4) ? 8u : 16u;
     const uint64_t blocksX = (uint64_t(width) + 3u) / 4u;
     const uint64_t blocksY = (uint64_t(height) + 3u) / 4u;
     const uint64_t payload = blocksX * blocksY * blockBytes;
-    if (payload > kMaxTextureBytes || payload > size - 128u)
-        return Fail(error, "truncated DDS DXT pixel data");
+    if (payload > kMaxTextureBytes || payload > size - dataOffset)
+        return Fail(error, "truncated DDS pixel data");
     out.width = width;
     out.height = height;
     out.pixels.assign(size_t(width) * size_t(height) * 4u, 255u);
-    const uint8_t *src = data + 128;
+    const uint8_t *src = data + dataOffset;
     for (uint64_t by = 0; by < blocksY; ++by) {
         for (uint64_t bx = 0; bx < blocksX; ++bx) {
             const uint8_t *block = src + size_t((by * blocksX + bx) * blockBytes);
             uint8_t pixels[16][4];
-            const uint8_t *colorBlock = block;
-            if (dxt3) {
-                colorBlock = block + 8;
-                DecodeDxtColorBlock(colorBlock, false, pixels);
+            if (format == DdsBlockFormat::Dxt1) {
+                DecodeDxtColorBlock(block, true, pixels);
+            } else if (format == DdsBlockFormat::Dxt3) {
+                DecodeDxtColorBlock(block + 8, false, pixels);
                 for (int i = 0; i < 16; ++i) {
                     const uint8_t nibble = (i % 2 == 0) ? (block[i / 2] & 0x0fu) : (block[i / 2] >> 4);
                     pixels[i][3] = static_cast<uint8_t>(nibble * 17u);
                 }
-            } else if (dxt5) {
-                colorBlock = block + 8;
-                DecodeDxtColorBlock(colorBlock, false, pixels);
+            } else if (format == DdsBlockFormat::Dxt5) {
+                DecodeDxtColorBlock(block + 8, false, pixels);
                 const uint8_t a0 = block[0];
                 const uint8_t a1 = block[1];
                 uint8_t alphaPalette[8];
@@ -102,12 +123,10 @@ bool DecodeDdsDxt(const uint8_t *data, size_t size, uint32_t fourCC, uint32_t wi
                 alphaPalette[1] = a1;
                 if (a0 > a1) {
                     for (int i = 1; i <= 6; ++i)
-                        alphaPalette[1 + i] =
-                            static_cast<uint8_t>(((7 - i) * a0 + i * a1) / 7);
+                        alphaPalette[1 + i] = static_cast<uint8_t>(((7 - i) * a0 + i * a1) / 7);
                 } else {
                     for (int i = 1; i <= 4; ++i)
-                        alphaPalette[1 + i] =
-                            static_cast<uint8_t>(((5 - i) * a0 + i * a1) / 5);
+                        alphaPalette[1 + i] = static_cast<uint8_t>(((5 - i) * a0 + i * a1) / 5);
                     alphaPalette[6] = 0;
                     alphaPalette[7] = 255;
                 }
@@ -118,8 +137,24 @@ bool DecodeDdsDxt(const uint8_t *data, size_t size, uint32_t fourCC, uint32_t wi
                     const uint32_t index = static_cast<uint32_t>((alphaIndices >> (3 * i)) & 7u);
                     pixels[i][3] = alphaPalette[index];
                 }
+            } else if (format == DdsBlockFormat::Bc4) {
+                uint8_t red[16];
+                DecodeBc4Block(block, red);
+                for (int i = 0; i < 16; ++i) {
+                    pixels[i][0] = pixels[i][1] = pixels[i][2] = red[i];
+                    pixels[i][3] = 255;
+                }
             } else {
-                DecodeDxtColorBlock(colorBlock, true, pixels);
+                uint8_t red[16];
+                uint8_t green[16];
+                DecodeBc4Block(block, red);
+                DecodeBc4Block(block + 8, green);
+                for (int i = 0; i < 16; ++i) {
+                    pixels[i][0] = red[i];
+                    pixels[i][1] = green[i];
+                    pixels[i][2] = 0;
+                    pixels[i][3] = 255;
+                }
             }
             for (int py = 0; py < 4; ++py) {
                 const uint64_t y = by * 4u + uint64_t(py);
@@ -226,8 +261,47 @@ bool DecodeDds(const uint8_t *data, size_t size, RgbaImage &out, std::string &er
         return Fail(error, "unsupported DDS pixel format size");
     const uint32_t pfFlags = LeU32(data + 80);
     const uint32_t fourCC = LeU32(data + 84);
-    if ((pfFlags & 0x4u) != 0 && (fourCC == 0x31545844u || fourCC == 0x33545844u || fourCC == 0x35545844u))
-        return DecodeDdsDxt(data, size, fourCC, width, height, out, error);
+    if ((pfFlags & 0x4u) != 0) {
+        if (fourCC == 0x31545844u) // DXT1
+            return DecodeDdsBlocks(data, size, 128, DdsBlockFormat::Dxt1, width, height, out, error);
+        if (fourCC == 0x33545844u) // DXT3
+            return DecodeDdsBlocks(data, size, 128, DdsBlockFormat::Dxt3, width, height, out, error);
+        if (fourCC == 0x35545844u) // DXT5
+            return DecodeDdsBlocks(data, size, 128, DdsBlockFormat::Dxt5, width, height, out, error);
+        if (fourCC == 0x31495441u) // ATI1 / BC4
+            return DecodeDdsBlocks(data, size, 128, DdsBlockFormat::Bc4, width, height, out, error);
+        if (fourCC == 0x32495441u) // ATI2 / BC5
+            return DecodeDdsBlocks(data, size, 128, DdsBlockFormat::Bc5, width, height, out, error);
+        if (fourCC == 0x30315844u) { // DX10 extended header
+            if (size < 148)
+                return Fail(error, "truncated DDS DX10 header");
+            const uint32_t dxgiFormat = LeU32(data + 128);
+            switch (dxgiFormat) {
+            case 71u: // BC1_UNORM
+            case 72u: // BC1_UNORM_SRGB
+                return DecodeDdsBlocks(data, size, 148, DdsBlockFormat::Dxt1, width, height, out, error);
+            case 74u: // BC2_UNORM
+            case 75u: // BC2_UNORM_SRGB
+                return DecodeDdsBlocks(data, size, 148, DdsBlockFormat::Dxt3, width, height, out, error);
+            case 77u: // BC3_UNORM
+            case 78u: // BC3_UNORM_SRGB
+                return DecodeDdsBlocks(data, size, 148, DdsBlockFormat::Dxt5, width, height, out, error);
+            case 80u: // BC4_UNORM
+                return DecodeDdsBlocks(data, size, 148, DdsBlockFormat::Bc4, width, height, out, error);
+            case 83u: // BC5_UNORM
+                return DecodeDdsBlocks(data, size, 148, DdsBlockFormat::Bc5, width, height, out, error);
+            case 81u: // BC4_SNORM
+            case 84u: // BC5_SNORM
+                return Fail(error, "signed BC4/BC5 DDS textures are unsupported");
+            case 98u: // BC7_UNORM
+            case 99u: // BC7_UNORM_SRGB
+                return Fail(error, "BC7 DDS textures are undecoded; texture skipped");
+            default:
+                return Fail(error, "unsupported DDS DX10 DXGI format " + std::to_string(dxgiFormat));
+            }
+        }
+        return Fail(error, "unsupported DDS compressed fourCC");
+    }
     const uint32_t bitCount = LeU32(data + 88);
     const uint32_t rMask = LeU32(data + 92);
     const uint32_t gMask = LeU32(data + 96);

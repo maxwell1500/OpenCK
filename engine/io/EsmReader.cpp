@@ -129,7 +129,8 @@ bool IsTes4ObjectType(const std::string &type)
     static const char *const extra[] = {
         "ACHI", "ACHR", "ACBS", "ARTO", "ASPC", "ASTP", "AWPM", "CUIS", "ESHP", "EXPB",
         "FLTS", "HAZD", "IDLM", "KEYM", "LVLN", "LVLQ", "MACT", "MSWP", "PAPF", "RFCT",
-        "SCEN", "TACT", "WRLD", "NAVI", "CLMT", "RFCT", "RGDL", "DOBJ", "EQUP", "MSTT",
+        "SCEN", "TACT", "WRLD", "NAVI", "CLMT", "RGDL", "DOBJ", "EQUP", "MSTT", "FURN",
+        "FLOR", "TREE", "SLGM", "SCRL", "PROJ",
     };
     for (const char *tag : extra) {
         if (type == tag)

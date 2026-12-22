@@ -16,6 +16,7 @@ namespace {
 constexpr uint32_t kNifVersion20207 = 0x14020007u;
 constexpr uint32_t kNifUserVersionSkyrim = 12u;
 constexpr uint32_t kNifBsVersionSkyrim = 83u;
+constexpr uint32_t kNifBsVersionSkyrimSe = 100u;
 constexpr uint32_t kMaxBlocks = 1000000u;
 constexpr uint32_t kMaxStrings = 1000000u;
 constexpr uint32_t kMaxStringLen = 1024u;
@@ -73,6 +74,12 @@ struct Cursor {
                            (uint32_t(data[pos + 3]) << 24);
         pos += 4;
         return v;
+    }
+    uint64_t U64()
+    {
+        const uint64_t lo = U32();
+        const uint64_t hi = U32();
+        return lo | (hi << 32);
     }
     int32_t I32() { return static_cast<int32_t>(U32()); }
     float F32()
@@ -169,8 +176,8 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
     if (h.userVersion != kNifUserVersionSkyrim)
         return Fail(error, "unsupported NIF user version " + std::to_string(h.userVersion) +
                                " (expected 12)");
-    if (h.bsVersion != kNifBsVersionSkyrim)
-        return Fail(error, "unsupported NIF bsVersion " + std::to_string(h.bsVersion) + " (expected 83)");
+    if (h.bsVersion != kNifBsVersionSkyrim && h.bsVersion != kNifBsVersionSkyrimSe)
+        return Fail(error, "unsupported NIF bsVersion " + std::to_string(h.bsVersion) + " (expected 83 or 100)");
     if (h.blockCount == 0 || h.blockCount > kMaxBlocks)
         return Fail(error, "invalid NIF block count " + std::to_string(h.blockCount));
 
@@ -309,6 +316,50 @@ bool NormalMatrix(const Xform &x, float out[3][3])
     out[2][2] = (a * e - b * d) * inv;
     return true;
 }
+
+float HalfToFloat(uint16_t h)
+{
+    const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+    uint32_t exponent = (h >> 10) & 0x1fu;
+    uint32_t mantissa = h & 0x3ffu;
+    uint32_t bits = 0;
+    if (exponent == 0) {
+        if (mantissa == 0) {
+            bits = sign;
+        } else {
+            exponent = 1;
+            while ((mantissa & 0x400u) == 0) {
+                mantissa <<= 1;
+                --exponent;
+            }
+            mantissa &= 0x3ffu;
+            bits = sign | ((exponent + (127u - 15u)) << 23) | (mantissa << 13);
+        }
+    } else if (exponent == 31) {
+        bits = sign | 0x7f800000u | (mantissa << 13);
+    } else {
+        bits = sign | ((exponent + (127u - 15u)) << 23) | (mantissa << 13);
+    }
+    float value = 0.0f;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+bool IsNifNodeType(const std::string &type)
+{
+    return type == "NiNode" || type == "BSFadeNode" || type == "BSTreeNode" || type == "BSLeafAnimNode" ||
+           type == "BSMultiBoundNode" || type == "NiSwitchNode" || type == "NiBillboardNode" ||
+           type == "BSOrderedNode" || type == "BSValueNode" || type == "BSDamageStage" ||
+           type == "BSBlastNode" || type == "BSDebrisNode" || type == "BSLODNode" || type == "NiLODNode" ||
+           type == "BSWeakReferenceNode" || type == "NiBSAnimationNode";
+}
+
+bool IsNifSseShapeType(const std::string &type)
+{
+    return type == "BSTriShape" || type == "BSSubIndexTriShape" || type == "BSMeshLODTriShape";
+}
+
+bool IsNifShapeType(const std::string &type) { return type == "NiTriShape" || IsNifSseShapeType(type); }
 
 struct NodeHeader {
     std::string name;
@@ -501,45 +552,112 @@ bool ParseShaderTexturePath(const Header &h, int32_t shaderRef, std::string &out
     outTexture.clear();
     if (shaderRef < 0)
         return true;
-    if (static_cast<size_t>(shaderRef) >= h.blocks.size())
+    if (static_cast<size_t>(shaderRef) >= h.blocks.size()) {
+        if (h.bsVersion >= kNifBsVersionSkyrimSe)
+            return true;
         return Fail(error, "shader property reference out of range");
+    }
     const Block &shader = h.blocks[static_cast<size_t>(shaderRef)];
-    if (shader.type != "BSLightingShaderProperty")
+    if (shader.type == "BSEffectShaderProperty") {
+        // BSEffectShaderProperty has no texture-set block; its diffuse path is an inline string.
+        Cursor c(shader.data, shader.size);
+        c.U32(); // name string index
+        const uint32_t extraCount = c.U32();
+        if (!c.ok || extraCount > 100000u) {
+            if (h.bsVersion >= kNifBsVersionSkyrimSe)
+                return true;
+            return Fail(error, "invalid BSEffectShaderProperty extra data count");
+        }
+        if (!c.Skip(size_t(extraCount) * 4u)) {
+            if (h.bsVersion >= kNifBsVersionSkyrimSe)
+                return true;
+            return Fail(error, "truncated BSEffectShaderProperty extra data");
+        }
+        c.I32(); // controller
+        c.U32(); // shader flags 1
+        c.U32(); // shader flags 2
+        c.F32(); c.F32(); // uv offset
+        c.F32(); c.F32(); // uv scale
+        const uint32_t sourceLength = c.U32();
+        if (!c.ok || sourceLength > 1024u || !c.Has(sourceLength)) {
+            if (h.bsVersion >= kNifBsVersionSkyrimSe)
+                return true;
+            return Fail(error, "truncated BSEffectShaderProperty source texture");
+        }
+        std::string source(reinterpret_cast<const char *>(c.data + c.pos), sourceLength);
+        const size_t nul = source.find('\0');
+        if (nul != std::string::npos)
+            source.resize(nul);
+        outTexture = source;
+        return true;
+    }
+    if (shader.type != "BSLightingShaderProperty") {
+        if (h.bsVersion >= kNifBsVersionSkyrimSe)
+            return true;
         return Fail(error, "shape references " + shader.type + " instead of BSLightingShaderProperty");
+    }
     Cursor c(shader.data, shader.size);
     c.U32(); // shader type
     std::string name;
-    if (!ReadIndexedString(c, h, name, error))
+    if (!ReadIndexedString(c, h, name, error)) {
+        if (h.bsVersion >= kNifBsVersionSkyrimSe) {
+            error.clear();
+            return true;
+        }
         return false;
+    }
     const uint32_t extraCount = c.U32();
-    if (!c.ok || extraCount > 100000u)
+    if (!c.ok || extraCount > 100000u) {
+        if (h.bsVersion >= kNifBsVersionSkyrimSe)
+            return true;
         return Fail(error, "invalid BSLightingShaderProperty extra data count");
-    if (!c.Skip(size_t(extraCount) * 4u))
+    }
+    if (!c.Skip(size_t(extraCount) * 4u)) {
+        if (h.bsVersion >= kNifBsVersionSkyrimSe)
+            return true;
         return Fail(error, "truncated BSLightingShaderProperty extra data");
+    }
     c.I32(); // controller
     c.U32(); // shader flags 1
     c.U32(); // shader flags 2
     c.F32(); c.F32(); // uv offset
     c.F32(); c.F32(); // uv scale
     const int32_t textureSetRef = c.I32();
-    if (!c.ok)
+    if (!c.ok) {
+        if (h.bsVersion >= kNifBsVersionSkyrimSe)
+            return true;
         return Fail(error, "truncated BSLightingShaderProperty");
+    }
     if (textureSetRef < 0)
         return true;
-    if (static_cast<size_t>(textureSetRef) >= h.blocks.size())
+    if (static_cast<size_t>(textureSetRef) >= h.blocks.size()) {
+        if (h.bsVersion >= kNifBsVersionSkyrimSe)
+            return true;
         return Fail(error, "texture set reference out of range");
+    }
     const Block &texSet = h.blocks[static_cast<size_t>(textureSetRef)];
-    if (texSet.type != "BSShaderTextureSet")
+    if (texSet.type != "BSShaderTextureSet") {
+        if (h.bsVersion >= kNifBsVersionSkyrimSe)
+            return true;
         return Fail(error, "shader references " + texSet.type + " instead of BSShaderTextureSet");
+    }
     Cursor tc(texSet.data, texSet.size);
     const uint32_t numTextures = tc.U32();
-    if (!tc.ok || numTextures > 64u)
+    if (!tc.ok || numTextures > 64u) {
+        if (h.bsVersion >= kNifBsVersionSkyrimSe)
+            return true;
         return Fail(error, "invalid BSShaderTextureSet texture count");
+    }
     std::string first;
     for (uint32_t i = 0; i < numTextures; ++i) {
         std::string slot;
-        if (!ReadSizedString(tc, slot, 1024u, error))
+        if (!ReadSizedString(tc, slot, 1024u, error)) {
+            if (h.bsVersion >= kNifBsVersionSkyrimSe) {
+                error.clear();
+                return true;
+            }
             return false;
+        }
         const size_t nul = slot.find('\0');
         if (nul != std::string::npos)
             slot.resize(nul);
@@ -645,6 +763,347 @@ struct BuildContext {
     Xform identity;
 };
 
+bool AppendParsedShape(BuildContext &ctx, const NodeHeader &shape, const ParsedShapeData &data,
+                       const std::string &diffuse, const Xform &parent, std::string &error)
+{
+    const Xform world = MulXform(parent, LocalXform(shape));
+    float normalM[3][3];
+    if (!NormalMatrix(world, normalM)) {
+        for (int r = 0; r < 3; ++r)
+            for (int col = 0; col < 3; ++col)
+                normalM[r][col] = world.m[r][col];
+    }
+
+    // Fill missing normals from triangle geometry.
+    std::vector<float> normals = data.normals;
+    if (normals.empty() || std::all_of(normals.begin(), normals.end(), [](float v) { return v == 0.0f; })) {
+        std::vector<float> accum(size_t(data.vertexCount) * 3u, 0.0f);
+        for (size_t t = 0; t + 2 < data.indices.size(); t += 3) {
+            const uint32_t i0 = data.indices[t], i1 = data.indices[t + 1], i2 = data.indices[t + 2];
+            const float x0 = data.positions[size_t(i0) * 3u], y0 = data.positions[size_t(i0) * 3u + 1u],
+                        z0 = data.positions[size_t(i0) * 3u + 2u];
+            const float x1 = data.positions[size_t(i1) * 3u], y1 = data.positions[size_t(i1) * 3u + 1u],
+                        z1 = data.positions[size_t(i1) * 3u + 2u];
+            const float x2 = data.positions[size_t(i2) * 3u], y2 = data.positions[size_t(i2) * 3u + 1u],
+                        z2 = data.positions[size_t(i2) * 3u + 2u];
+            const float e1x = x1 - x0, e1y = y1 - y0, e1z = z1 - z0;
+            const float e2x = x2 - x0, e2y = y2 - y0, e2z = z2 - z0;
+            const float nx = e1y * e2z - e1z * e2y;
+            const float ny = e1z * e2x - e1x * e2z;
+            const float nz = e1x * e2y - e1y * e2x;
+            for (uint32_t idx : {i0, i1, i2}) {
+                accum[size_t(idx) * 3u] += nx;
+                accum[size_t(idx) * 3u + 1u] += ny;
+                accum[size_t(idx) * 3u + 2u] += nz;
+            }
+        }
+        normals = std::move(accum);
+    }
+
+    const uint32_t baseVertex = static_cast<uint32_t>(ctx.model.vertices.size());
+    ctx.model.vertices.reserve(ctx.model.vertices.size() + data.vertexCount);
+    for (uint32_t i = 0; i < data.vertexCount; ++i) {
+        const float px = data.positions[size_t(i) * 3u], py = data.positions[size_t(i) * 3u + 1u],
+                    pz = data.positions[size_t(i) * 3u + 2u];
+        float wx = 0, wy = 0, wz = 0;
+        TransformPoint(world, px, py, pz, wx, wy, wz);
+        const float nx = normals[size_t(i) * 3u], ny = normals[size_t(i) * 3u + 1u],
+                    nz = normals[size_t(i) * 3u + 2u];
+        float tnx = normalM[0][0] * nx + normalM[0][1] * ny + normalM[0][2] * nz;
+        float tny = normalM[1][0] * nx + normalM[1][1] * ny + normalM[1][2] * nz;
+        float tnz = normalM[2][0] * nx + normalM[2][1] * ny + normalM[2][2] * nz;
+        const float nlen = std::sqrt(tnx * tnx + tny * tny + tnz * tnz);
+        if (nlen > 1.0e-8f) {
+            tnx /= nlen;
+            tny /= nlen;
+            tnz /= nlen;
+        } else {
+            tnx = 0.0f;
+            tny = 1.0f;
+            tnz = 0.0f;
+        }
+        const Vec3 ep = GameToEnginePoint(wx, wy, wz);
+        const Vec3 en = GameToEnginePoint(tnx, tny, tnz);
+        NifVertex v;
+        v.px = ep.x; v.py = ep.y; v.pz = ep.z;
+        const float enLen = std::sqrt(en.x * en.x + en.y * en.y + en.z * en.z);
+        v.nx = enLen > 1.0e-8f ? en.x / enLen : 0.0f;
+        v.ny = enLen > 1.0e-8f ? en.y / enLen : 1.0f;
+        v.nz = enLen > 1.0e-8f ? en.z / enLen : 0.0f;
+        v.r = data.colors[size_t(i) * 4u];
+        v.g = data.colors[size_t(i) * 4u + 1u];
+        v.b = data.colors[size_t(i) * 4u + 2u];
+        v.a = data.colors[size_t(i) * 4u + 3u];
+        v.u = data.uvs[size_t(i) * 2u];
+        v.v = data.uvs[size_t(i) * 2u + 1u];
+        if (!Finite(v.px) || !Finite(v.py) || !Finite(v.pz))
+            return Fail(error, "shape '" + shape.name + "' produced a non-finite world vertex");
+        ctx.model.vertices.push_back(v);
+    }
+
+    NifShape outShape;
+    outShape.name = shape.name;
+    outShape.diffuseTexture = diffuse;
+    outShape.firstIndex = static_cast<uint32_t>(ctx.model.indices.size());
+    for (uint32_t idx : data.indices)
+        ctx.model.indices.push_back(baseVertex + idx);
+    outShape.indexCount = static_cast<uint32_t>(data.indices.size());
+    ctx.model.shapes.push_back(std::move(outShape));
+    ctx.model.shapeCount += 1;
+    ctx.model.vertexCount += data.vertexCount;
+    ctx.model.triangleCount += data.triangleCount;
+    return true;
+}
+
+bool ParseSseVertexData(const uint8_t *buffer, size_t bufferSize, uint64_t desc, uint32_t stride,
+                        uint32_t numVertices, ParsedShapeData &data, const char *what, std::string &error)
+{
+    if (stride < 16u)
+        return Fail(error, std::string(what) + " vertex stride is too small");
+    const uint32_t attrs = uint32_t((desc >> 44) & 0xFFFu);
+    if ((attrs & 0x1u) == 0)
+        return Fail(error, std::string(what) + " has no position attribute");
+    const uint64_t vertexBytes = uint64_t(numVertices) * stride;
+    if (vertexBytes > bufferSize)
+        return Fail(error, "truncated " + std::string(what) + " vertex data");
+    const uint32_t uvOff = uint32_t((desc >> 8) & 0xFu) * 4u;
+    const uint32_t normOff = uint32_t((desc >> 16) & 0xFu) * 4u;
+    const uint32_t colorOff = uint32_t((desc >> 24) & 0xFu) * 4u;
+    const bool hasUv = (attrs & 0x2u) != 0 && uvOff > 0 && uvOff + 4u <= stride;
+    const bool hasNormal = (attrs & 0x8u) != 0 && normOff > 0 && normOff + 4u <= stride;
+    const bool hasColor = (attrs & 0x20u) != 0 && colorOff > 0 && colorOff + 4u <= stride;
+
+    data.vertexCount = numVertices;
+    data.positions.resize(size_t(numVertices) * 3u);
+    data.normals.assign(size_t(numVertices) * 3u, 0.0f);
+    data.uvs.assign(size_t(numVertices) * 2u, 0.0f);
+    data.colors.assign(size_t(numVertices) * 4u, 1.0f);
+    for (uint32_t i = 0; i < numVertices; ++i) {
+        const uint8_t *v = buffer + size_t(i) * stride;
+        // bsVersion 100 stores full-precision float positions; UVs are half floats.
+        float px = 0.0f, py = 0.0f, pz = 0.0f;
+        std::memcpy(&px, v, 4);
+        std::memcpy(&py, v + 4, 4);
+        std::memcpy(&pz, v + 8, 4);
+        if (!Finite(px) || !Finite(py) || !Finite(pz))
+            return Fail(error, std::string(what) + " has a non-finite vertex position");
+        data.positions[size_t(i) * 3u] = px;
+        data.positions[size_t(i) * 3u + 1u] = py;
+        data.positions[size_t(i) * 3u + 2u] = pz;
+        if (hasUv) {
+            uint16_t hu = 0, hv = 0;
+            std::memcpy(&hu, v + uvOff, 2);
+            std::memcpy(&hv, v + uvOff + 2, 2);
+            const float u = HalfToFloat(hu);
+            const float vv = HalfToFloat(hv);
+            if (!Finite(u) || !Finite(vv))
+                return Fail(error, std::string(what) + " has a non-finite texture coordinate");
+            data.uvs[size_t(i) * 2u] = u;
+            data.uvs[size_t(i) * 2u + 1u] = vv;
+        }
+        if (hasNormal) {
+            const float nx = std::max(-1.0f, std::min(1.0f, float(static_cast<int8_t>(v[normOff])) / 127.0f));
+            const float ny = std::max(-1.0f, std::min(1.0f, float(static_cast<int8_t>(v[normOff + 1])) / 127.0f));
+            const float nz = std::max(-1.0f, std::min(1.0f, float(static_cast<int8_t>(v[normOff + 2])) / 127.0f));
+            data.normals[size_t(i) * 3u] = nx;
+            data.normals[size_t(i) * 3u + 1u] = ny;
+            data.normals[size_t(i) * 3u + 2u] = nz;
+        }
+        if (hasColor) {
+            data.colors[size_t(i) * 4u] = float(v[colorOff]) / 255.0f;
+            data.colors[size_t(i) * 4u + 1u] = float(v[colorOff + 1]) / 255.0f;
+            data.colors[size_t(i) * 4u + 2u] = float(v[colorOff + 2]) / 255.0f;
+            data.colors[size_t(i) * 4u + 3u] = float(v[colorOff + 3]) / 255.0f;
+        }
+    }
+    return true;
+}
+
+bool ParseSseSkinPartition(BuildContext &ctx, int32_t skinRef, ParsedShapeData &out, std::string &error)
+{
+    if (skinRef < 0 || static_cast<size_t>(skinRef) >= ctx.h.blocks.size())
+        return Fail(error, "skinned shape skin reference out of range");
+    const Block &skin = ctx.h.blocks[static_cast<size_t>(skinRef)];
+    if (skin.type != "NiSkinInstance")
+        return Fail(error, "skinned shape references " + skin.type + " instead of NiSkinInstance");
+    Cursor sc(skin.data, skin.size);
+    sc.I32(); // skin data
+    const int32_t partitionRef = sc.I32();
+    sc.I32(); // skeleton root
+    const uint32_t numBones = sc.U32();
+    if (!sc.ok || numBones > 100000u || !sc.Skip(size_t(numBones) * 4u))
+        return Fail(error, "truncated NiSkinInstance");
+    if (partitionRef < 0 || static_cast<size_t>(partitionRef) >= ctx.h.blocks.size())
+        return Fail(error, "NiSkinInstance skin partition reference out of range");
+    const Block &partitionBlock = ctx.h.blocks[static_cast<size_t>(partitionRef)];
+    if (partitionBlock.type != "NiSkinPartition")
+        return Fail(error, "NiSkinInstance references " + partitionBlock.type + " instead of NiSkinPartition");
+
+    Cursor pc(partitionBlock.data, partitionBlock.size);
+    const uint32_t numPartitions = pc.U32();
+    const uint32_t dataSize = pc.U32();
+    const uint32_t vertexSize = pc.U32();
+    const uint64_t vertexDesc = pc.U64();
+    if (!pc.ok)
+        return Fail(error, "truncated NiSkinPartition header");
+    if (numPartitions == 0 || numPartitions > 1024u)
+        return Fail(error, "NiSkinPartition partition count out of range");
+    if (vertexSize < 16u || dataSize == 0 || dataSize % vertexSize != 0)
+        return Fail(error, "invalid NiSkinPartition vertex buffer");
+    const uint32_t vertexCount = dataSize / vertexSize;
+    if (vertexCount == 0 || vertexCount > kMaxVertices || !pc.Has(dataSize))
+        return Fail(error, "invalid NiSkinPartition vertex count");
+    ParsedShapeData data;
+    if (!ParseSseVertexData(partitionBlock.data + pc.pos, dataSize, vertexDesc, vertexSize, vertexCount, data,
+                            "NiSkinPartition", error))
+        return false;
+    pc.pos += dataSize;
+
+    std::vector<uint32_t> indices;
+    for (uint32_t p = 0; p < numPartitions; ++p) {
+        const uint16_t partVertices = pc.U16();
+        const uint16_t partTriangles = pc.U16();
+        const uint16_t partBones = pc.U16();
+        const uint16_t partStrips = pc.U16();
+        const uint16_t weightsPerVertex = pc.U16();
+        if (!pc.ok || partVertices > kMaxVertices || partTriangles > kMaxTriangles ||
+            !pc.Skip(size_t(partBones) * 2u))
+            return Fail(error, "truncated SkinPartition header");
+        const uint8_t hasVertexMap = pc.U8();
+        std::vector<uint16_t> vertexMap;
+        if (hasVertexMap) {
+            if (!pc.Has(size_t(partVertices) * 2u))
+                return Fail(error, "truncated SkinPartition vertex map");
+            vertexMap.resize(partVertices);
+            for (uint16_t &v : vertexMap)
+                v = pc.U16();
+        }
+        const uint8_t hasVertexWeights = pc.U8();
+        if (!pc.ok)
+            return Fail(error, "truncated SkinPartition flags");
+        if (hasVertexWeights != 0) {
+            const uint64_t weightBytes = uint64_t(partVertices) * weightsPerVertex *
+                                         (hasVertexWeights == 15 ? 2u : 4u);
+            if (weightBytes > partitionBlock.size || !pc.Skip(size_t(weightBytes)))
+                return Fail(error, "truncated SkinPartition weights");
+        }
+        if (!pc.Skip(size_t(partStrips) * 2u))
+            return Fail(error, "truncated SkinPartition strip lengths");
+        const uint8_t hasFaces = pc.U8();
+        std::vector<std::array<uint16_t, 3>> triangles;
+        if (!pc.ok)
+            return Fail(error, "truncated SkinPartition faces flag");
+        if (hasFaces && partStrips != 0)
+            return Fail(error, "SkinPartition triangle strips are unsupported");
+        if (hasFaces && partTriangles != 0) {
+            if (!pc.Has(size_t(partTriangles) * 6u))
+                return Fail(error, "truncated SkinPartition triangles");
+            triangles.resize(partTriangles);
+            for (uint16_t t = 0; t < partTriangles; ++t)
+                triangles[t] = {pc.U16(), pc.U16(), pc.U16()};
+        }
+        const uint8_t hasBoneIndices = pc.U8();
+        if (!pc.ok)
+            return Fail(error, "truncated SkinPartition bone indices flag");
+        if (hasBoneIndices && !pc.Skip(size_t(partVertices) * weightsPerVertex))
+            return Fail(error, "truncated SkinPartition bone indices");
+        pc.U8(); // LOD level
+        pc.U8(); // global vertex buffer
+        if (ctx.h.bsVersion == kNifBsVersionSkyrimSe) {
+            pc.U64(); // partition vertex descriptor
+            if (!pc.Has(size_t(partTriangles) * 6u))
+                return Fail(error, "truncated SkinPartition triangle copy");
+            pc.Skip(size_t(partTriangles) * 6u);
+        }
+        if (!pc.ok)
+            return Fail(error, "truncated SkinPartition tail");
+        for (const std::array<uint16_t, 3> &tri : triangles) {
+            uint32_t mapped[3];
+            for (int k = 0; k < 3; ++k) {
+                const uint16_t index = tri[static_cast<size_t>(k)];
+                if (!vertexMap.empty()) {
+                    if (index >= vertexMap.size())
+                        return Fail(error, "SkinPartition triangle index out of range");
+                    mapped[k] = vertexMap[index];
+                } else {
+                    mapped[k] = index;
+                }
+                if (mapped[k] >= vertexCount)
+                    return Fail(error, "SkinPartition triangle maps past vertex buffer");
+            }
+            indices.push_back(mapped[0]);
+            indices.push_back(mapped[1]);
+            indices.push_back(mapped[2]);
+        }
+    }
+    if (indices.empty())
+        return Fail(error, "NiSkinPartition has no triangles");
+    data.indices = std::move(indices);
+    data.triangleCount = static_cast<uint32_t>(data.indices.size() / 3u);
+    out = std::move(data);
+    return true;
+}
+
+bool ParseSseTriShape(BuildContext &ctx, uint32_t blockIndex, const Xform &parent, std::string &error)
+{
+    const Block &block = ctx.h.blocks[blockIndex];
+    Cursor c(block.data, block.size);
+    NodeHeader shape;
+    if (!ReadObjectPrefix(c, ctx.h, shape, error))
+        return false;
+    if (!c.Skip(16))
+        return Fail(error, "truncated " + block.type + " bounding sphere");
+    const int32_t skinRef = c.I32();
+    const int32_t shaderRef = c.I32();
+    const int32_t alphaRef = c.I32();
+    (void)alphaRef;
+    const uint64_t desc = c.U64();
+    const uint16_t numTriangles = c.U16();
+    const uint16_t numVertices = c.U16();
+    const uint32_t dataSize = c.U32();
+    if (!c.ok)
+        return Fail(error, "truncated " + block.type + " header");
+    if (numVertices > kMaxVertices || numTriangles > kMaxTriangles)
+        return Fail(error, block.type + " vertex/triangle count out of range");
+
+    ParsedShapeData data;
+    if (numVertices == 0 && numTriangles == 0 && dataSize == 0) {
+        if (!ParseSseSkinPartition(ctx, skinRef, data, error))
+            return Fail(error, block.type + " '" + shape.name + "': " + error);
+    } else {
+        const uint32_t stride = uint32_t(desc & 0xFu) * 4u;
+        const uint64_t vertexBytes = uint64_t(numVertices) * stride;
+        const uint64_t indexBytes = uint64_t(numTriangles) * 6u;
+        if (c.pos > block.size || vertexBytes + indexBytes > uint64_t(block.size) - c.pos)
+            return Fail(error, "truncated " + block.type + " vertex/index data");
+        if (uint64_t(dataSize) < vertexBytes + indexBytes)
+            return Fail(error, block.type + " data size is smaller than vertex/index data");
+        if (!ParseSseVertexData(block.data + c.pos, size_t(vertexBytes), desc, stride, numVertices, data, block.type.c_str(),
+                                error))
+            return false;
+        const uint8_t *indexBase = block.data + c.pos + vertexBytes;
+        data.triangleCount = numTriangles;
+        data.indices.resize(size_t(numTriangles) * 3u);
+        for (size_t t = 0; t < data.indices.size(); ++t) {
+            uint16_t idx = 0;
+            std::memcpy(&idx, indexBase + t * 2u, 2);
+            if (idx >= numVertices)
+                return Fail(error, block.type + " triangle index out of range");
+            data.indices[t] = idx;
+        }
+    }
+
+    std::string diffuse;
+    if (!ParseShaderTexturePath(ctx.h, shaderRef, diffuse, error))
+        return Fail(error, block.type + " '" + shape.name + "': " + error);
+    if (shape.collisionObject >= 0 && ctx.collisionRef < 0)
+        ctx.collisionRef = shape.collisionObject;
+    if (!AppendParsedShape(ctx, shape, data, diffuse, parent, error))
+        return false;
+    ctx.state[blockIndex] = 2;
+    return true;
+}
+
 bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent, int depth, std::string &error)
 {
     if (depth > 32)
@@ -655,10 +1114,10 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
         return Fail(error, "NIF node hierarchy contains a cycle");
     if (ctx.state[blockIndex] == 2)
         return true;
-    ctx.state[blockIndex] = 1;
     const Block &block = ctx.h.blocks[blockIndex];
 
-    if (block.type == "NiNode") {
+    if (IsNifNodeType(block.type)) {
+        ctx.state[blockIndex] = 1;
         Cursor c(block.data, block.size);
         NodeHeader node;
         if (!ReadObjectPrefix(c, ctx.h, node, error))
@@ -688,8 +1147,9 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
             if (static_cast<uint32_t>(child) >= ctx.h.blocks.size())
                 return Fail(error, "NiNode child reference out of range");
             const std::string &childType = ctx.h.blocks[static_cast<size_t>(child)].type;
-            if (childType != "NiNode" && childType != "NiTriShape")
-                return Fail(error, "unsupported child block type '" + childType + "' in NiNode '" + node.name + "'");
+            // Non-geometry children (lights, particle helpers, properties) are skipped cleanly.
+            if (!IsNifNodeType(childType) && !IsNifShapeType(childType))
+                continue;
             if (!ParseNodeBlock(ctx, static_cast<uint32_t>(child), world, depth + 1, error))
                 return false;
         }
@@ -697,131 +1157,55 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
         return true;
     }
 
-    if (block.type != "NiTriShape")
-        return Fail(error, "unsupported root/node block type '" + block.type + "'");
+    if (block.type == "NiTriShape") {
+        ctx.state[blockIndex] = 1;
+        Cursor c(block.data, block.size);
+        NodeHeader shape;
+        if (!ReadObjectPrefix(c, ctx.h, shape, error))
+            return false;
+        const int32_t dataRef = c.I32();
+        c.I32(); // skin instance
+        const uint32_t numMaterials = c.U32();
+        if (!c.ok || numMaterials > 1024u)
+            return Fail(error, "invalid NiTriShape material count");
+        if (!c.Skip(size_t(numMaterials) * 4u)) // material name string indices
+            return Fail(error, "truncated NiTriShape material names");
+        if (!c.Skip(size_t(numMaterials) * 4u)) // material extra data
+            return Fail(error, "truncated NiTriShape material extra data");
+        c.I32(); // active material
+        c.U8();  // material needs update
+        const int32_t shaderRef = c.I32();
+        c.I32(); // alpha property
+        if (!c.ok)
+            return Fail(error, "truncated NiTriShape");
+        if (shape.collisionObject >= 0 && ctx.collisionRef < 0)
+            ctx.collisionRef = shape.collisionObject;
+        if (dataRef < 0 || static_cast<size_t>(dataRef) >= ctx.h.blocks.size())
+            return Fail(error, "NiTriShape data reference out of range");
+        const Block &dataBlock = ctx.h.blocks[static_cast<size_t>(dataRef)];
+        if (dataBlock.type != "NiTriShapeData")
+            return Fail(error, "NiTriShape references " + dataBlock.type + " instead of NiTriShapeData");
 
-    Cursor c(block.data, block.size);
-    NodeHeader shape;
-    if (!ReadObjectPrefix(c, ctx.h, shape, error))
-        return false;
-    const int32_t dataRef = c.I32();
-    c.I32(); // skin instance
-    const uint32_t numMaterials = c.U32();
-    if (!c.ok || numMaterials > 1024u)
-        return Fail(error, "invalid NiTriShape material count");
-    if (!c.Skip(size_t(numMaterials) * 4u)) // material name string indices
-        return Fail(error, "truncated NiTriShape material names");
-    if (!c.Skip(size_t(numMaterials) * 4u)) // material extra data
-        return Fail(error, "truncated NiTriShape material extra data");
-    c.I32(); // active material
-    c.U8();  // material needs update
-    const int32_t shaderRef = c.I32();
-    c.I32(); // alpha property
-    if (!c.ok)
-        return Fail(error, "truncated NiTriShape");
-    if (shape.collisionObject >= 0 && ctx.collisionRef < 0)
-        ctx.collisionRef = shape.collisionObject;
-    if (dataRef < 0 || static_cast<size_t>(dataRef) >= ctx.h.blocks.size())
-        return Fail(error, "NiTriShape data reference out of range");
-    const Block &dataBlock = ctx.h.blocks[static_cast<size_t>(dataRef)];
-    if (dataBlock.type != "NiTriShapeData")
-        return Fail(error, "NiTriShape references " + dataBlock.type + " instead of NiTriShapeData");
+        ParsedShapeData data;
+        if (!ParseTriShapeData(dataBlock, data, error))
+            return Fail(error, "NiTriShape '" + shape.name + "': " + error);
 
-    ParsedShapeData data;
-    if (!ParseTriShapeData(dataBlock, data, error))
-        return Fail(error, "NiTriShape '" + shape.name + "': " + error);
+        std::string diffuse;
+        if (!ParseShaderTexturePath(ctx.h, shaderRef, diffuse, error))
+            return Fail(error, "NiTriShape '" + shape.name + "': " + error);
 
-    std::string diffuse;
-    if (!ParseShaderTexturePath(ctx.h, shaderRef, diffuse, error))
-        return Fail(error, "NiTriShape '" + shape.name + "': " + error);
-
-    const Xform world = MulXform(parent, LocalXform(shape));
-    float normalM[3][3];
-    if (!NormalMatrix(world, normalM)) {
-        for (int r = 0; r < 3; ++r)
-            for (int col = 0; col < 3; ++col)
-                normalM[r][col] = world.m[r][col];
+        if (!AppendParsedShape(ctx, shape, data, diffuse, parent, error))
+            return false;
+        ctx.state[blockIndex] = 2;
+        return true;
     }
 
-    // Fill missing normals from triangle geometry.
-    if (data.normals.empty() || std::all_of(data.normals.begin(), data.normals.end(),
-                                            [](float v) { return v == 0.0f; })) {
-        std::vector<float> accum(size_t(data.vertexCount) * 3u, 0.0f);
-        for (size_t t = 0; t + 2 < data.indices.size(); t += 3) {
-            const uint32_t i0 = data.indices[t], i1 = data.indices[t + 1], i2 = data.indices[t + 2];
-            const float x0 = data.positions[size_t(i0) * 3u], y0 = data.positions[size_t(i0) * 3u + 1u],
-                        z0 = data.positions[size_t(i0) * 3u + 2u];
-            const float x1 = data.positions[size_t(i1) * 3u], y1 = data.positions[size_t(i1) * 3u + 1u],
-                        z1 = data.positions[size_t(i1) * 3u + 2u];
-            const float x2 = data.positions[size_t(i2) * 3u], y2 = data.positions[size_t(i2) * 3u + 1u],
-                        z2 = data.positions[size_t(i2) * 3u + 2u];
-            const float e1x = x1 - x0, e1y = y1 - y0, e1z = z1 - z0;
-            const float e2x = x2 - x0, e2y = y2 - y0, e2z = z2 - z0;
-            const float nx = e1y * e2z - e1z * e2y;
-            const float ny = e1z * e2x - e1x * e2z;
-            const float nz = e1x * e2y - e1y * e2x;
-            for (uint32_t idx : {i0, i1, i2}) {
-                accum[size_t(idx) * 3u] += nx;
-                accum[size_t(idx) * 3u + 1u] += ny;
-                accum[size_t(idx) * 3u + 2u] += nz;
-            }
-        }
-        data.normals = std::move(accum);
+    if (IsNifSseShapeType(block.type)) {
+        ctx.state[blockIndex] = 1;
+        return ParseSseTriShape(ctx, blockIndex, parent, error);
     }
 
-    const uint32_t baseVertex = static_cast<uint32_t>(ctx.model.vertices.size());
-    ctx.model.vertices.reserve(ctx.model.vertices.size() + data.vertexCount);
-    for (uint32_t i = 0; i < data.vertexCount; ++i) {
-        const float px = data.positions[size_t(i) * 3u], py = data.positions[size_t(i) * 3u + 1u],
-                    pz = data.positions[size_t(i) * 3u + 2u];
-        float wx = 0, wy = 0, wz = 0;
-        TransformPoint(world, px, py, pz, wx, wy, wz);
-        const float nx = data.normals[size_t(i) * 3u], ny = data.normals[size_t(i) * 3u + 1u],
-                    nz = data.normals[size_t(i) * 3u + 2u];
-        float tnx = normalM[0][0] * nx + normalM[0][1] * ny + normalM[0][2] * nz;
-        float tny = normalM[1][0] * nx + normalM[1][1] * ny + normalM[1][2] * nz;
-        float tnz = normalM[2][0] * nx + normalM[2][1] * ny + normalM[2][2] * nz;
-        const float nlen = std::sqrt(tnx * tnx + tny * tny + tnz * tnz);
-        if (nlen > 1.0e-8f) {
-            tnx /= nlen;
-            tny /= nlen;
-            tnz /= nlen;
-        } else {
-            tnx = 0.0f;
-            tny = 1.0f;
-            tnz = 0.0f;
-        }
-        const Vec3 ep = GameToEnginePoint(wx, wy, wz);
-        const Vec3 en = GameToEnginePoint(tnx, tny, tnz);
-        NifVertex v;
-        v.px = ep.x; v.py = ep.y; v.pz = ep.z;
-        const float enLen = std::sqrt(en.x * en.x + en.y * en.y + en.z * en.z);
-        v.nx = enLen > 1.0e-8f ? en.x / enLen : 0.0f;
-        v.ny = enLen > 1.0e-8f ? en.y / enLen : 1.0f;
-        v.nz = enLen > 1.0e-8f ? en.z / enLen : 0.0f;
-        v.r = data.colors[size_t(i) * 4u];
-        v.g = data.colors[size_t(i) * 4u + 1u];
-        v.b = data.colors[size_t(i) * 4u + 2u];
-        v.a = data.colors[size_t(i) * 4u + 3u];
-        v.u = data.uvs[size_t(i) * 2u];
-        v.v = data.uvs[size_t(i) * 2u + 1u];
-        if (!Finite(v.px) || !Finite(v.py) || !Finite(v.pz))
-            return Fail(error, "NiTriShape '" + shape.name + "' produced a non-finite world vertex");
-        ctx.model.vertices.push_back(v);
-    }
-
-    NifShape outShape;
-    outShape.name = shape.name;
-    outShape.diffuseTexture = diffuse;
-    outShape.firstIndex = static_cast<uint32_t>(ctx.model.indices.size());
-    for (uint32_t idx : data.indices)
-        ctx.model.indices.push_back(baseVertex + idx);
-    outShape.indexCount = static_cast<uint32_t>(data.indices.size());
-    ctx.model.shapes.push_back(std::move(outShape));
-    ctx.model.shapeCount += 1;
-    ctx.model.vertexCount += data.vertexCount;
-    ctx.model.triangleCount += data.triangleCount;
-    ctx.state[blockIndex] = 2;
+    // Unknown helper block reached as a child: skip cleanly.
     return true;
 }
 
@@ -2555,30 +2939,34 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
     BuildContext ctx{h, out, std::vector<uint8_t>(h.blocks.size(), 0), -1, Xform{}};
     for (uint32_t root : h.rootIndices) {
         const std::string &rootType = h.blocks[root].type;
-        if (rootType != "NiNode" && rootType != "NiTriShape")
-            return Fail(error, "unsupported NIF root block type '" + rootType + "'");
+        if (!IsNifNodeType(rootType) && !IsNifShapeType(rootType))
+            continue;
         if (!ParseNodeBlock(ctx, root, ctx.identity, 0, error))
             return false;
     }
     if (out.shapes.empty() || out.vertices.empty() || out.indices.empty())
-        return Fail(error, "NIF contains no NiTriShape geometry");
+        return Fail(error, "NIF contains no supported geometry");
 
     if (ctx.collisionRef >= 0) {
-        if (static_cast<size_t>(ctx.collisionRef) >= h.blocks.size())
-            return Fail(error, "collision object reference out of range");
-        std::vector<BhkBlockView> views;
-        views.reserve(h.blocks.size());
-        for (const Block &b : h.blocks)
-            views.push_back(BhkBlockView{b.type.c_str(), b.data, b.size});
-        BhkBodyDesc body;
-        std::string bhkError;
-        if (!TranslateBhkCollisionObject(views.data(), views.size(), static_cast<uint32_t>(ctx.collisionRef),
-                                         h.bsVersion, body, bhkError)) {
-            return Fail(error, "bhk collision translation failed: " + bhkError);
+        if (static_cast<size_t>(ctx.collisionRef) >= h.blocks.size()) {
+            if (h.bsVersion < kNifBsVersionSkyrimSe)
+                return Fail(error, "collision object reference out of range");
+        } else {
+            std::vector<BhkBlockView> views;
+            views.reserve(h.blocks.size());
+            for (const Block &b : h.blocks)
+                views.push_back(BhkBlockView{b.type.c_str(), b.data, b.size});
+            BhkBodyDesc body;
+            std::string bhkError;
+            if (TranslateBhkCollisionObject(views.data(), views.size(), static_cast<uint32_t>(ctx.collisionRef),
+                                            h.bsVersion, body, bhkError)) {
+                ConvertBhkToEngine(body);
+                out.collision = std::move(body);
+                out.hasCollision = true;
+            } else if (h.bsVersion < kNifBsVersionSkyrimSe) {
+                return Fail(error, "bhk collision translation failed: " + bhkError);
+            }
         }
-        ConvertBhkToEngine(body);
-        out.collision = std::move(body);
-        out.hasCollision = true;
     }
     return true;
 }
