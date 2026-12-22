@@ -977,6 +977,8 @@ struct ImmBlock {
         TextKeyExtra,
         SequenceHelper,
         Sequence,
+        MorphController,
+        MorphData,
     };
     Kind kind = Kind::Ignored;
     std::string name;
@@ -1006,6 +1008,10 @@ struct ImmBlock {
     ImmKeyframeData keyframeData;
     // NiSequence (pre-10 KF alternative root) controlled blocks.
     std::vector<std::pair<std::string, int32_t>> controlledBlocks;
+    // NetImmerse NiMorphData payload (raw NIF units; converted when attached to a shape).
+    bool morphRelative = false;
+    uint32_t morphVertexCount = 0;
+    std::vector<NifMorphTarget> morphTargets;
 };
 
 bool SkipImmExact(Cursor &c, size_t bytes, const char *what, std::string &error)
@@ -1321,36 +1327,52 @@ bool SkipImmKeyGroup(Cursor &c, size_t valueBytes, bool quatKeys, const char *wh
     return true;
 }
 
-bool SkipImmMorphData(Cursor &c, std::string &error)
+bool ParseImmMorphData(Cursor &c, ImmBlock &block, std::string &error)
 {
     const uint32_t numMorphs = c.U32();
     const uint32_t numVertices = c.U32();
-    c.U8(); // relative targets
+    block.morphRelative = c.U8() != 0;
+    block.morphVertexCount = numVertices;
+    block.morphTargets.clear();
     if (!c.ok || numMorphs > 1024u || numVertices > kMaxVertices)
         return Fail(error, "invalid NetImmerse NiMorphData header");
+    block.morphTargets.reserve(numMorphs);
     for (uint32_t m = 0; m < numMorphs; ++m) {
+        NifMorphTarget target;
         const uint32_t numKeys = c.U32();
-        const uint32_t interp = c.U32();
-        if (!c.ok)
-            return Fail(error, "truncated NetImmerse NiMorphData morph");
-        if (numKeys > kMaxTriangles * 4u)
-            return Fail(error, "NetImmerse NiMorphData key count out of range");
-        size_t keyBytes = 0;
-        if (numKeys != 0) {
-            if (interp == 1 || interp == 5)
-                keyBytes = 4u + 4u;
-            else if (interp == 2)
-                keyBytes = 4u + 12u;
-            else if (interp == 3)
-                keyBytes = 4u + 4u + 12u;
-            else
+        target.interpolation = c.U32();
+        if (!c.ok || numKeys > kMaxTriangles * 4u)
+            return Fail(error, "invalid NetImmerse NiMorphData key header");
+        target.keys.reserve(numKeys);
+        for (uint32_t k = 0; k < numKeys; ++k) {
+            NifMorphKey key;
+            key.time = c.F32();
+            if (target.interpolation == 1 || target.interpolation == 5) {
+                key.value = c.F32();
+            } else if (target.interpolation == 2) {
+                key.value = c.F32();
+                key.inTan = c.F32();
+                key.outTan = c.F32();
+            } else if (target.interpolation == 3) {
+                key.value = c.F32();
+                (void)c.F32(); // tension
+                (void)c.F32(); // continuity
+                (void)c.F32(); // bias
+            } else {
                 return Fail(error, "unsupported NetImmerse NiMorphData key interpolation " +
-                                       std::to_string(interp));
+                                       std::to_string(target.interpolation));
+            }
+            if (!c.ok || !Finite(key.time) || !Finite(key.value))
+                return Fail(error, "truncated NetImmerse NiMorphData keys");
+            target.keys.push_back(key);
         }
-        if (!c.Skip(size_t(numKeys) * keyBytes))
-            return Fail(error, "truncated NetImmerse NiMorphData keys");
-        if (!c.Skip(size_t(numVertices) * 12u))
-            return Fail(error, "truncated NetImmerse NiMorphData vertices");
+        target.vertices.resize(size_t(numVertices) * 3u);
+        for (float &v : target.vertices) {
+            v = c.F32();
+            if (!c.ok || !Finite(v))
+                return Fail(error, "truncated NetImmerse NiMorphData vertices");
+        }
+        block.morphTargets.push_back(std::move(target));
     }
     return true;
 }
@@ -1943,6 +1965,86 @@ bool BuildImmGeometry(ImmBuildContext &ctx, uint32_t blockIndex, const Xform &pa
         outShape.skinIndex = static_cast<int32_t>(ctx.model.shapeSkins.size());
         ctx.model.shapeSkins.push_back(std::move(skin));
     }
+    if (block.controllerRef >= 0 && static_cast<size_t>(block.controllerRef) < ctx.blocks.size()) {
+        const ImmBlock &ctrl = ctx.blocks[static_cast<size_t>(block.controllerRef)];
+        if (ctrl.kind == ImmBlock::Kind::MorphController && ctrl.dataRef >= 0 &&
+            static_cast<size_t>(ctrl.dataRef) < ctx.blocks.size()) {
+            const ImmBlock &morphBlock = ctx.blocks[static_cast<size_t>(ctrl.dataRef)];
+            if (morphBlock.kind == ImmBlock::Kind::MorphData && !morphBlock.morphTargets.empty() &&
+                morphBlock.morphVertexCount == data.vertexCount) {
+                NifMorphSet set;
+                set.targets.reserve(morphBlock.morphTargets.size());
+                for (const NifMorphTarget &src : morphBlock.morphTargets) {
+                    if (src.vertices.size() < size_t(data.vertexCount) * 3u)
+                        continue;
+                    NifMorphTarget outTarget;
+                    outTarget.keys = src.keys;
+                    outTarget.interpolation = src.interpolation;
+                    outTarget.vertices.resize(size_t(data.vertexCount) * 3u);
+                    for (uint32_t i = 0; i < data.vertexCount; ++i) {
+                        float dx = src.vertices[size_t(i) * 3u];
+                        float dy = src.vertices[size_t(i) * 3u + 1u];
+                        float dz = src.vertices[size_t(i) * 3u + 2u];
+                        if (!morphBlock.morphRelative) {
+                            dx -= data.positions[size_t(i) * 3u];
+                            dy -= data.positions[size_t(i) * 3u + 1u];
+                            dz -= data.positions[size_t(i) * 3u + 2u];
+                        }
+                        const float tx = world.m[0][0] * dx + world.m[0][1] * dy + world.m[0][2] * dz;
+                        const float ty = world.m[1][0] * dx + world.m[1][1] * dy + world.m[1][2] * dz;
+                        const float tz = world.m[2][0] * dx + world.m[2][1] * dy + world.m[2][2] * dz;
+                        const Vec3 delta = GameToEnginePoint(tx, ty, tz);
+                        outTarget.vertices[size_t(i) * 3u] = delta.x;
+                        outTarget.vertices[size_t(i) * 3u + 1u] = delta.y;
+                        outTarget.vertices[size_t(i) * 3u + 2u] = delta.z;
+                    }
+                    // Derive per-target normal deltas from the target geometry (NiMorphData stores positions only).
+                    if (!data.indices.empty() && baseVertex + data.vertexCount <= ctx.model.vertices.size()) {
+                        outTarget.normals.assign(size_t(data.vertexCount) * 3u, 0.0f);
+                        std::vector<Vec3> targetPos(data.vertexCount);
+                        for (uint32_t i = 0; i < data.vertexCount; ++i) {
+                            const NifVertex &base = ctx.model.vertices[baseVertex + i];
+                            targetPos[i] = {base.px + outTarget.vertices[size_t(i) * 3u],
+                                            base.py + outTarget.vertices[size_t(i) * 3u + 1u],
+                                            base.pz + outTarget.vertices[size_t(i) * 3u + 2u]};
+                        }
+                        std::vector<Vec3> accum(data.vertexCount, Vec3{});
+                        for (size_t t = 0; t + 2 < data.indices.size(); t += 3) {
+                            const uint16_t i0 = data.indices[t], i1 = data.indices[t + 1], i2 = data.indices[t + 2];
+                            if (i0 >= data.vertexCount || i1 >= data.vertexCount || i2 >= data.vertexCount)
+                                continue;
+                            const Vec3 &p0 = targetPos[i0];
+                            const Vec3 &p1 = targetPos[i1];
+                            const Vec3 &p2 = targetPos[i2];
+                            const float e1x = p1.x - p0.x, e1y = p1.y - p0.y, e1z = p1.z - p0.z;
+                            const float e2x = p2.x - p0.x, e2y = p2.y - p0.y, e2z = p2.z - p0.z;
+                            const Vec3 n{e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x};
+                            for (uint16_t idx : {i0, i1, i2}) {
+                                accum[idx].x += n.x;
+                                accum[idx].y += n.y;
+                                accum[idx].z += n.z;
+                            }
+                        }
+                        for (uint32_t i = 0; i < data.vertexCount; ++i) {
+                            const NifVertex &base = ctx.model.vertices[baseVertex + i];
+                            const float len = std::sqrt(accum[i].x * accum[i].x + accum[i].y * accum[i].y +
+                                                        accum[i].z * accum[i].z);
+                            Vec3 targetN = len > 1.0e-10f ? Vec3{accum[i].x / len, accum[i].y / len, accum[i].z / len}
+                                                          : Vec3{base.nx, base.ny, base.nz};
+                            outTarget.normals[size_t(i) * 3u] = targetN.x - base.nx;
+                            outTarget.normals[size_t(i) * 3u + 1u] = targetN.y - base.ny;
+                            outTarget.normals[size_t(i) * 3u + 2u] = targetN.z - base.nz;
+                        }
+                    }
+                    set.targets.push_back(std::move(outTarget));
+                }
+                if (!set.targets.empty()) {
+                    outShape.morphIndex = static_cast<int32_t>(ctx.model.morphSets.size());
+                    ctx.model.morphSets.push_back(std::move(set));
+                }
+            }
+        }
+    }
     ctx.model.shapes.push_back(std::move(outShape));
     ctx.model.shapeCount += 1;
     ctx.model.vertexCount += data.vertexCount;
@@ -2105,8 +2207,15 @@ bool ParseImmBlocks(const uint8_t *data, size_t size, std::vector<ImmBlock> &blo
             if (!SkipImmExact(c, 32, "NiUVController", error))
                 return false;
         } else if (type == "NiGeomMorpherController") {
-            if (!SkipImmExact(c, 31, "NiGeomMorpherController", error))
-                return false;
+            block.kind = ImmBlock::Kind::MorphController;
+            block.nextRef = c.I32(); // next controller
+            c.U16();                 // flags
+            c.Skip(16);              // frequency, phase, start time, stop time
+            c.I32();                 // target node
+            block.dataRef = c.I32(); // NiMorphData
+            c.U8();                  // always active
+            if (!c.ok)
+                return Fail(error, "truncated NetImmerse NiGeomMorpherController");
         } else if (type == "NiPathController") {
             if (!SkipImmExact(c, 48, "NiPathController", error))
                 return false;
@@ -2157,7 +2266,8 @@ bool ParseImmBlocks(const uint8_t *data, size_t size, std::vector<ImmBlock> &blo
                     return false;
             }
         } else if (type == "NiMorphData") {
-            if (!SkipImmMorphData(c, error))
+            block.kind = ImmBlock::Kind::MorphData;
+            if (!ParseImmMorphData(c, block, error))
                 return false;
         } else if (type == "NiSkinInstance") {
             block.kind = ImmBlock::Kind::SkinInstance;
@@ -2281,7 +2391,7 @@ void BuildImmSkeleton(const std::vector<ImmBlock> &blocks, NifModel &out,
         if (block.kind != ImmBlock::Kind::Node || block.rootCollision)
             continue;
         const std::string lower = LowerAsciiString(block.name);
-        if (lower == "bounding box" || lower == "shield" || lower == "weapon")
+        if (lower == "bounding box" || lower == "shield" || lower == "weapon" || lower.empty())
             continue;
         if (block.parent < 0 && lower != "bip01")
             continue; // ignore identity wrapper roots (OpenMW root-node rule)
@@ -2328,6 +2438,12 @@ bool ParseNetImmerse4(const uint8_t *data, size_t size, NifModel &out, std::stri
             continue;
         if (!BuildImmGeometry(ctx, root, Xform{}, std::string(), 0, error))
             return false;
+    }
+    for (const ImmBlock &block : blocks) {
+        if (block.kind != ImmBlock::Kind::TextKeyExtra)
+            continue;
+        for (const NifKfTextKey &key : block.textKeys)
+            out.textKeys.push_back(key);
     }
     if (out.shapes.empty() || out.vertices.empty() || out.indices.empty())
         return Fail(error, "NIF contains no NiTriShape geometry");

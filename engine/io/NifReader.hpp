@@ -25,6 +25,30 @@ struct NifVertex {
     float u = 0.0f, v = 0.0f;
 };
 
+struct NifKfTextKey {
+    float time = 0.0f;
+    std::string text;
+};
+
+// NetImmerse 4.0.0.2 NiGeomMorpherController / NiMorphData morph targets.
+struct NifMorphKey {
+    float time = 0.0f;
+    float value = 0.0f;
+    float inTan = 0.0f;
+    float outTan = 0.0f;
+};
+
+struct NifMorphTarget {
+    std::vector<NifMorphKey> keys;
+    uint32_t interpolation = 0;
+    std::vector<float> vertices; // engine-space per-vertex position deltas (3 per shape vertex)
+    std::vector<float> normals;  // engine-space per-vertex normal deltas (derived from target positions)
+};
+
+struct NifMorphSet {
+    std::vector<NifMorphTarget> targets;
+};
+
 // NetImmerse 4.0.0.2 NiNode bind-pose bone (engine-space local transform).
 struct NifBone {
     std::string name;
@@ -42,6 +66,7 @@ struct NifShape {
     uint32_t firstVertex = 0;
     uint32_t vertexCount = 0;
     int32_t skinIndex = -1; // index into NifModel::shapeSkins, -1 = static
+    int32_t morphIndex = -1; // index into NifModel::morphSets, -1 = none
     std::vector<std::string> nodePath; // ancestor NiNode names for NetImmerse 4 shapes
 };
 
@@ -79,6 +104,8 @@ struct NifModel {
     std::vector<NifBone> skeleton;        // NetImmerse 4 NiNode hierarchy (engine space)
     std::vector<NifShapeSkin> shapeSkins; // skinned NetImmerse 4 shapes
     std::vector<NifVertexSkin> vertexSkin; // assembled character skinning (parallel to vertices)
+    std::vector<NifMorphSet> morphSets;    // NetImmerse 4 NiGeomMorpherController targets
+    std::vector<NifKfTextKey> textKeys;    // NetImmerse 4 NiTextKeyExtraData (Talk/Blink keys)
     bool hasCollision = false;
     // Bhk collision from the node collision_object graph, converted to engine space.
     BhkBodyDesc collision;
@@ -105,11 +132,6 @@ struct NifKfTrack {
     std::vector<NifKfTranslationKey> translations;
     std::vector<NifKfRotationKey> rotations;
     std::vector<NifKfScaleKey> scales;
-};
-
-struct NifKfTextKey {
-    float time = 0.0f;
-    std::string text;
 };
 
 struct NifSequence {

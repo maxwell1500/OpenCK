@@ -3,6 +3,7 @@
 
 #include "BhkToJolt.hpp"
 #include "PhysicsWorld.hpp"
+#include "physics/Ragdoll.hpp"
 #include "anim/AnimStateMachine.hpp"
 #include "anim/Skeleton.hpp"
 #include "io/BsaReader.hpp"
@@ -32,6 +33,11 @@ struct RenderEnvironment {
     Vec3 skyHorizon{0.66f, 0.72f, 0.80f};
     Vec3 groundColor{0.23f, 0.23f, 0.24f};
     Vec3 waterColor{0.13f, 0.34f, 0.42f};
+    int weatherKind = 0; // 0 none, 1 rain, 2 ash, 3 snow, 4 blizzard
+    float weatherIntensity = 0.0f;
+    Vec3 weatherColor{0.58f, 0.66f, 0.78f};
+    float cloudCover = 0.0f;
+    bool moonRed = false; // TurnMoonRed / TurnMoonWhite script state
 };
 
 struct GameModel {
@@ -39,6 +45,16 @@ struct GameModel {
     std::string relativePath; // MODL path from ESM
     NifModel nif;
 };
+
+// TES3 leveled-list resolution (item LEVI / creature LEVC): returns the concrete base
+// editor id or empty for chance-none/no eligible entry. rngState is advanced in place.
+std::string ResolveLeveledItemId(const EsmPlugin &esm, const std::string &listEditorId, bool creature,
+                                 int playerLevel, uint32_t &rngState);
+
+// Expands a base object's NPCO inventory entries, resolving nested LEVI lists once (or per
+// item for the Each flag) using the TES3 rules. Returns resolved (editorId, count) pairs.
+std::vector<std::pair<std::string, int>> ResolveInitialInventory(const EsmPlugin &esm, const EsmObject &base,
+                                                                 int playerLevel, uint32_t &rngState);
 
 struct GameInstance {
     size_t modelIndex = 0;
@@ -58,8 +74,11 @@ struct GameInstance {
     Vec3 bodyToModelPos{}; // local offset from body pose to model origin
     Quat bodyToModelRot{}; // local rotation from body pose to model rotation
     bool assembledCharacter = false; // drawn through GameWorld::characterInstances
+    bool disabled = false;           // script Disable/Enable state (hidden, non-colliding)
     size_t characterModelIndex = 0;  // index into GameWorld::characterModels
     int32_t characterIndex = -1;     // index into GameWorld::characterInstances
+    bool visualOnly = false;         // decor/light fixtures without a collision body or navmesh contribution
+    float scale = 1.0f;              // script SetScale visual scale
 };
 
 struct GameCell {
@@ -79,6 +98,7 @@ struct StreamedCell {
     bool exterior = false;
     bool hasTerrain = false;
     bool hasWater = false; // terrain below sea level or ocean cell
+    float waterLevel = 0.0f; // engine-space Y of the water surface (scripts can raise/lower it)
     float centerTerrainHeight = 0.0f; // metres at the cell center vertex
     size_t esmRefCount = 0;
     size_t resolvedRefCount = 0;
@@ -104,11 +124,28 @@ struct CharacterAnimSet {
 
 // Assembled Morrowind NPC body mesh: body parts + equipped armor/clothing + weapon/shield,
 // merged into one bind-pose skinned mesh whose vertex bones index the skeleton kind above.
+struct CharacterMorphTarget {
+    std::vector<NifMorphKey> keys;
+    uint32_t interpolation = 0;
+    std::vector<float> deltas; // 3 floats per vertex in the set, skeleton bind model space
+    std::vector<float> normalDeltas; // 3 floats per vertex in the set, derived from morph target geometry
+};
+
+struct CharacterMorphSet {
+    uint32_t firstVertex = 0;
+    uint32_t vertexCount = 0;
+    uint32_t firstIndex = 0;
+    uint32_t indexCount = 0;
+    std::vector<CharacterMorphTarget> targets;
+};
+
 struct CharacterModel {
     std::string key; // "__character__:<lowercase base editor id>"
     std::string baseEditorId;
     std::string skeletonKind;
     NifModel mesh;
+    std::vector<CharacterMorphSet> morphSets;
+    std::vector<NifKfTextKey> textKeys; // head NIF Talk/Blink animation keys
     std::vector<std::string> partModels; // source NIF relative paths (unique, merge order)
     std::string weaponModel;
     std::string shieldModel;
@@ -129,7 +166,14 @@ struct CharacterInstance {
     float attackPulse = 0.0f;
     float attackCooldown = 0.0f;
     float speed = 0.0f;
+    std::string scriptedAnimation; // "walk" / "attack" / "idle" from PlayGroup/LoopGroup
+    float scriptedAnimationTimer = 0.0f;
+    bool scriptedLoop = false;
+    bool talking = false;
+    float talkPhase = 0.0f;
+    float scale = 1.0f;
     std::unique_ptr<anim::AnimStateMachine> anim;
+    std::unique_ptr<openck::Ragdoll> ragdoll;
 };
 
 struct GameWorld {
@@ -149,11 +193,15 @@ struct GameWorld {
     // Totals across the loaded window.
     size_t staticBodies = 0;
     size_t dynamicBodies = 0;
+    // Player level and deterministic RNG used when resolving leveled-list spawns.
+    int playerLevel = 1;
+    uint32_t leveledRngState = 0x1234567u;
     size_t nifWithBhk = 0;
     size_t terrainCells = 0;
     size_t placeholderNpcs = 0; // procedural placeholder fallbacks
-    size_t assembledNpcs = 0;   // NPC refs rendered from assembled BODY meshes
+    size_t assembledNpcs = 0;  // NPC refs rendered from assembled BODY meshes
     bool hasWater = false;
+    float waterLevel = 0.0f;   // engine-space Y of the water surface (Set/ModWaterLevel)
     bool directPlugin = false;
     std::map<std::string, size_t> modelErrors; // summarized NIF/model failures -> count
     // Real Morrowind character assembly (M12).
@@ -178,7 +226,8 @@ struct GameWorld {
 bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::string &error,
                    const std::string &cellOverride = std::string(),
                    int32_t cellGridX = std::numeric_limits<int32_t>::min(),
-                   int32_t cellGridY = std::numeric_limits<int32_t>::min());
+                   int32_t cellGridY = std::numeric_limits<int32_t>::min(),
+                   EsmPlugin *reuseEsm = nullptr);
 
 // Re-centers an exterior 3x3 streaming window on (centerGridX, centerGridY), unloading cells
 // outside the new window and loading only newly entered cells.
@@ -190,6 +239,9 @@ void EnginePositionToCellGrid(Vec3 enginePosition, int32_t &gridX, int32_t &grid
 
 // Copies poses of dynamic rigid bodies back to their GameInstance transforms.
 void SyncDynamicInstances(GameWorld &world);
+
+// Spawns a dynamic dropped inventory pickup into the active cell. Returns the instance index or -1.
+long long SpawnDroppedPickup(GameWorld &world, const EsmObject &base, Vec3 position, Quat rotation);
 
 // Steps the loaded world and checks floor/wall collision and character grounding.
 bool VerifyGameWorld(GameWorld &world, std::string &error);

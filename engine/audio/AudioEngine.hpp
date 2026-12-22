@@ -26,8 +26,11 @@ struct PcmClip {
 // Pure decoder helpers (usable without an audio device).
 bool DecodeWav(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool DecodeOgg(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
+bool DecodeMp3(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool DecodeAudioMemory(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool LoadAudioFile(const std::string &path, PcmClip &out, std::string &error);
+// RMS loudness (0..1) of a PCM clip window around timeSeconds; used to drive speech lip morphs.
+float ComputeClipLoudness(const PcmClip &clip, float timeSeconds, float windowSeconds = 0.015f);
 
 class AudioEngine {
 public:
@@ -57,7 +60,7 @@ public:
     const MusicLibrary &MusicLibraryInfo() const;
     const std::string &MusicStatus() const;
     // Optional WAV/OGG SFX hook: basePath or basePath + .wav/.ogg. Graceful false when unavailable.
-    bool TriggerSfx(const std::string &basePath, Vec3 position = {}, float volume = 1.0f);
+    bool TriggerSfx(const std::string &basePath, Vec3 position = {}, float volume = 1.0f, bool relative = false);
     int SfxTriggerCount() const;
     int SfxPlayedCount() const;
     int SfxMissingCount() const;
@@ -69,12 +72,15 @@ public:
     SoundHandle LoadSoundFile(const std::string &path, std::string *error = nullptr);
     const PcmClip *GetClip(SoundHandle sound) const;
 
-    // Positional one-shot/looping SFX. Returns 0 when no audio device is active.
-    VoiceHandle Play(SoundHandle sound, Vec3 position, float volume = 1.0f, bool loop = false);
+    // Positional one-shot/looping SFX; relative = true plays a listener-relative (non-positional) source.
+    VoiceHandle Play(SoundHandle sound, Vec3 position, float volume = 1.0f, bool loop = false,
+                     bool relative = false);
     void Stop(VoiceHandle voice);
     void SetVoiceVolume(VoiceHandle voice, float volume);
     void SetMasterVolume(float volume);
     float MasterVolume() const;
+    // Current RMS loudness (0..1) of active relative voice lines (dialogue speech envelope).
+    float VoiceLoudness() const;
 
     struct Impl;
 

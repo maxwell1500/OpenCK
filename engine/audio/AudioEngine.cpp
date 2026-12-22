@@ -1,6 +1,7 @@
 #include "audio/AudioEngine.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -31,6 +32,17 @@
 #define STB_VORBIS_NO_PUSHDATA_API
 #define STB_VORBIS_NO_STDIO
 #include "../../external/stb_vorbis.h"
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+// Real MP3 decoder (vendored CC0/public-domain minimp3).
+#ifdef _MSC_VER
+#pragma warning(push, 0)
+#endif
+#define MINIMP3_IMPLEMENTATION
+#define MINIMP3_ONLY_MP3
+#include "minimp3.h"
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
@@ -333,6 +345,59 @@ bool DecodeOgg(const uint8_t *data, size_t size, PcmClip &out, std::string &erro
     return true;
 }
 
+bool DecodeMp3(const uint8_t *data, size_t size, PcmClip &out, std::string &error)
+{
+    out = PcmClip{};
+    error.clear();
+    if (data == nullptr || size < 4)
+        return SetError(&error, "not an MP3 stream");
+    if (size > 64u * 1024u * 1024u)
+        return SetError(&error, "MP3 stream is too large");
+    size_t offset = 0;
+    if (size >= 10 && std::memcmp(data, "ID3", 3) == 0) {
+        const size_t tagSize = (size_t(data[6] & 0x7fu) << 21) | (size_t(data[7] & 0x7fu) << 14) |
+                               (size_t(data[8] & 0x7fu) << 7) | size_t(data[9] & 0x7fu);
+        offset = 10 + tagSize + ((data[5] & 0x10u) ? 10 : 0);
+        if (offset >= size)
+            return SetError(&error, "MP3 has no audio after its ID3 tag");
+    }
+    mp3dec_t decoder;
+    mp3dec_init(&decoder);
+    std::vector<int16_t> samples;
+    int sampleRate = 0;
+    int channels = 0;
+    const uint8_t *cursor = data + offset;
+    size_t remaining = size - offset;
+    bool decodedAny = false;
+    while (remaining > 0) {
+        mp3dec_frame_info_t info{};
+        int16_t frame[MINIMP3_MAX_SAMPLES_PER_FRAME];
+        const int chunk = static_cast<int>(std::min<size_t>(remaining, 0x7fffffffu));
+        const int frameSamples = mp3dec_decode_frame(&decoder, cursor, chunk, frame, &info);
+        if (info.frame_bytes <= 0)
+            break;
+        cursor += info.frame_bytes;
+        remaining -= static_cast<size_t>(info.frame_bytes);
+        if (frameSamples <= 0)
+            continue;
+        if (!decodedAny) {
+            sampleRate = info.hz;
+            channels = info.channels;
+            decodedAny = true;
+        } else if (info.hz != sampleRate || info.channels != channels) {
+            break;
+        }
+        if (channels > 0)
+            samples.insert(samples.end(), frame, frame + size_t(frameSamples) * size_t(channels));
+    }
+    if (!decodedAny || sampleRate <= 0 || channels <= 0 || samples.empty())
+        return SetError(&error, "minimp3 failed to decode MP3 stream");
+    out.sampleRate = sampleRate;
+    out.channels = channels;
+    out.samples = std::move(samples);
+    return true;
+}
+
 bool DecodeAudioMemory(const uint8_t *data, size_t size, PcmClip &out, std::string &error)
 {
     out = PcmClip{};
@@ -343,7 +408,10 @@ bool DecodeAudioMemory(const uint8_t *data, size_t size, PcmClip &out, std::stri
         return DecodeWav(data, size, out, error);
     if (std::memcmp(data, "OggS", 4) == 0)
         return DecodeOgg(data, size, out, error);
-    return SetError(&error, "unsupported audio format (expected WAV RIFF/WAVE or OggS)");
+    if ((size >= 3 && std::memcmp(data, "ID3", 3) == 0) ||
+        (data[0] == 0xff && (data[1] & 0xe0) == 0xe0))
+        return DecodeMp3(data, size, out, error);
+    return SetError(&error, "unsupported audio format (expected WAV RIFF/WAVE, OggS or MP3)");
 }
 
 bool LoadAudioFile(const std::string &path, PcmClip &out, std::string &error)
@@ -378,8 +446,10 @@ struct AudioEngine::Impl {
         ALuint source = 0;
         bool active = false;
         bool loop = false;
+        bool speech = false;
         float volume = 1.0f;
         SoundHandle sound = 0;
+        std::chrono::steady_clock::time_point startTime{};
     };
 
     ALCdevice *device = nullptr;
@@ -611,7 +681,8 @@ const PcmClip *AudioEngine::GetClip(SoundHandle sound) const
     return &mImpl->sounds[sound - 1].clip;
 }
 
-AudioEngine::VoiceHandle AudioEngine::Play(SoundHandle sound, Vec3 position, float volume, bool loop)
+AudioEngine::VoiceHandle AudioEngine::Play(SoundHandle sound, Vec3 position, float volume, bool loop,
+                                             bool relative)
 {
     if (!mImpl->initialized) {
         mImpl->lastError = "AudioEngine is not initialized";
@@ -654,12 +725,18 @@ AudioEngine::VoiceHandle AudioEngine::Play(SoundHandle sound, Vec3 position, flo
     Impl::Voice &voice = mImpl->voices[slot];
     voice.source = source;
     voice.active = true;
-    voice.volume = std::max(0.0f, volume);
     voice.loop = loop;
+    voice.speech = false;
+    voice.volume = std::max(0.0f, volume);
     voice.sound = sound;
+    voice.startTime = std::chrono::steady_clock::now();
     mImpl->al.alSourcei(source, AL_BUFFER, static_cast<ALint>(mImpl->sounds[sound - 1].buffer));
-    mImpl->al.alSourcei(source, AL_SOURCE_RELATIVE, 0);
-    mImpl->al.alSource3f(source, AL_POSITION, position.x, position.y, position.z);
+    mImpl->al.alSourcei(source, AL_SOURCE_RELATIVE, relative ? 1 : 0);
+    if (relative) {
+        mImpl->al.alSource3f(source, AL_POSITION, 0.0f, 0.0f, 0.0f);
+    } else {
+        mImpl->al.alSource3f(source, AL_POSITION, position.x, position.y, position.z);
+    }
     mImpl->al.alSourcei(source, AL_LOOPING, loop ? 1 : 0);
     mImpl->al.alSourcef(source, AL_GAIN, voice.volume * mImpl->masterVolume);
     mImpl->al.alSourcePlay(source);
@@ -733,13 +810,13 @@ void AudioEngine::ScanMusicLibrary(const std::string &dataDirPath)
     }
     mImpl->musicStatus = "explore=" + std::to_string(mImpl->music.exploreTracks.size()) +
                          " battle=" + std::to_string(mImpl->music.battleTracks.size()) +
-                         " mp3_decoder=unavailable(discovery only)";
+                         " mp3_decoder=minimp3";
 }
 
 const AudioEngine::MusicLibrary &AudioEngine::MusicLibraryInfo() const { return mImpl->music; }
 const std::string &AudioEngine::MusicStatus() const { return mImpl->musicStatus; }
 
-bool AudioEngine::TriggerSfx(const std::string &basePath, Vec3 position, float volume)
+bool AudioEngine::TriggerSfx(const std::string &basePath, Vec3 position, float volume, bool relative)
 {
     ++mImpl->sfxTriggers;
     if (!mImpl->initialized || !mImpl->hasDevice || basePath.empty())
@@ -778,12 +855,69 @@ bool AudioEngine::TriggerSfx(const std::string &basePath, Vec3 position, float v
         }
         mImpl->sfxCache[found] = handle;
     }
-    if (Play(handle, position, volume, false) == 0) {
+    const AudioEngine::VoiceHandle played = Play(handle, position, volume, false, relative);
+    if (played == 0) {
         ++mImpl->sfxMissing;
         return false;
     }
+    if (played <= mImpl->voices.size())
+        mImpl->voices[played - 1].speech = relative;
     ++mImpl->sfxPlayed;
     return true;
+}
+
+float ComputeClipLoudness(const PcmClip &clip, float timeSeconds, float windowSeconds)
+{
+    if (clip.sampleRate <= 0 || clip.channels <= 0 || clip.samples.empty() || !std::isfinite(timeSeconds) ||
+        !std::isfinite(windowSeconds) || timeSeconds < 0.0f || windowSeconds <= 0.0f)
+        return 0.0f;
+    const size_t frames = clip.FrameCount();
+    const size_t channels = static_cast<size_t>(clip.channels);
+    const double rate = static_cast<double>(clip.sampleRate);
+    const size_t startFrame = static_cast<size_t>(static_cast<double>(timeSeconds) * rate);
+    if (startFrame >= frames)
+        return 0.0f;
+    const size_t windowFrames =
+        std::max<size_t>(1, static_cast<size_t>(static_cast<double>(windowSeconds) * rate));
+    const size_t endFrame = std::min(frames, startFrame + windowFrames);
+    double sumSquares = 0.0;
+    size_t count = 0;
+    for (size_t f = startFrame; f < endFrame; ++f) {
+        for (size_t c = 0; c < channels; ++c) {
+            const double sample = static_cast<double>(clip.samples[f * channels + c]) / 32768.0;
+            sumSquares += sample * sample;
+            ++count;
+        }
+    }
+    if (count == 0)
+        return 0.0f;
+    return static_cast<float>(std::clamp(std::sqrt(sumSquares / static_cast<double>(count)), 0.0, 1.0));
+}
+
+float AudioEngine::VoiceLoudness() const
+{
+    if (!mImpl->initialized || !mImpl->hasDevice)
+        return 0.0f;
+    const auto now = std::chrono::steady_clock::now();
+    float loudest = 0.0f;
+    for (const Impl::Voice &voice : mImpl->voices) {
+        if (!voice.active || !voice.speech || voice.source == 0 || voice.sound == 0 ||
+            voice.sound > mImpl->sounds.size())
+            continue;
+        const PcmClip &clip = mImpl->sounds[voice.sound - 1].clip;
+        const float elapsed =
+            std::chrono::duration_cast<std::chrono::duration<float>>(now - voice.startTime).count();
+        if (elapsed < 0.0f)
+            continue;
+        const float duration = clip.DurationSeconds();
+        if (duration <= 0.0f)
+            continue;
+        if (!voice.loop && elapsed > duration)
+            continue;
+        const float t = voice.loop ? std::fmod(elapsed, duration) : elapsed;
+        loudest = std::max(loudest, ComputeClipLoudness(clip, t));
+    }
+    return std::clamp(loudest, 0.0f, 1.0f);
 }
 
 int AudioEngine::SfxTriggerCount() const { return mImpl->sfxTriggers; }

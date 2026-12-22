@@ -2,6 +2,7 @@
 #include "game/GameSession.hpp"
 #include "io/EsmReader.hpp"
 #include "io/GameManifest.hpp"
+#include "render/CharacterAssembly.hpp"
 #include "render/GameWorld.hpp"
 #include "render/GlRenderer.hpp"
 #include "render/ImageLoader.hpp"
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <string>
@@ -252,7 +254,10 @@ namespace {
         return true;
     }
 
-    int RunGame(const std::string &gameJson, const std::string &cellOverride, const std::string &screenshotPath) {
+    int RunGame(const std::string &gameJson, const std::string &cellOverride, const std::string &screenshotPath,
+                float startupHour = std::numeric_limits<float>::quiet_NaN(),
+                const std::string &startupWeather = std::string(), bool autoSmoke = false,
+                const std::string &smokeShotPath = std::string()) {
         openck::PhysicsWorld::InitializeJolt();
         openck::GameSession session;
         std::string error;
@@ -260,6 +265,20 @@ namespace {
             std::fprintf(stderr, "openck_engine: load failed: %s\n", error.c_str());
             openck::PhysicsWorld::ShutdownJolt();
             return 1;
+        }
+        session.SetFastScriptTimers(autoSmoke);
+        if (std::isfinite(startupHour))
+            session.SetGameHour(startupHour);
+        if (!startupWeather.empty()) {
+            if (startupWeather == "clear") session.SetWeather(openck::WeatherType::Clear);
+            else if (startupWeather == "cloudy") session.SetWeather(openck::WeatherType::Cloudy);
+            else if (startupWeather == "foggy") session.SetWeather(openck::WeatherType::Foggy);
+            else if (startupWeather == "overcast") session.SetWeather(openck::WeatherType::Overcast);
+            else if (startupWeather == "rain") session.SetWeather(openck::WeatherType::Rain);
+            else if (startupWeather == "thunder") session.SetWeather(openck::WeatherType::Thunder);
+            else if (startupWeather == "ashstorm") session.SetWeather(openck::WeatherType::Ashstorm);
+            else if (startupWeather == "snow") session.SetWeather(openck::WeatherType::Snow);
+            else if (startupWeather == "blizzard") session.SetWeather(openck::WeatherType::Blizzard);
         }
 
         bool sdlInit = false, windowCreated = false, contextCreated = false, rendererInit = false, imguiInit = false;
@@ -272,10 +291,35 @@ namespace {
         std::unordered_map<std::string, openck::RenderMesh> characterMeshCache; // assembled character meshes by key
         std::vector<std::string> cachedCharacterKeys;
         std::vector<openck::RenderMesh> characterMeshes; // aligned with world.characterModels
+        std::vector<std::vector<openck::SkinnedVertex>> characterBaseSkinned; // bind-pose skinned vertices
+        struct MorphMeshEntry {
+            openck::RenderMesh mesh;
+            std::string modelKey;
+            float lastHeadTime = -1000.0f;
+            bool deformed = false;
+        };
+        std::unordered_map<std::string, MorphMeshEntry> morphMeshes;
+        struct BlinkState {
+            float timer = -1000.0f;
+            int cycles = 0;
+        };
+        std::unordered_map<std::string, BlinkState> blinkTimers;
+        int werewolfModelIndex = -1;
+        std::unique_ptr<openck::anim::AnimStateMachine> werewolfAnim;
+        std::string werewolfAnimKey;
+        float werewolfAttackPulse = 0.0f;
+        float viewYaw = 0.0f;
+        float viewPitch = 0.0f;
         uint64_t uploadedRevision = 0;
         openck::AudioEngine audio;
         bool audioInitialized = false;
         int exitCode = 1;
+
+        auto destroyMorphMeshes = [&]() {
+            for (auto &entry : morphMeshes)
+                renderer.DestroyMesh(entry.second.mesh);
+            morphMeshes.clear();
+        };
 
         auto destroyMeshes = [&]() {
             for (auto &entry : meshCache) renderer.DestroyMesh(entry.second);
@@ -286,10 +330,38 @@ namespace {
             characterMeshCache.clear();
             cachedCharacterKeys.clear();
             characterMeshes.clear();
+            characterBaseSkinned.clear();
+            destroyMorphMeshes();
+            blinkTimers.clear();
+            werewolfModelIndex = -1;
+            werewolfAnim.reset();
+            werewolfAnimKey.clear();
+            werewolfAttackPulse = 0.0f;
+        };
+
+        auto makeCharacterRanges = [](const openck::CharacterModel &model) {
+            std::vector<openck::SkinnedMeshRange> ranges;
+            ranges.reserve(model.mesh.shapes.size());
+            for (const openck::NifShape &shape : model.mesh.shapes) {
+                openck::SkinnedMeshRange range;
+                range.firstIndex = shape.firstIndex;
+                range.indexCount = shape.indexCount;
+                range.diffuseTexture = shape.diffuseTexture;
+                ranges.push_back(std::move(range));
+            }
+            return ranges;
         };
 
         auto rebuildMeshes = [&](std::string &meshError) -> bool {
             openck::GameWorld &world = session.World();
+            destroyMorphMeshes();
+            werewolfModelIndex = -1;
+            if (session.IsWerewolf()) {
+                std::string wolfError;
+                const long long wolfIndex = openck::EnsureWerewolfModel(world, true, &wolfError);
+                if (wolfIndex >= 0)
+                    werewolfModelIndex = static_cast<int>(wolfIndex);
+            }
             std::vector<std::string> newKeys;
             newKeys.reserve(world.models.size());
             for (const openck::GameModel &model : world.models) {
@@ -339,36 +411,29 @@ namespace {
                 }
             }
             characterMeshes.resize(world.characterModels.size());
+            characterBaseSkinned.resize(world.characterModels.size());
             for (size_t i = 0; i < world.characterModels.size(); ++i) {
+                const openck::CharacterModel &model = world.characterModels[i];
+                std::vector<openck::SkinnedVertex> skinnedVertices;
+                skinnedVertices.reserve(model.mesh.vertices.size());
+                for (size_t v = 0; v < model.mesh.vertices.size(); ++v) {
+                    openck::SkinnedVertex sv;
+                    sv.vertex = model.mesh.vertices[v];
+                    if (v < model.mesh.vertexSkin.size()) {
+                        for (int k = 0; k < 4; ++k) {
+                            sv.boneIndices[k] = model.mesh.vertexSkin[v].bone[k];
+                            sv.boneWeights[k] = model.mesh.vertexSkin[v].weight[k];
+                        }
+                    }
+                    skinnedVertices.push_back(sv);
+                }
+                characterBaseSkinned[i] = skinnedVertices;
                 auto it = characterMeshCache.find(newCharacterKeys[i]);
                 if (it == characterMeshCache.end()) {
-                    const openck::CharacterModel &model = world.characterModels[i];
-                    std::vector<openck::SkinnedVertex> skinnedVertices;
-                    skinnedVertices.reserve(model.mesh.vertices.size());
-                    for (size_t v = 0; v < model.mesh.vertices.size(); ++v) {
-                        openck::SkinnedVertex sv;
-                        sv.vertex = model.mesh.vertices[v];
-                        if (v < model.mesh.vertexSkin.size()) {
-                            for (int k = 0; k < 4; ++k) {
-                                sv.boneIndices[k] = model.mesh.vertexSkin[v].bone[k];
-                                sv.boneWeights[k] = model.mesh.vertexSkin[v].weight[k];
-                            }
-                        }
-                        skinnedVertices.push_back(sv);
-                    }
-                    std::vector<openck::SkinnedMeshRange> ranges;
-                    ranges.reserve(model.mesh.shapes.size());
-                    for (const openck::NifShape &shape : model.mesh.shapes) {
-                        openck::SkinnedMeshRange range;
-                        range.firstIndex = shape.firstIndex;
-                        range.indexCount = shape.indexCount;
-                        range.diffuseTexture = shape.diffuseTexture;
-                        ranges.push_back(std::move(range));
-                    }
                     openck::RenderMesh mesh;
-                    if (!renderer.CreateSkinnedModelMesh(skinnedVertices, model.mesh.indices, ranges,
-                                                         world.manifest.dataDirPath, mesh, meshError,
-                                                         &world.bsaArchives)) {
+                    if (!renderer.CreateSkinnedModelMesh(skinnedVertices, model.mesh.indices,
+                                                         makeCharacterRanges(model), world.manifest.dataDirPath, mesh,
+                                                         meshError, &world.bsaArchives)) {
                         std::fprintf(stderr, "openck_engine: character mesh upload failed for '%s': %s\n",
                                      model.key.c_str(), meshError.c_str());
                         meshes.clear();
@@ -385,11 +450,11 @@ namespace {
             return true;
         };
 
-        auto buildSkinnedDraws = [&]() {
+        auto buildSkinnedDraws = [&](float frameDt) {
             std::vector<openck::SkinnedDraw> draws;
             openck::GameWorld &world = session.World();
             for (const openck::GameInstance &inst : world.cell.instances) {
-                if (!inst.assembledCharacter || inst.collected)
+                if (!inst.assembledCharacter || inst.collected || inst.disabled)
                     continue;
                 const openck::CharacterInstance *ci = world.FindCharacterForInstance(inst);
                 if (ci == nullptr || ci->modelIndex >= characterMeshes.size() ||
@@ -398,30 +463,195 @@ namespace {
                 const openck::RenderMesh &mesh = characterMeshes[ci->modelIndex];
                 if (mesh.vao == 0 || !mesh.skinned)
                     continue;
+                if (ci->ragdoll && ci->ragdoll->IsValid()) {
+                    std::vector<openck::anim::Mat4> palette;
+                    ci->ragdoll->GetSkinningMatrices(palette);
+                    if (!palette.empty()) {
+                        openck::SkinnedDraw draw;
+                        draw.mesh = &mesh;
+                        draw.bonePalette = std::move(palette);
+                        draws.push_back(std::move(draw));
+                    }
+                    continue;
+                }
                 std::vector<openck::anim::Mat4> worldMats;
                 std::vector<openck::anim::Mat4> palette;
+                std::vector<openck::anim::Transform> local;
+                const openck::anim::Skeleton *skeleton = nullptr;
                 bool ok = false;
-                if (ci->anim)
-                    ok = ci->anim->EvaluatePalette(worldMats, palette);
-                if (!ok || palette.empty()) {
+                if (ci->anim) {
+                    skeleton = &ci->anim->GetSkeleton();
+                    ok = ci->anim->SamplePose(local);
+                }
+                if (!ok || local.empty()) {
                     const openck::CharacterAnimSet *set =
                         world.FindCharacterAnimSet(world.characterModels[ci->modelIndex].skeletonKind);
                     if (set == nullptr)
                         continue;
-                    std::vector<openck::anim::Transform> local;
+                    skeleton = &set->skeleton;
                     local.reserve(set->skeleton.bones.size());
                     for (const openck::anim::Bone &bone : set->skeleton.bones)
                         local.push_back(bone.localBindPose);
-                    ok = set->skeleton.EvaluatePalette(local, worldMats, palette);
+                    ok = !local.empty();
+                }
+                if (ok && skeleton != nullptr) {
+                    if (ci->talking)
+                        openck::ApplyTalkingPose(*skeleton, local, ci->talkPhase);
+                    ok = skeleton->EvaluatePalette(local, worldMats, palette);
                 }
                 if (!ok || palette.empty())
                     continue;
+                const openck::RenderMesh *meshToDraw = &mesh;
+                const openck::CharacterModel &characterModel = world.characterModels[ci->modelIndex];
+                if (!ci->dead && !characterModel.morphSets.empty() &&
+                    ci->modelIndex < characterBaseSkinned.size() &&
+                    characterBaseSkinned[ci->modelIndex].size() == characterModel.mesh.vertices.size()) {
+                    float talkStart = 0.0f, talkStop = 0.0f, blinkStart = 0.0f, blinkStop = 0.0f;
+                    const bool hasTimings =
+                        openck::HeadMorphTimings(characterModel, talkStart, talkStop, blinkStart, blinkStop);
+                    std::string refKey = ci->refEditorId;
+                    for (char &ch : refKey)
+                        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    float headTime = blinkStop;
+                    bool wantMorph = false;
+                    const bool hasAudioDevice = audioInitialized && audio.HasDevice();
+                    const float voiceLoudness = hasAudioDevice ? audio.VoiceLoudness() : 0.0f;
+                    const bool sayActive = !hasAudioDevice || voiceLoudness > 0.0005f;
+                    if (ci->talking && sayActive && talkStop > talkStart) {
+                        float envelope = 0.0f;
+                        if (hasAudioDevice) {
+                            envelope = std::clamp(voiceLoudness * 2.0f, 0.0f, 1.0f);
+                        } else {
+                            envelope = 0.25f + 0.25f * std::fabs(std::sin(ci->talkPhase * 0.9f));
+                        }
+                        headTime = talkStart + (talkStop - talkStart) * envelope;
+                        wantMorph = true;
+                    } else if (blinkStop > blinkStart) {
+                        BlinkState &blink = blinkTimers[refKey];
+                        if (blink.timer < -100.0f)
+                            blink.timer = -1.2f - 0.37f * static_cast<float>(blinkTimers.size() % 7);
+                        if (frameDt > 0.0f)
+                            blink.timer += std::min(frameDt, 0.1f);
+                        const float blinkDuration = blinkStop - blinkStart;
+                        if (blink.timer >= 0.0f && blink.timer <= blinkDuration) {
+                            headTime = blinkStart + blink.timer;
+                            wantMorph = true;
+                        } else if (blink.timer > blinkDuration) {
+                            blink.timer = -(1.8f + 0.45f * static_cast<float>(blink.cycles % 4));
+                            ++blink.cycles;
+                        }
+                    }
+                    if (wantMorph && hasTimings) {
+                        MorphMeshEntry &entry = morphMeshes[refKey];
+                        if (entry.mesh.vao == 0 || entry.modelKey != characterModel.key) {
+                            if (entry.mesh.vao != 0)
+                                renderer.DestroyMesh(entry.mesh);
+                            entry = MorphMeshEntry{};
+                            std::string morphError;
+                            if (renderer.CreateSkinnedModelMesh(
+                                    characterBaseSkinned[ci->modelIndex], characterModel.mesh.indices,
+                                    makeCharacterRanges(characterModel), world.manifest.dataDirPath, entry.mesh,
+                                    morphError, &world.bsaArchives)) {
+                                entry.modelKey = characterModel.key;
+                            }
+                        }
+                        if (entry.mesh.vao != 0) {
+                            const bool sameTime =
+                                entry.lastHeadTime > -999.0f && std::fabs(entry.lastHeadTime - headTime) < 1.0e-4f;
+                            if (sameTime) {
+                                if (entry.deformed)
+                                    meshToDraw = &entry.mesh;
+                            } else {
+                                const std::vector<openck::NifVertex> &baseVertices = characterModel.mesh.vertices;
+                                std::vector<openck::NifVertex> deformed = baseVertices;
+                                if (openck::ApplyCharacterMorphs(characterModel, headTime, deformed) > 0) {
+                                    std::vector<openck::SkinnedVertex> morphVerts =
+                                        characterBaseSkinned[ci->modelIndex];
+                                    for (size_t v = 0; v < morphVerts.size(); ++v)
+                                        morphVerts[v].vertex = deformed[v];
+                                    if (renderer.UpdateSkinnedMeshVertices(entry.mesh, morphVerts)) {
+                                        entry.deformed = true;
+                                        meshToDraw = &entry.mesh;
+                                    } else {
+                                        entry.deformed = false;
+                                    }
+                                } else {
+                                    entry.deformed = false;
+                                }
+                                entry.lastHeadTime = headTime;
+                            }
+                        }
+                    }
+                }
                 openck::SkinnedDraw draw;
-                draw.mesh = &mesh;
+                draw.mesh = meshToDraw;
                 draw.position = inst.position;
                 draw.rotation = inst.rotation;
+                draw.scale = ci->scale;
                 draw.bonePalette = std::move(palette);
                 draws.push_back(std::move(draw));
+            }
+            if (session.IsWerewolf() && werewolfModelIndex >= 0 &&
+                werewolfModelIndex < static_cast<int>(characterMeshes.size()) &&
+                werewolfModelIndex < static_cast<int>(world.characterModels.size())) {
+                const openck::CharacterModel &wolfModel = world.characterModels[static_cast<size_t>(werewolfModelIndex)];
+                const openck::RenderMesh &wolfMesh = characterMeshes[static_cast<size_t>(werewolfModelIndex)];
+                if (wolfMesh.vao != 0 && wolfMesh.skinned) {
+                    if (!werewolfAnim || werewolfAnimKey != wolfModel.key) {
+                        werewolfAnim = openck::CreateCharacterAnimator(world, wolfModel);
+                        werewolfAnimKey = wolfModel.key;
+                        werewolfAttackPulse = 0.0f;
+                    }
+                    werewolfAttackPulse = std::max(0.0f, werewolfAttackPulse - frameDt);
+                    const openck::CharacterState pst = world.physics.GetCharacterState(world.player);
+                    const float hSpeed =
+                        std::sqrt(pst.velocity.x * pst.velocity.x + pst.velocity.z * pst.velocity.z);
+                    std::vector<openck::anim::Mat4> wolfWorld;
+                    std::vector<openck::anim::Mat4> wolfPalette;
+                    bool wolfOk = false;
+                    if (werewolfAnim) {
+                        openck::anim::AnimParameters wp;
+                        wp.speed = hSpeed;
+                        wp.isAttacking = werewolfAttackPulse > 0.0f;
+                        if (frameDt > 0.0f)
+                            werewolfAnim->Update(frameDt, wp);
+                        std::vector<openck::anim::Transform> localPose;
+                        if (werewolfAnim->SamplePose(localPose))
+                            wolfOk = werewolfAnim->EvaluatePalette(wolfWorld, wolfPalette);
+                    }
+                    if (!wolfOk) {
+                        const openck::CharacterAnimSet *set = world.FindCharacterAnimSet(wolfModel.skeletonKind);
+                        if (set != nullptr) {
+                            std::vector<openck::anim::Transform> local;
+                            local.reserve(set->skeleton.bones.size());
+                            for (const openck::anim::Bone &bone : set->skeleton.bones)
+                                local.push_back(bone.localBindPose);
+                            wolfOk = set->skeleton.EvaluatePalette(local, wolfWorld, wolfPalette);
+                        }
+                    }
+                    if (wolfOk && !wolfPalette.empty()) {
+                        const float eyeHeight = (pst.crouching ? 1.0f : 1.5f) * session.PlayerScale();
+                        const openck::Vec3 eye{pst.position.x, pst.position.y + eyeHeight, pst.position.z};
+                        auto mulQuat = [](const openck::Quat &a, const openck::Quat &b) {
+                            return openck::Quat{
+                                a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                                a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                                a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+                                a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+                        };
+                        const openck::Quat camRot =
+                            mulQuat(openck::Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, -viewYaw),
+                                    openck::Quat::FromAxisAngle({1.0f, 0.0f, 0.0f}, viewPitch));
+                        openck::SkinnedDraw wolfDraw;
+                        wolfDraw.mesh = &wolfMesh;
+                        wolfDraw.position = eye;
+                        wolfDraw.rotation = camRot;
+                        wolfDraw.scale = session.PlayerScale();
+                        wolfDraw.viewModel = true;
+                        wolfDraw.bonePalette = std::move(wolfPalette);
+                        draws.push_back(std::move(wolfDraw));
+                    }
+                }
             }
             return draws;
         };
@@ -450,17 +680,214 @@ namespace {
         if (audioInitialized) audio.SetMasterVolume(1.0f);
         audio.ScanMusicLibrary(session.World().manifest.dataDirPath);
         std::printf("audio: backend=%s music=%s\n", audio.BackendName().c_str(), audio.MusicStatus().c_str());
-        auto triggerSfx = [&](const char *relative) {
+        std::unordered_map<std::string, openck::AudioEngine::SoundHandle> musicHandles;
+        int musicGroup = -1;
+        openck::AudioEngine::VoiceHandle musicVoice = 0;
+        std::string currentMusicPath;
+        float musicFade = 1.0f;
+        const float musicVolume = 0.42f;
+        auto tickMusic = [&](int desired, double deltaSeconds) {
             if (!audioInitialized)
                 return;
-            const std::string &dataDir = session.World().manifest.dataDirPath;
+            const float step = static_cast<float>(std::max(0.0, std::min(deltaSeconds, 0.1))) * 1.6f;
+            if (musicVoice != 0 && musicGroup != desired) {
+                musicFade = std::max(0.0f, musicFade - step);
+                audio.SetVoiceVolume(musicVoice, musicVolume * musicFade);
+                if (musicFade <= 0.0f) {
+                    audio.Stop(musicVoice);
+                    musicVoice = 0;
+                    currentMusicPath.clear();
+                }
+                return;
+            }
+            if (musicVoice == 0) {
+                if (musicGroup == desired)
+                    return;
+                const auto &library = audio.MusicLibraryInfo();
+                const std::vector<std::string> &preferred =
+                    desired == 1 ? library.battleTracks : library.exploreTracks;
+                const std::vector<std::string> &fallback =
+                    desired == 1 ? library.exploreTracks : library.battleTracks;
+                const std::vector<std::string> &tracks = preferred.empty() ? fallback : preferred;
+                musicGroup = desired;
+                if (tracks.empty())
+                    return;
+                const std::string &path = tracks.front();
+                auto it = musicHandles.find(path);
+                openck::AudioEngine::SoundHandle handle = it != musicHandles.end() ? it->second : 0;
+                if (handle == 0) {
+                    std::string musicError;
+                    handle = audio.LoadSoundFile(path, &musicError);
+                    if (handle != 0)
+                        musicHandles[path] = handle;
+                    else
+                        std::printf("audio: music decode failed: %s\n", musicError.c_str());
+                }
+                if (handle != 0) {
+                    currentMusicPath = path;
+                    musicFade = 0.02f;
+                    musicVoice = audio.Play(handle, {}, musicVolume * musicFade, true, true);
+                }
+                return;
+            }
+            if (musicFade < 1.0f) {
+                musicFade = std::min(1.0f, musicFade + step);
+                audio.SetVoiceVolume(musicVoice, musicVolume * musicFade);
+            }
+        };
+        tickMusic(0, 0.0);
+        std::unordered_map<std::string, openck::AudioEngine::SoundHandle> ambientHandles;
+        openck::AudioEngine::VoiceHandle ambientVoice = 0;
+        std::string ambientPath;
+        auto updateAmbient = [&](const openck::RenderEnvironment &env, const openck::CharacterState &st,
+                                 bool interior) {
+            if (!audioInitialized)
+                return;
+            const std::string dataDir = session.World().manifest.dataDirPath;
+            std::string desired;
+            if (!dataDir.empty()) {
+                if (interior) {
+                    bool nearLight = false;
+                    for (const openck::GameInstance &inst : session.World().cell.instances) {
+                        if (inst.baseType != "LIGH" || !session.World().IsInActiveCell(inst))
+                            continue;
+                        const float dx = inst.position.x - st.position.x;
+                        const float dy = inst.position.y - st.position.y;
+                        const float dz = inst.position.z - st.position.z;
+                        if (dx * dx + dy * dy + dz * dz < 36.0f) {
+                            nearLight = true;
+                            break;
+                        }
+                    }
+                    if (nearLight)
+                        desired = dataDir + "/Sound/Fx/bm_large_fire.wav";
+                } else if (env.weatherKind == 1 || env.weatherKind == 2) {
+                    desired = dataDir + "/Sound/Fx/BMWind.wav";
+                } else {
+                    desired = dataDir + "/Sound/Fx/bm_wind00.wav";
+                }
+            }
+            if (desired == ambientPath)
+                return;
+            if (ambientVoice != 0) {
+                audio.Stop(ambientVoice);
+                ambientVoice = 0;
+            }
+            ambientPath = desired;
+            if (desired.empty())
+                return;
+            auto it = ambientHandles.find(desired);
+            openck::AudioEngine::SoundHandle handle = it != ambientHandles.end() ? it->second : 0;
+            if (handle == 0) {
+                std::string ambientError;
+                handle = audio.LoadSoundFile(desired, &ambientError);
+                if (handle != 0)
+                    ambientHandles[desired] = handle;
+            }
+            if (handle != 0)
+                ambientVoice = audio.Play(handle, {}, interior ? 0.30f : 0.26f, true, true);
+        };
+        auto triggerNpcVoice = [&](const openck::NpcSnapshot &npc, const std::string &prefix, float volume) {
+            if (!audioInitialized)
+                return;
+            const std::string dataDir = session.World().manifest.dataDirPath;
             if (dataDir.empty())
                 return;
-            audio.TriggerSfx(dataDir + "/" + relative);
+            const openck::EsmObject *baseObj = session.World().esm.FindObjectByEditorId(npc.baseEditorId);
+            std::string raceLower = baseObj != nullptr ? baseObj->raceEditorId : std::string();
+            for (char &ch : raceLower)
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            char letter = raceLower.empty() ? 'i' : raceLower[0];
+            if (raceLower.rfind("dark", 0) == 0)
+                letter = 'd';
+            else if (raceLower.rfind("wood", 0) == 0)
+                letter = 'w';
+            else if (raceLower.rfind("high", 0) == 0)
+                letter = 'h';
+            else if (raceLower.rfind("orc", 0) == 0)
+                letter = 'o';
+            const std::string gender = baseObj != nullptr && baseObj->female ? "f" : "m";
+            const std::string dir = dataDir + "/Sound/Vo/" + std::string(1, letter) + "/" + gender;
+            std::error_code dirEc;
+            std::vector<std::string> files;
+            for (std::filesystem::directory_iterator it(dir, dirEc), end; !dirEc && it != end; it.increment(dirEc)) {
+                std::error_code fileEc;
+                if (!it->is_regular_file(fileEc))
+                    continue;
+                const std::string name = it->path().filename().string();
+                if (name.rfind(prefix + "_", 0) == 0 && it->path().extension() == ".mp3")
+                    files.push_back(it->path().u8string());
+            }
+            if (files.empty())
+                return;
+            std::sort(files.begin(), files.end());
+            uint32_t hash = 2166136261u;
+            for (char ch : npc.refEditorId + prefix) {
+                hash ^= static_cast<unsigned char>(ch);
+                hash *= 16777619u;
+                hash ^= hash >> 13;
+            }
+            audio.TriggerSfx(files[hash % files.size()], npc.position, volume);
         };
+        bool playedSpecificVoice = false;
+        auto triggerSfx = [&](const std::string &relative) {
+            if (!audioInitialized || session.World().manifest.dataDirPath.empty())
+                return false;
+            const std::string dataDir = session.World().manifest.dataDirPath;
+            std::string lowerRelative = relative;
+            for (char &ch : lowerRelative)
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (lowerRelative.rfind("sound/vo/", 0) == 0) {
+                if (audio.TriggerSfx(dataDir + "/" + relative, {}, 0.9f, true))
+                    playedSpecificVoice = true;
+                return true;
+            }
+            if (audio.TriggerSfx(dataDir + "/" + relative))
+                return true;
+            static const std::pair<const char *, const char *> kVanillaFallbacks[] = {
+                {"Sound/OpenCK/UI/Click", "Sound/Fx/menu click.wav"},
+                {"Sound/OpenCK/Combat/Cast", "Sound/Fx/sggnmagic.wav"},
+                {"Sound/OpenCK/Combat/Hit", "Sound/Fx/body hit.wav"},
+                {"Sound/Fx/DOORW1.wav", "Sound/Fx/DOORW1.wav"},
+            };
+            for (const auto &fallback : kVanillaFallbacks) {
+                if (relative == fallback.first)
+                    return audio.TriggerSfx(dataDir + "/" + fallback.second);
+            }
+            return false;
+        };
+
+        std::vector<std::string> charRaces;
+        for (const openck::EsmObject &obj : session.World().esm.objects) {
+            if (obj.editorId.empty())
+                continue;
+            if (obj.type == "RACE")
+                charRaces.push_back(obj.editorId);
+        }
+        std::sort(charRaces.begin(), charRaces.end());
+        charRaces.erase(std::unique(charRaces.begin(), charRaces.end()), charRaces.end());
+        int charRaceIndex = 0;
+        for (size_t i = 0; i < charRaces.size(); ++i)
+            if (charRaces[i] == session.Character().raceId)
+                charRaceIndex = static_cast<int>(i);
+        bool charFemale = session.Character().female;
+        auto currentCharRace = [&]() {
+            return charRaces.empty() ? std::string("Imperial") : charRaces[static_cast<size_t>(charRaceIndex)];
+        };
+
+        int smokeFrame = 0;
+        int smokeStage = 0;
+        bool smokeStartOk = false, smokePauseOk = false, smokeResumeOk = false, smokeCharOk = false;
+        bool smokeLookOk = false;
+        float smokeLookYaw = 0.0f, smokeLookPitch = 0.0f;
+        bool smokeShotDone = false;
 
         do {
             SDL_SetMainReady();
+            SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+            // RDP ignores cursor warps while the cursor is hidden; keeping it visible
+            // lets SDL's relative-mode edge warping keep turning unlimited over RDP.
+            SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_CURSOR_VISIBLE, "1");
             if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
                 std::fprintf(stderr, "openck_engine: SDL_Init failed: %s\n", SDL_GetError());
                 break;
@@ -513,7 +940,7 @@ namespace {
                 int dw = 0, dh = 0;
                 SDL_GL_GetDrawableSize(window, &dw, &dh);
                 openck::RenderCamera camera;
-                camera.eye = {st.position.x, st.position.y + 1.5f, st.position.z};
+                camera.eye = {st.position.x, st.position.y + 1.5f * session.PlayerScale(), st.position.z};
                 camera.yaw = 0.0f;
                 camera.pitch = -0.04f;
                 // Frame an assembled character with a clear line of sight so the screenshot shows real bodies.
@@ -558,7 +985,7 @@ namespace {
                         break;
                 }
                 camera.aspect = dh > 0 ? float(dw) / float(dh) : 1.0f;
-                const std::vector<openck::SkinnedDraw> skinnedDraws = buildSkinnedDraws();
+                const std::vector<openck::SkinnedDraw> skinnedDraws = buildSkinnedDraws(0.0f);
                 const openck::RenderEnvironment screenshotEnvironment = session.CurrentEnvironment();
                 renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &screenshotEnvironment);
                 glFinish();
@@ -626,14 +1053,110 @@ namespace {
             bool showInventory = false;
             bool showBarterWindow = false;
             bool showTravelWindow = false;
+            bool showRestWindow = false;
             bool relativeMouse = false;
+            bool mouseCaptureRequested = false;
+            bool mouseLookFallback = false;
+            int fallbackPrevX = 0, fallbackPrevY = 0;
+            bool screenshotRequested = false;
+            int screenshotSerial = 0;
+            bool windowFocused = true;
             double accumulator = 0.0;
+            openck::Vec3 lastFootPos{};
+            float footstepDistance = 0.0f;
+            bool footstepLeft = false;
             Uint64 freq = SDL_GetPerformanceFrequency();
             Uint64 prevCounter = SDL_GetPerformanceCounter();
+            double elapsedTime = 0.0;
+            double nextAudioRetryTime = 4.0;
             unsigned long long frames = 0;
             double fpsTimer = 0.0;
             int fpsValue = 0;
+            bool wasTalking = false;
+            double nextIdleVoiceTime = 3.0;
+            struct ActiveVfx {
+                openck::VfxEvent event;
+                double startTime = 0.0;
+            };
+            std::vector<ActiveVfx> activeVfx;
+            char customSpellName[64] = "Custom Spell";
+            int spellEffectA = openck::RpgEffect::FireDamage;
+            int spellEffectB = -1;
+            int spellMagnitude = 0;
+            int spellDuration = 0;
+            std::string enchantTargetId;
+            std::string enchantGemId;
+            int enchantEffect = openck::RpgEffect::FireDamage;
+            int enchantMagnitude = 1;
+            int enchantDuration = 1;
+            char inventoryFilter[64] = "";
+            char containerFilter[64] = "";
+            char barterFilter[64] = "";
+            int inventorySortMode = 0;
+            int containerSortMode = 0;
+            int barterSortMode = 0;
+            char joinFactionId[64] = "";
 
+            auto uiBlocksCapture = [&]() {
+                return uiState != UiState::Playing || !windowFocused || session.Dialogue().active ||
+                       session.OpenContainer().active || showJournal || showCharacter || showInventory ||
+                       showBarterWindow || showTravelWindow || showRestWindow || session.MessageBoxOpen() ||
+                       session.ActiveChargenMenu() != openck::ChargenMenu::None ||
+                       !session.PlayerLookingEnabled();
+            };
+            auto setMouseCapture = [&](bool want) {
+                if (want == mouseCaptureRequested)
+                    return;
+                mouseCaptureRequested = want;
+                mouseLookFallback = false;
+                if (!want) {
+                    SDL_SetRelativeMouseMode(SDL_FALSE);
+                    relativeMouse = false;
+                    return;
+                }
+                relativeMouse = SDL_SetRelativeMouseMode(SDL_TRUE) == 0;
+                if (!relativeMouse) {
+                    // Fallback for platforms that refuse relative mode: poll the global
+                    // cursor, recenter near the window edge, and ignore warp-sized jumps.
+                    mouseLookFallback = true;
+                    SDL_GetGlobalMouseState(&fallbackPrevX, &fallbackPrevY);
+                }
+                std::printf("mouse capture: mode=%s\n", relativeMouse ? "relative" : "poll");
+                std::fflush(stdout);
+            };
+
+            auto loadGameFromPath = [&](const std::string &path, bool enterPlaying) -> bool {
+                std::string loadError;
+                if (!session.Load(path, &loadError)) {
+                    session.ShowMessage("Load failed: " + loadError);
+                    return false;
+                }
+                std::string meshError;
+                if (uploadedRevision != session.WorldRevision() && !rebuildMeshes(meshError)) {
+                    session.ShowMessage("Load mesh error: " + meshError);
+                    return false;
+                }
+                yaw = session.PlayerYaw();
+                pitch = session.PlayerPitch();
+                jumpQueued = false;
+                accumulator = 0.0;
+                prevCounter = SDL_GetPerformanceCounter();
+                showTravelWindow = false;
+                showBarterWindow = false;
+                showRestWindow = false;
+                for (size_t i = 0; i < charRaces.size(); ++i) {
+                    if (charRaces[i] == session.Character().raceId)
+                        charRaceIndex = static_cast<int>(i);
+                }
+                charFemale = session.Character().female;
+                if (enterPlaying) {
+                    uiState = UiState::Playing;
+                    if (!uiBlocksCapture())
+                        setMouseCapture(true);
+                }
+                session.ShowMessage("Loaded " + path);
+                return true;
+            };
             auto doQuickSave = [&]() {
                 std::string saveError;
                 if (session.QuickSave(&saveError))
@@ -641,23 +1164,110 @@ namespace {
                 else
                     session.ShowMessage("Quick save failed: " + saveError);
             };
-            auto doQuickLoad = [&]() {
-                std::string loadError;
-                if (!session.QuickLoad(&loadError)) {
-                    session.ShowMessage("Quick load failed: " + loadError);
-                    return;
-                }
-                std::string meshError;
-                if (uploadedRevision != session.WorldRevision() && !rebuildMeshes(meshError)) {
-                    session.ShowMessage("Quick load mesh error: " + meshError);
-                    return;
-                }
-                yaw = session.PlayerYaw();
-                pitch = session.PlayerPitch();
-            };
+            auto doQuickLoad = [&]() { (void)loadGameFromPath(openck::GameSession::SaveSlotPath(0), false); };
+            std::string pendingTravelDestination;
 
             exitCode = 0;
             while (running) {
+                if (autoSmoke && smokeStage < 7) {
+                    ++smokeFrame;
+                    if (session.MessageBoxOpen())
+                        session.DismissMessageBox();
+                    auto pushKey = [&](SDL_Keycode sym, bool down) {
+                        SDL_Event ev{};
+                        ev.type = down ? SDL_KEYDOWN : SDL_KEYUP;
+                        ev.key.type = ev.type;
+                        ev.key.windowID = SDL_GetWindowID(window);
+                        ev.key.state = down ? SDL_PRESSED : SDL_RELEASED;
+                        ev.key.repeat = 0;
+                        ev.key.keysym.sym = sym;
+                        ev.key.keysym.scancode = SDL_GetScancodeFromKey(sym);
+                        SDL_PushEvent(&ev);
+                    };
+                    if (smokeStage == 0 && smokeFrame >= 40) {
+                        SDL_Event motion{};
+                        motion.type = SDL_MOUSEMOTION;
+                        motion.motion.windowID = SDL_GetWindowID(window);
+                        motion.motion.which = 0;
+                        motion.motion.x = 640;
+                        motion.motion.y = 420;
+                        SDL_PushEvent(&motion);
+                        SDL_Event down{};
+                        down.type = SDL_MOUSEBUTTONDOWN;
+                        down.button.windowID = SDL_GetWindowID(window);
+                        down.button.which = 0;
+                        down.button.button = SDL_BUTTON_LEFT;
+                        down.button.state = SDL_PRESSED;
+                        down.button.clicks = 1;
+                        down.button.x = 640;
+                        down.button.y = 420;
+                        SDL_PushEvent(&down);
+                        SDL_Event up{};
+                        up.type = SDL_MOUSEBUTTONUP;
+                        up.button.windowID = SDL_GetWindowID(window);
+                        up.button.which = 0;
+                        up.button.button = SDL_BUTTON_LEFT;
+                        up.button.state = SDL_RELEASED;
+                        up.button.clicks = 1;
+                        up.button.x = 640;
+                        up.button.y = 420;
+                        SDL_PushEvent(&up);
+                        smokeStage = 1;
+                        smokeFrame = 0;
+                    } else if (smokeStage == 1 && smokeFrame >= 20) {
+                        smokeStartOk = (uiState == UiState::Playing);
+                        pushKey(SDLK_ESCAPE, true);
+                        pushKey(SDLK_ESCAPE, false);
+                        smokeStage = 2;
+                        smokeFrame = 0;
+                    } else if (smokeStage == 2 && smokeFrame >= 20) {
+                        smokePauseOk = (uiState == UiState::Paused);
+                        pushKey(SDLK_ESCAPE, true);
+                        pushKey(SDLK_ESCAPE, false);
+                        smokeStage = 3;
+                        smokeFrame = 0;
+                    } else if (smokeStage == 3 && smokeFrame >= 20) {
+                        smokeResumeOk = (uiState == UiState::Playing);
+                        if (session.ActiveChargenMenu() != openck::ChargenMenu::None) {
+                            session.ConfirmChargenMenu();
+                            smokeFrame = 0;
+                        } else if (smokeFrame > 1200) {
+                            smokeStage = 4;
+                            smokeFrame = 0;
+                        } else if (session.PlayerLookingEnabled() && smokeFrame >= 40) {
+                            smokeLookYaw = session.PlayerYaw();
+                            smokeLookPitch = session.PlayerPitch();
+                            SDL_Event look{};
+                            look.type = SDL_MOUSEMOTION;
+                            look.motion.windowID = SDL_GetWindowID(window);
+                            look.motion.which = 0;
+                            look.motion.xrel = 240;
+                            look.motion.yrel = 60;
+                            SDL_PushEvent(&look);
+                            smokeStage = 4;
+                            smokeFrame = 0;
+                        }
+                    } else if (smokeStage == 4 && smokeFrame >= 20) {
+                        const float yawDelta = session.PlayerYaw() - smokeLookYaw;
+                        const float pitchDelta = session.PlayerPitch() - smokeLookPitch;
+                        std::printf("smoke look: yawDelta=%.4f pitchDelta=%.4f relative=%d focused=%d\n", yawDelta,
+                                    pitchDelta, relativeMouse ? 1 : 0, windowFocused ? 1 : 0);
+                        std::fflush(stdout);
+                        smokeLookOk = yawDelta > 0.45f && yawDelta < 0.60f && pitchDelta < -0.10f &&
+                                      pitchDelta > -0.16f;
+                        pushKey(SDLK_TAB, true);
+                        pushKey(SDLK_TAB, false);
+                        smokeStage = 5;
+                        smokeFrame = 0;
+                    } else if (smokeStage == 5 && smokeFrame >= 20) {
+                        smokeCharOk = showCharacter;
+                        smokeStage = 6;
+                        smokeFrame = 0;
+                    } else if (smokeStage == 6 && smokeFrame >= 20) {
+                        smokeStage = 7;
+                        running = false;
+                    }
+                }
                 session.SetPlayerAim(yaw, pitch);
                 SDL_Event event;
                 while (SDL_PollEvent(&event)) {
@@ -666,16 +1276,23 @@ namespace {
                         running = false;
                     } else if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_CLOSE) {
                         running = false;
+                    } else if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                        windowFocused = false;
+                        setMouseCapture(false);
+                    } else if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+                        windowFocused = true;
+                        if (!uiBlocksCapture())
+                            setMouseCapture(true);
                     } else if (event.type == SDL_KEYDOWN && !event.key.repeat) {
                         const SDL_Keycode sym = event.key.keysym.sym;
                         if (sym == SDLK_ESCAPE) {
                             if (uiState == UiState::Playing) {
                                 uiState = UiState::Paused;
-                                relativeMouse = false;
-                                SDL_SetRelativeMouseMode(SDL_FALSE);
+                                setMouseCapture(false);
                             } else if (uiState == UiState::Paused) {
                                 uiState = UiState::Playing;
-                                relativeMouse = SDL_SetRelativeMouseMode(SDL_TRUE) == 0;
+                                if (!uiBlocksCapture())
+                                    setMouseCapture(true);
                                 prevCounter = SDL_GetPerformanceCounter();
                                 accumulator = 0.0;
                             }
@@ -683,6 +1300,8 @@ namespace {
                             doQuickSave();
                         } else if (sym == SDLK_F9 && uiState != UiState::Title) {
                             doQuickLoad();
+                        } else if (sym == SDLK_F12 && uiState != UiState::Title) {
+                            screenshotRequested = true;
                         } else if (sym == SDLK_j && uiState != UiState::Title) {
                             showJournal = !showJournal;
                             triggerSfx("Sound/OpenCK/UI/Click");
@@ -694,23 +1313,37 @@ namespace {
                             triggerSfx("Sound/OpenCK/UI/Click");
                         } else if (uiState == UiState::Playing) {
                             if (sym == SDLK_SPACE) {
-                                jumpQueued = true;
+                                if (session.PlayerMovementEnabled())
+                                    jumpQueued = true;
                             } else if (sym == SDLK_r) {
-                                session.Reload();
+                                if (session.PlayerFightingEnabled())
+                                    session.Reload();
                             } else if (sym == SDLK_e) {
-                                if (session.Dialogue().active)
+                                if (!session.PlayerMovementEnabled()) {
+                                    // controls disabled by script
+                                } else if (session.Dialogue().active) {
                                     session.EndDialogue();
-                                else
-                                    session.Interact();
+                                } else {
+                                    const std::string cellBefore = session.CellEditorId();
+                                    const bool hadContainer = session.OpenContainer().active;
+                                    if (session.Interact()) {
+                                        if (session.CellEditorId() != cellBefore)
+                                            triggerSfx("Sound/Fx/DOORW1.wav");
+                                        else if (!hadContainer && session.OpenContainer().active)
+                                            triggerSfx("Sound/Fx/chest_opn.wav");
+                                    }
+                                }
                                 triggerSfx("Sound/OpenCK/UI/Interact");
                             } else if (sym == SDLK_c) {
-                                std::string castError;
-                                if (session.CastActiveSpell(&castError))
-                                    triggerSfx("Sound/OpenCK/Combat/Cast");
-                                else
-                                    session.ShowMessage("Cast failed: " + castError);
+                                if (session.PlayerMagicEnabled() && !session.IsParalyzed()) {
+                                    std::string castError;
+                                    if (session.CastActiveSpell(&castError))
+                                        triggerSfx("Sound/OpenCK/Combat/Cast");
+                                    else
+                                        session.ShowMessage("Cast failed: " + castError);
+                                }
                             } else if (sym == SDLK_x) {
-                                if (session.CycleSpell(1)) {
+                                if (session.PlayerMagicEnabled() && session.CycleSpell(1)) {
                                     session.ShowMessage("Spell: " + session.ActiveSpellId());
                                     triggerSfx("Sound/OpenCK/UI/Click");
                                 }
@@ -737,20 +1370,42 @@ namespace {
                                 }
                             }
                         }
-                    } else if (event.type == SDL_MOUSEMOTION && uiState == UiState::Playing && relativeMouse) {
+                    } else if (event.type == SDL_MOUSEMOTION && uiState == UiState::Playing && relativeMouse &&
+                               !uiBlocksCapture() && session.PlayerLookingEnabled()) {
                         yaw += float(event.motion.xrel) * 0.0022f * sensitivity;
                         pitch -= float(event.motion.yrel) * 0.0022f * sensitivity;
                         pitch = std::max(-1.5f, std::min(1.5f, pitch));
                         session.SetPlayerAim(yaw, pitch);
                     } else if (event.type == SDL_MOUSEBUTTONDOWN && uiState == UiState::Playing &&
-                               event.button.button == SDL_BUTTON_LEFT && !session.Dialogue().active) {
-                        if (session.Genre() == openck::GenreMode::Rpg)
-                            session.MeleeAttack();
-                        else
+                               event.button.button == SDL_BUTTON_LEFT && !session.Dialogue().active &&
+                               session.PlayerFightingEnabled() && !session.IsParalyzed() && !uiBlocksCapture()) {
+                        if (session.Genre() == openck::GenreMode::Rpg) {
+                            if (session.IsMarksmanEquipped()) {
+                                std::string attackError;
+                                if (session.MarksmanAttack(&attackError)) {
+                                    triggerSfx("Sound/OpenCK/Combat/Hit");
+                                } else if (!attackError.empty()) {
+                                    session.ShowMessage(attackError);
+                                }
+                            } else if (session.MeleeAttack() && session.IsWerewolf()) {
+                                werewolfAttackPulse = 0.7f;
+                                triggerSfx("Sound/OpenCK/Combat/Hit");
+                            } else {
+                                triggerSfx("Sound/OpenCK/Combat/Hit");
+                            }
+                        } else {
                             session.FireWeapon();
-                        triggerSfx("Sound/OpenCK/Combat/Hit");
+                            triggerSfx("Sound/OpenCK/Combat/Hit");
+                        }
+                    } else if (event.type == SDL_MOUSEBUTTONDOWN && uiState == UiState::Playing &&
+                               event.button.button == SDL_BUTTON_RIGHT && !session.Dialogue().active &&
+                               session.PlayerFightingEnabled() && !session.IsParalyzed() && !uiBlocksCapture() &&
+                               session.Genre() == openck::GenreMode::Rpg) {
+                        if (session.Block())
+                            triggerSfx("Sound/OpenCK/UI/Click");
                     }
                 }
+                setMouseCapture(!uiBlocksCapture());
 
                 if (uploadedRevision != session.WorldRevision()) {
                     std::string meshError;
@@ -767,6 +1422,26 @@ namespace {
                 const Uint64 now = SDL_GetPerformanceCounter();
                 double dt = double(now - prevCounter) / double(freq ? freq : 1);
                 prevCounter = now;
+                elapsedTime += dt;
+                if (!audio.HasDevice() && elapsedTime >= nextAudioRetryTime) {
+                    nextAudioRetryTime = elapsedTime + 4.0;
+                    audio.Shutdown();
+                    std::string retryStatus;
+                    audioInitialized = audio.Initialize(&retryStatus);
+                    if (audioInitialized && audio.HasDevice()) {
+                        audio.SetMasterVolume(volume);
+                        musicHandles.clear();
+                        ambientHandles.clear();
+                        musicVoice = 0;
+                        musicGroup = -1;
+                        musicFade = 1.0f;
+                        currentMusicPath.clear();
+                        ambientVoice = 0;
+                        ambientPath.clear();
+                        std::printf("audio: device acquired backend=%s\n", audio.BackendName().c_str());
+                        std::fflush(stdout);
+                    }
+                }
                 if (dt > 0.1) dt = 0.1;
                 fpsTimer += dt;
                 ++frames;
@@ -778,57 +1453,316 @@ namespace {
 
                 if (uiState == UiState::Playing) {
                     accumulator += dt;
+                    session.SetUiMenuOpen(session.Dialogue().active || session.OpenContainer().active || showJournal ||
+                                          showCharacter || showInventory || showBarterWindow || showTravelWindow ||
+                                          showRestWindow);
                     const Uint8 *keys = SDL_GetKeyboardState(nullptr);
                     const bool alive = !session.Stats().dead;
+                    const bool talking = session.Dialogue().active;
+                    const bool canMove =
+                        alive && !talking && !session.IsParalyzed() && session.PlayerMovementEnabled();
                     const float fwdInput =
-                        alive ? ((keys[SDL_SCANCODE_W] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_S] ? 1.0f : 0.0f))
-                              : 0.0f;
+                        canMove ? ((keys[SDL_SCANCODE_W] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_S] ? 1.0f : 0.0f))
+                                : 0.0f;
                     const float strafeInput =
-                        alive ? ((keys[SDL_SCANCODE_D] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_A] ? 1.0f : 0.0f))
-                              : 0.0f;
-                    const bool crouch = alive && (keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_C]);
+                        canMove ? ((keys[SDL_SCANCODE_D] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_A] ? 1.0f : 0.0f))
+                                : 0.0f;
+                    const bool crouch = canMove && keys[SDL_SCANCODE_LCTRL];
+                    session.SetSneaking(crouch);
+                    if (!uiBlocksCapture() && session.PlayerLookingEnabled()) {
+                        if (mouseLookFallback) {
+                            int winX = 0, winY = 0, winW = 0, winH = 0;
+                            SDL_GetWindowPosition(window, &winX, &winY);
+                            SDL_GetWindowSize(window, &winW, &winH);
+                            int gx = 0, gy = 0;
+                            SDL_GetGlobalMouseState(&gx, &gy);
+                            const int dx = gx - fallbackPrevX;
+                            const int dy = gy - fallbackPrevY;
+                            fallbackPrevX = gx;
+                            fallbackPrevY = gy;
+                            if ((dx != 0 || dy != 0) && std::abs(dx) < std::max(64, winW / 3) &&
+                                std::abs(dy) < std::max(64, winH / 3)) {
+                                yaw += float(dx) * 0.0022f * sensitivity;
+                                pitch = std::max(-1.5f, std::min(1.5f, pitch - float(dy) * 0.0022f * sensitivity));
+                                session.SetPlayerAim(yaw, pitch);
+                            }
+                            const int margin = std::min(100, std::min(winW, winH) / 6);
+                            if (gx <= winX + margin || gx >= winX + winW - margin ||
+                                gy <= winY + margin || gy >= winY + winH - margin) {
+                                fallbackPrevX = winX + winW / 2;
+                                fallbackPrevY = winY + winH / 2;
+                                SDL_WarpMouseGlobal(fallbackPrevX, fallbackPrevY);
+                            }
+                        }
+                        const float turnInput =
+                            (keys[SDL_SCANCODE_RIGHT] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_LEFT] ? 1.0f : 0.0f);
+                        const float lookInput =
+                            (keys[SDL_SCANCODE_UP] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_DOWN] ? 1.0f : 0.0f);
+                        if (turnInput != 0.0f || lookInput != 0.0f) {
+                            yaw += turnInput * 2.2f * float(dt);
+                            pitch = std::max(-1.5f, std::min(1.5f, pitch + lookInput * 1.6f * float(dt)));
+                            session.SetPlayerAim(yaw, pitch);
+                        }
+                    }
                     openck::CharacterInput input;
                     input.crouch = crouch;
+                    const bool levitating = session.IsLevitating();
+                    input.fly = levitating;
                     const float fwdX = std::sin(yaw), fwdZ = -std::cos(yaw);
                     const float rightX = std::cos(yaw), rightZ = std::sin(yaw);
                     float moveX = fwdX * fwdInput + rightX * strafeInput;
                     float moveZ = fwdZ * fwdInput + rightZ * strafeInput;
                     const float moveLen = std::sqrt(moveX * moveX + moveZ * moveZ);
+                    const bool overEncumbered = session.IsOverEncumbered();
                     if (moveLen > 1.0e-4f) {
-                        const float speed = crouch ? 1.8f : 3.4f;
+                        const float speed = (crouch ? 1.8f : (session.PlayerForceRun() ? 4.3f : 3.4f)) *
+                                            (overEncumbered ? 0.2f : 1.0f) * session.PlayerRunSpeedMultiplier() *
+                                            (session.IsSwimming() ? session.SwimSpeedMultiplier() : 1.0f);
                         moveX = moveX / moveLen * speed;
                         moveZ = moveZ / moveLen * speed;
                         input.velocity = {moveX, 0.0f, moveZ};
                     }
-                    int steps = 0;
-                    while (accumulator >= double(openck::PhysicsWorld::FixedDeltaSeconds) && steps < 8) {
-                        input.jump = jumpQueued || (session.IsSwimming() && keys[SDL_SCANCODE_SPACE]);
+                    if (talking)
                         jumpQueued = false;
+                    int steps = 0;
+                    bool worldReloaded = false;
+                    while (accumulator >= double(openck::PhysicsWorld::FixedDeltaSeconds) && steps < 8) {
+                        input.jump = canMove &&
+                                     (levitating ? keys[SDL_SCANCODE_SPACE] != 0
+                                                 : (!overEncumbered &&
+                                                    (jumpQueued ||
+                                                     (session.IsSwimming() && keys[SDL_SCANCODE_SPACE]))));
+                        jumpQueued = false;
+                        input.jumpMultiplier = session.JumpMultiplier();
                         world.physics.SetCharacterInput(world.player, input);
                         world.physics.StepFixed();
                         session.Update(float(openck::PhysicsWorld::FixedDeltaSeconds));
+                        if (uploadedRevision != session.WorldRevision()) {
+                            // Teleport/script cell load replaced the GameWorld; `world` is dangling.
+                            worldReloaded = true;
+                            break;
+                        }
                         accumulator -= double(openck::PhysicsWorld::FixedDeltaSeconds);
                         ++steps;
                     }
+                    if (worldReloaded) {
+                        std::string meshError;
+                        if (!rebuildMeshes(meshError)) {
+                            exitCode = 1;
+                            running = false;
+                            break;
+                        }
+                        yaw = session.PlayerYaw();
+                        pitch = session.PlayerPitch();
+                        jumpQueued = false;
+                        accumulator = 0.0;
+                        continue;
+                    }
                     if (steps == 8) accumulator = 0.0;
+                    for (size_t ciIndex = 0; ciIndex < world.characterInstances.size(); ++ciIndex) {
+                        openck::CharacterInstance &ci = world.characterInstances[ciIndex];
+                        if (!ci.dead || ci.ragdoll != nullptr || !ci.anim)
+                            continue;
+                        const openck::GameInstance *inst = nullptr;
+                        for (const openck::GameInstance &candidate : world.cell.instances) {
+                            if (candidate.assembledCharacter && candidate.characterIndex == static_cast<int>(ciIndex)) {
+                                inst = &candidate;
+                                break;
+                            }
+                        }
+                        if (inst == nullptr)
+                            continue;
+                        std::vector<openck::anim::Mat4> animWorlds;
+                        std::vector<openck::anim::Mat4> ignoredSkinning;
+                        if (!ci.anim->EvaluatePalette(animWorlds, ignoredSkinning) ||
+                            animWorlds.size() != ci.anim->GetSkeleton().bones.size())
+                            continue;
+                        const openck::anim::Mat4 model = openck::anim::Mat4::FromTRS(inst->position, inst->rotation);
+                        for (openck::anim::Mat4 &boneWorld : animWorlds)
+                            boneWorld = model * boneWorld;
+                        auto ragdoll = std::make_unique<openck::Ragdoll>();
+                        std::string ragdollError;
+                        if (ragdoll->Create(world.physics, ci.anim->GetSkeleton(), animWorlds, ragdollError))
+                            ci.ragdoll = std::move(ragdoll);
+                    }
+                    for (openck::CharacterInstance &ci : world.characterInstances) {
+                        const std::string &talkRef =
+                            session.Dialogue().active ? session.Dialogue().npcRefEditorId : std::string();
+                        const bool sameLen = talkRef.size() == ci.refEditorId.size();
+                        bool sameRef = sameLen && !talkRef.empty();
+                        for (size_t i = 0; sameRef && i < talkRef.size(); ++i) {
+                            if (std::tolower(static_cast<unsigned char>(talkRef[i])) !=
+                                std::tolower(static_cast<unsigned char>(ci.refEditorId[i])))
+                                sameRef = false;
+                        }
+                        ci.talking = sameRef && !ci.dead;
+                        if (ci.talking)
+                            ci.talkPhase += static_cast<float>(std::min(dt, 0.1)) * 10.0f;
+                        else
+                            ci.talkPhase = 0.0f;
+                    }
                     openck::SyncDynamicInstances(world);
                 } else {
                     jumpQueued = false;
                 }
 
                 const openck::CharacterState st = world.physics.GetCharacterState(world.player);
+                if (uiState == UiState::Playing && !session.Stats().dead && st.onGround) {
+                    const float stepDx = st.position.x - lastFootPos.x;
+                    const float stepDz = st.position.z - lastFootPos.z;
+                    const float moved = std::sqrt(stepDx * stepDx + stepDz * stepDz);
+                    if (moved > 0.001f && moved < 2.0f)
+                        footstepDistance += moved;
+                    if (footstepDistance >= 2.4f) {
+                        footstepDistance = 0.0f;
+                        footstepLeft = !footstepLeft;
+                        triggerSfx(footstepLeft ? "Sound/Fx/LEFTWK1.wav" : "Sound/Fx/RIGHTWK1.wav");
+                    }
+                }
+                lastFootPos = st.position;
                 int dw = 0, dh = 0;
                 SDL_GL_GetDrawableSize(window, &dw, &dh);
                 openck::RenderCamera camera;
-                camera.eye = {st.position.x, st.position.y + (st.crouching ? 1.0f : 1.5f), st.position.z};
+                camera.eye = {st.position.x, st.position.y + (st.crouching ? 1.0f : 1.5f) * session.PlayerScale(),
+                              st.position.z};
                 camera.yaw = yaw;
                 camera.pitch = std::max(-1.5f, std::min(1.5f, pitch + session.RecoilOffset()));
                 camera.aspect = dh > 0 ? float(dw) / float(dh) : 1.0f;
-                const std::vector<openck::SkinnedDraw> skinnedDraws = buildSkinnedDraws();
+                viewYaw = camera.yaw;
+                viewPitch = camera.pitch;
+                const std::vector<openck::SkinnedDraw> skinnedDraws =
+                    buildSkinnedDraws(static_cast<float>(dt));
+                const std::string scriptSound = session.TakePendingSound();
+                bool playedPendingVoice = false;
+                if (!scriptSound.empty()) {
+                    const bool isVoice = scriptSound.rfind("Sound/Vo/", 0) == 0 ||
+                                         scriptSound.rfind("sound/vo/", 0) == 0;
+                    playedSpecificVoice = false;
+                    if (triggerSfx(scriptSound))
+                        playedPendingVoice = isVoice && playedSpecificVoice;
+                }
+                {
+                    openck::VfxEvent vfxEvent;
+                    while (session.TakePendingVfxEvent(vfxEvent))
+                        activeVfx.push_back(ActiveVfx{vfxEvent, elapsedTime});
+                    activeVfx.erase(std::remove_if(activeVfx.begin(), activeVfx.end(),
+                                                   [&](const ActiveVfx &vfx) {
+                                                       const double life =
+                                                           vfx.event.kind == openck::VfxEvent::Kind::SpellBurst ? 0.55
+                                                           : vfx.event.kind == openck::VfxEvent::Kind::SpellCast
+                                                               ? 0.22
+                                                               : 0.35;
+                                                       return elapsedTime - vfx.startTime > life;
+                                                   }),
+                                    activeVfx.end());
+                }
+                {
+                    openck::SoundEvent soundEvent;
+                    while (session.TakePendingSoundEvent(soundEvent)) {
+                        if (!audioInitialized || session.World().manifest.dataDirPath.empty() ||
+                            soundEvent.path.empty())
+                            continue;
+                        std::string relative = soundEvent.path;
+                        std::string lowerPath = relative;
+                        for (char &ch : lowerPath)
+                            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        if (lowerPath.rfind("sound/", 0) != 0)
+                            relative = "Sound/" + relative;
+                        audio.TriggerSfx(session.World().manifest.dataDirPath + "/" + relative, soundEvent.position,
+                                         soundEvent.volume * 0.9f, soundEvent.relative);
+                    }
+                }
                 if (audioInitialized)
-                    audio.SetListenerPosition({st.position.x, st.position.y + 1.5f, st.position.z});
+                    audio.SetListenerPosition({st.position.x, st.position.y + 1.5f * session.PlayerScale(), st.position.z});
                 const openck::RenderEnvironment environment = session.CurrentEnvironment();
-                renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &environment);
+                const bool talkingNow = session.Dialogue().active;
+                if (talkingNow && !wasTalking && !session.Dialogue().npcRefEditorId.empty() &&
+                    !playedPendingVoice) {
+                    for (const openck::NpcSnapshot &npc : session.Npcs()) {
+                        if (npc.refEditorId == session.Dialogue().npcRefEditorId) {
+                            triggerNpcVoice(npc, "Hlo", 0.85f);
+                            break;
+                        }
+                    }
+                }
+                wasTalking = talkingNow;
+                if (uiState == UiState::Playing && !talkingNow && !session.Stats().dead &&
+                    elapsedTime >= nextIdleVoiceTime) {
+                    nextIdleVoiceTime = elapsedTime + 7.0;
+                    const openck::NpcSnapshot *nearest = nullptr;
+                    float bestSq = 144.0f;
+                    for (const openck::NpcSnapshot &npc : session.Npcs()) {
+                        if (!npc.alive)
+                            continue;
+                        const float dx = npc.position.x - st.position.x;
+                        const float dz = npc.position.z - st.position.z;
+                        const float sq = dx * dx + dz * dz;
+                        if (sq < bestSq) {
+                            bestSq = sq;
+                            nearest = &npc;
+                        }
+                    }
+                    if (nearest != nullptr) {
+                        const float voiceVolume = std::max(0.2f, std::min(0.8f, 1.0f - std::sqrt(bestSq) / 14.0f));
+                        triggerNpcVoice(*nearest, "Idl", voiceVolume);
+                    }
+                }
+                tickMusic(session.InCombat() ? 1 : 0, dt);
+                updateAmbient(environment, st, !session.World().cell.exterior);
+                std::vector<openck::RenderVfxParticle> vfxParticles;
+                for (const ActiveVfx &av : activeVfx) {
+                    const double life = av.event.kind == openck::VfxEvent::Kind::SpellBurst ? 0.55
+                                        : av.event.kind == openck::VfxEvent::Kind::SpellCast ? 0.22
+                                                                                              : 0.35;
+                    const float t = static_cast<float>(std::clamp((elapsedTime - av.startTime) / life, 0.0, 1.0));
+                    const float fade = 1.0f - t;
+                    const openck::Vec3 origin = av.event.position;
+                    auto pushParticle = [&](openck::Vec3 pos, float size, float alpha) {
+                        openck::RenderVfxParticle p;
+                        p.position = pos;
+                        p.r = av.event.r;
+                        p.g = av.event.g;
+                        p.b = av.event.b;
+                        p.a = std::clamp(alpha, 0.0f, 1.0f);
+                        p.size = size;
+                        vfxParticles.push_back(p);
+                    };
+                    if (av.event.kind == openck::VfxEvent::Kind::SpellBurst) {
+                        pushParticle(origin, 0.55f * fade + 0.12f, fade);
+                        const int count = 16;
+                        for (int i = 0; i < count; ++i) {
+                            const float a = float(i) * 2.39996323f;
+                            const float y = 1.0f - (float(i) + 0.5f) / float(count) * 2.0f;
+                            const float r = std::sqrt(std::max(0.0f, 1.0f - y * y));
+                            const float radius = (0.25f + 1.15f * t) * std::max(0.5f, av.event.radius);
+                            pushParticle({origin.x + r * std::cos(a) * radius, origin.y + y * radius * 0.7f + 0.15f,
+                                          origin.z + r * std::sin(a) * radius},
+                                         0.14f * (1.15f - 0.5f * t), fade * 0.95f);
+                        }
+                    } else if (av.event.kind == openck::VfxEvent::Kind::SpellCast) {
+                        for (int i = 0; i < 8; ++i) {
+                            const float a = float(i) * 0.785398f + t * 3.2f;
+                            const float radius = 0.26f * (1.0f - 0.45f * t);
+                            pushParticle({origin.x + std::cos(a) * radius, origin.y + 0.25f * t,
+                                          origin.z + std::sin(a) * radius},
+                                         0.085f, fade);
+                        }
+                    } else {
+                        pushParticle(origin, 0.42f * fade + 0.08f, fade);
+                        const int count = 10;
+                        for (int i = 0; i < count; ++i) {
+                            const float a = float(i) * 2.39996323f + 0.7f;
+                            const float y = 1.0f - (float(i) + 0.5f) / float(count) * 2.0f;
+                            const float r = std::sqrt(std::max(0.0f, 1.0f - y * y));
+                            const float radius = (0.12f + 0.62f * t) * std::max(0.5f, av.event.radius);
+                            pushParticle({origin.x + r * std::cos(a) * radius, origin.y + y * radius,
+                                          origin.z + r * std::sin(a) * radius},
+                                         0.075f * (1.15f - 0.65f * t), fade);
+                        }
+                    }
+                }
+                renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &environment, float(elapsedTime),
+                                     vfxParticles);
 
                 ImGui_ImplOpenGL3_NewFrame();
                 ImGui_ImplSDL2_NewFrame();
@@ -875,8 +1809,6 @@ namespace {
                                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
                                      ImGuiWindowFlags_AlwaysAutoResize);
                     ImGui::Text("%s - %s", world.manifest.title.c_str(), world.cell.name.c_str());
-                    ImGui::Text("Genre: %s  FPS: %d  pos: (%.2f, %.2f, %.2f)  grounded: %s", GenreModeName(genre),
-                                fpsValue, st.position.x, st.position.y, st.position.z, st.onGround ? "yes" : "no");
                     if (session.IsSwimming())
                         ImGui::TextColored(ImVec4(0.35f, 0.75f, 1.0f, 1.0f), "Swimming  (Space up / Ctrl dive)");
                     char label[80];
@@ -894,6 +1826,12 @@ namespace {
                                            ? std::max(0.0f, std::min(1.0f, ps.stamina / ps.maxStamina))
                                            : 0.0f,
                                        ImVec2(210.0f, 14.0f), label);
+                    if (session.IsOverEncumbered())
+                        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), "Over encumbered");
+                    if (session.IsSneaking())
+                        ImGui::TextDisabled("Sneaking");
+                    if (session.InCombat())
+                        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.3f, 1.0f), "In combat");
                     if (genre != openck::GenreMode::Rpg) {
                         ImGui::Text("Ammo: %d / %d", session.MagazineAmmo(), session.MagazineSize());
                         if (session.IsReloading()) {
@@ -907,6 +1845,17 @@ namespace {
                     }
                     if (genre != openck::GenreMode::Shooter)
                         ImGui::Text("Lv %d  XP %d / %d", ps.level, ps.xp, session.XpForNextLevel());
+                    if (session.IsSwimming())
+                        ImGui::Text("Swimming   Breath %.0fs", session.BreathRemaining());
+                    {
+                        const std::vector<std::string> detected = session.DetectedTargets();
+                        if (!detected.empty()) {
+                            std::string line = "Detected:";
+                            for (const std::string &name : detected)
+                                line += " " + name;
+                            ImGui::TextUnformatted(line.c_str());
+                        }
+                    }
                     if (ps.dead) ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "You are dead");
                     const std::vector<std::string> &notes = session.Notifications();
                     if (!notes.empty()) {
@@ -932,6 +1881,37 @@ namespace {
                         if (session.Dialogue().goodbye)
                             ImGui::TextDisabled("Goodbye.");
                         const std::vector<std::string> &topics = session.Dialogue().topics;
+                        ImGui::Separator();
+                        ImGui::Text("Disposition: %d", session.DialogueDisposition());
+                        if (ImGui::Button("Admire")) {
+                            std::string socialError;
+                            if (!session.Admire(&socialError) && !socialError.empty())
+                                session.ShowMessage(socialError);
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Intimidate")) {
+                            std::string socialError;
+                            if (!session.Intimidate(&socialError) && !socialError.empty())
+                                session.ShowMessage(socialError);
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Taunt")) {
+                            std::string socialError;
+                            if (!session.Taunt(&socialError) && !socialError.empty())
+                                session.ShowMessage(socialError);
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Bribe 10g")) {
+                            std::string socialError;
+                            if (!session.Bribe(10, &socialError))
+                                session.ShowMessage(socialError);
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Pickpocket")) {
+                            std::string socialError;
+                            if (!session.Pickpocket(&socialError) && !socialError.empty())
+                                session.ShowMessage(socialError);
+                        }
                         if (!topics.empty()) {
                             ImGui::Separator();
                             for (const std::string &topic : topics) {
@@ -969,12 +1949,218 @@ namespace {
                                 if (!session.ResistArrest(&arrestError))
                                     session.ShowMessage(arrestError);
                             }
+                            ImGui::SameLine();
+                            if (ImGui::Button("Go to Jail")) {
+                                std::string jailError;
+                                if (!session.GoToJail(&jailError)) {
+                                    if (!jailError.empty())
+                                        session.ShowMessage(jailError);
+                                } else {
+                                    session.EndDialogue();
+                                }
+                            }
                         }
                         ImGui::Separator();
                         if (ImGui::Button("End conversation (E)"))
                             session.EndDialogue();
                         ImGui::End();
                     }
+
+                    const openck::ChargenMenu chargen = session.ActiveChargenMenu();
+                    static openck::ChargenMenu lastChargen = openck::ChargenMenu::None;
+                    static std::string chargenChoice;
+                    if (chargen == openck::ChargenMenu::None) {
+                        lastChargen = openck::ChargenMenu::None;
+                    } else {
+                        if (chargen != lastChargen) {
+                            lastChargen = chargen;
+                            chargenChoice.clear();
+                            const openck::RpgCharacter &character = session.Character();
+                            if (chargen == openck::ChargenMenu::Class)
+                                chargenChoice = character.classId;
+                            else if (chargen == openck::ChargenMenu::Birthsign)
+                                chargenChoice = character.birthSignId;
+                            else if (chargen == openck::ChargenMenu::Race)
+                                chargenChoice = character.raceId;
+                        }
+                        const char *chargenTitle = chargen == openck::ChargenMenu::Class      ? "Choose Your Class"
+                                                 : chargen == openck::ChargenMenu::Birthsign  ? "Choose Your Birthsign"
+                                                 : chargen == openck::ChargenMenu::Race       ? "Choose Your Race"
+                                                 : chargen == openck::ChargenMenu::StatReview ? "Review Your Character"
+                                                                                              : "Character Sheet";
+                        ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always,
+                                                ImVec2(0.5f, 0.5f));
+                        ImGui::SetNextWindowSize(ImVec2(620.0f, 520.0f), ImGuiCond_Always);
+                        ImGui::SetNextWindowBgAlpha(0.95f);
+                        ImGui::Begin(chargenTitle, nullptr,
+                                     ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+                                         ImGuiWindowFlags_NoSavedSettings);
+                        if (chargen == openck::ChargenMenu::Class || chargen == openck::ChargenMenu::Birthsign ||
+                            chargen == openck::ChargenMenu::Race) {
+                            ImGui::TextWrapped("%s",
+                                               chargen == openck::ChargenMenu::Class
+                                                   ? "Select the class you will study and practice."
+                                                   : chargen == openck::ChargenMenu::Birthsign
+                                                         ? "Choose the star sign under which you were born."
+                                                         : "Select your character's race.");
+                            const std::vector<std::string> choices = session.ChargenMenuChoices();
+                            if (chargenChoice.empty() && !choices.empty())
+                                chargenChoice = choices.front();
+                            ImGui::BeginChild("##chargen_choices", ImVec2(0.0f, 380.0f), true);
+                            for (const std::string &choice : choices) {
+                                const openck::EsmObject *obj = world.esm.FindObjectByEditorId(choice);
+                                const std::string choiceLabel =
+                                    obj != nullptr && !obj->fullName.empty() ? obj->fullName : choice;
+                                if (ImGui::Selectable(choiceLabel.c_str(), chargenChoice == choice))
+                                    chargenChoice = choice;
+                            }
+                            ImGui::EndChild();
+                            if (!chargenChoice.empty() && ImGui::Button("Confirm", ImVec2(220.0f, 36.0f))) {
+                                session.ConfirmChargenMenu(chargenChoice);
+                                triggerSfx("Sound/OpenCK/UI/Click");
+                            }
+                        } else {
+                            const openck::RpgCharacter &character = session.Character();
+                            auto displayName = [&](const std::string &id) {
+                                const openck::EsmObject *obj = world.esm.FindObjectByEditorId(id);
+                                return obj != nullptr && !obj->fullName.empty() ? obj->fullName : id;
+                            };
+                            const openck::RpgDerivedStats derived = session.DerivedStats();
+                            ImGui::Text("Race: %s    Sex: %s", displayName(character.raceId).c_str(),
+                                        character.female ? "Female" : "Male");
+                            ImGui::Text("Class: %s", displayName(character.classId).c_str());
+                            ImGui::Text("Birthsign: %s",
+                                        character.birthSignId.empty()
+                                            ? "(none)"
+                                            : displayName(character.birthSignId).c_str());
+                            ImGui::Text("Level %d", character.level);
+                            ImGui::Separator();
+                            ImGui::Text("Health %.0f   Magicka %.0f   Fatigue %.0f", derived.maxHealth,
+                                        derived.maxMagicka, derived.maxFatigue);
+                            ImGui::Separator();
+                            ImGui::TextDisabled("Attributes");
+                            for (size_t i = 0; i < character.attributes.size(); ++i) {
+                                ImGui::Text("%s: %.0f", openck::RpgSystem::AttributeName(static_cast<int>(i)),
+                                            openck::RpgSystem::EffectiveAttribute(character, static_cast<int>(i)));
+                                if ((i % 4) != 3 && i + 1 < character.attributes.size())
+                                    ImGui::SameLine(0.0f, 28.0f);
+                            }
+                            ImGui::Separator();
+                            ImGui::TextDisabled("Major skills");
+                            for (size_t i = 0; i < character.skills.size(); ++i) {
+                                if (character.skillTiers[i] != 2)
+                                    continue;
+                                ImGui::Text("%s: %.0f", openck::RpgSystem::SkillName(static_cast<int>(i)),
+                                            openck::RpgSystem::EffectiveSkill(character, static_cast<int>(i)));
+                            }
+                            ImGui::Separator();
+                            ImGui::TextWrapped("%s",
+                                               chargen == openck::ChargenMenu::StatReview
+                                                   ? "Make sure this information is correct before you continue."
+                                                   : "Your journal (J), inventory (I), and character sheet (Tab) are "
+                                                     "available at any time. Close this sheet to continue.");
+                            if (ImGui::Button(chargen == openck::ChargenMenu::StatReview ? "Continue" : "Close",
+                                              ImVec2(220.0f, 36.0f))) {
+                                session.ConfirmChargenMenu();
+                                triggerSfx("Sound/OpenCK/UI/Click");
+                            }
+                        }
+                        ImGui::End();
+                    }
+                    if (session.MessageBoxOpen()) {
+                        ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always,
+                                                ImVec2(0.5f, 0.5f));
+                        ImGui::SetNextWindowSize(ImVec2(480.0f, 0.0f), ImGuiCond_Always);
+                        ImGui::SetNextWindowBgAlpha(0.97f);
+                        ImGui::Begin("Message", nullptr,
+                                     ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+                                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+                        ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 450.0f);
+                        ImGui::TextUnformatted(session.MessageBoxText().c_str());
+                        ImGui::PopTextWrapPos();
+                        ImGui::Separator();
+                        if (ImGui::Button("OK", ImVec2(160.0f, 34.0f))) {
+                            session.DismissMessageBox();
+                            triggerSfx("Sound/OpenCK/UI/Click");
+                        }
+                        ImGui::End();
+                    }
+                }
+
+                auto filterMatch = [](const std::string &id, const std::string &label, const char *filter) {
+                    if (filter == nullptr || filter[0] == '\0')
+                        return true;
+                    auto lowerText = [](std::string s) {
+                        for (char &ch : s)
+                            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        return s;
+                    };
+                    const std::string needle = lowerText(filter);
+                    return lowerText(label).find(needle) != std::string::npos ||
+                           lowerText(id).find(needle) != std::string::npos;
+                };
+                auto sortedItemEntries = [&](const std::map<std::string, int> &items, const char *filter,
+                                             int sortMode) {
+                    std::vector<std::pair<std::string, int>> list;
+                    for (const auto &entry : items) {
+                        if (entry.second <= 0)
+                            continue;
+                        const openck::EsmObject *obj = world.esm.FindObjectByEditorId(entry.first);
+                        const std::string label =
+                            obj != nullptr && !obj->fullName.empty() ? obj->fullName : entry.first;
+                        if (filterMatch(entry.first, label, filter))
+                            list.push_back(entry);
+                    }
+                    std::sort(list.begin(), list.end(), [&](const auto &a, const auto &b) {
+                        const openck::EsmObject *oa = world.esm.FindObjectByEditorId(a.first);
+                        const openck::EsmObject *ob = world.esm.FindObjectByEditorId(b.first);
+                        const std::string la = oa != nullptr && !oa->fullName.empty() ? oa->fullName : a.first;
+                        const std::string lb = ob != nullptr && !ob->fullName.empty() ? ob->fullName : b.first;
+                        if (sortMode == 1)
+                            return session.ItemValue(a.first) != session.ItemValue(b.first)
+                                       ? session.ItemValue(a.first) > session.ItemValue(b.first)
+                                       : la < lb;
+                        if (sortMode == 2)
+                            return session.ItemWeight(a.first) != session.ItemWeight(b.first)
+                                       ? session.ItemWeight(a.first) > session.ItemWeight(b.first)
+                                       : la < lb;
+                        if (sortMode == 3)
+                            return a.second != b.second ? a.second > b.second : la < lb;
+                        return la < lb;
+                    });
+                    return list;
+                };
+                auto sortModeCombo = [](const char *label, int &mode) {
+                    static const char *const kSortNames[] = {"Name", "Value", "Weight", "Count"};
+                    const int clamped = std::max(0, std::min(3, mode));
+                    if (ImGui::BeginCombo(label, kSortNames[clamped])) {
+                        for (int i = 0; i < 4; ++i) {
+                            if (ImGui::Selectable(kSortNames[i], clamped == i))
+                                mode = i;
+                        }
+                        ImGui::EndCombo();
+                    }
+                };
+
+                if (session.TakeRestMenuRequest())
+                    showRestWindow = true;
+                if (showRestWindow && uiState != UiState::Title) {
+                    ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always,
+                                            ImVec2(0.5f, 0.5f));
+                    ImGui::SetNextWindowSize(ImVec2(300.0f, 110.0f), ImGuiCond_Always);
+                    ImGui::Begin("Rest", nullptr,
+                                 ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
+                    ImGui::TextUnformatted("Rest for 8 hours?");
+                    if (ImGui::Button("Rest")) {
+                        std::string restError;
+                        if (!session.Rest(&restError))
+                            session.ShowMessage("Rest failed: " + restError);
+                        showRestWindow = false;
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Cancel"))
+                        showRestWindow = false;
+                    ImGui::End();
                 }
 
                 if (showInventory && uiState != UiState::Title) {
@@ -1011,18 +2197,37 @@ namespace {
                         static const char *kCategories[] = {"WEAP", "ARMO", "CLOT", "ALCH", "MISC", "BOOK",
                                                             "INGR", "LOCK", "PROB", "REPA", "AMMO", "LIGH",
                                                             "APPA"};
+                        ImGui::InputText("Filter##inventory", inventoryFilter, sizeof(inventoryFilter));
+                        ImGui::SameLine();
+                        sortModeCombo("Sort##inventory", inventorySortMode);
+                        static int inventoryQuantity = 1;
+                        ImGui::InputInt("Quantity##inventory", &inventoryQuantity);
+                        inventoryQuantity = std::max(1, std::min(999, inventoryQuantity));
                         bool anyItems = false;
                         for (const char *category : kCategories) {
-                            const std::map<std::string, int> items = session.Items(category);
-                            for (const auto &item : items) {
-                                if (item.second <= 0)
-                                    continue;
+                            const auto entries =
+                                sortedItemEntries(session.Items(category), inventoryFilter, inventorySortMode);
+                            for (const auto &item : entries) {
                                 anyItems = true;
                                 ImGui::Text("%s x%d (%.1f, %d gold)", itemName(item.first).c_str(), item.second,
                                             session.ItemWeight(item.first), session.ItemValue(item.first));
                                 const std::string equipSlot = session.EquipSlotForItem(item.first);
                                 const std::string categoryName(category);
                                 const std::string buttonSuffix = "##" + categoryName + item.first;
+                                const int maxCondition = session.ItemMaxCondition(item.first);
+                                const int enchantType = session.ItemEnchantmentType(item.first);
+                                if (maxCondition > 0) {
+                                    ImGui::SameLine();
+                                    ImGui::Text("(%d/%d)", session.ItemCondition(item.first), maxCondition);
+                                    if (session.ItemCondition(item.first) < maxCondition) {
+                                        ImGui::SameLine();
+                                        if (ImGui::Button(("Repair" + buttonSuffix).c_str())) {
+                                            std::string repairError;
+                                            if (!session.RepairItem(item.first, &repairError))
+                                                session.ShowMessage(repairError);
+                                        }
+                                    }
+                                }
                                 ImGui::SameLine();
                                 if (!equipSlot.empty()) {
                                     if (session.Equipped(equipSlot) == item.first) {
@@ -1041,12 +2246,27 @@ namespace {
                                             session.ShowMessage(potionError);
                                     }
                                     ImGui::SameLine();
+                                } else if (categoryName == "BOOK") {
+                                    if (ImGui::Button(("Use" + buttonSuffix).c_str())) {
+                                        std::string bookError;
+                                        if (!session.UseItem(item.first, &bookError))
+                                            session.ShowMessage(bookError);
+                                    }
+                                    ImGui::SameLine();
+                                } else if (enchantType == 0 || enchantType == 2) {
+                                    if (ImGui::Button(("Use" + buttonSuffix).c_str())) {
+                                        std::string useError;
+                                        if (!session.UseEnchantedItem(item.first, &useError))
+                                            session.ShowMessage(useError);
+                                    }
+                                    ImGui::SameLine();
                                 }
                                 if (ImGui::Button(("Drop" + buttonSuffix).c_str())) {
-                                    const int dropped = item.second;
-                                    if (session.RemoveItem(item.first, dropped))
-                                        session.ShowMessage("Dropped " + itemName(item.first) + " x" +
-                                                            std::to_string(dropped));
+                                    std::string dropError;
+                                    if (!session.DropItem(item.first, std::min(item.second, inventoryQuantity),
+                                                          &dropError) &&
+                                        !dropError.empty())
+                                        session.ShowMessage(dropError);
                                 }
                             }
                         }
@@ -1068,11 +2288,17 @@ namespace {
                     if (panel.maxWeight > 0.0f)
                         ImGui::TextDisabled("Max weight: %.0f", panel.maxWeight);
                     ImGui::Separator();
-                    const std::map<std::string, int> items = panel.items;
-                    if (items.empty()) {
+                    ImGui::InputText("Filter##container", containerFilter, sizeof(containerFilter));
+                    ImGui::SameLine();
+                    sortModeCombo("Sort##container", containerSortMode);
+                    static int containerQuantity = 1;
+                    ImGui::InputInt("Quantity##container", &containerQuantity);
+                    containerQuantity = std::max(1, std::min(999, containerQuantity));
+                    const auto entries = sortedItemEntries(panel.items, containerFilter, containerSortMode);
+                    if (entries.empty()) {
                         ImGui::TextDisabled("Container is empty");
                     } else {
-                        for (const auto &item : items) {
+                        for (const auto &item : entries) {
                             const openck::EsmObject *obj = world.esm.FindObjectByEditorId(item.first);
                             const std::string label = obj != nullptr && !obj->fullName.empty() ? obj->fullName
                                                                                                : item.first;
@@ -1081,7 +2307,8 @@ namespace {
                             ImGui::SameLine();
                             if (ImGui::Button(("Take##" + item.first).c_str())) {
                                 std::string takeError;
-                                if (!session.TakeContainerItem(item.first, -1, &takeError))
+                                if (!session.TakeContainerItem(item.first, std::min(item.second, containerQuantity),
+                                                               &takeError))
                                     session.ShowMessage(takeError);
                             }
                         }
@@ -1101,9 +2328,15 @@ namespace {
                     ImGui::Begin("Barter", &showBarterWindow, ImGuiWindowFlags_NoCollapse);
                     ImGui::Text("Player gold: %d   Merchant gold: %d", session.PlayerGold(),
                                 session.MerchantGold());
+                    ImGui::InputText("Filter##barter", barterFilter, sizeof(barterFilter));
+                    ImGui::SameLine();
+                    sortModeCombo("Sort##barter", barterSortMode);
+                    static int barterQuantity = 1;
+                    ImGui::InputInt("Quantity##barter", &barterQuantity);
+                    barterQuantity = std::max(1, std::min(999, barterQuantity));
                     ImGui::Separator();
                     if (ImGui::CollapsingHeader("Merchant Stock", ImGuiTreeNodeFlags_DefaultOpen)) {
-                        const std::map<std::string, int> stock = session.MerchantStock();
+                        const auto stock = sortedItemEntries(session.MerchantStock(), barterFilter, barterSortMode);
                         if (stock.empty())
                             ImGui::TextDisabled("No stock");
                         for (const auto &item : stock) {
@@ -1115,7 +2348,8 @@ namespace {
                             ImGui::SameLine();
                             if (ImGui::Button(("Buy##" + item.first).c_str())) {
                                 std::string buyError;
-                                if (!session.BuyFromMerchant(item.first, 1, &buyError))
+                                if (!session.BuyFromMerchant(item.first, std::min(item.second, barterQuantity),
+                                                             &buyError))
                                     session.ShowMessage(buyError);
                             }
                         }
@@ -1123,24 +2357,28 @@ namespace {
                     if (ImGui::CollapsingHeader("Sell Inventory", ImGuiTreeNodeFlags_DefaultOpen)) {
                         static const char *kCategories[] = {"WEAP", "ARMO", "CLOT", "ALCH", "MISC", "BOOK",
                                                             "INGR", "LOCK", "PROB", "REPA", "AMMO"};
+                        std::map<std::string, int> sellable;
                         for (const char *category : kCategories) {
-                            const std::map<std::string, int> items = session.Items(category);
-                            for (const auto &item : items) {
-                                if (item.second <= 0)
-                                    continue;
-                                const openck::EsmObject *obj = world.esm.FindObjectByEditorId(item.first);
-                                const std::string label = obj != nullptr && !obj->fullName.empty()
-                                                              ? obj->fullName
-                                                              : item.first;
-                                const int price = session.DialogueSellPrice(item.first);
-                                ImGui::Text("%s x%d - %d gold", label.c_str(), item.second,
-                                            std::max(0, price));
-                                ImGui::SameLine();
-                                if (price >= 0 && ImGui::Button(("Sell##" + item.first).c_str())) {
-                                    std::string sellError;
-                                    if (!session.SellToMerchant(item.first, 1, &sellError))
-                                        session.ShowMessage(sellError);
-                                }
+                            for (const auto &item : session.Items(category)) {
+                                if (item.second > 0)
+                                    sellable[item.first] += item.second;
+                            }
+                        }
+                        const auto sellEntries = sortedItemEntries(sellable, barterFilter, barterSortMode);
+                        if (sellEntries.empty())
+                            ImGui::TextDisabled("Nothing to sell");
+                        for (const auto &item : sellEntries) {
+                            const openck::EsmObject *obj = world.esm.FindObjectByEditorId(item.first);
+                            const std::string label =
+                                obj != nullptr && !obj->fullName.empty() ? obj->fullName : item.first;
+                            const int price = session.DialogueSellPrice(item.first);
+                            ImGui::Text("%s x%d - %d gold", label.c_str(), item.second, std::max(0, price));
+                            ImGui::SameLine();
+                            if (price >= 0 && ImGui::Button(("Sell##" + item.first).c_str())) {
+                                std::string sellError;
+                                if (!session.SellToMerchant(item.first, std::min(item.second, barterQuantity),
+                                                            &sellError))
+                                    session.ShowMessage(sellError);
                             }
                         }
                     }
@@ -1153,15 +2391,19 @@ namespace {
                     ImGui::Begin("Travel", &showTravelWindow, ImGuiWindowFlags_NoCollapse);
                     const std::vector<std::string> destinations = session.TravelDestinations();
                     for (const std::string &destination : destinations) {
-                        if (ImGui::Button(destination.c_str())) {
-                            std::string travelError;
-                            if (!session.TravelToDestination(destination, &travelError)) {
-                                session.ShowMessage("Travel failed: " + travelError);
-                            } else {
-                                showTravelWindow = false;
-                                showBarterWindow = false;
-                            }
+                        const int fare = session.TravelCost(destination);
+                        const float hours = session.TravelHours(destination);
+                        const std::string label = destination + " (" + std::to_string(fare) + " gold, " +
+                                                  std::to_string(static_cast<int>(std::max(1.0f, hours))) + "h)";
+                        ImGui::BeginDisabled(session.PlayerGold() < fare);
+                        if (ImGui::Button(label.c_str())) {
+                            // Deferred to the frame boundary: TravelToDestination replaces the
+                            // GameWorld that later UI panels still read from this frame.
+                            pendingTravelDestination = destination;
+                            showTravelWindow = false;
+                            showBarterWindow = false;
                         }
+                        ImGui::EndDisabled();
                     }
                     ImGui::End();
                 }
@@ -1226,6 +2468,47 @@ namespace {
                     std::snprintf(progressLabel, sizeof(progressLabel), "Level progress %d / 10%s", progress,
                                   progress >= 10 ? " (rest with T)" : "");
                     ImGui::ProgressBar(float(progress) / 10.0f, ImVec2(280.0f, 14.0f), progressLabel);
+                    if (session.LevelUpReady()) {
+                        const std::array<int, openck::kRpgAttributeCount> multipliers = session.LevelUpMultipliers();
+                        static std::array<bool, openck::kRpgAttributeCount> levelChoices{};
+                        int chosenCount = 0;
+                        for (bool value : levelChoices) {
+                            if (value)
+                                ++chosenCount;
+                        }
+                        ImGui::Separator();
+                        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.55f, 1.0f), "Level up: choose 3 attributes");
+                        for (int i = 0; i < openck::kRpgAttributeCount; ++i) {
+                            const std::string label =
+                                std::string(openck::RpgSystem::AttributeName(i)) + " +" +
+                                std::to_string(multipliers[static_cast<size_t>(i)]) + "##levelup";
+                            ImGui::BeginDisabled(!levelChoices[static_cast<size_t>(i)] && chosenCount >= 3);
+                            ImGui::Checkbox(label.c_str(), &levelChoices[static_cast<size_t>(i)]);
+                            ImGui::EndDisabled();
+                        }
+                        if (ImGui::Button("Confirm Level Up##levelup")) {
+                            std::vector<int> picked;
+                            for (int i = 0; i < openck::kRpgAttributeCount; ++i) {
+                                if (levelChoices[static_cast<size_t>(i)])
+                                    picked.push_back(i);
+                            }
+                            std::string levelError;
+                            if (!session.ConfirmLevelUp(picked, &levelError))
+                                session.ShowMessage(levelError);
+                            else
+                                levelChoices.fill(false);
+                        }
+                    }
+                    if (session.IsVampire()) {
+                        ImGui::TextColored(ImVec4(0.85f, 0.35f, 0.35f, 1.0f), "Vampire (stage %d)",
+                                           session.VampireStage());
+                        ImGui::SameLine();
+                        if (ImGui::Button("Feed##vampire")) {
+                            std::string feedError;
+                            if (!session.FeedVampire(&feedError))
+                                session.ShowMessage(feedError);
+                        }
+                    }
 
                     if (ImGui::CollapsingHeader("Attributes", ImGuiTreeNodeFlags_DefaultOpen)) {
                         char valueLabel[64];
@@ -1257,6 +2540,10 @@ namespace {
                     if (ImGui::CollapsingHeader("Spells", ImGuiTreeNodeFlags_DefaultOpen)) {
                         const std::string &active = session.ActiveSpellId();
                         ImGui::Text("Active: %s", active.empty() ? "(none)" : active.c_str());
+                        if (!active.empty() && session.IsPowerUsed(active)) {
+                            ImGui::SameLine();
+                            ImGui::TextDisabled("(power used today - rest to recover)");
+                        }
                         if (ImGui::Button("Prev")) session.CycleSpell(-1);
                         ImGui::SameLine();
                         if (ImGui::Button("Next (X)")) session.CycleSpell(1);
@@ -1292,6 +2579,140 @@ namespace {
                         if (session.ShieldMagnitude() > 0.0f)
                             ImGui::Text("Shield: %.0f", session.ShieldMagnitude());
                     }
+                    if (ImGui::CollapsingHeader("Spellmaking & Enchanting")) {
+                        const bool spellService = session.HasServiceNearby(openck::EconomyService::kSpellmaking);
+                        const bool enchantService = session.HasServiceNearby(openck::EconomyService::kEnchanting);
+                        ImGui::TextDisabled("Spellmaking: %s   Enchanting: %s",
+                                            spellService ? "service nearby" : "no service nearby",
+                                            enchantService ? "service nearby" : "no service nearby");
+                        if (!spellService)
+                            ImGui::BeginDisabled();
+                        ImGui::InputText("Spell name##craft", customSpellName, sizeof(customSpellName));
+                        ImGui::InputInt("Effect A##craft", &spellEffectA);
+                        ImGui::InputInt("Effect B (-1 none)##craft", &spellEffectB);
+                        ImGui::InputInt("Magnitude (0 auto)##craft", &spellMagnitude);
+                        ImGui::InputInt("Duration (0 auto)##craft", &spellDuration);
+                        static int spellRange = 0;
+                        static int spellArea = 0;
+                        const char *rangeNames[] = {"Self", "Touch", "Target"};
+                        if (ImGui::BeginCombo("Range##craft", rangeNames[std::clamp(spellRange, 0, 2)])) {
+                            for (int rangeIndex = 0; rangeIndex < 3; ++rangeIndex) {
+                                const bool selected = rangeIndex == spellRange;
+                                if (ImGui::Selectable(rangeNames[rangeIndex], selected))
+                                    spellRange = rangeIndex;
+                                if (selected)
+                                    ImGui::SetItemDefaultFocus();
+                            }
+                            ImGui::EndCombo();
+                        }
+                        ImGui::InputInt("Area (ft, 0 single)##craft", &spellArea);
+                        spellArea = std::max(0, std::min(50, spellArea));
+                        if (ImGui::Button("Create Spell")) {
+                            std::string craftError;
+                            if (!session.CreateSpell(customSpellName, spellEffectA, spellEffectB, &craftError,
+                                                     spellMagnitude, spellDuration, spellRange, spellArea))
+                                session.ShowMessage(craftError);
+                        }
+                        if (!spellService)
+                            ImGui::EndDisabled();
+                        ImGui::Separator();
+                        if (!enchantService)
+                            ImGui::BeginDisabled();
+                        if (ImGui::BeginCombo("Enchant item##enchant",
+                                              enchantTargetId.empty() ? "(select weapon/armor/clothing)"
+                                                                      : enchantTargetId.c_str())) {
+                            for (const char *category : {"WEAP", "ARMO", "CLOT"}) {
+                                for (const auto &item : session.Items(category)) {
+                                    if (item.second <= 0)
+                                        continue;
+                                    const bool selected = item.first == enchantTargetId;
+                                    if (ImGui::Selectable(item.first.c_str(), selected))
+                                        enchantTargetId = item.first;
+                                    if (selected)
+                                        ImGui::SetItemDefaultFocus();
+                                }
+                            }
+                            ImGui::EndCombo();
+                        }
+                        static int enchantTypeIndex = 2;
+                        const char *enchantTypeNames[] = {"Cast Once", "Cast on Strike", "Cast When Used",
+                                                          "Constant Effect"};
+                        if (ImGui::BeginCombo("Enchant type##enchant", enchantTypeNames[std::clamp(enchantTypeIndex, 0, 3)])) {
+                            for (int typeIndex = 0; typeIndex < 4; ++typeIndex) {
+                                const bool selected = typeIndex == enchantTypeIndex;
+                                if (ImGui::Selectable(enchantTypeNames[typeIndex], selected))
+                                    enchantTypeIndex = typeIndex;
+                                if (selected)
+                                    ImGui::SetItemDefaultFocus();
+                            }
+                            ImGui::EndCombo();
+                        }
+                        const std::vector<openck::GameSession::FilledSoulGemInfo> filledGems = session.FilledSoulGems();
+                        std::string gemLabel = "(select filled soul gem)";
+                        for (const auto &gem : filledGems) {
+                            if (gem.itemId == enchantGemId)
+                                gemLabel = gem.itemId + " (soul " + std::to_string(gem.soul) + ", " + gem.creatureId + ")";
+                        }
+                        if (ImGui::BeginCombo("Soul gem##enchant", gemLabel.c_str())) {
+                            for (const auto &gem : filledGems) {
+                                const std::string label =
+                                    gem.itemId + " (soul " + std::to_string(gem.soul) + ", " + gem.creatureId + ")";
+                                const bool selected = gem.itemId == enchantGemId;
+                                if (ImGui::Selectable(label.c_str(), selected))
+                                    enchantGemId = gem.itemId;
+                                if (selected)
+                                    ImGui::SetItemDefaultFocus();
+                            }
+                            ImGui::EndCombo();
+                        }
+                        ImGui::InputInt("Enchant effect##enchant", &enchantEffect);
+                        ImGui::InputInt("Enchant magnitude##enchant", &enchantMagnitude);
+                        ImGui::InputInt("Enchant duration##enchant", &enchantDuration);
+                        if (ImGui::Button("Enchant Item")) {
+                            std::string craftError;
+                            if (!session.EnchantItem(enchantTargetId, enchantEffect, &craftError, enchantMagnitude,
+                                                     enchantDuration, enchantGemId, enchantTypeIndex, 0, 0))
+                                session.ShowMessage(craftError);
+                            else
+                                enchantGemId.clear();
+                        }
+                        if (ImGui::Button("Recharge Item")) {
+                            std::string craftError;
+                            if (!session.RechargeEnchantedItem(enchantTargetId, enchantGemId, &craftError))
+                                session.ShowMessage(craftError);
+                            else
+                                enchantGemId.clear();
+                        }
+                        if (!enchantService)
+                            ImGui::EndDisabled();
+                        for (const char *category : {"WEAP", "ARMO", "CLOT"}) {
+                            for (const auto &item : session.Items(category)) {
+                                if (item.second <= 0 || session.EnchantedItemCharge(item.first) <= 0)
+                                    continue;
+                                ImGui::Text("%s enchant charge: %d / %d", item.first.c_str(),
+                                            session.EnchantedItemCharge(item.first),
+                                            session.EnchantedItemMaxCharge(item.first));
+                            }
+                        }
+                    }
+                    if (ImGui::CollapsingHeader("Faction")) {
+                        ImGui::Text("Faction: %s (rank %d)",
+                                    session.Character().factionId.empty() ? "None"
+                                                                          : session.Character().factionId.c_str(),
+                                    session.Character().factionRank);
+                        ImGui::InputText("Faction id##faction", joinFactionId, sizeof(joinFactionId));
+                        if (ImGui::Button("Join")) {
+                            std::string factionError;
+                            if (!session.JoinFaction(joinFactionId, &factionError))
+                                session.ShowMessage(factionError);
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Advance")) {
+                            std::string factionError;
+                            if (!session.AdvanceFaction(&factionError))
+                                session.ShowMessage(factionError);
+                        }
+                    }
                     if (ImGui::CollapsingHeader("Potions & Rest", ImGuiTreeNodeFlags_DefaultOpen)) {
                         for (const auto &item : session.Items("ALCH")) {
                             if (item.second <= 0)
@@ -1304,6 +2725,38 @@ namespace {
                                     session.ShowMessage("Potion failed: " + potionError);
                             }
                         }
+                        static std::vector<std::string> brewSelection;
+                        ImGui::Separator();
+                        ImGui::TextDisabled("Ingredients (choose 2-4)");
+                        for (const auto &item : session.Items("INGR")) {
+                            if (item.second <= 0)
+                                continue;
+                            const bool selected =
+                                std::find(brewSelection.begin(), brewSelection.end(), item.first) != brewSelection.end();
+                            bool toggled = selected;
+                            if (ImGui::Checkbox((item.first + " x" + std::to_string(item.second) + "##brew").c_str(),
+                                                &toggled)) {
+                                if (toggled && brewSelection.size() < 4)
+                                    brewSelection.push_back(item.first);
+                                else if (!toggled)
+                                    brewSelection.erase(
+                                        std::remove(brewSelection.begin(), brewSelection.end(), item.first),
+                                        brewSelection.end());
+                                else
+                                    session.ShowMessage("Choose at most 4 ingredients");
+                            }
+                        }
+                        if (ImGui::Button("Brew selected")) {
+                            std::string brewError;
+                            if (!session.BrewPotionFromIngredients(brewSelection, &brewError))
+                                session.ShowMessage("Brew failed: " + brewError);
+                            else
+                                brewSelection.clear();
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Clear ingredients"))
+                            brewSelection.clear();
+                        ImGui::SameLine();
                         if (ImGui::Button("Rest (T)")) {
                             std::string restError;
                             if (!session.Rest(&restError))
@@ -1323,9 +2776,61 @@ namespace {
                     ImGui::Text("%s", world.manifest.title.empty() ? "OpenCK Game" : world.manifest.title.c_str());
                     ImGui::Text("Genre: %s  Cell: %s", GenreModeName(session.Genre()), world.cell.name.c_str());
                     ImGui::Separator();
+                    ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.55f, 1.0f), "Character Creation");
+                    if (!charRaces.empty() &&
+                        ImGui::BeginCombo("Race##chargen", currentCharRace().c_str())) {
+                        for (size_t i = 0; i < charRaces.size(); ++i) {
+                            const bool selected = static_cast<int>(i) == charRaceIndex;
+                            if (ImGui::Selectable(charRaces[i].c_str(), selected))
+                                charRaceIndex = static_cast<int>(i);
+                            if (selected)
+                                ImGui::SetItemDefaultFocus();
+                        }
+                        ImGui::EndCombo();
+                    }
+                    if (ImGui::RadioButton("Male##chargen", !charFemale))
+                        charFemale = false;
+                    ImGui::SameLine();
+                    if (ImGui::RadioButton("Female##chargen", charFemale))
+                        charFemale = true;
+                    ImGui::TextDisabled("Class and birthsign are chosen during the Census and Excise interview.");
+                    {
+                        const std::vector<openck::GameSession::SaveSlotInfo> saveSlots =
+                            openck::GameSession::ListSaveSlots();
+                        if (!saveSlots.empty()) {
+                            int latest = -1;
+                            for (size_t i = 0; i < saveSlots.size(); ++i) {
+                                if (latest < 0 ||
+                                    saveSlots[i].modified > saveSlots[static_cast<size_t>(latest)].modified)
+                                    latest = static_cast<int>(i);
+                            }
+                            if (latest >= 0) {
+                                const openck::GameSession::SaveSlotInfo &slot =
+                                    saveSlots[static_cast<size_t>(latest)];
+                                if (ImGui::Button("Continue (latest save)", ImVec2(280.0f, 34.0f)))
+                                    loadGameFromPath(slot.path, true);
+                                ImGui::TextDisabled("%s - %s%s%s", slot.character.c_str(), slot.cell.c_str(),
+                                                    slot.savedAt.empty() ? "" : " - ", slot.savedAt.c_str());
+                            }
+                            ImGui::Separator();
+                            ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.55f, 1.0f), "Load Game");
+                            for (const openck::GameSession::SaveSlotInfo &slot : saveSlots) {
+                                const std::string label = slot.name + " - " + slot.character + " - " + slot.cell +
+                                                          (slot.savedAt.empty() ? "" : " - " + slot.savedAt);
+                                ImGui::TextUnformatted(label.c_str());
+                                ImGui::SameLine();
+                                if (ImGui::Button(("Load##title" + std::to_string(slot.slot)).c_str()))
+                                    loadGameFromPath(slot.path, true);
+                            }
+                            ImGui::Separator();
+                        }
+                    }
                     if (ImGui::Button("Start", ImVec2(280.0f, 36.0f))) {
+                        session.SetPlayerIdentity(currentCharRace(), session.Character().classId, charFemale, "", 0,
+                                                  "");
                         uiState = UiState::Playing;
-                        relativeMouse = SDL_SetRelativeMouseMode(SDL_TRUE) == 0;
+                        if (!uiBlocksCapture())
+                            setMouseCapture(true);
                         prevCounter = SDL_GetPerformanceCounter();
                         accumulator = 0.0;
                     }
@@ -1340,12 +2845,41 @@ namespace {
                                      ImGuiWindowFlags_AlwaysAutoResize);
                     if (ImGui::Button("Resume", ImVec2(280.0f, 34.0f))) {
                         uiState = UiState::Playing;
-                        relativeMouse = SDL_SetRelativeMouseMode(SDL_TRUE) == 0;
+                        if (!uiBlocksCapture())
+                            setMouseCapture(true);
                         prevCounter = SDL_GetPerformanceCounter();
                         accumulator = 0.0;
                     }
                     if (ImGui::Button("Quick Save (F5)", ImVec2(280.0f, 34.0f))) doQuickSave();
                     if (ImGui::Button("Quick Load (F9)", ImVec2(280.0f, 34.0f))) doQuickLoad();
+                    {
+                        static int confirmSaveSlot = -1;
+                        for (int slot = 1; slot <= 3; ++slot) {
+                            const std::string slotPath = openck::GameSession::SaveSlotPath(slot);
+                            std::error_code slotEc;
+                            const bool slotExists = std::filesystem::exists(std::filesystem::u8path(slotPath), slotEc);
+                            const std::string saveLabel =
+                                (slotExists && confirmSaveSlot == slot ? "Confirm##save" : "Save Slot ") +
+                                (slotExists && confirmSaveSlot == slot ? std::to_string(slot)
+                                                                       : std::to_string(slot));
+                            if (ImGui::Button((saveLabel + "##s" + std::to_string(slot)).c_str(),
+                                              ImVec2(136.0f, 28.0f))) {
+                                if (slotExists && confirmSaveSlot != slot) {
+                                    confirmSaveSlot = slot;
+                                } else {
+                                    confirmSaveSlot = -1;
+                                    std::string saveError;
+                                    if (session.SaveToSlot(slot, &saveError))
+                                        session.ShowMessage("Saved slot " + std::to_string(slot));
+                                    else
+                                        session.ShowMessage("Save failed: " + saveError);
+                                }
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::Button(("Load Slot " + std::to_string(slot)).c_str(), ImVec2(136.0f, 28.0f)))
+                                (void)loadGameFromPath(slotPath, true);
+                        }
+                    }
                     if (ImGui::Button("Journal (J)", ImVec2(280.0f, 34.0f))) showJournal = !showJournal;
                     if (ImGui::Button("Inventory (I)", ImVec2(280.0f, 34.0f))) showInventory = !showInventory;
                     if (ImGui::Button("Character / Spells (Tab)", ImVec2(280.0f, 34.0f)))
@@ -1362,11 +2896,95 @@ namespace {
                     ImGui::End();
                 }
 
+                const float fadeAlpha = session.ScreenFadeAlpha();
+                if (fadeAlpha > 0.001f) {
+                    ImDrawList *foreground = ImGui::GetForegroundDrawList();
+                    foreground->AddRectFilled(
+                        ImVec2(0.0f, 0.0f), display,
+                        IM_COL32(0, 0, 0, static_cast<int>(std::clamp(fadeAlpha, 0.0f, 1.0f) * 255.0f)));
+                }
                 ImGui::Render();
                 ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+                if (screenshotRequested) {
+                    screenshotRequested = false;
+                    int sw = 0, sh = 0;
+                    SDL_GL_GetDrawableSize(window, &sw, &sh);
+                    if (sw > 0 && sh > 0) {
+                        std::vector<unsigned char> pixels(size_t(sw) * size_t(sh) * 4u);
+                        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                        glReadBuffer(GL_BACK);
+                        glReadPixels(0, 0, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+                        size_t litPixels = 0;
+                        std::string shotError;
+                        char shotPath[64];
+                        std::snprintf(shotPath, sizeof(shotPath), "screenshot_%04d.ppm", ++screenshotSerial);
+                        if (WriteScreenshotPpm(shotPath, sw, sh, pixels, litPixels, shotError)) {
+                            session.ShowMessage(std::string("Screenshot saved: ") + shotPath);
+                            std::printf("saved screenshot %s (%dx%d, lit=%zu)\n", shotPath, sw, sh, litPixels);
+                        } else {
+                            session.ShowMessage("Screenshot failed: " + shotError);
+                        }
+                    }
+                }
+                if (autoSmoke && smokeStage >= 2 && !smokeShotDone && !smokeShotPath.empty()) {
+                    int sw = 0, sh = 0;
+                    SDL_GL_GetDrawableSize(window, &sw, &sh);
+                    if (sw > 0 && sh > 0) {
+                        std::vector<unsigned char> pixels(size_t(sw) * size_t(sh) * 4u);
+                        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                        glReadBuffer(GL_BACK);
+                        glReadPixels(0, 0, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+                        size_t litPixels = 0;
+                        std::string shotError;
+                        if (WriteScreenshotPpm(smokeShotPath, sw, sh, pixels, litPixels, shotError)) {
+                            smokeShotDone = true;
+                            std::printf("smoke screenshot lit pixels: %zu / %d (%s)\n", litPixels, sw * sh,
+                                        smokeShotPath.c_str());
+                        }
+                    }
+                }
                 SDL_GL_SwapWindow(window);
+                if (!pendingTravelDestination.empty()) {
+                    const std::string destination = pendingTravelDestination;
+                    pendingTravelDestination.clear();
+                    std::string travelError;
+                    if (!session.TravelToDestination(destination, &travelError)) {
+                        session.ShowMessage("Travel failed: " + travelError);
+                    } else {
+                        std::string meshError;
+                        if (uploadedRevision != session.WorldRevision() && !rebuildMeshes(meshError)) {
+                            session.ShowMessage("Travel mesh error: " + meshError);
+                            exitCode = 1;
+                            running = false;
+                        } else {
+                            yaw = session.PlayerYaw();
+                            pitch = session.PlayerPitch();
+                            jumpQueued = false;
+                            accumulator = 0.0;
+                            prevCounter = SDL_GetPerformanceCounter();
+                        }
+                    }
+                }
             }
         } while (false);
+
+        if (autoSmoke) {
+            std::printf("SMOKE culling: main_culled_last_frame=%llu shadow_culled_last_frame=%llu cached_lights=%zu\n",
+                        static_cast<unsigned long long>(renderer.LastFrameCulledInstances()),
+                        static_cast<unsigned long long>(renderer.LastFrameShadowCulled()),
+                        renderer.CachedLightCount());
+            const bool audioOk = audioInitialized && audio.HasDevice();
+            const bool musicOk = musicVoice != 0;
+            const bool ambientOk = ambientVoice != 0;
+            const bool smokeOk = smokeStartOk && smokePauseOk && smokeResumeOk && smokeLookOk &&
+                                 smokeCharOk && audioOk && musicOk;
+            std::printf("SMOKE: start_click=%d pause=%d resume=%d mouse_look=%d character_panel=%d audio_device=%d "
+                        "music_voice=%d ambient_voice=%d backend=%s result=%s\n",
+                        smokeStartOk ? 1 : 0, smokePauseOk ? 1 : 0, smokeResumeOk ? 1 : 0, smokeLookOk ? 1 : 0,
+                        smokeCharOk ? 1 : 0, audioOk ? 1 : 0, musicOk ? 1 : 0, ambientOk ? 1 : 0,
+                        audio.BackendName().c_str(), smokeOk ? "PASS" : "FAIL");
+            exitCode = smokeOk ? 0 : 1;
+        }
 
         cleanup();
         return exitCode;
@@ -1408,6 +3026,9 @@ namespace {
                      "  --headless-load <game.json|plugin.esm> load ESM + NIFs + Jolt collision and verify\n"
                      "  --cell <editorId>                override start cell\n"
                      "  --screenshot <file.ppm>          capture one rendered frame and exit\n"
+                     "  --auto-smoke [--smoke-shot <file.ppm>]  run scripted interactive UI smoke test and exit\n"
+                     "  --hour <0..24>                   initial game hour\n"
+                     "  --weather <clear|cloudy|foggy|overcast|rain|thunder|ashstorm|snow|blizzard>\n"
                      "  --headless-ticks <n>             legacy M0 box drop check\n"
                      "  --version                        print version\n");
     }
@@ -1416,6 +3037,10 @@ namespace {
 
 int main(int argc, char **argv) {
     std::string gamePath, headlessLoadPath, cellOverride, screenshotPath;
+    float startupHour = std::numeric_limits<float>::quiet_NaN();
+    std::string startupWeather;
+    bool autoSmoke = false;
+    std::string smokeShotPath;
     bool wantHeadlessTicks = false;
     int ticks = 0;
     for (int i = 1; i < argc; ++i) {
@@ -1445,6 +3070,20 @@ int main(int argc, char **argv) {
             cellOverride = argv[++i];
         } else if (arg == "--screenshot" && i + 1 < argc) {
             screenshotPath = argv[++i];
+        } else if (arg == "--hour" && i + 1 < argc) {
+            char *end = nullptr;
+            const float value = std::strtof(argv[++i], &end);
+            if (end == argv[i] || *end != '\0' || !std::isfinite(value)) {
+                std::fprintf(stderr, "invalid --hour value\n");
+                return 2;
+            }
+            startupHour = value;
+        } else if (arg == "--weather" && i + 1 < argc) {
+            startupWeather = argv[++i];
+        } else if (arg == "--auto-smoke") {
+            autoSmoke = true;
+        } else if (arg == "--smoke-shot" && i + 1 < argc) {
+            smokeShotPath = argv[++i];
         } else if (!arg.empty() && arg[0] != '-' && gamePath.empty()) {
             gamePath = arg;
         } else {
@@ -1471,7 +3110,19 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "Ownership verification failed: %s\n", blockReason.c_str());
             return 2;
         }
-        return RunGame(gamePath, cellOverride, screenshotPath);
+        if (autoSmoke) {
+            // Keep the scripted title-button smoke independent from the player's real saves.
+            std::error_code smokeEc;
+            const std::filesystem::path smokeSaves =
+                std::filesystem::temp_directory_path() / "openck_auto_smoke_saves";
+            std::filesystem::remove_all(smokeSaves, smokeEc);
+#ifdef _WIN32
+            _putenv_s("OPENCK_SAVE_DIR", smokeSaves.u8string().c_str());
+#else
+            setenv("OPENCK_SAVE_DIR", smokeSaves.u8string().c_str(), 1);
+#endif
+        }
+        return RunGame(gamePath, cellOverride, screenshotPath, startupHour, startupWeather, autoSmoke, smokeShotPath);
     }
     PrintUsage();
     return 2;

@@ -1011,8 +1011,13 @@ void TestRealMorrowindCharacters()
         CHECK(StreamExteriorWindow(world, -1, -9, changed, error));
         CHECK(changed);
         CHECK(world.streamedCells.size() == 9);
-        CHECK(world.characterInstances.size() <= beforeInstances);
-        CHECK(world.characterModels.size() <= beforeModels);
+        size_t assembledAfterStream = 0;
+        for (const GameInstance &inst : world.cell.instances) {
+            if (inst.assembledCharacter)
+                ++assembledAfterStream;
+        }
+        CHECK(world.characterInstances.size() == assembledAfterStream);
+        CHECK(world.characterModels.size() <= assembledAfterStream);
         bool indicesValid = true;
         for (const GameInstance &inst : world.cell.instances) {
             if (!inst.assembledCharacter)
@@ -1092,6 +1097,27 @@ void TestRealMorrowindCharacters()
             if (haveNpc) {
                 session.SetPlayerPosition({npcPos.x, npcPos.y, npcPos.z + 1.5f});
                 session.SetPlayerAim(0.0f, 0.0f);
+                // Equip a real melee weapon so attacks deal health damage instead of fatigue.
+                std::string bestWeaponId;
+                int bestWeaponDamage = -1;
+                for (const EsmObject &obj : session.World().esm.objects) {
+                    if (obj.type != "WEAP" || !obj.weapon.present || obj.weapon.type < 0 || obj.weapon.type > 8 ||
+                        obj.editorId.empty())
+                        continue;
+                    const int damage = std::max({int(obj.weapon.chopMax), int(obj.weapon.slashMax),
+                                                 int(obj.weapon.thrustMax)});
+                    if (damage > bestWeaponDamage) {
+                        bestWeaponDamage = damage;
+                        bestWeaponId = obj.editorId;
+                    }
+                }
+                if (!bestWeaponId.empty()) {
+                    session.AddItem(bestWeaponId, 1, "WEAP");
+                    session.Equip(bestWeaponId);
+                }
+                for (int skill : {RpgSkillShortBlade, RpgSkillLongBlade, RpgSkillBluntWeapon, RpgSkillAxe,
+                                  RpgSkillSpear})
+                    session.Character().skills[static_cast<size_t>(skill)] = 100.0f;
                 for (int i = 0; i < 6; ++i) {
                     session.MeleeAttack();
                     session.Update(0.5f);

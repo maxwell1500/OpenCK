@@ -41,23 +41,29 @@ namespace {
 constexpr JPH::ObjectLayer kLayerStatic = 0;
 constexpr JPH::ObjectLayer kLayerMoving = 1;
 constexpr JPH::ObjectLayer kFirstIsolatedLayer = 2; // one layer per ragdoll (no self-collision)
+constexpr JPH::ObjectLayer kLayerDisabled = 0xfffe; // excluded from collisions and queries (above ragdoll layers)
 // Double-precision step keeps Advance(1.0f) at exactly 60 ticks; float 1/60 rounds up.
 constexpr double kFixedDelta = 1.0 / 60.0;
 
 namespace BroadPhaseLayers {
 const JPH::BroadPhaseLayer kStatic(0);
 const JPH::BroadPhaseLayer kMoving(1);
-constexpr JPH::uint kCount = 2;
+const JPH::BroadPhaseLayer kDisabled(2);
+constexpr JPH::uint kCount = 3;
 } // namespace BroadPhaseLayers
 
 class BroadPhaseLayerInterfaceImpl final : public JPH::BroadPhaseLayerInterface {
 public:
     JPH::uint GetNumBroadPhaseLayers() const override { return BroadPhaseLayers::kCount; }
     JPH::BroadPhaseLayer GetBroadPhaseLayer(JPH::ObjectLayer inLayer) const override {
+        if (inLayer == kLayerDisabled)
+            return BroadPhaseLayers::kDisabled;
         return inLayer == kLayerStatic ? BroadPhaseLayers::kStatic : BroadPhaseLayers::kMoving;
     }
 #if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
     const char *GetBroadPhaseLayerName(JPH::BroadPhaseLayer inLayer) const override {
+        if (inLayer == BroadPhaseLayers::kDisabled)
+            return "DISABLED";
         return inLayer == BroadPhaseLayers::kStatic ? "STATIC" : "MOVING";
     }
 #endif
@@ -66,6 +72,8 @@ public:
 class ObjectVsBroadPhaseLayerFilterImpl final : public JPH::ObjectVsBroadPhaseLayerFilter {
 public:
     bool ShouldCollide(JPH::ObjectLayer inLayer1, JPH::BroadPhaseLayer inLayer2) const override {
+        if (inLayer1 == kLayerDisabled || inLayer2 == BroadPhaseLayers::kDisabled)
+            return false;
         // Static objects do not need to find other static broadphase objects.
         return inLayer1 != kLayerStatic || inLayer2 == BroadPhaseLayers::kMoving;
     }
@@ -74,12 +82,19 @@ public:
 class ObjectLayerPairFilterImpl final : public JPH::ObjectLayerPairFilter {
 public:
     bool ShouldCollide(JPH::ObjectLayer inLayer1, JPH::ObjectLayer inLayer2) const override {
+        if (inLayer1 == kLayerDisabled || inLayer2 == kLayerDisabled)
+            return false;
         if (inLayer1 == kLayerStatic && inLayer2 == kLayerStatic)
             return false;
         if (inLayer1 == inLayer2 && inLayer1 >= kFirstIsolatedLayer)
             return false; // bodies of one ragdoll share an isolated layer
         return true;
     }
+};
+
+class NotDisabledLayerFilter final : public JPH::ObjectLayerFilter {
+public:
+    bool ShouldCollide(JPH::ObjectLayer inLayer) const override { return inLayer != kLayerDisabled; }
 };
 
 JPH::Vec3 ToJolt(Vec3 v) { return JPH::Vec3(v.x, v.y, v.z); }
@@ -106,6 +121,7 @@ struct CharacterEntry {
     JPH::RefConst<JPH::Shape> crouchShape;
     JPH::Ref<JPH::CharacterVirtual> character;
     CharacterSettings settings;
+    CharacterSettings baseSettings;
     CharacterInput input;
     bool crouching = false;
     bool swimming = false;
@@ -191,6 +207,19 @@ void StepCharacter(PhysicsWorld::Impl &impl, CharacterEntry &entry) {
     const JPH::BodyFilter bodyFilter;
     const JPH::ShapeFilter shapeFilter;
 
+    if (input.fly) {
+        const float vertical = (input.jump ? 2.5f : 0.0f) - (input.crouch ? 2.5f : 0.0f);
+        const JPH::Vec3 horizontal(input.velocity.x, 0.0f, input.velocity.z);
+        character.SetLinearVelocity(JPH::Vec3(horizontal.GetX(), vertical, horizontal.GetZ()));
+        JPH::CharacterVirtual::ExtendedUpdateSettings updateSettings;
+        updateSettings.mStickToFloorStepDown = JPH::Vec3::sZero();
+        updateSettings.mWalkStairsStepUp = JPH::Vec3::sZero();
+        character.ExtendedUpdate(PhysicsWorld::FixedDeltaSeconds, JPH::Vec3::sZero(), updateSettings,
+                                 broadPhaseFilter, objectFilter, bodyFilter, shapeFilter, allocator);
+        entry.input.jump = false;
+        return;
+    }
+
     if (entry.swimming) {
         const JPH::Vec3 up = character.GetUp();
         const JPH::Vec3 currentVelocity = character.GetLinearVelocity();
@@ -231,7 +260,7 @@ void StepCharacter(PhysicsWorld::Impl &impl, CharacterEntry &entry) {
     if (onGround) {
         velocity = groundVelocity + horizontal;
         if (input.jump) {
-            velocity += up * settings.jumpSpeed;
+            velocity += up * (settings.jumpSpeed * std::max(0.1f, input.jumpMultiplier));
         }
     } else {
         velocity = up * currentVelocity.Dot(up) + horizontal;
@@ -398,6 +427,13 @@ void PhysicsWorld::SetBodyPosition(BodyId body, Vec3 position) {
     }
 }
 
+void PhysicsWorld::SetBodyRotation(BodyId body, Quat rotation) {
+    if (IsAdded(*mImpl, body)) {
+        mImpl->system.GetBodyInterface().SetRotation(JPH::BodyID(body.value), ToJolt(rotation),
+                                                     JPH::EActivation::DontActivate);
+    }
+}
+
 void PhysicsWorld::RemoveBody(BodyId body) {
     if (!IsAdded(*mImpl, body)) {
         return;
@@ -405,6 +441,25 @@ void PhysicsWorld::RemoveBody(BodyId body) {
     JPH::BodyInterface &bodies = mImpl->system.GetBodyInterface();
     bodies.RemoveBody(JPH::BodyID(body.value));
     bodies.DestroyBody(JPH::BodyID(body.value));
+}
+
+bool PhysicsWorld::SetBodyEnabled(BodyId body, bool enabled) {
+    if (!IsAdded(*mImpl, body))
+        return false;
+    JPH::BodyInterface &bodies = mImpl->system.GetBodyInterface();
+    const JPH::BodyID id(body.value);
+    if (enabled) {
+        const JPH::ObjectLayer layer =
+            bodies.GetMotionType(id) == JPH::EMotionType::Dynamic ? kLayerMoving : kLayerStatic;
+        bodies.SetObjectLayer(id, layer);
+        if (bodies.GetMotionType(id) == JPH::EMotionType::Dynamic)
+            bodies.ActivateBody(id);
+    } else {
+        if (bodies.GetMotionType(id) == JPH::EMotionType::Dynamic)
+            bodies.DeactivateBody(id);
+        bodies.SetObjectLayer(id, kLayerDisabled);
+    }
+    return true;
 }
 
 bool PhysicsWorld::ApplyImpulse(BodyId body, Vec3 impulse) {
@@ -432,8 +487,9 @@ RayHit PhysicsWorld::CastRay(Vec3 origin, Vec3 direction, BodyId ignoreBody) con
     const JPH::RRayCast ray(ToJoltR(origin), ToJolt(direction));
     JPH::RayCastResult result;
     const JPH::IgnoreSingleBodyFilter filter(JPH::BodyID(ignoreBody.value));
-    if (!mImpl->system.GetNarrowPhaseQuery().CastRay(ray, result, JPH::BroadPhaseLayerFilter{},
-                                                    JPH::ObjectLayerFilter{}, filter)) {
+    const NotDisabledLayerFilter layerFilter;
+    if (!mImpl->system.GetNarrowPhaseQuery().CastRay(ray, result, JPH::BroadPhaseLayerFilter{}, layerFilter,
+                                                    filter)) {
         return out;
     }
     const JPH::RVec3 hitPosition = ray.GetPointOnRay(result.mFraction);
@@ -466,7 +522,9 @@ ShapeCastHit PhysicsWorld::CastShape(float radius, Vec3 origin, Vec3 direction) 
                                ToJolt(direction));
     JPH::ShapeCastSettings settings;
     JPH::ClosestHitCollisionCollector<JPH::CastShapeCollector> collector;
-    mImpl->system.GetNarrowPhaseQuery().CastShape(cast, settings, JPH::RVec3::sZero(), collector);
+    const NotDisabledLayerFilter layerFilter;
+    mImpl->system.GetNarrowPhaseQuery().CastShape(cast, settings, JPH::RVec3::sZero(), collector,
+                                                  JPH::BroadPhaseLayerFilter{}, layerFilter);
     if (!collector.HadHit()) {
         return out;
     }
@@ -588,10 +646,58 @@ CharacterId PhysicsWorld::AddCharacter(const CharacterSettings &settings) {
     characterSettings.mMaxSlopeAngle = settings.maxSlopeAngleDegrees * JPH::JPH_PI / 180.0f;
     characterSettings.mMass = settings.mass;
     entry->settings = settings;
+    entry->baseSettings = settings;
     entry->character = new JPH::CharacterVirtual(&characterSettings, ToJoltR(settings.position),
                                                  JPH::Quat::sIdentity(), &mImpl->system);
     mImpl->characters.push_back(std::move(entry));
     return {uint32_t(mImpl->characters.size() - 1)};
+}
+
+bool PhysicsWorld::SetCharacterScale(CharacterId character, float scale)
+{
+    if (!character.IsValid() || character.value >= mImpl->characters.size() ||
+        !std::isfinite(scale) || scale <= 0.0f) {
+        return false;
+    }
+    CharacterEntry &entry = *mImpl->characters[character.value];
+    CharacterSettings settings = entry.baseSettings;
+    settings.radius *= scale;
+    settings.standingHeight *= scale;
+    settings.crouchHeight *= scale;
+    settings.maxStepHeight *= scale;
+    settings.jumpSpeed *= scale;
+    settings.mass *= scale * scale * scale;
+    auto makeShape = [&](float cylinderHeight) -> JPH::RefConst<JPH::Shape> {
+        JPH::RotatedTranslatedShapeSettings shape(
+            JPH::Vec3(0.0f, 0.5f * cylinderHeight + settings.radius, 0.0f), JPH::Quat::sIdentity(),
+            new JPH::CapsuleShape(0.5f * cylinderHeight, settings.radius));
+        JPH::ShapeSettings::ShapeResult result = shape.Create();
+        if (result.HasError()) {
+            mImpl->lastError = result.GetError();
+            return nullptr;
+        }
+        return result.Get();
+    };
+    JPH::RefConst<JPH::Shape> standing = makeShape(settings.standingHeight);
+    JPH::RefConst<JPH::Shape> crouch = makeShape(settings.crouchHeight);
+    if (standing == nullptr || crouch == nullptr)
+        return false;
+    const auto broadPhaseFilter = mImpl->system.GetDefaultBroadPhaseLayerFilter(kLayerMoving);
+    const auto objectFilter = mImpl->system.GetDefaultLayerFilter(kLayerMoving);
+    const JPH::BodyFilter bodyFilter;
+    const JPH::ShapeFilter shapeFilter;
+    const JPH::Shape *target = entry.input.crouch ? crouch.GetPtr() : standing.GetPtr();
+    const float maxPenetration = 1.5f * mImpl->system.GetPhysicsSettings().mPenetrationSlop;
+    if (!entry.character->SetShape(target, maxPenetration, broadPhaseFilter, objectFilter, bodyFilter, shapeFilter,
+                                   mImpl->tempAllocator)) {
+        return false;
+    }
+    entry.crouching = entry.input.crouch;
+    entry.standingShape = standing;
+    entry.crouchShape = crouch;
+    entry.settings = settings;
+    entry.character->SetMass(settings.mass);
+    return true;
 }
 
 void PhysicsWorld::SetCharacterInput(CharacterId character, const CharacterInput &input) {

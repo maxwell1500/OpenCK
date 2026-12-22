@@ -186,9 +186,9 @@ bool BuildSkeletonFromNif(const NifModel &nif, anim::Skeleton &outSkeleton, std:
             *error = "NIF has no skeleton nodes";
         return false;
     }
-    if (nif.skeleton.size() > 64) {
+    if (nif.skeleton.size() > 128) {
         if (error != nullptr)
-            *error = "skeleton exceeds 64 bones";
+            *error = "skeleton exceeds 128 bones";
         return false;
     }
     anim::Skeleton skel;
@@ -394,6 +394,21 @@ void FillCharacterClips(const NifSequence &seq, CharacterAnimSet &set)
                                  false, set.dead);
 }
 
+void FillCreatureClips(const NifSequence &seq, CharacterAnimSet &set)
+{
+    set.hasIdle = BuildNamedClip(seq, set.skeleton, "idle", {"start"}, {"stop"}, anim::AnimStateMachine::Idle, true,
+                                 set.idle);
+    set.hasWalk = BuildNamedClip(seq, set.skeleton, "walkforward", {"loop start", "start"}, {"loop stop", "stop"},
+                                 anim::AnimStateMachine::Walk, true, set.walk);
+    set.hasAttack = BuildNamedClip(seq, set.skeleton, "attack1", {"start"}, {"stop"},
+                                   anim::AnimStateMachine::Attack, false, set.attack);
+    if (!set.hasAttack)
+        set.hasAttack = BuildNamedClip(seq, set.skeleton, "attack2", {"start"}, {"stop"},
+                                       anim::AnimStateMachine::Attack, false, set.attack);
+    set.hasDead = BuildNamedClip(seq, set.skeleton, "death1", {"start"}, {"stop"}, anim::AnimStateMachine::Dead, false,
+                                 set.dead);
+}
+
 void MergeWalkOverride(anim::AnimationClip &base, const anim::AnimationClip &overrideClip)
 {
     std::vector<anim::BoneTrack> merged = base.tracks;
@@ -595,14 +610,16 @@ bool MergePartModel(GameWorld &world, const CharacterAnimSet &animSet, const std
                 return;
         }
         const uint32_t baseVertex = static_cast<uint32_t>(cm.mesh.vertices.size());
+        std::vector<anim::Mat4> vertexMatrices(shape.vertexCount);
         if (skinned) {
             const NifShapeSkin &skin = part.shapeSkins[static_cast<size_t>(shape.skinIndex)];
             for (uint32_t vi = 0; vi < shape.vertexCount; ++vi) {
                 const NifVertex &src = part.vertices[shape.firstVertex + vi];
                 const Vec3 rawP{src.px, src.py, src.pz};
                 const Vec3 rawN{src.nx, src.ny, src.nz};
-                Vec3 modelP{};
-                Vec3 modelN{};
+                anim::Mat4 combined{};
+                for (float &entryM : combined.m)
+                    entryM = 0.0f;
                 std::array<uint32_t, 4> boneIdx = {0, 0, 0, 0};
                 std::array<float, 4> boneW = {0.0f, 0.0f, 0.0f, 0.0f};
                 float weightSum = 0.0f;
@@ -625,8 +642,8 @@ bool MergePartModel(GameWorld &world, const CharacterAnimSet &animSet, const std
                             nb.inverseBindTranslation, nb.inverseBindRotation,
                             {nb.inverseBindScale, nb.inverseBindScale, nb.inverseBindScale});
                         const anim::Mat4 m = bindWorld[static_cast<size_t>(masterBone)] * invBind;
-                        modelP = AddVec(modelP, MulVec(m.TransformPoint(rawP), w));
-                        modelN = AddVec(modelN, MulVec(m.TransformDirection(rawN), w));
+                        for (size_t q = 0; q < 16; ++q)
+                            combined.m[q] += m.m[q] * w;
                         int slot = -1;
                         for (int q = 0; q < 4; ++q) {
                             if (boneW[q] > 0.0f && boneIdx[q] == static_cast<uint32_t>(masterBone)) {
@@ -650,24 +667,25 @@ bool MergePartModel(GameWorld &world, const CharacterAnimSet &animSet, const std
                     }
                 }
                 if (weightSum <= 1.0e-8f) {
-                    const anim::Mat4 m = bindWorld[static_cast<size_t>(attachBoneIdx)];
-                    modelP = m.TransformPoint(rawP);
-                    modelN = m.TransformDirection(rawN);
+                    combined = bindWorld[static_cast<size_t>(attachBoneIdx)];
                     boneIdx = {static_cast<uint32_t>(attachBoneIdx), 0, 0, 0};
                     boneW = {1.0f, 0.0f, 0.0f, 0.0f};
                 } else {
-                    modelP = DivVec(modelP, weightSum);
+                    for (float &entryM : combined.m)
+                        entryM /= weightSum;
                     for (float &w : boneW)
                         w /= weightSum;
                 }
-                const Vec3 nn = NormalizeVec(modelN);
+                vertexMatrices[vi] = combined;
+                const Vec3 modelP = combined.TransformPoint(rawP);
+                const Vec3 modelN = NormalizeVec(combined.TransformDirection(rawN));
                 NifVertex v = src;
                 v.px = modelP.x;
                 v.py = modelP.y;
                 v.pz = modelP.z;
-                v.nx = nn.x;
-                v.ny = nn.y;
-                v.nz = nn.z;
+                v.nx = modelN.x;
+                v.ny = modelN.y;
+                v.nz = modelN.z;
                 cm.mesh.vertices.push_back(v);
                 NifVertexSkin vs;
                 vs.bone = boneIdx;
@@ -677,6 +695,7 @@ bool MergePartModel(GameWorld &world, const CharacterAnimSet &animSet, const std
         } else {
             const anim::Mat4 m = bindWorld[static_cast<size_t>(attachBoneIdx)];
             for (uint32_t vi = 0; vi < shape.vertexCount; ++vi) {
+                vertexMatrices[vi] = m;
                 NifVertex v = part.vertices[shape.firstVertex + vi];
                 Vec3 p{v.px, v.py, v.pz};
                 Vec3 n{v.nx, v.ny, v.nz};
@@ -699,6 +718,42 @@ bool MergePartModel(GameWorld &world, const CharacterAnimSet &animSet, const std
                 cm.mesh.vertexSkin.push_back(vs);
             }
         }
+        std::vector<CharacterMorphTarget> mergedMorph;
+        if (shape.morphIndex >= 0 && static_cast<size_t>(shape.morphIndex) < part.morphSets.size()) {
+            const NifMorphSet &morphSet = part.morphSets[static_cast<size_t>(shape.morphIndex)];
+            for (const NifMorphTarget &src : morphSet.targets) {
+                if (src.vertices.size() < size_t(shape.vertexCount) * 3u)
+                    continue;
+                CharacterMorphTarget target;
+                target.keys = src.keys;
+                target.interpolation = src.interpolation;
+                target.deltas.resize(size_t(shape.vertexCount) * 3u);
+                const bool hasNormals = src.normals.size() >= size_t(shape.vertexCount) * 3u;
+                if (hasNormals)
+                    target.normalDeltas.resize(size_t(shape.vertexCount) * 3u);
+                for (uint32_t vi = 0; vi < shape.vertexCount; ++vi) {
+                    Vec3 d{src.vertices[size_t(vi) * 3u], src.vertices[size_t(vi) * 3u + 1u],
+                           src.vertices[size_t(vi) * 3u + 2u]};
+                    if (mirrorLeft)
+                        d.x = -d.x;
+                    d = vertexMatrices[vi].TransformDirection(d);
+                    target.deltas[size_t(vi) * 3u] = d.x;
+                    target.deltas[size_t(vi) * 3u + 1u] = d.y;
+                    target.deltas[size_t(vi) * 3u + 2u] = d.z;
+                    if (hasNormals) {
+                        Vec3 nd{src.normals[size_t(vi) * 3u], src.normals[size_t(vi) * 3u + 1u],
+                                src.normals[size_t(vi) * 3u + 2u]};
+                        if (mirrorLeft)
+                            nd.x = -nd.x;
+                        nd = vertexMatrices[vi].TransformDirection(nd);
+                        target.normalDeltas[size_t(vi) * 3u] = nd.x;
+                        target.normalDeltas[size_t(vi) * 3u + 1u] = nd.y;
+                        target.normalDeltas[size_t(vi) * 3u + 2u] = nd.z;
+                    }
+                }
+                mergedMorph.push_back(std::move(target));
+            }
+        }
         NifShape outShape;
         outShape.name = shape.name;
         outShape.diffuseTexture = shape.diffuseTexture;
@@ -712,6 +767,15 @@ bool MergePartModel(GameWorld &world, const CharacterAnimSet &animSet, const std
         }
         outShape.indexCount = static_cast<uint32_t>(cm.mesh.indices.size()) - outShape.firstIndex;
         if (outShape.indexCount > 0) {
+            if (!mergedMorph.empty()) {
+                CharacterMorphSet morphOut;
+                morphOut.firstVertex = baseVertex;
+                morphOut.vertexCount = shape.vertexCount;
+                morphOut.firstIndex = outShape.firstIndex;
+                morphOut.indexCount = outShape.indexCount;
+                morphOut.targets = std::move(mergedMorph);
+                cm.morphSets.push_back(std::move(morphOut));
+            }
             cm.mesh.shapes.push_back(std::move(outShape));
             mergedAny = true;
         }
@@ -731,6 +795,8 @@ bool MergePartModel(GameWorld &world, const CharacterAnimSet &animSet, const std
             appendShape(shape, false);
     }
     if (mergedAny) {
+        if (!part.morphSets.empty() && cm.textKeys.empty())
+            cm.textKeys = part.textKeys;
         const std::string key = LowerAscii(NormalizeRel(modelPath));
         if (usedModels.insert(key).second)
             cm.partModels.push_back(modelPath);
@@ -793,6 +859,22 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
         return &world.characterAnimSets.at(kind);
     }
 
+    if (kind.rfind("creature:", 0) == 0) {
+        CharacterAnimSet creatureSet;
+        creatureSet.kind = kind;
+        const std::string base = kind.substr(9); // normalized dir/x<model> without extension
+        std::string error;
+        if (!LoadSkeletonFromWorld(world, base + ".nif", creatureSet.skeleton, &error)) {
+            world.characterAnimSets.emplace(kind, std::move(creatureSet));
+            return &world.characterAnimSets.at(kind);
+        }
+        NifSequence seq;
+        if (LoadKfFromWorld(world, base + ".kf", seq, nullptr))
+            FillCreatureClips(seq, creatureSet);
+        world.characterAnimSets.emplace(kind, std::move(creatureSet));
+        return &world.characterAnimSets.at(kind);
+    }
+
     CharacterAnimSet set;
     set.kind = kind;
     std::string error;
@@ -805,6 +887,129 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
         FillCharacterClips(seq, set);
     const auto inserted = world.characterAnimSets.emplace(kind, std::move(set));
     return &inserted.first->second;
+}
+
+long long EnsureCreatureModel(GameWorld &world, const EsmObject &creaBase, std::string *error)
+{
+    if (creaBase.type != "CREA" || creaBase.modelPath.empty())
+        return -1;
+    const std::string cacheKey = "creature:" + LowerAscii(creaBase.editorId);
+    const auto cacheIt = world.characterModelCache.find(cacheKey);
+    if (cacheIt != world.characterModelCache.end() && cacheIt->second < world.characterModels.size())
+        return static_cast<long long>(cacheIt->second);
+
+    const std::string rel = NormalizeRel(creaBase.modelPath);
+    const size_t slash = rel.find_last_of('/');
+    const std::string dir = slash == std::string::npos ? std::string() : rel.substr(0, slash + 1);
+    const std::string file = slash == std::string::npos ? rel : rel.substr(slash + 1);
+    const size_t dot = file.find_last_of('.');
+    const std::string stem = LowerAscii(dot == std::string::npos ? file : file.substr(0, dot));
+    if (stem.empty()) {
+        if (error != nullptr)
+            *error = "creature model has an empty file name";
+        return -1;
+    }
+    // Morrowind creature animation pairs x<model>.nif skeleton + x<model>.kf clips with <model>.nif mesh.
+    const std::string kind = "creature:" + dir + "x" + stem;
+    const CharacterAnimSet *animSet = EnsureCharacterAnimSet(world, kind);
+    if (animSet == nullptr || animSet->skeleton.bones.empty()) {
+        if (error != nullptr)
+            *error = "no creature skeleton for '" + creaBase.editorId + "'";
+        return -1;
+    }
+    std::vector<anim::Transform> bindLocal(animSet->skeleton.bones.size());
+    for (size_t i = 0; i < animSet->skeleton.bones.size(); ++i)
+        bindLocal[i] = animSet->skeleton.bones[i].localBindPose;
+    std::vector<anim::Mat4> bindWorld;
+    if (!animSet->skeleton.EvaluateWorld(bindLocal, bindWorld, nullptr)) {
+        if (error != nullptr)
+            *error = "creature bind pose evaluation failed";
+        return -1;
+    }
+
+    CharacterModel cm;
+    cm.key = "__creature__:" + cacheKey;
+    cm.baseEditorId = creaBase.editorId;
+    cm.skeletonKind = kind;
+    cm.mesh.rootName = "CREATURE_" + creaBase.editorId;
+    std::unordered_set<std::string> usedModels;
+    std::string failure;
+    const std::string rootBone = animSet->skeleton.bones.front().name;
+    if (!MergePartModel(world, *animSet, bindWorld, creaBase.modelPath, rootBone, "", cm, usedModels, failure)) {
+        if (error != nullptr)
+            *error = failure;
+        return -1;
+    }
+    if (cm.mesh.vertices.empty() || cm.mesh.indices.empty() || cm.mesh.shapes.empty()) {
+        if (error != nullptr)
+            *error = "creature assembly produced no geometry";
+        return -1;
+    }
+    cm.mesh.vertexCount = static_cast<uint32_t>(cm.mesh.vertices.size());
+    cm.mesh.triangleCount = static_cast<uint32_t>(cm.mesh.indices.size() / 3u);
+    cm.mesh.shapeCount = static_cast<uint32_t>(cm.mesh.shapes.size());
+    cm.mesh.nifVersion = 0x04000002u;
+    const size_t index = world.characterModels.size();
+    world.characterModels.push_back(std::move(cm));
+    world.characterModelCache[cacheKey] = index;
+    return static_cast<long long>(index);
+}
+
+long long EnsureWerewolfModel(GameWorld &world, bool firstPerson, std::string *error)
+{
+    const std::string cacheKey = firstPerson ? "werewolf:1st" : "werewolf:3rd";
+    const auto cacheIt = world.characterModelCache.find(cacheKey);
+    if (cacheIt != world.characterModelCache.end() && cacheIt->second < world.characterModels.size())
+        return static_cast<long long>(cacheIt->second);
+    const std::string rel = firstPerson ? "meshes/wolf/skin.1st.nif" : "meshes/wolf/skin.nif";
+    const std::string kind = firstPerson ? "creature:meshes/wolf/xskin.1st" : "creature:meshes/wolf/xskin";
+    const CharacterAnimSet *animSet = EnsureCharacterAnimSet(world, kind);
+    if (animSet == nullptr || animSet->skeleton.bones.empty()) {
+        if (error != nullptr) {
+            std::string detail;
+            anim::Skeleton probe;
+            if (!LoadSkeletonFromWorld(world, kind.substr(9) + ".nif", probe, &detail))
+                *error = detail;
+            else
+                *error = "no werewolf skeleton for '" + rel + "'";
+        }
+        return -1;
+    }
+    std::vector<anim::Transform> bindLocal(animSet->skeleton.bones.size());
+    for (size_t i = 0; i < animSet->skeleton.bones.size(); ++i)
+        bindLocal[i] = animSet->skeleton.bones[i].localBindPose;
+    std::vector<anim::Mat4> bindWorld;
+    if (!animSet->skeleton.EvaluateWorld(bindLocal, bindWorld, nullptr)) {
+        if (error != nullptr)
+            *error = "werewolf bind pose evaluation failed";
+        return -1;
+    }
+    CharacterModel cm;
+    cm.key = "__werewolf__:" + cacheKey;
+    cm.baseEditorId = firstPerson ? "Werewolf1st" : "Werewolf";
+    cm.skeletonKind = kind;
+    cm.mesh.rootName = "WEREWOLF_" + cacheKey;
+    std::unordered_set<std::string> usedModels;
+    std::string failure;
+    const std::string rootBone = animSet->skeleton.bones.front().name;
+    if (!MergePartModel(world, *animSet, bindWorld, rel, rootBone, "", cm, usedModels, failure)) {
+        if (error != nullptr)
+            *error = failure;
+        return -1;
+    }
+    if (cm.mesh.vertices.empty() || cm.mesh.indices.empty() || cm.mesh.shapes.empty()) {
+        if (error != nullptr)
+            *error = "werewolf assembly produced no geometry";
+        return -1;
+    }
+    cm.mesh.vertexCount = static_cast<uint32_t>(cm.mesh.vertices.size());
+    cm.mesh.triangleCount = static_cast<uint32_t>(cm.mesh.indices.size() / 3u);
+    cm.mesh.shapeCount = static_cast<uint32_t>(cm.mesh.shapes.size());
+    cm.mesh.nifVersion = 0x04000002u;
+    const size_t index = world.characterModels.size();
+    world.characterModels.push_back(std::move(cm));
+    world.characterModelCache[cacheKey] = index;
+    return static_cast<long long>(index);
 }
 
 long long EnsureCharacterModel(GameWorld &world, const EsmObject &npcBase, std::string *error)
@@ -1018,8 +1223,222 @@ void UpdateCharacterAnimations(GameWorld &world, float deltaSeconds)
         params.speed = ci.speed;
         params.isAttacking = ci.attacking;
         params.isDead = ci.dead;
+        if (ci.scriptedAnimationTimer > 0.0f && deltaSeconds > 0.0f) {
+            if (ci.scriptedAnimation == "walk")
+                params.speed = std::max(params.speed, 1.5f);
+            else if (ci.scriptedAnimation == "attack")
+                params.isAttacking = true;
+            else if (ci.scriptedAnimation == "idle") {
+                params.speed = 0.0f;
+                params.isAttacking = false;
+            }
+            ci.scriptedAnimationTimer -= deltaSeconds;
+            if (ci.scriptedAnimationTimer <= 0.0f && !ci.scriptedLoop)
+                ci.scriptedAnimation.clear();
+        }
         ci.anim->Update(deltaSeconds, params);
     }
+}
+
+float EvaluateMorphWeight(const std::vector<NifMorphKey> &keys, uint32_t interpolation, float time)
+{
+    if (keys.empty())
+        return 0.0f;
+    if (time <= keys.front().time)
+        return keys.front().value;
+    if (time >= keys.back().time)
+        return keys.back().value;
+    for (size_t i = 1; i < keys.size(); ++i) {
+        if (time > keys[i].time)
+            continue;
+        const NifMorphKey &a = keys[i - 1];
+        const NifMorphKey &b = keys[i];
+        const float span = b.time - a.time;
+        if (span <= 1.0e-8f)
+            return a.value;
+        const float t = (time - a.time) / span;
+        if (interpolation == 5)
+            return t > 0.5f ? b.value : a.value;
+        if (interpolation == 2 || interpolation == 3) {
+            const float t2 = t * t;
+            const float t3 = t2 * t;
+            const float b1 = 2.0f * t3 - 3.0f * t2 + 1.0f;
+            const float b2 = -2.0f * t3 + 3.0f * t2;
+            const float b3 = t3 - 2.0f * t2 + t;
+            const float b4 = t3 - t2;
+            return a.value * b1 + b.value * b2 + a.outTan * b3 + b.inTan * b4;
+        }
+        return a.value + (b.value - a.value) * t;
+    }
+    return keys.back().value;
+}
+
+size_t ApplyCharacterMorphs(const CharacterModel &model, float headTime, std::vector<NifVertex> &vertices)
+{
+    size_t modified = 0;
+    for (const CharacterMorphSet &set : model.morphSets) {
+        if (set.vertexCount == 0 || set.firstVertex > vertices.size() ||
+            vertices.size() - set.firstVertex < set.vertexCount || set.targets.empty())
+            continue;
+        std::vector<float> weights(set.targets.size(), 0.0f);
+        bool anyWeight = false;
+        for (size_t ti = 0; ti < set.targets.size(); ++ti) {
+            const CharacterMorphTarget &target = set.targets[ti];
+            if (target.deltas.size() < size_t(set.vertexCount) * 3u)
+                continue;
+            const float weight = EvaluateMorphWeight(target.keys, target.interpolation, headTime);
+            weights[ti] = weight;
+            if (std::fabs(weight) <= 1.0e-6f)
+                continue;
+            anyWeight = true;
+            for (uint32_t vi = 0; vi < set.vertexCount; ++vi) {
+                NifVertex &v = vertices[set.firstVertex + vi];
+                v.px += target.deltas[size_t(vi) * 3u] * weight;
+                v.py += target.deltas[size_t(vi) * 3u + 1u] * weight;
+                v.pz += target.deltas[size_t(vi) * 3u + 2u] * weight;
+                ++modified;
+            }
+        }
+        if (!anyWeight)
+            continue;
+        bool normalsComplete = true;
+        for (size_t ti = 0; ti < set.targets.size(); ++ti) {
+            if (std::fabs(weights[ti]) <= 1.0e-6f)
+                continue;
+            if (set.targets[ti].normalDeltas.size() < size_t(set.vertexCount) * 3u) {
+                normalsComplete = false;
+                break;
+            }
+        }
+        if (normalsComplete) {
+            // Blend precomputed target normal deltas and renormalize.
+            for (size_t ti = 0; ti < set.targets.size(); ++ti) {
+                const float weight = weights[ti];
+                if (std::fabs(weight) <= 1.0e-6f)
+                    continue;
+                const CharacterMorphTarget &target = set.targets[ti];
+                for (uint32_t vi = 0; vi < set.vertexCount; ++vi) {
+                    NifVertex &v = vertices[set.firstVertex + vi];
+                    v.nx += target.normalDeltas[size_t(vi) * 3u] * weight;
+                    v.ny += target.normalDeltas[size_t(vi) * 3u + 1u] * weight;
+                    v.nz += target.normalDeltas[size_t(vi) * 3u + 2u] * weight;
+                }
+            }
+            for (uint32_t vi = 0; vi < set.vertexCount; ++vi) {
+                NifVertex &v = vertices[set.firstVertex + vi];
+                const float len = std::sqrt(v.nx * v.nx + v.ny * v.ny + v.nz * v.nz);
+                if (len > 1.0e-8f) {
+                    v.nx /= len;
+                    v.ny /= len;
+                    v.nz /= len;
+                } else {
+                    v.nx = 0.0f;
+                    v.ny = 1.0f;
+                    v.nz = 0.0f;
+                }
+            }
+            continue;
+        }
+        if (set.indexCount == 0)
+            continue;
+        // Fallback: recompute morph-set vertex normals from the deformed positions/indices.
+        std::vector<Vec3> accum(set.vertexCount, Vec3{});
+        for (uint32_t t = 0; t + 2 < set.indexCount; t += 3) {
+            const size_t i0 = static_cast<size_t>(set.firstIndex) + t;
+            if (i0 + 2 >= model.mesh.indices.size())
+                break;
+            const uint32_t g0 = model.mesh.indices[i0];
+            const uint32_t g1 = model.mesh.indices[i0 + 1];
+            const uint32_t g2 = model.mesh.indices[i0 + 2];
+            if (g0 < set.firstVertex || g0 - set.firstVertex >= set.vertexCount ||
+                g1 < set.firstVertex || g1 - set.firstVertex >= set.vertexCount ||
+                g2 < set.firstVertex || g2 - set.firstVertex >= set.vertexCount ||
+                g0 >= vertices.size() || g1 >= vertices.size() || g2 >= vertices.size())
+                continue;
+            const NifVertex &p0 = vertices[g0];
+            const NifVertex &p1 = vertices[g1];
+            const NifVertex &p2 = vertices[g2];
+            const float e1x = p1.px - p0.px, e1y = p1.py - p0.py, e1z = p1.pz - p0.pz;
+            const float e2x = p2.px - p0.px, e2y = p2.py - p0.py, e2z = p2.pz - p0.pz;
+            const Vec3 n{e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x};
+            for (uint32_t g : {g0, g1, g2}) {
+                Vec3 &a = accum[g - set.firstVertex];
+                a.x += n.x;
+                a.y += n.y;
+                a.z += n.z;
+            }
+        }
+        for (uint32_t vi = 0; vi < set.vertexCount; ++vi) {
+            const Vec3 &a = accum[vi];
+            const float len = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+            if (len <= 1.0e-10f)
+                continue;
+            NifVertex &v = vertices[set.firstVertex + vi];
+            v.nx = a.x / len;
+            v.ny = a.y / len;
+            v.nz = a.z / len;
+        }
+    }
+    return modified;
+}
+
+bool HeadMorphTimings(const CharacterModel &model, float &talkStart, float &talkStop, float &blinkStart,
+                      float &blinkStop)
+{
+    talkStart = 0.0f;
+    talkStop = 0.0f;
+    blinkStart = 0.0f;
+    blinkStop = 0.0f;
+    bool hasTalk = false;
+    bool hasBlink = false;
+    for (const NifKfTextKey &key : model.textKeys) {
+        const std::string text = LowerAscii(TrimAscii(key.text));
+        if (text == "talk: start") {
+            talkStart = key.time;
+            hasTalk = true;
+        } else if (text == "talk: stop") {
+            talkStop = key.time;
+            hasTalk = true;
+        } else if (text == "blink: start") {
+            blinkStart = key.time;
+            hasBlink = true;
+        } else if (text == "blink: stop") {
+            blinkStop = key.time;
+            hasBlink = true;
+        }
+    }
+    return (hasTalk && talkStop > talkStart) || hasBlink;
+}
+
+void ApplyTalkingPose(const anim::Skeleton &skeleton, std::vector<anim::Transform> &localPose, float phase)
+{
+    if (localPose.size() != skeleton.bones.size() || localPose.empty())
+        return;
+    int head = -1;
+    int jaw = -1;
+    for (size_t i = 0; i < skeleton.bones.size(); ++i) {
+        const std::string name = LowerAscii(skeleton.bones[i].name);
+        if (head < 0 && name.find("head") != std::string::npos)
+            head = static_cast<int>(i);
+        if (jaw < 0 && name.find("jaw") != std::string::npos)
+            jaw = static_cast<int>(i);
+    }
+    const float openness = 0.5f + 0.5f * std::sin(phase * 2.1f);
+    const float nod = std::sin(phase * 1.7f) * 0.055f + (openness - 0.5f) * 0.035f;
+    auto rotateLocal = [&](int index, Quat delta) {
+        const Quat a = localPose[static_cast<size_t>(index)].rotation;
+        const Quat b = delta;
+        Quat r;
+        r.w = a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z;
+        r.x = a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y;
+        r.y = a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x;
+        r.z = a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w;
+        localPose[static_cast<size_t>(index)].rotation = anim::NormalizeQuat(r);
+    };
+    if (head >= 0)
+        rotateLocal(head, Quat::FromAxisAngle({1.0f, 0.0f, 0.0f}, nod));
+    if (jaw >= 0)
+        rotateLocal(jaw, Quat::FromAxisAngle({1.0f, 0.0f, 0.0f}, 0.05f + openness * 0.18f));
 }
 
 void PruneUnloadedCharacters(GameWorld &world)
@@ -1057,8 +1476,11 @@ void PruneUnloadedCharacters(GameWorld &world)
     }
     world.characterModels = std::move(keptModels);
     world.characterModelCache.clear();
-    for (size_t i = 0; i < world.characterModels.size(); ++i)
-        world.characterModelCache[LowerAscii(world.characterModels[i].baseEditorId)] = i;
+    for (size_t i = 0; i < world.characterModels.size(); ++i) {
+        const std::string prefix =
+            world.characterModels[i].skeletonKind.rfind("creature:", 0) == 0 ? "creature:" : "";
+        world.characterModelCache[prefix + LowerAscii(world.characterModels[i].baseEditorId)] = i;
+    }
     for (GameInstance &inst : world.cell.instances) {
         if (!inst.assembledCharacter)
             continue;

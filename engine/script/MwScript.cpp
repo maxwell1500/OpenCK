@@ -1,4 +1,5 @@
 #include "script/MwScript.hpp"
+#include "script/MwScriptBcTable.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -78,38 +79,36 @@ std::vector<Arg> ParseArgs(const std::string &text)
     std::vector<Arg> args;
     size_t pos = 0;
     while (pos < text.size()) {
-        while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos])))
+        while (pos < text.size() &&
+               (std::isspace(static_cast<unsigned char>(text[pos])) || text[pos] == ','))
             ++pos;
         if (pos >= text.size())
             break;
         Arg arg;
         if (text[pos] == '"' || text[pos] == '\'') {
             const char quote = text[pos++];
-            const size_t start = pos;
             std::string value;
             while (pos < text.size() && text[pos] != quote) {
-                if (text[pos] == '\\' && pos + 1 < text.size()) {
+                if (text[pos] == '\\' && pos + 1 < text.size() && text[pos + 1] == quote) {
                     ++pos;
-                    value.push_back(text[pos++]);
-                } else {
-                    value.push_back(text[pos++]);
                 }
+                value.push_back(text[pos++]);
             }
-            (void)start;
             if (pos < text.size() && text[pos] == quote)
                 ++pos;
             arg.value = value;
             arg.quoted = true;
         } else {
             const size_t start = pos;
-            while (pos < text.size() && !std::isspace(static_cast<unsigned char>(text[pos])))
+            while (pos < text.size() && !std::isspace(static_cast<unsigned char>(text[pos])) && text[pos] != ',')
                 ++pos;
             arg.value = text.substr(start, pos - start);
             char *end = nullptr;
             const double number = std::strtod(arg.value.c_str(), &end);
             arg.numeric = end != arg.value.c_str() && *end == '\0' && std::isfinite(number);
         }
-        args.push_back(std::move(arg));
+        if (!arg.value.empty() || arg.quoted)
+            args.push_back(std::move(arg));
     }
     return args;
 }
@@ -194,12 +193,9 @@ std::vector<ExprToken> TokenizeExpr(const std::string &text)
             ++i;
             std::string value;
             while (i < text.size() && text[i] != quote) {
-                if (text[i] == '\\' && i + 1 < text.size()) {
+                if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == quote)
                     ++i;
-                    value.push_back(text[i++]);
-                } else {
-                    value.push_back(text[i++]);
-                }
+                value.push_back(text[i++]);
             }
             if (i < text.size() && text[i] == quote)
                 ++i;
@@ -237,7 +233,7 @@ std::vector<ExprToken> TokenizeExpr(const std::string &text)
             tokens.push_back(std::move(token));
             continue;
         }
-        if (c == '(') {
+        if (c == '(' || c == '[') {
             ExprToken token;
             token.kind = ExprToken::Kind::LParen;
             token.text = "(";
@@ -245,7 +241,7 @@ std::vector<ExprToken> TokenizeExpr(const std::string &text)
             ++i;
             continue;
         }
-        if (c == ')') {
+        if (c == ')' || c == ']') {
             ExprToken token;
             token.kind = ExprToken::Kind::RParen;
             token.text = ")";
@@ -263,7 +259,8 @@ std::vector<ExprToken> TokenizeExpr(const std::string &text)
         }
         if (i + 1 < text.size()) {
             const std::string two = text.substr(i, 2);
-            if (two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&" || two == "||") {
+            if (two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&" || two == "||" ||
+                two == "->") {
                 ExprToken token;
                 token.kind = ExprToken::Kind::Op;
                 token.text = two;
@@ -282,6 +279,137 @@ std::vector<ExprToken> TokenizeExpr(const std::string &text)
     end.kind = ExprToken::Kind::End;
     tokens.push_back(end);
     return tokens;
+}
+
+bool IsOperatorWord(const std::string &lower)
+{
+    return lower == "and" || lower == "or" || lower == "not";
+}
+
+bool IsStringArgFunction(const std::string &lower, size_t index)
+{
+    if (index != 0)
+        return false;
+    static const char *const kStringArg[] = {"getjournalindex", "getitemcount", "getglobal",   "getdistance",
+                                             "hassoulgem",     "getspell",    "geteffect",   "getsoundplaying",
+                                             "getpos",         "getangle",    "getstartingangle", "getdeadcount",
+                                             "getrace",        "getpcrank",   "pcexpelled",  "getpccell",
+                                             "scriptrunning",  "hitonme",     "getdetected", "gettarget",
+                                             "getspelleffects"};
+    for (const char *name : kStringArg) {
+        if (lower == name)
+            return true;
+    }
+    return false;
+}
+
+bool IsKnownFunction(const std::string &lower)
+{
+    static const char *const kFunctions[] = {
+        "menumode", "getlevel", "gethealth", "gethealthpercent", "getpccrimelevel", "random100",
+        "getrandompercent", "getsecondspassed", "getdisabled", "getrace", "getpos", "getangle",
+        "getstartingangle", "getspell", "hassoulgem", "geteffect", "getcurrentweather", "getpcrank",
+        "getaipackagedone", "saydone", "getcommondisease", "getblightdisease", "getweapondrawn",
+        "getsoundplaying", "random", "getpccrimelevel", "getpcsneaking", "getpcrunning", "getpcincombat",
+        "getpcjumping", "getcurrentaipackage", "getdeadcount"};
+    for (const char *name : kFunctions) {
+        if (lower == name)
+            return true;
+    }
+    return IsStringArgFunction(lower, 0);
+}
+
+std::vector<std::string> StringifyHostArgs(const std::vector<Value> &args)
+{
+    std::vector<std::string> stringArgs;
+    stringArgs.reserve(args.size());
+    for (const Value &arg : args) {
+        if (arg.string)
+            stringArgs.push_back(arg.text);
+        else if (std::fabs(arg.number - std::round(arg.number)) < 1.0e-9)
+            stringArgs.push_back(std::to_string(static_cast<long long>(std::llround(arg.number))));
+        else
+            stringArgs.push_back(std::to_string(arg.number));
+    }
+    return stringArgs;
+}
+
+// Shared by the source interpreter and the compiled SCDT fallback VM so both
+// execute functions through exactly the same host callbacks.
+bool TryCallHostFunction(MwScriptHost &host, const std::string &name, const std::vector<Value> &args, Value &out,
+                         const std::string &target = std::string())
+{
+    const std::string lower = Lower(name);
+    auto argString = [&](size_t index) {
+        return index < args.size() ? args[index].asString() : std::string();
+    };
+    if (!target.empty() && (host.evaluateFunctionOnTarget || host.evaluateStringFunctionOnTarget)) {
+        const std::vector<std::string> stringArgs = StringifyHostArgs(args);
+        double number = 0.0;
+        if (host.evaluateFunctionOnTarget && host.evaluateFunctionOnTarget(target, lower, stringArgs, number)) {
+            out = Value::Num(number);
+            return true;
+        }
+        std::string text;
+        if (host.evaluateStringFunctionOnTarget && host.evaluateStringFunctionOnTarget(target, lower, stringArgs, text)) {
+            out = Value::Str(text);
+            return true;
+        }
+    }
+    if (lower == "getjournalindex") {
+        out = Value::Num(host.getJournalIndex ? static_cast<double>(host.getJournalIndex(argString(0))) : 0.0);
+        return host.getJournalIndex != nullptr;
+    }
+    if (lower == "getitemcount") {
+        out = Value::Num(host.getItemCount ? static_cast<double>(host.getItemCount(argString(0))) : 0.0);
+        return host.getItemCount != nullptr;
+    }
+    if (lower == "menumode") {
+        out = Value::Num(host.menuMode ? static_cast<double>(host.menuMode()) : 0.0);
+        return host.menuMode != nullptr;
+    }
+    if (lower == "getlevel") {
+        out = Value::Num(host.getPlayerLevel ? static_cast<double>(host.getPlayerLevel()) : 1.0);
+        return host.getPlayerLevel != nullptr;
+    }
+    if (lower == "gethealth" || lower == "gethealthpercent") {
+        out = Value::Num(host.getPlayerHealthPercent ? static_cast<double>(host.getPlayerHealthPercent()) : 100.0);
+        return host.getPlayerHealthPercent != nullptr;
+    }
+    if (lower == "getpccrimelevel") {
+        out = Value::Num(host.getPlayerCrimeLevel ? static_cast<double>(host.getPlayerCrimeLevel()) : 0.0);
+        return host.getPlayerCrimeLevel != nullptr;
+    }
+    if (lower == "random100" || lower == "getrandompercent") {
+        out = Value::Num(host.getRandom100 ? static_cast<double>(host.getRandom100()) : 50.0);
+        return host.getRandom100 != nullptr;
+    }
+    if (lower == "getglobal") {
+        out = Value::Num(host.getGlobalInt ? static_cast<double>(host.getGlobalInt(argString(0))) : 0.0);
+        return host.getGlobalInt != nullptr;
+    }
+    if (lower == "getdistance") {
+        out = Value::Num(host.getDistance ? host.getDistance(argString(0)) : 0.0);
+        return host.getDistance != nullptr;
+    }
+    if (lower == "getsecondspassed") {
+        out = Value::Num(host.getSecondsPassed ? host.getSecondsPassed() : 0.0);
+        return host.getSecondsPassed != nullptr;
+    }
+    if (host.evaluateFunction || host.evaluateStringFunction) {
+        const std::vector<std::string> stringArgs = StringifyHostArgs(args);
+        double number = 0.0;
+        if (host.evaluateFunction && host.evaluateFunction(lower, stringArgs, number)) {
+            out = Value::Num(number);
+            return true;
+        }
+        std::string text;
+        if (host.evaluateStringFunction && host.evaluateStringFunction(lower, stringArgs, text)) {
+            out = Value::Str(text);
+            return true;
+        }
+    }
+    return false;
 }
 
 class ExprParser {
@@ -434,22 +562,90 @@ private:
             return ParseUnary();
         return ParsePrimary();
     }
-    Value CallFunction(const std::string &name, const std::vector<Value> &args)
+
+    bool TryCallFunction(const std::string &name, const std::vector<Value> &args, Value &out,
+                         const std::string &target = std::string())
+    {
+        return TryCallHostFunction(mHost, name, args, out, target);
+    }
+
+    Value ParseFunctionArg(const std::string &name, size_t index)
+    {
+        if (IsStringArgFunction(Lower(name), index) &&
+            (Peek().kind == ExprToken::Kind::String || Peek().kind == ExprToken::Kind::Ident)) {
+            return Value::Str(Take().text);
+        }
+        return ParseOr();
+    }
+
+    bool CanStartUnparenthesizedArg() const
+    {
+        if (Peek().kind == ExprToken::Kind::Number || Peek().kind == ExprToken::Kind::String)
+            return true;
+        if (Peek().kind == ExprToken::Kind::Ident)
+            return !IsOperatorWord(Lower(Peek().text));
+        return false;
+    }
+
+    Value ParseFunctionArgsAndCall(const std::string &name, const std::string &target = std::string())
     {
         const std::string lower = Lower(name);
-        if (lower == "getjournalindex") {
-            const std::string id = args.empty() ? std::string() : args[0].asString();
-            return Value::Num(mHost.getJournalIndex ? static_cast<double>(mHost.getJournalIndex(id)) : 0.0);
+        std::vector<Value> args;
+        if (Peek().kind == ExprToken::Kind::LParen) {
+            ++mPos;
+            if (Peek().kind != ExprToken::Kind::RParen) {
+                for (;;) {
+                    args.push_back(ParseFunctionArg(lower, args.size()));
+                    if (Peek().kind == ExprToken::Kind::Comma) {
+                        ++mPos;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if (Peek().kind == ExprToken::Kind::RParen)
+                ++mPos;
+        } else {
+            if (Peek().kind == ExprToken::Kind::Comma) {
+                ++mPos;
+                if (CanStartUnparenthesizedArg())
+                    args.push_back(ParseFunctionArg(lower, 0));
+            } else if (CanStartUnparenthesizedArg()) {
+                args.push_back(ParseFunctionArg(lower, 0));
+            }
+            while (Peek().kind == ExprToken::Kind::Comma) {
+                ++mPos;
+                if (!CanStartUnparenthesizedArg())
+                    break;
+                args.push_back(ParseFunctionArg(lower, args.size()));
+            }
         }
-        if (lower == "getitemcount") {
-            const std::string id = args.empty() ? std::string() : args[0].asString();
-            return Value::Num(mHost.getItemCount ? static_cast<double>(mHost.getItemCount(id)) : 0.0);
+        Value out;
+        if (TryCallFunction(name, args, out, target))
+            return out;
+        return Value::Num(0.0);
+    }
+
+    Value ParseArrowCall(const std::string &targetRef)
+    {
+        // Supports both Ref->Func args and Ref->(Func args).
+        if (Peek().kind == ExprToken::Kind::Ident) {
+            const std::string functionName = Take().text;
+            return ParseFunctionArgsAndCall(functionName, targetRef);
         }
-        if (lower == "menumode") {
-            return Value::Num(mHost.menuMode ? static_cast<double>(mHost.menuMode()) : 0.0);
+        if (Peek().kind == ExprToken::Kind::LParen) {
+            ++mPos;
+            if (Peek().kind != ExprToken::Kind::Ident)
+                return Value::Num(0.0);
+            const std::string functionName = Take().text;
+            Value result = ParseFunctionArgsAndCall(functionName, targetRef);
+            if (Peek().kind == ExprToken::Kind::RParen)
+                ++mPos;
+            return result;
         }
         return Value::Num(0.0);
     }
+
     Value ParsePrimary()
     {
         const ExprToken &token = Peek();
@@ -458,8 +654,23 @@ private:
             return Value::Num(token.number);
         }
         if (token.kind == ExprToken::Kind::String) {
-            ++mPos;
-            return Value::Str(token.text);
+            Value value = Value::Str(Take().text);
+            if (Peek().kind == ExprToken::Kind::Op && Peek().text == "->") {
+                ++mPos;
+                return ParseArrowCall(value.text);
+            }
+            if (Peek().kind == ExprToken::Kind::Op && Peek().text == "." && mPos + 1 < mTokens.size() &&
+                mTokens[mPos + 1].kind == ExprToken::Kind::Ident) {
+                ++mPos;
+                const std::string local = Take().text;
+                const double result = mHost.getRefLocal ? mHost.getRefLocal(value.text, local) : 0.0;
+                return Value::Num(result);
+            }
+            if (Peek().kind == ExprToken::Kind::Op && Peek().text == ".") {
+                // Tolerate malformed vanilla source like "Torasa Aram". == 2
+                ++mPos;
+            }
+            return value;
         }
         if (Peek().kind == ExprToken::Kind::LParen) {
             ++mPos;
@@ -475,32 +686,37 @@ private:
                 return Value::Num(1.0);
             if (lower == "false")
                 return Value::Num(0.0);
-            if (Peek().kind == ExprToken::Kind::LParen) {
+            if (Peek().kind == ExprToken::Kind::LParen)
+                return ParseFunctionArgsAndCall(name);
+            if (Peek().kind == ExprToken::Kind::Op && Peek().text == "->") {
                 ++mPos;
-                std::vector<Value> args;
-                if (Peek().kind != ExprToken::Kind::RParen) {
-                    for (;;) {
-                        args.push_back(ParseOr());
-                        if (Peek().kind == ExprToken::Kind::Comma) {
-                            ++mPos;
-                            continue;
-                        }
-                        break;
-                    }
-                }
-                if (Peek().kind == ExprToken::Kind::RParen)
-                    ++mPos;
-                return CallFunction(name, args);
+                return ParseArrowCall(name);
             }
-            if (lower == "getjournalindex" || lower == "getitemcount") {
-                std::vector<Value> args;
-                args.push_back(ParsePrimary());
-                return CallFunction(name, args);
+            if (Peek().kind == ExprToken::Kind::Op && Peek().text == "." && mPos + 1 < mTokens.size() &&
+                mTokens[mPos + 1].kind == ExprToken::Kind::Ident) {
+                ++mPos;
+                const std::string local = Take().text;
+                const double result = mHost.getRefLocal ? mHost.getRefLocal(name, local) : 0.0;
+                return Value::Num(result);
             }
-            if (lower == "menumode")
-                return CallFunction(name, {});
+            if (IsKnownFunction(lower) || Peek().kind == ExprToken::Kind::String ||
+                Peek().kind == ExprToken::Kind::Number || Peek().kind == ExprToken::Kind::Comma ||
+                (Peek().kind == ExprToken::Kind::Ident && !IsOperatorWord(Lower(Peek().text))))
+                return ParseFunctionArgsAndCall(name);
             if (const auto it = mLocals.find(lower); it != mLocals.end())
                 return Value::Num(it->second);
+            if (mHost.evaluateFunction) {
+                double number = 0.0;
+                if (mHost.evaluateFunction(lower, {}, number))
+                    return Value::Num(number);
+            }
+            if (mHost.getGlobal) {
+                double number = 0.0;
+                if (mHost.getGlobal(lower, number))
+                    return Value::Num(number);
+            }
+            if (mHost.getGlobalInt)
+                return Value::Num(static_cast<double>(mHost.getGlobalInt(lower)));
             return Value::Num(0.0);
         }
         throw std::runtime_error("unexpected expression token");
@@ -584,21 +800,1228 @@ bool ParseMwScriptRecord(const uint8_t *payload, size_t size, MwScriptRecord &ou
     return true;
 }
 
-MwScriptResult MwScript::ExecuteRecord(const MwScriptRecord &record, MwScriptHost &host)
+namespace {
+
+enum class BcFuncArg : uint8_t { None = 0, String = 1, Axis = 2, Effect = 3, Random = 4, Operand = 5 };
+
+struct BcFuncInfo {
+    uint16_t id;
+    const char *name;
+    BcFuncArg arg;
+};
+
+const char *const kBcAttrGetterNames[] = {"getstrength",    "getintelligence", "getwillpower", "getagility",
+                                          "getspeed",       "getendurance",    "getpersonality", "getluck"};
+const char *const kBcSkillGetterNames[] = {
+    "getblock",         "getarmorer",    "getmediumarmor", "getheavyarmor",  "getbluntweapon",
+    "getlongblade",     "getaxe",        "getspear",       "getathletics",   "getenchant",
+    "getdestruction",   "getalteration", "getillusion",    "getconjuration", "getmysticism",
+    "getrestoration",   "getalchemy",    "getunarmored",   "getsecurity",    "getsneak",
+    "getacrobatics",    "getlightarmor", "getshortblade",  "getmarksman",    "getmercantile",
+    "getspeechcraft",   "gethandtohand"};
+
+const BcFuncInfo kBcFunctions[] = {
+    {0x1001, "getdistance", BcFuncArg::String},
+    {0x100a, "getpos", BcFuncArg::Axis},
+    {0x100c, "getangle", BcFuncArg::Axis},
+    {0x100f, "getstartingangle", BcFuncArg::Axis},
+    {0x1012, "getsecondspassed", BcFuncArg::None},
+    {0x1018, "onactivate", BcFuncArg::None},
+    {0x101d, "scriptrunning", BcFuncArg::String},
+    {0x101e, "getbuttonpressed", BcFuncArg::None},
+    {0x101f, "cellchanged", BcFuncArg::None},
+    {0x1020, "menumode", BcFuncArg::None},
+    {0x1021, "random", BcFuncArg::Random},
+    {0x108c, "gethealth", BcFuncArg::None},
+    {0x108f, "getmagicka", BcFuncArg::None},
+    {0x1092, "getfatigue", BcFuncArg::None},
+    {0x1098, "getdisposition", BcFuncArg::None},
+    {0x109b, "getpccrimelevel", BcFuncArg::None},
+    {0x109f, "pcexpelled", BcFuncArg::String},
+    {0x10a1, "getcurrentweather", BcFuncArg::None},
+    {0x10cd, "getjournalindex", BcFuncArg::String},
+    {0x10dc, "getdisabled", BcFuncArg::None},
+    {0x10e0, "getpcsleep", BcFuncArg::None},
+    {0x10ea, "hassoulgem", BcFuncArg::String},
+    {0x10f0, "ondeath", BcFuncArg::None},
+    {0x10f1, "onknockout", BcFuncArg::None},
+    {0x10f2, "onmurder", BcFuncArg::None},
+    {0x10fa, "getcurrentaipackage", BcFuncArg::None},
+    {0x10fb, "getaipackagedone", BcFuncArg::None},
+    {0x10fc, "getlos", BcFuncArg::String},
+    {0x10fd, "getitemcount", BcFuncArg::String},
+    {0x10fe, "getdeadcount", BcFuncArg::String},
+    {0x1102, "getflee", BcFuncArg::None},
+    {0x110b, "getinterior", BcFuncArg::None},
+    {0x110c, "getpcrank", BcFuncArg::String},
+    {0x1112, "getpccell", BcFuncArg::String},
+    {0x1113, "getstandingpc", BcFuncArg::None},
+    {0x1114, "getstandingactor", BcFuncArg::None},
+    {0x1115, "hitonme", BcFuncArg::String},
+    {0x111c, "saydone", BcFuncArg::None},
+    {0x111f, "getspell", BcFuncArg::String},
+    {0x1121, "getspelleffects", BcFuncArg::String},
+    {0x1138, "geteffect", BcFuncArg::Effect},
+    {0x1139, "getrace", BcFuncArg::String},
+    {0x113a, "xbox", BcFuncArg::None},
+    {0x1148, "getattacked", BcFuncArg::None},
+    {0x1149, "getcommondisease", BcFuncArg::None},
+    {0x114a, "getblightdisease", BcFuncArg::None},
+    {0x114e, "getdetected", BcFuncArg::String},
+    {0x1150, "gettarget", BcFuncArg::String},
+    {0x1157, "getlevel", BcFuncArg::None},
+    {0x1161, "getlocked", BcFuncArg::None},
+    {0x1182, "getparalysis", BcFuncArg::None},
+    {0x1188, "getsoundplaying", BcFuncArg::String},
+    {0x118a, "getpcsneaking", BcFuncArg::None},
+    {0x1190, "getwaterlevel", BcFuncArg::None},
+    {0x11a3, "getcollidingpc", BcFuncArg::None},
+    {0x11a4, "getcollidingactor", BcFuncArg::None},
+    {0x11ac, "getsquareroot", BcFuncArg::Operand},
+    {0x11ae, "getweapondrawn", BcFuncArg::None},
+    {0x11b5, "iswerewolf", BcFuncArg::None},
+};
+
+bool BcFindFunction(uint16_t id, const BcFuncInfo *&out)
+{
+    for (const BcFuncInfo &info : kBcFunctions) {
+        if (info.id == id) {
+            out = &info;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string BcFunctionName(uint16_t id)
+{
+    const BcFuncInfo *info = nullptr;
+    if (BcFindFunction(id, info))
+        return info->name;
+    if (id >= 0x1023 && id <= 0x1038 && (id - 0x1023) % 3 == 0)
+        return kBcAttrGetterNames[(id - 0x1023) / 3];
+    if (id >= 0x103b && id <= 0x1089 && (id - 0x103b) % 3 == 0)
+        return kBcSkillGetterNames[(id - 0x103b) / 3];
+    return std::string();
+}
+
+BcFuncArg BcFunctionArgKind(uint16_t id)
+{
+    const BcFuncInfo *info = nullptr;
+    if (BcFindFunction(id, info))
+        return info->arg;
+    return BcFuncArg::None;
+}
+
+std::string BcFormatNumber(double v)
+{
+    if (!std::isfinite(v))
+        return "0";
+    if (std::fabs(v - std::round(v)) < 1.0e-4 && std::fabs(v) < 9.0e15)
+        return std::to_string(static_cast<long long>(std::llround(v)));
+    std::string s = std::to_string(v);
+    while (s.size() > 2 && s.back() == '0')
+        s.pop_back();
+    return s;
+}
+
+std::string BcTrimNuls(std::string s)
+{
+    while (!s.empty() && s.back() == '\0')
+        s.pop_back();
+    return s;
+}
+
+std::string BcLocalName(const MwScriptRecord &record, int index, bool isFloat, bool isLong)
+{
+    int offset = 0;
+    if (isFloat)
+        offset = static_cast<int>(record.numShorts + record.numLongs) + index - 1;
+    else if (isLong)
+        offset = static_cast<int>(record.numShorts) + index - 1;
+    else
+        offset = index - 1;
+    if (offset >= 0 && static_cast<size_t>(offset) < record.varNames.size()) {
+        const std::string lower = Lower(record.varNames[static_cast<size_t>(offset)]);
+        if (!lower.empty())
+            return lower;
+    }
+    if (isFloat)
+        return "__f" + std::to_string(index);
+    if (isLong)
+        return "__l" + std::to_string(index);
+    return "__s" + std::to_string(index);
+}
+
+struct BcArgVal {
+    enum class Kind { Text, Number, ExprToken } kind = Kind::Number;
+    std::string text;
+    double number = 0.0;
+    std::vector<uint8_t> token;
+};
+
+struct BcVarRef {
+    enum class Kind { Local, Global, Member } kind = Kind::Global;
+    bool isFloat = false;
+    bool isLong = false;
+    bool memberFloat = false;
+    int index = 0;
+    int memberIndex = 0;
+    std::string name;
+};
+
+struct BcStmt {
+    enum class Kind { Cmd, If, ElseIf, Else, EndIf, While, EndWhile, Set, Return, End } kind = Kind::End;
+    std::string target;
+    std::string command;
+    std::vector<BcArgVal> args;
+    BcVarRef var;
+    std::vector<uint8_t> expr;
+};
+
+class BcParser {
+public:
+    explicit BcParser(const std::vector<uint8_t> &bytes) : mBytes(bytes) {}
+
+    std::vector<BcStmt> Parse()
+    {
+        std::vector<BcStmt> statements;
+        std::string pendingTarget;
+        int guard = 0;
+        while (mPos + 1 < mBytes.size() && ++guard < 200000) {
+            const uint8_t b0 = mBytes[mPos];
+            const uint8_t b1 = mBytes[mPos + 1];
+            if (b0 == 0x01 && b1 == 0x01) {
+                mPos += 2;
+                break;
+            }
+            if (b0 == 0x0c && b1 == 0x01) {
+                mPos += 2;
+                pendingTarget = ReadString8();
+                continue;
+            }
+            BcStmt stmt;
+            stmt.target = pendingTarget;
+            pendingTarget.clear();
+            if (b0 == 0x06 && b1 == 0x01) {
+                mPos += 2;
+                (void)U8();
+                const size_t len = U8();
+                stmt.kind = BcStmt::Kind::If;
+                stmt.expr = ReadBytes(len);
+            } else if (b0 == 0x07 && b1 == 0x01) {
+                mPos += 2;
+                (void)U8();
+                stmt.kind = BcStmt::Kind::Else;
+            } else if (b0 == 0x08 && b1 == 0x01) {
+                mPos += 2;
+                (void)U8();
+                const size_t len = U8();
+                stmt.kind = BcStmt::Kind::ElseIf;
+                stmt.expr = ReadBytes(len);
+            } else if (b0 == 0x0a && b1 == 0x01) {
+                mPos += 2;
+                (void)U8();
+                const size_t len = U8();
+                stmt.kind = BcStmt::Kind::While;
+                stmt.expr = ReadBytes(len);
+            } else if (b0 == 0x0b && b1 == 0x01) {
+                mPos += 2;
+                stmt.kind = BcStmt::Kind::EndWhile;
+            } else if (b0 == 0x09 && b1 == 0x01) {
+                mPos += 2;
+                stmt.kind = BcStmt::Kind::EndIf;
+            } else if (b0 == 0x24 && b1 == 0x01) {
+                mPos += 2;
+                stmt.kind = BcStmt::Kind::Return;
+            } else if (b0 == 0x05 && b1 == 0x01) {
+                mPos += 2;
+                stmt.kind = BcStmt::Kind::Set;
+                stmt.var = ParseVar();
+                const size_t len = U8();
+                stmt.expr = ReadBytes(len);
+            } else {
+                const uint16_t opcode = U16();
+                const BcCommandInfo *info = FindCommand(opcode);
+                if (info == nullptr)
+                    throw std::runtime_error("unsupported SCDT opcode " + std::to_string(opcode) + " at byte " +
+                                             std::to_string(mPos - 2));
+                stmt.kind = BcStmt::Kind::Cmd;
+                stmt.command = info->name;
+                ParseCommandArgs(stmt, info);
+            }
+            statements.push_back(std::move(stmt));
+        }
+        return statements;
+    }
+
+    static const BcCommandInfo *FindCommand(uint16_t opcode)
+    {
+        for (const BcCommandInfo &info : kBcCommands) {
+            if (info.opcode == opcode)
+                return &info;
+        }
+        return nullptr;
+    }
+
+private:
+    uint8_t U8()
+    {
+        if (mPos >= mBytes.size())
+            throw std::runtime_error("truncated SCDT bytecode");
+        return mBytes[mPos++];
+    }
+    uint16_t U16()
+    {
+        if (mPos + 2 > mBytes.size())
+            throw std::runtime_error("truncated SCDT bytecode");
+        const uint16_t v = static_cast<uint16_t>(mBytes[mPos] | (mBytes[mPos + 1] << 8));
+        mPos += 2;
+        return v;
+    }
+    double F32()
+    {
+        if (mPos + 4 > mBytes.size())
+            throw std::runtime_error("truncated SCDT bytecode");
+        float v = 0.0f;
+        std::memcpy(&v, mBytes.data() + mPos, 4);
+        mPos += 4;
+        return static_cast<double>(v);
+    }
+    std::vector<uint8_t> ReadBytes(size_t n)
+    {
+        if (mPos + n > mBytes.size())
+            throw std::runtime_error("truncated SCDT bytecode");
+        std::vector<uint8_t> out(mBytes.begin() + static_cast<std::ptrdiff_t>(mPos),
+                                 mBytes.begin() + static_cast<std::ptrdiff_t>(mPos + n));
+        mPos += n;
+        return out;
+    }
+    std::string ReadString8()
+    {
+        const size_t n = U8();
+        if (mPos + n > mBytes.size())
+            throw std::runtime_error("truncated SCDT string");
+        std::string out(reinterpret_cast<const char *>(mBytes.data() + mPos), n);
+        mPos += n;
+        return out;
+    }
+    std::string ReadString16()
+    {
+        const size_t n = U16();
+        if (mPos + n > mBytes.size())
+            throw std::runtime_error("truncated SCDT string");
+        std::string out(reinterpret_cast<const char *>(mBytes.data() + mPos), n);
+        mPos += n;
+        return out;
+    }
+    std::string ReadPascalName()
+    {
+        const size_t n = U8();
+        if (mPos + n > mBytes.size())
+            throw std::runtime_error("truncated SCDT name");
+        std::string out(reinterpret_cast<const char *>(mBytes.data() + mPos), n);
+        mPos += n;
+        return BcTrimNuls(out);
+    }
+    BcVarRef ParseVar()
+    {
+        BcVarRef var;
+        const uint8_t type = U8();
+        if (type == 0x73 || type == 0x66 || type == 0x74) {
+            var.kind = BcVarRef::Kind::Local;
+            var.index = U16();
+            var.isFloat = type == 0x66;
+            var.isLong = type == 0x74;
+        } else if (type == 0x56) {
+            var.kind = BcVarRef::Kind::Local;
+            var.index = -static_cast<int>(U16());
+        } else if (type == 0x47) {
+            var.kind = BcVarRef::Kind::Global;
+            var.name = ReadPascalName();
+        } else if (type == 0x72 || type == 0x6d) {
+            var.kind = BcVarRef::Kind::Member;
+            var.name = ReadPascalName();
+            const uint8_t memberType = U8();
+            if (memberType != 0x73 && memberType != 0x66 && memberType != 0x74)
+                throw std::runtime_error("unsupported SCDT member variable token");
+            var.memberIndex = U16();
+            var.memberFloat = memberType == 0x66;
+        } else {
+            throw std::runtime_error("unsupported SCDT variable token " + std::to_string(type));
+        }
+        return var;
+    }
+    void SkipFormatToken()
+    {
+        const uint8_t type = U8();
+        if (type == 0x73 || type == 0x66 || type == 0x74 || type == 0x56) {
+            (void)U16();
+        } else if (type == 0x47) {
+            (void)ReadPascalName();
+        } else {
+            throw std::runtime_error("unsupported SCDT message format token");
+        }
+    }
+    void ParseCommandArgs(BcStmt &stmt, const BcCommandInfo *info)
+    {
+        const std::string &name = stmt.command;
+        const std::string spec = info->args;
+        if (spec == "SPECIAL" || spec == "say" || spec == "aifollow" || spec == "aitravel" || spec == "aiwander" ||
+            spec == "modregion" || spec == "changeweather") {
+            if (name == "messagebox") {
+                BcArgVal text;
+                text.kind = BcArgVal::Kind::Text;
+                text.text = ReadString16();
+                const size_t formatArgs = U8();
+                for (size_t i = 0; i < formatArgs; ++i)
+                    SkipFormatToken();
+                const size_t buttonCount = U8();
+                for (size_t i = 0; i < buttonCount; ++i) {
+                    const size_t len = U8();
+                    (void)ReadBytes(len);
+                }
+                stmt.args.push_back(std::move(text));
+            } else if (name == "say") {
+                BcArgVal sound;
+                sound.kind = BcArgVal::Kind::Text;
+                sound.text = ReadString8();
+                BcArgVal text;
+                text.kind = BcArgVal::Kind::Text;
+                text.text = ReadString16();
+                stmt.args.push_back(std::move(sound));
+                stmt.args.push_back(std::move(text));
+            } else if (name == "aifollow" || name == "aiescort") {
+                BcArgVal target;
+                target.kind = BcArgVal::Kind::Text;
+                target.text = ReadString8();
+                stmt.args.push_back(std::move(target));
+                const uint16_t duration = U16();
+                for (int i = 0; i < 3; ++i) {
+                    BcArgVal v;
+                    v.kind = BcArgVal::Kind::Number;
+                    v.number = F32();
+                    stmt.args.push_back(std::move(v));
+                }
+                (void)U8();
+                (void)duration;
+            } else if (name == "aitravel") {
+                for (int i = 0; i < 3; ++i) {
+                    BcArgVal v;
+                    v.kind = BcArgVal::Kind::Number;
+                    v.number = F32();
+                    stmt.args.push_back(std::move(v));
+                }
+                (void)U8();
+            } else if (name == "aiwander") {
+                for (int i = 0; i < 3; ++i) {
+                    BcArgVal v;
+                    v.kind = BcArgVal::Kind::Number;
+                    v.number = F32();
+                    stmt.args.push_back(std::move(v));
+                }
+                const uint16_t count = U16();
+                for (size_t i = 0; i < count; ++i)
+                    (void)U16();
+                (void)U8();
+            } else if (name == "modregion") {
+                BcArgVal region;
+                region.kind = BcArgVal::Kind::Text;
+                region.text = ReadString8();
+                stmt.args.push_back(std::move(region));
+                // Morrowind's compiler wrote 8 modifier bytes; Tribunal/Bloodmoon always
+                // wrote the full 10. Pick whichever leaves a plausible next statement.
+                size_t modifierCount = 8;
+                if (!LooksLikeStatementStart(mPos + 8) && LooksLikeStatementStart(mPos + 10))
+                    modifierCount = 10;
+                for (size_t i = 0; i < modifierCount; ++i) {
+                    BcArgVal v;
+                    v.kind = BcArgVal::Kind::Number;
+                    v.number = U8();
+                    stmt.args.push_back(std::move(v));
+                }
+            } else if (name == "changeweather") {
+                BcArgVal region;
+                region.kind = BcArgVal::Kind::Text;
+                region.text = ReadString8();
+                stmt.args.push_back(std::move(region));
+                BcArgVal weather;
+                weather.kind = BcArgVal::Kind::Number;
+                weather.number = U16();
+                stmt.args.push_back(std::move(weather));
+            } else {
+                throw std::runtime_error("unsupported special SCDT command " + name);
+            }
+            return;
+        }
+
+        const bool axisCommand = name == "move" || name == "moveworld" || name == "rotate" ||
+                                 name == "rotateworld" || name == "setpos" || name == "setangle";
+        size_t typePos = 0;
+        int argIndex = 0;
+        while (typePos <= spec.size()) {
+            const size_t comma = spec.find(',', typePos);
+            const std::string type = spec.substr(typePos, comma == std::string::npos ? std::string::npos : comma - typePos);
+            if (!type.empty()) {
+                if (type == "str") {
+                    BcArgVal v;
+                    v.kind = BcArgVal::Kind::Text;
+                    v.text = ReadString8();
+                    stmt.args.push_back(std::move(v));
+                } else if (type == "f") {
+                    BcArgVal v;
+                    v.kind = BcArgVal::Kind::Number;
+                    v.number = F32();
+                    stmt.args.push_back(std::move(v));
+                } else if (type == "u16") {
+                    BcArgVal v;
+                    v.kind = BcArgVal::Kind::Number;
+                    v.number = U16();
+                    stmt.args.push_back(std::move(v));
+                } else if (type == "u8") {
+                    const uint8_t byte = U8();
+                    BcArgVal v;
+                    if (axisCommand && argIndex == 0) {
+                        v.kind = BcArgVal::Kind::Text;
+                        v.text = std::string(1, static_cast<char>(std::tolower(byte)));
+                    } else {
+                        v.kind = BcArgVal::Kind::Number;
+                        v.number = byte;
+                    }
+                    stmt.args.push_back(std::move(v));
+                } else if (type == "exprarg") {
+                    const size_t start = mPos;
+                    BcArgVal v;
+                    const uint8_t first = U8();
+                    if (first == 0x73 || first == 0x66 || first == 0x74 || first == 0x56) {
+                        mPos = start;
+                        (void)ParseVar();
+                        if (mPos < mBytes.size() && mBytes[mPos] == 0x00)
+                            ++mPos;
+                        v.kind = BcArgVal::Kind::ExprToken;
+                        v.token.assign(mBytes.begin() + static_cast<std::ptrdiff_t>(start),
+                                       mBytes.begin() + static_cast<std::ptrdiff_t>(mPos));
+                    } else if (first == 0x47) {
+                        mPos = start;
+                        (void)ParseVar();
+                        if (mPos < mBytes.size() && mBytes[mPos] == 0x00)
+                            ++mPos;
+                        v.kind = BcArgVal::Kind::ExprToken;
+                        v.token.assign(mBytes.begin() + static_cast<std::ptrdiff_t>(start),
+                                       mBytes.begin() + static_cast<std::ptrdiff_t>(mPos));
+                    } else {
+                        mPos = start;
+                        v.kind = BcArgVal::Kind::Number;
+                        v.number = F32();
+                    }
+                    stmt.args.push_back(std::move(v));
+                }
+            }
+            ++argIndex;
+            if (comma == std::string::npos)
+                break;
+            typePos = comma + 1;
+        }
+    }
+
+private:
+    bool LooksLikeStatementStart(size_t pos) const
+    {
+        if (pos + 1 >= mBytes.size())
+            return pos >= mBytes.size();
+        const uint8_t a = mBytes[pos];
+        const uint8_t b = mBytes[pos + 1];
+        if (b == 0x01 && (a == 0x01 || a == 0x05 || a == 0x06 || a == 0x07 || a == 0x08 || a == 0x09 || a == 0x0a ||
+                          a == 0x0b || a == 0x0c || a == 0x24))
+            return true;
+        const uint16_t opcode = static_cast<uint16_t>(a | (b << 8));
+        return FindCommand(opcode) != nullptr;
+    }
+
+    const std::vector<uint8_t> &mBytes;
+    size_t mPos = 0;
+};
+
+std::string BcCompareValues(const Value &left, const Value &right, const std::string &op)
+{
+    if (left.string || right.string) {
+        const std::string a = left.asString();
+        const std::string b = right.asString();
+        if (op == "==" || op == "=")
+            return Lower(a) == Lower(b) ? "1" : "0";
+        if (op == "!=")
+            return Lower(a) != Lower(b) ? "1" : "0";
+        return "0";
+    }
+    const double a = left.number;
+    const double b = right.number;
+    bool result = false;
+    if (op == "==" || op == "=")
+        result = a == b;
+    else if (op == "!=")
+        result = a != b;
+    else if (op == "<")
+        result = a < b;
+    else if (op == "<=")
+        result = a <= b;
+    else if (op == ">")
+        result = a > b;
+    else if (op == ">=")
+        result = a >= b;
+    return result ? "1" : "0";
+}
+
+} // namespace
+
+MwScriptResult MwScript::ExecuteRecord(const MwScriptRecord &record, MwScriptHost &host,
+                                       const std::map<std::string, double> *initialLocals)
 {
     if (!record.present)
         return MwScriptResult{};
-    return Execute(record.source, host);
+    if (!record.source.empty())
+        return Execute(record.source, host, initialLocals);
+    if (!record.compiled.empty())
+        return ExecuteCompiled(record, host, initialLocals);
+    return MwScriptResult{};
 }
 
-MwScriptResult MwScript::Execute(const std::string &source, MwScriptHost &host)
+MwScriptResult MwScript::ExecuteCompiled(const MwScriptRecord &record, MwScriptHost &host,
+                                         const std::map<std::string, double> *initialLocals)
+{
+    MwScriptResult result;
+    if (record.compiled.empty()) {
+        result.error = "empty SCDT bytecode";
+        result.ok = false;
+        return result;
+    }
+    std::vector<BcStmt> statements;
+    try {
+        BcParser parser(record.compiled);
+        statements = parser.Parse();
+    } catch (const std::exception &ex) {
+        result.error = ex.what();
+        result.ok = false;
+        return result;
+    }
+
+    std::map<std::string, double> locals;
+    if (initialLocals != nullptr)
+        locals = *initialLocals;
+    // Declare every SCVR local up front so untouched values survive the
+    // result.locals round-trip (the source interpreter declares them per line).
+    for (uint32_t i = 0; i < record.numShorts; ++i)
+        locals.try_emplace(BcLocalName(record, static_cast<int>(i) + 1, false, false), 0.0);
+    for (uint32_t i = 0; i < record.numLongs; ++i)
+        locals.try_emplace(BcLocalName(record, static_cast<int>(i) + 1, false, true), 0.0);
+    for (uint32_t i = 0; i < record.numFloats; ++i)
+        locals.try_emplace(BcLocalName(record, static_cast<int>(i) + 1, true, false), 0.0);
+
+    auto getLocal = [&](int index, bool isFloat, bool isLong) -> double {
+        if (index < 0)
+            return 0.0;
+        const std::string name = BcLocalName(record, index, isFloat, isLong);
+        const auto it = locals.find(name);
+        if (it != locals.end())
+            return it->second;
+        const double value = 0.0;
+        locals.emplace(name, value);
+        return value;
+    };
+
+    auto evalExpr = [&](const std::vector<uint8_t> &blob, const std::string &target, Value &out) -> bool {
+        try {
+            size_t p = 0;
+            std::vector<Value> stack;
+            bool haveCompare = false;
+            Value compareLeft;
+            std::string compareOp;
+            const size_t n = blob.size();
+            auto skipNoise = [&]() {
+                while (p < n && (blob[p] == 0x00 || blob[p] == 0x2c))
+                    ++p;
+            };
+            auto popValue = [&]() -> Value {
+                if (stack.empty())
+                    return Value::Num(0.0);
+                Value v = stack.back();
+                stack.pop_back();
+                return v;
+            };
+            auto isPushType = [](uint8_t t) {
+                return t == 0x47 || t == 0x58 || (t >= 0x61 && t <= 0x6f) || t == 0x72 || t == 0x73 ||
+                       t == 0x74;
+            };
+            auto applyRawToken = [&](const std::string &token) {
+                char *end = nullptr;
+                const double number = std::strtod(token.c_str(), &end);
+                const bool numeric = end != token.c_str() && *end == '\0' && std::isfinite(number);
+                if (numeric) {
+                    stack.push_back(Value::Num(number));
+                } else if (token == "==" || token == "=" || token == "!=" || token == "<" || token == "<=" ||
+                           token == ">" || token == ">=") {
+                    compareLeft = popValue();
+                    haveCompare = true;
+                    compareOp = token;
+                } else if (token == "+" || token == "-" || token == "*" || token == "/") {
+                    if (stack.size() >= 2) {
+                        const Value rhs = popValue();
+                        const Value lhs = popValue();
+                        const double a = lhs.asNumber();
+                        const double b = rhs.asNumber();
+                        double r = 0.0;
+                        if (token == "+")
+                            r = a + b;
+                        else if (token == "-")
+                            r = a - b;
+                        else if (token == "*")
+                            r = a * b;
+                        else
+                            r = b != 0.0 ? a / b : 0.0;
+                        stack.push_back(Value::Num(r));
+                    } else if (stack.size() == 1 && token == "-") {
+                        stack.back() = Value::Num(-stack.back().asNumber());
+                    }
+                } else if (token == "!" || Lower(token) == "not") {
+                    if (!stack.empty())
+                        stack.back() = Value::Num(stack.back().truthy() ? 0.0 : 1.0);
+                }
+            };
+            while (p < n) {
+                skipNoise();
+                if (p >= n)
+                    break;
+                if (blob[p] != 0x20 || p + 1 >= n || !isPushType(blob[p + 1])) {
+                    if (blob[p] == 0x20) {
+                        ++p;
+                        continue;
+                    }
+                    // Compact operands/operators are stored as raw ASCII with no 0x20 push prefix.
+                    const uint8_t c = blob[p];
+                    const bool numStart = (c >= '0' && c <= '9') || c == '.';
+                    size_t q = p + 1;
+                    std::string token(1, static_cast<char>(c));
+                    if (numStart) {
+                        while (q < n && ((blob[q] >= '0' && blob[q] <= '9') || blob[q] == '.')) {
+                            token.push_back(static_cast<char>(blob[q]));
+                            ++q;
+                        }
+                    } else if (q < n) {
+                        const char two[3] = {static_cast<char>(c), static_cast<char>(blob[q]), 0};
+                        if (std::strcmp(two, "==") == 0 || std::strcmp(two, "!=") == 0 ||
+                            std::strcmp(two, "<=") == 0 || std::strcmp(two, ">=") == 0 ||
+                            std::strcmp(two, "&&") == 0 || std::strcmp(two, "||") == 0) {
+                            token.push_back(static_cast<char>(blob[q]));
+                            ++q;
+                        }
+                    }
+                    p = q;
+                    applyRawToken(token);
+                    continue;
+                }
+                ++p;
+                if (p >= n)
+                    break;
+                const uint8_t type = blob[p++];
+                if (type == 0x58) {
+                    if (p + 2 > n)
+                        return false;
+                    const uint16_t fid = static_cast<uint16_t>(blob[p] | (blob[p + 1] << 8));
+                    p += 2;
+                    const std::string name = BcFunctionName(fid);
+                    const BcFuncArg argKind = BcFunctionArgKind(fid);
+                    std::vector<Value> fargs;
+                    if (argKind == BcFuncArg::String) {
+                        while (p < n && blob[p] == 0x2c)
+                            ++p;
+                        if (p < n && blob[p] == 0x20)
+                            ++p;
+                        if (p >= n)
+                            return false;
+                        (void)blob[p++];
+                        if (p >= n)
+                            return false;
+                        const uint8_t len = blob[p++];
+                        if (p + len > n)
+                            return false;
+                        std::string text(reinterpret_cast<const char *>(blob.data() + p), len);
+                        p += len;
+                        fargs.push_back(Value::Str(BcTrimNuls(text)));
+                    } else if (argKind == BcFuncArg::Axis) {
+                        if (p >= n)
+                            return false;
+                        const char axis = static_cast<char>(std::tolower(blob[p++]));
+                        fargs.push_back(Value::Str(std::string(1, axis)));
+                    } else if (argKind == BcFuncArg::Effect) {
+                        if (p >= n)
+                            return false;
+                        fargs.push_back(Value::Num(static_cast<double>(blob[p++])));
+                    } else if (argKind == BcFuncArg::Random) {
+                        if (p + 2 > n)
+                            return false;
+                        const uint16_t value = static_cast<uint16_t>(blob[p] | (blob[p + 1] << 8));
+                        p += 2;
+                        const std::string digits = std::to_string(value);
+                        const size_t suffix = digits.size() > 1 ? digits.size() - 1 : 0;
+                        if (suffix > 0 && p + suffix <= n &&
+                            std::memcmp(blob.data() + p, digits.data() + 1, suffix) == 0)
+                            p += suffix;
+                        fargs.push_back(Value::Num(value));
+                    } else if (argKind == BcFuncArg::Operand) {
+                        while (p < n && blob[p] == 0x20 && (p + 1 >= n || !isPushType(blob[p + 1])))
+                            ++p;
+                        if (p + 3 < n && blob[p] == 0x20 && blob[p + 1] == 0x47) {
+                            p += 2;
+                            const uint8_t len = blob[p++];
+                            if (p + len > n)
+                                return false;
+                            const std::string gname =
+                                Lower(BcTrimNuls(std::string(reinterpret_cast<const char *>(blob.data() + p), len)));
+                            p += len;
+                            double gv = 0.0;
+                            if (host.getGlobal)
+                                (void)host.getGlobal(gname, gv);
+                            else if (host.getGlobalInt)
+                                gv = static_cast<double>(host.getGlobalInt(gname));
+                            fargs.push_back(Value::Num(gv));
+                        } else if (p + 3 < n && blob[p] == 0x20 &&
+                                   (blob[p + 1] == 0x66 || blob[p + 1] == 0x73 || blob[p + 1] == 0x74)) {
+                            const uint8_t lt = blob[p + 1];
+                            const int index = blob[p + 2] | (blob[p + 3] << 8);
+                            p += 4;
+                            fargs.push_back(Value::Num(getLocal(index, lt == 0x66, lt == 0x74)));
+                        } else if (p < n) {
+                            size_t q = p;
+                            while (q < n && blob[q] != 0x20 && blob[q] != 0x00 && blob[q] != 0x2c)
+                                ++q;
+                            const std::string text(reinterpret_cast<const char *>(blob.data() + p), q - p);
+                            p = q;
+                            fargs.push_back(Value::Num(std::strtod(text.c_str(), nullptr)));
+                        }
+                    }
+                    Value fv;
+                    if (!name.empty() && TryCallHostFunction(host, name, fargs, fv, target))
+                        stack.push_back(fv);
+                    else
+                        stack.push_back(Value::Num(0.0));
+                } else if (type == 0x73 || type == 0x66 || type == 0x74) {
+                    if (p + 2 > n)
+                        return false;
+                    const int index = blob[p] | (blob[p + 1] << 8);
+                    p += 2;
+                    stack.push_back(Value::Num(getLocal(index, type == 0x66, type == 0x74)));
+                } else if (type == 0x47) {
+                    if (p >= n)
+                        return false;
+                    const uint8_t len = blob[p++];
+                    if (p + len > n)
+                        return false;
+                    std::string name(reinterpret_cast<const char *>(blob.data() + p), len);
+                    p += len;
+                    name = Lower(BcTrimNuls(name));
+                    double gv = 0.0;
+                    if (host.getGlobal) {
+                        if (!host.getGlobal(name, gv) && host.getGlobalInt)
+                            gv = static_cast<double>(host.getGlobalInt(name));
+                    } else if (host.getGlobalInt) {
+                        gv = static_cast<double>(host.getGlobalInt(name));
+                    }
+                    stack.push_back(Value::Num(gv));
+                } else if (type == 0x72) {
+                    if (p >= n)
+                        return false;
+                    const uint8_t len = blob[p++];
+                    if (p + len > n)
+                        return false;
+                    std::string ref(reinterpret_cast<const char *>(blob.data() + p), len);
+                    p += len;
+                    ref = BcTrimNuls(ref);
+                    if (p < n && (blob[p] == 0x73 || blob[p] == 0x66 || blob[p] == 0x74)) {
+                        const uint8_t memberType = blob[p++];
+                        if (p + 2 > n)
+                            return false;
+                        const int index = blob[p] | (blob[p + 1] << 8);
+                        p += 2;
+                        double memberValue = 0.0;
+                        if (host.getRefLocalIndexed)
+                            (void)host.getRefLocalIndexed(ref, index, memberType == 0x66, memberValue);
+                        stack.push_back(Value::Num(memberValue));
+                    } else {
+                        stack.push_back(Value::Str(ref));
+                    }
+                } else if (type == 0x61 || type == 0x62 || type == 0x63 || type == 0x64 || type == 0x65 ||
+                           type == 0x6d || type == 0x6e || type == 0x6f || type == 0x74) {
+                    if (p >= n)
+                        return false;
+                    const uint8_t len = blob[p++];
+                    if (p + len > n)
+                        return false;
+                    std::string text(reinterpret_cast<const char *>(blob.data() + p), len);
+                    p += len;
+                    stack.push_back(Value::Str(BcTrimNuls(text)));
+                } else {
+                    const size_t start = p - 1;
+                    size_t q = p;
+                    while (q < n && blob[q] != 0x20 && blob[q] != 0x00 && blob[q] != 0x2c)
+                        ++q;
+                    applyRawToken(
+                        std::string(reinterpret_cast<const char *>(blob.data() + start), q - start));
+                    p = q;
+                }
+            }
+            Value rv = stack.empty() ? Value::Num(0.0) : stack.back();
+            if (haveCompare) {
+                const std::string cmp = BcCompareValues(compareLeft, rv, compareOp);
+                rv = Value::Num(cmp == "1" ? 1.0 : 0.0);
+            }
+            out = rv;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    };
+
+    auto evalArgValue = [&](const BcArgVal &arg, const std::string &target, Value &out) -> bool {
+        if (arg.kind == BcArgVal::Kind::Text) {
+            out = Value::Str(arg.text);
+            return true;
+        }
+        if (arg.kind == BcArgVal::Kind::Number) {
+            out = Value::Num(arg.number);
+            return true;
+        }
+        // Expression token stored without a leading 0x20.
+        const std::vector<uint8_t> &token = arg.token;
+        if (token.empty())
+            return false;
+        const uint8_t type = token[0];
+        if (type == 0x73 || type == 0x66 || type == 0x74) {
+            if (token.size() < 3)
+                return false;
+            const int index = token[1] | (token[2] << 8);
+            out = Value::Num(getLocal(index, type == 0x66, type == 0x74));
+            return true;
+        }
+        if (type == 0x56) {
+            out = Value::Num(0.0);
+            return true;
+        }
+        if (type == 0x47) {
+            if (token.size() < 2)
+                return false;
+            const uint8_t len = token[1];
+            if (token.size() < static_cast<size_t>(2 + len))
+                return false;
+            std::string name(reinterpret_cast<const char *>(token.data() + 2), len);
+            name = Lower(BcTrimNuls(name));
+            double gv = 0.0;
+            if (host.getGlobal)
+                (void)host.getGlobal(name, gv);
+            else if (host.getGlobalInt)
+                gv = static_cast<double>(host.getGlobalInt(name));
+            out = Value::Num(gv);
+            return true;
+        }
+        (void)target;
+        return false;
+    };
+
+    auto buildArgs = [&](const BcStmt &stmt) -> std::vector<std::string> {
+        std::vector<std::string> args;
+        args.reserve(stmt.args.size());
+        for (const BcArgVal &arg : stmt.args) {
+            if (arg.kind == BcArgVal::Kind::Text) {
+                args.push_back(arg.text);
+            } else if (arg.kind == BcArgVal::Kind::Number) {
+                args.push_back(BcFormatNumber(arg.number));
+            } else {
+                Value v;
+                if (evalArgValue(arg, stmt.target, v))
+                    args.push_back(v.string ? v.text : BcFormatNumber(v.number));
+                else
+                    args.push_back("0");
+            }
+        }
+        return args;
+    };
+
+    struct Control {
+        bool parentActive = true;
+        bool active = true;
+        bool branchTaken = false;
+        bool isLoop = false;
+        std::vector<uint8_t> loopExpr;
+        std::string loopTarget;
+        size_t loopStart = 0;
+    };
+    std::vector<Control> control;
+    auto isActive = [&]() {
+        for (const Control &frame : control) {
+            if (!frame.active)
+                return false;
+        }
+        return true;
+    };
+
+    size_t pc = 0;
+    int guard = 0;
+    while (pc < statements.size() && ++guard <= 200000) {
+        const BcStmt &stmt = statements[pc++];
+        if (stmt.kind == BcStmt::Kind::End)
+            break;
+        ++result.statements;
+        if (stmt.kind == BcStmt::Kind::If) {
+            const bool parent = isActive();
+            bool condition = false;
+            if (parent) {
+                Value v;
+                if (evalExpr(stmt.expr, stmt.target, v))
+                    condition = v.truthy();
+                else
+                    ++result.unsupported;
+            }
+            control.push_back(Control{parent, parent && condition, parent && condition});
+            continue;
+        }
+        if (stmt.kind == BcStmt::Kind::While) {
+            const bool parent = isActive();
+            bool condition = false;
+            if (parent) {
+                Value v;
+                if (evalExpr(stmt.expr, stmt.target, v))
+                    condition = v.truthy();
+                else
+                    ++result.unsupported;
+            }
+            Control frame;
+            frame.parentActive = parent;
+            frame.active = parent && condition;
+            frame.isLoop = true;
+            frame.loopExpr = stmt.expr;
+            frame.loopTarget = stmt.target;
+            frame.loopStart = pc;
+            control.push_back(std::move(frame));
+            continue;
+        }
+        if (stmt.kind == BcStmt::Kind::EndWhile) {
+            if (control.empty() || !control.back().isLoop)
+                continue;
+            Control &frame = control.back();
+            if (!frame.parentActive) {
+                control.pop_back();
+                continue;
+            }
+            bool condition = false;
+            Value v;
+            if (evalExpr(frame.loopExpr, frame.loopTarget, v))
+                condition = v.truthy();
+            else
+                ++result.unsupported;
+            if (condition) {
+                pc = frame.loopStart;
+            } else {
+                control.pop_back();
+            }
+            continue;
+        }
+        if (stmt.kind == BcStmt::Kind::ElseIf) {
+            if (control.empty())
+                continue;
+            Control &frame = control.back();
+            if (!frame.parentActive || frame.branchTaken) {
+                frame.active = false;
+            } else {
+                Value v;
+                bool condition = false;
+                if (evalExpr(stmt.expr, stmt.target, v))
+                    condition = v.truthy();
+                else
+                    ++result.unsupported;
+                frame.active = condition;
+                if (condition)
+                    frame.branchTaken = true;
+            }
+            continue;
+        }
+        if (stmt.kind == BcStmt::Kind::Else) {
+            if (control.empty())
+                continue;
+            Control &frame = control.back();
+            frame.active = frame.parentActive && !frame.branchTaken;
+            frame.branchTaken = true;
+            continue;
+        }
+        if (stmt.kind == BcStmt::Kind::EndIf) {
+            if (!control.empty())
+                control.pop_back();
+            continue;
+        }
+        if (stmt.kind == BcStmt::Kind::Return) {
+            if (isActive())
+                break;
+            continue;
+        }
+        if (!isActive())
+            continue;
+        if (stmt.kind == BcStmt::Kind::Set) {
+            Value value;
+            if (!evalExpr(stmt.expr, stmt.target, value)) {
+                ++result.unsupported;
+                continue;
+            }
+            const double assigned = value.asNumber();
+            const BcVarRef &var = stmt.var;
+            if (var.kind == BcVarRef::Kind::Member) {
+                bool ok = false;
+                if (host.setRefLocalIndexed)
+                    ok = host.setRefLocalIndexed(var.name, var.memberIndex, var.memberFloat, assigned);
+                if (ok) {
+                    result.locals[Lower(var.name) + ".__m" + std::to_string(var.memberIndex)] = assigned;
+                } else {
+                    ++result.unsupported;
+                }
+                continue;
+            }
+            if (var.kind == BcVarRef::Kind::Local) {
+                const std::string name = var.index < 0 ? "__unresolved_" + std::to_string(-var.index)
+                                                       : BcLocalName(record, var.index, var.isFloat, var.isLong);
+                locals[name] = assigned;
+                result.locals[name] = assigned;
+                continue;
+            }
+            const std::string varName = Lower(var.name);
+            const auto existing = locals.find(varName);
+            if (existing != locals.end()) {
+                existing->second = assigned;
+                result.locals[varName] = assigned;
+            } else if (host.setGlobal && host.setGlobal(varName, assigned)) {
+                result.locals[varName] = assigned;
+            } else {
+                locals[varName] = assigned;
+                result.locals[varName] = assigned;
+            }
+            continue;
+        }
+        if (stmt.kind != BcStmt::Kind::Cmd)
+            continue;
+        const std::string &command = stmt.command;
+        const std::vector<std::string> args = buildArgs(stmt);
+        const std::string &target = stmt.target;
+        auto argStr = [&](size_t i) { return i < args.size() ? args[i] : std::string(); };
+        if (command == "journal") {
+            if (host.journal && args.size() >= 2)
+                host.journal(args[0], ToInt(args[1], 0));
+            else if (host.executeCommand) {
+                if (!host.executeCommand(target, command, args))
+                    ++result.unsupported;
+            } else {
+                ++result.unsupported;
+            }
+            continue;
+        }
+        if (command == "addtopic") {
+            if (!args.empty() && host.addTopic)
+                host.addTopic(args[0]);
+            else
+                ++result.unsupported;
+            continue;
+        }
+        if (command == "messagebox") {
+            const std::string text = argStr(0);
+            result.messages.push_back(text);
+            if (host.messageBox)
+                host.messageBox(text);
+            continue;
+        }
+        if (command == "additem" || command == "removeitem") {
+            if (args.empty()) {
+                ++result.unsupported;
+                continue;
+            }
+            const int count = args.size() >= 2 ? ToInt(args[1], 1) : 1;
+            if (target.empty() || Lower(target) == "player") {
+                if (command == "additem" && host.addItem)
+                    host.addItem(args[0], count);
+                else if (command == "removeitem" && host.removeItem)
+                    host.removeItem(args[0], count);
+            } else if (host.executeCommand) {
+                if (!host.executeCommand(target, command, args))
+                    ++result.unsupported;
+            } else {
+                ++result.unsupported;
+            }
+            continue;
+        }
+        if (command == "goodbye") {
+            if (host.goodbye)
+                host.goodbye();
+            continue;
+        }
+        if (command == "enable" || command == "disable" || command == "unlock") {
+            const std::string ref = !target.empty() ? target : argStr(0);
+            if (command == "unlock") {
+                if (host.unlockRef)
+                    host.unlockRef(ref);
+            } else if (host.setRefEnabled) {
+                host.setRefEnabled(ref, command == "enable");
+            }
+            continue;
+        }
+        if (command == "startscript" || command == "stopscript") {
+            if (args.empty()) {
+                ++result.unsupported;
+                continue;
+            }
+            if (command == "startscript" && host.startScript)
+                host.startScript(args[0]);
+            else if (command == "stopscript" && host.stopScript)
+                host.stopScript(args[0]);
+            continue;
+        }
+        if (command == "playsound") {
+            if (args.empty() || !host.playSound) {
+                ++result.unsupported;
+                continue;
+            }
+            host.playSound(args[0]);
+            continue;
+        }
+        if (command == "addspell" || command == "removespell") {
+            if (args.empty() || (!target.empty() && Lower(target) != "player")) {
+                ++result.unsupported;
+                continue;
+            }
+            if (command == "addspell" && host.addSpell)
+                host.addSpell(args[0]);
+            else if (command == "removespell" && host.removeSpell)
+                host.removeSpell(args[0]);
+            continue;
+        }
+        if (host.executeCommand) {
+            if (host.executeCommand(target, command, args))
+                continue;
+        }
+        ++result.unsupported;
+    }
+    result.locals = std::move(locals);
+    result.ok = result.error.empty();
+    return result;
+}
+
+MwScriptResult MwScript::Execute(const std::string &source, MwScriptHost &host,
+                                 const std::map<std::string, double> *initialLocals)
 {
     MwScriptResult result;
     std::map<std::string, double> locals;
+    if (initialLocals != nullptr)
+        locals = *initialLocals;
     struct Control {
         bool parentActive = true;
         bool branchTaken = false;
         bool active = true;
+        bool isLoop = false;
+        std::string condition;
+        size_t loopStart = 0;
+        int iterations = 0;
     };
     std::vector<Control> control;
     auto isActive = [&]() {
@@ -620,28 +2043,40 @@ MwScriptResult MwScript::Execute(const std::string &source, MwScriptHost &host)
         return value.truthy();
     };
 
-    size_t pos = 0;
-    while (pos <= source.size()) {
-        size_t end = pos;
+    std::vector<std::string> lines;
+    for (size_t splitPos = 0; splitPos <= source.size();) {
+        size_t end = splitPos;
         while (end < source.size() && source[end] != '\n' && source[end] != '\r')
             ++end;
-        std::string line = Trim(StripComment(source.substr(pos, end - pos)));
-        if (end >= source.size()) {
-            if (line.empty())
-                break;
-            pos = source.size() + 1;
-        } else {
-            pos = end + 1;
-            if (source[end] == '\r' && pos < source.size() && source[pos] == '\n')
-                ++pos;
-        }
+        lines.push_back(Trim(StripComment(source.substr(splitPos, end - splitPos))));
+        if (end >= source.size())
+            break;
+        splitPos = end + 1;
+        if (source[end] == '\r' && splitPos < source.size() && source[splitPos] == '\n')
+            ++splitPos;
+    }
+    size_t pc = 0;
+    int lineGuard = 0;
+    while (pc < lines.size() && ++lineGuard <= 200000) {
+        std::string line = lines[pc++];
+        // Old CS/Tribunal/Bloodmoon sources encode indentation as leading dots (".if", "..command").
+        while (!line.empty() && (line.front() == '.' || line.front() == ' ' || line.front() == '\t'))
+            line.erase(line.begin());
         if (line.empty())
             continue;
         ++result.statements;
 
         // Target->Command forms like Player->AddItem, "Ref"->Enable/Disable/Unlock.
+        // Control/assignment lines keep their arrows for expression targets (Player->GetJournalIndex).
         std::string target;
-        size_t arrow = line.find("->");
+        size_t firstWordEnd = 0;
+        while (firstWordEnd < line.size() && !std::isspace(static_cast<unsigned char>(line[firstWordEnd])))
+            ++firstWordEnd;
+        const std::string firstWord = Lower(line.substr(0, firstWordEnd));
+        const bool expressionLine =
+            firstWord == "if" || firstWord == "elseif" || firstWord == "while" || firstWord == "set" ||
+            firstWord == "short" || firstWord == "long" || firstWord == "float" || firstWord == "return";
+        size_t arrow = expressionLine ? std::string::npos : line.find("->");
         if (arrow != std::string::npos) {
             target = StripQuotes(Trim(line.substr(0, arrow)));
             line = Trim(line.substr(arrow + 2));
@@ -652,10 +2087,56 @@ MwScriptResult MwScript::Execute(const std::string &source, MwScriptHost &host)
         size_t cmdEnd = 0;
         while (cmdEnd < line.size() && !std::isspace(static_cast<unsigned char>(line[cmdEnd])))
             ++cmdEnd;
-        const std::string command = Lower(line.substr(0, cmdEnd));
+        std::string command = Lower(line.substr(0, cmdEnd));
+        while (!command.empty() && command.back() == ',')
+            command.pop_back();
         const std::string rest = Trim(line.substr(cmdEnd));
 
         if (command == "begin" || command == "end") {
+            continue;
+        }
+        if (command == "return") {
+            if (isActive()) {
+                control.clear();
+                break;
+            }
+            continue;
+        }
+        if (command == "while") {
+            const bool parent = isActive();
+            const bool condition = parent && evalCondition(rest);
+            Control frame;
+            frame.parentActive = parent;
+            frame.active = condition;
+            frame.isLoop = true;
+            frame.condition = rest;
+            frame.loopStart = pc;
+            frame.iterations = 1;
+            control.push_back(std::move(frame));
+            continue;
+        }
+        if (command == "endwhile") {
+            if (control.empty() || !control.back().isLoop) {
+                if (result.error.empty())
+                    result.error = "endwhile without while";
+                continue;
+            }
+            Control frame = control.back();
+            control.pop_back();
+            if (!frame.parentActive)
+                continue;
+            if (frame.iterations >= 4096) {
+                if (result.error.empty())
+                    result.error = "while loop iteration limit exceeded";
+                continue;
+            }
+            if (evalCondition(frame.condition)) {
+                ++frame.iterations;
+                frame.active = true;
+                const size_t loopStart = frame.loopStart;
+                control.push_back(std::move(frame));
+                pc = loopStart;
+            }
             continue;
         }
         if (command == "short" || command == "long" || command == "float") {
@@ -666,45 +2147,85 @@ MwScriptResult MwScript::Execute(const std::string &source, MwScriptHost &host)
             std::string name = Trim(equal == std::string::npos ? decl : decl.substr(0, equal));
             if (!name.empty()) {
                 double initial = 0.0;
+                const std::string lowerName = Lower(name);
                 if (equal != std::string::npos) {
                     Value value;
                     std::string evalError;
                     if (EvalExpr(decl.substr(equal + 1), host, locals, value, evalError))
                         initial = value.asNumber();
+                } else if (const auto existing = locals.find(lowerName); existing != locals.end()) {
+                    initial = existing->second; // preserve persistent locals across script ticks
                 }
-                locals[Lower(name)] = initial;
-                result.locals[Lower(name)] = initial;
+                locals[lowerName] = initial;
+                result.locals[lowerName] = initial;
             }
             continue;
         }
         if (command == "set") {
             if (!isActive())
                 continue;
-            std::vector<Arg> args = ParseArgs(rest);
-            if (args.size() < 2) {
-                result.unsupported++;
+            size_t p = 0;
+            const size_t n = rest.size();
+            auto skipSpaces = [&]() {
+                while (p < n && std::isspace(static_cast<unsigned char>(rest[p])))
+                    ++p;
+            };
+            skipSpaces();
+            std::string lhs;
+            if (p < n && (rest[p] == '"' || rest[p] == '\'')) {
+                const char quote = rest[p++];
+                const size_t q = rest.find(quote, p);
+                if (q == std::string::npos) {
+                    result.error = "unterminated quoted variable in set";
+                    continue;
+                }
+                lhs = rest.substr(p, q - p);
+                p = q + 1;
+            } else {
+                const size_t begin = p;
+                while (p < n && !std::isspace(static_cast<unsigned char>(rest[p])) && rest[p] != '.' &&
+                       rest[p] != ',' && rest[p] != '=')
+                    ++p;
+                lhs = rest.substr(begin, p - begin);
+            }
+            std::string member;
+            if (p < n && rest[p] == '.') {
+                ++p;
+                const size_t begin = p;
+                while (p < n && !std::isspace(static_cast<unsigned char>(rest[p])) && rest[p] != ',')
+                    ++p;
+                member = rest.substr(begin, p - begin);
+            }
+            skipSpaces();
+            if (p < n && rest[p] == ',') {
+                ++p;
+                skipSpaces();
+            }
+            if (p < n && rest[p] == '=') {
+                ++p;
+                skipSpaces();
+            } else if (p + 2 <= n && Lower(rest.substr(p, 2)) == "to" &&
+                       (p + 2 == n || std::isspace(static_cast<unsigned char>(rest[p + 2])) ||
+                        rest[p + 2] == ',' || rest[p + 2] == '=')) {
+                p += 2;
+                skipSpaces();
+                if (p < n && rest[p] == ',') {
+                    ++p;
+                    skipSpaces();
+                }
+                if (p < n && rest[p] == '=') {
+                    ++p;
+                    skipSpaces();
+                }
+            } else {
+                result.error = "expected 'to' or '=' in set";
+                ++result.unsupported;
                 continue;
             }
-            std::string varName = Lower(args[0].value);
-            size_t exprStart = 1;
-            if (args[1].value == "to" || args[1].value == "=")
-                exprStart = 2;
-            else if (!args[1].value.empty() && args[1].value[0] == '=') {
-                exprStart = 1;
-            }
-            std::string exprText;
-            if (args.size() <= exprStart) {
-                result.unsupported++;
+            const std::string exprText = Trim(rest.substr(p));
+            if (lhs.empty() || exprText.empty()) {
+                ++result.unsupported;
                 continue;
-            }
-            // Reconstruct expression preserving quoted strings.
-            for (size_t i = exprStart; i < args.size(); ++i) {
-                if (!exprText.empty())
-                    exprText.push_back(' ');
-                if (args[i].quoted)
-                    exprText += "\"" + args[i].value + "\"";
-                else
-                    exprText += args[i].value;
             }
             Value value;
             std::string evalError;
@@ -714,8 +2235,26 @@ MwScriptResult MwScript::Execute(const std::string &source, MwScriptHost &host)
                 ++result.unsupported;
                 continue;
             }
-            locals[varName] = value.asNumber();
-            result.locals[varName] = value.asNumber();
+            const double assigned = value.asNumber();
+            if (!member.empty()) {
+                if (host.setRefLocal && host.setRefLocal(lhs, member, assigned)) {
+                    result.locals[Lower(lhs) + "." + Lower(member)] = assigned;
+                    continue;
+                }
+                ++result.unsupported;
+                continue;
+            }
+            const std::string varName = Lower(lhs);
+            const auto existing = locals.find(varName);
+            if (existing != locals.end()) {
+                existing->second = assigned;
+                result.locals[varName] = assigned;
+            } else if (host.setGlobal && host.setGlobal(varName, assigned)) {
+                result.locals[varName] = assigned;
+            } else {
+                locals[varName] = assigned;
+                result.locals[varName] = assigned;
+            }
             continue;
         }
         if (command == "if") {
@@ -725,11 +2264,8 @@ MwScriptResult MwScript::Execute(const std::string &source, MwScriptHost &host)
             continue;
         }
         if (command == "elseif") {
-            if (control.empty()) {
-                if (result.error.empty())
-                    result.error = "elseif without if";
-                continue;
-            }
+            if (control.empty())
+                continue; // vanilla scripts contain stray elseif/else/endif lines
             Control &frame = control.back();
             if (!frame.parentActive || frame.branchTaken) {
                 frame.active = false;
@@ -742,23 +2278,16 @@ MwScriptResult MwScript::Execute(const std::string &source, MwScriptHost &host)
             continue;
         }
         if (command == "else") {
-            if (control.empty()) {
-                if (result.error.empty())
-                    result.error = "else without if";
+            if (control.empty())
                 continue;
-            }
             Control &frame = control.back();
             frame.active = frame.parentActive && !frame.branchTaken;
             frame.branchTaken = true;
             continue;
         }
         if (command == "endif") {
-            if (control.empty()) {
-                if (result.error.empty())
-                    result.error = "endif without if";
-                continue;
-            }
-            control.pop_back();
+            if (!control.empty())
+                control.pop_back();
             continue;
         }
         if (!isActive())
@@ -800,6 +2329,13 @@ MwScriptResult MwScript::Execute(const std::string &source, MwScriptHost &host)
                     host.addItem(args[0].value, count);
                 else if (command == "removeitem" && host.removeItem)
                     host.removeItem(args[0].value, count);
+            } else if (host.executeCommand) {
+                std::vector<std::string> values;
+                values.reserve(args.size());
+                for (const Arg &arg : args)
+                    values.push_back(arg.value);
+                if (!host.executeCommand(target, command, values))
+                    ++result.unsupported;
             } else {
                 result.unsupported++;
             }
@@ -821,11 +2357,54 @@ MwScriptResult MwScript::Execute(const std::string &source, MwScriptHost &host)
             }
             continue;
         }
+        if (command == "startscript" || command == "stopscript") {
+            const std::vector<Arg> args = ParseArgs(rest);
+            if (args.empty()) {
+                ++result.unsupported;
+                continue;
+            }
+            const std::string id = args[0].value;
+            if (command == "startscript" && host.startScript)
+                host.startScript(id);
+            else if (command == "stopscript" && host.stopScript)
+                host.stopScript(id);
+            continue;
+        }
+        if (command == "playsound") {
+            const std::vector<Arg> args = ParseArgs(rest);
+            if (args.empty() || !host.playSound) {
+                ++result.unsupported;
+                continue;
+            }
+            host.playSound(JoinArgs(args, 0));
+            continue;
+        }
+        if (command == "addspell" || command == "removespell") {
+            const std::vector<Arg> args = ParseArgs(rest);
+            if (args.empty() || (!target.empty() && Lower(target) != "player")) {
+                ++result.unsupported;
+                continue;
+            }
+            if (command == "addspell" && host.addSpell)
+                host.addSpell(args[0].value);
+            else if (command == "removespell" && host.removeSpell)
+                host.removeSpell(args[0].value);
+            continue;
+        }
         if (command == "getjournalindex" || command == "getitemcount" || command == "menumode") {
             Value ignored;
             std::string evalError;
             EvalExpr(line, host, locals, ignored, evalError);
             continue;
+        }
+        if (host.executeCommand) {
+            const std::vector<Arg> args = ParseArgs(rest);
+            std::vector<std::string> values;
+            values.reserve(args.size());
+            for (const Arg &arg : args)
+                values.push_back(arg.value);
+            if (host.executeCommand(target, command, values))
+                continue;
         }
         ++result.unsupported;
     }

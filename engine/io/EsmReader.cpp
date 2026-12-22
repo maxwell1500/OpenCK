@@ -17,6 +17,23 @@ constexpr size_t kRecordHeaderSize = 24;
 constexpr uint32_t kRecordFlagCompressed = 0x00040000u;
 constexpr int kMaxGroupDepth = 16;
 
+// TES3 MGEF MEDT stores only modifiable flags (spellmaking/enchanting/negative light); the
+// remaining effect flags are fixed per effect index (same table as the original engine).
+constexpr int kHardcodedMgefFlagCount = 143;
+constexpr int32_t kHardcodedMgefFlags[kHardcodedMgefFlagCount] = {
+    0x11c8, 0x11c0, 0x11c8, 0x11e0, 0x11e0, 0x11e0, 0x11e0, 0x11d0, 0x11c0, 0x11c0, 0x11e0, 0x11c0, 0x11184, 0x11184,
+    0x1f0,  0x1f0,  0x1f0,  0x11d2, 0x11f0, 0x11d0, 0x11d0, 0x11d1, 0x1d2,  0x1f0,  0x1d0,   0x1d0,   0x1d1,   0x1f0,
+    0x11d0, 0x11d0, 0x11d0, 0x11d0, 0x11d0, 0x11d0, 0x11d0, 0x11d0, 0x11d0, 0x1d0,  0x1d0,   0x11c8,  0x31c0,  0x11c0,
+    0x11c0, 0x11c0, 0x1180, 0x11d8, 0x11d8, 0x11d0, 0x11d0, 0x11180, 0x11180, 0x11180, 0x11180, 0x11180, 0x11180,
+    0x11180, 0x11180, 0x11c4, 0x111b8, 0x1040, 0x104c, 0x104c, 0x104c, 0x104c, 0x1040, 0x1040, 0x1040, 0x11c0, 0x11c0,
+    0x1cc,  0x1cc,  0x1cc,  0x1cc,  0x1cc,  0x1c2,  0x1c0,  0x1c0,  0x1c0,  0x1c1,  0x11c2,  0x11c0,  0x11c0,  0x11c0,
+    0x11c1, 0x11c0, 0x21192, 0x20190, 0x20190, 0x20190, 0x21191, 0x11c0, 0x11c0, 0x11c0, 0x11c0, 0x11c0, 0x11c0,
+    0x11c0, 0x11c0, 0x11c0, 0x11c0, 0x1c0,  0x11190, 0x9048, 0x9048, 0x9048, 0x9048, 0x9048, 0x9048, 0x9048, 0x9048,
+    0x9048, 0x9048, 0x9048, 0x9048, 0x9048, 0x9048, 0x9048, 0x11c0, 0x1180, 0x1180, 0x5048, 0x5048, 0x5048, 0x5048,
+    0x5048, 0x5048, 0x1188, 0x5048, 0x5048, 0x5048, 0x5048, 0x5048, 0x1048, 0x104c, 0x1048, 0x40,   0x11c8, 0x1048,
+    0x1048, 0x1048, 0x1048, 0x1048, 0x1048,
+};
+
 bool Fail(std::string &error, const std::string &message)
 {
     error = message;
@@ -46,7 +63,8 @@ bool IsSupportedObjectType(const std::string &type)
            type == "ALCH" || type == "AMMO" || type == "MISC" || type == "BOOK" || type == "INGR" || type == "LIGH" ||
            type == "ACTI" || type == "CLOT" || type == "APPA" || type == "LOCK" || type == "PROB" || type == "REPA" ||
            type == "CREA" || type == "RACE" || type == "CLAS" || type == "SKIL" || type == "FACT" || type == "SPEL" ||
-           type == "ENCH" || type == "MGEF" || type == "REGN";
+           type == "ENCH" || type == "MGEF" || type == "REGN" || type == "BSGN" || type == "GLOB" || type == "GMST" ||
+           type == "LEVI" || type == "LEVC" || type == "PGRD" || type == "SNDG" || type == "SOUN";
 }
 
 bool IsTes3ObjectType(const std::string &type) { return IsSupportedObjectType(type); }
@@ -260,6 +278,13 @@ bool ParseTes3Cell(const uint8_t *payload, size_t size, EsmPlugin &out, uint32_t
                     cur.hasXtel = true;
             } else if (std::memcmp(tag, "ANAM", 4) == 0) {
                 cur.ownerEditorId = ZString(body, subSize);
+            } else if (std::memcmp(tag, "FLTV", 4) == 0 && subSize >= 4) {
+                const int32_t level = LeI32(body);
+                cur.lockLevel = level == std::numeric_limits<int32_t>::max() ? 0 : std::max(0, level);
+            } else if (std::memcmp(tag, "KNAM", 4) == 0) {
+                cur.keyEditorId = ZString(body, subSize);
+            } else if (std::memcmp(tag, "TNAM", 4) == 0) {
+                cur.trapEditorId = ZString(body, subSize);
             }
         }
     }
@@ -475,7 +500,18 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                     obj.editorId = ZString(body, subSize);
                     sawName = true;
                 } else if (std::memcmp(tag, "FNAM", 4) == 0) {
-                    obj.fullName = ZString(body, subSize);
+                    if (type == "GLOB") {
+                        obj.global.type = subSize > 0 ? static_cast<char>(body[0]) : 'f';
+                        obj.global.present = true;
+                    } else if (type == "SOUN") {
+                        obj.sound.file = ZString(body, subSize);
+                        obj.sound.present = true;
+                    } else {
+                        obj.fullName = ZString(body, subSize);
+                    }
+                } else if (std::memcmp(tag, "NPCS", 4) == 0) {
+                    if (type == "NPC_" || type == "CREA" || type == "RACE" || type == "BSGN")
+                        obj.spells.push_back(ZString(body, subSize));
                 } else if (std::memcmp(tag, "MODL", 4) == 0) {
                     obj.modelPath = ZString(body, subSize);
                 } else if (std::memcmp(tag, "RNAM", 4) == 0) {
@@ -505,6 +541,13 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                             return Fail(error, "truncated TES3 REGN CNAM subrecord");
                         obj.region.mapColor = LeI32(body);
                         obj.region.present = true;
+                    } else if (type == "LEVC") {
+                        EsmLevelItem item;
+                        item.editorId = ZString(body, subSize);
+                        obj.leveledList.items.push_back(std::move(item));
+                        obj.leveledList.present = true;
+                    } else if (type == "SNDG") {
+                        obj.soundGen.creatureEditorId = ZString(body, subSize);
                     }
                 } else if (std::memcmp(tag, "WEAT", 4) == 0) {
                     if (type == "REGN") {
@@ -521,8 +564,15 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                     if (type == "NPC_")
                         obj.factionEditorId = ZString(body, subSize);
                 } else if (std::memcmp(tag, "SCRI", 4) == 0) {
-                    if (type == "NPC_")
-                        obj.scriptEditorId = ZString(body, subSize);
+                    obj.scriptEditorId = ZString(body, subSize);
+                } else if (std::memcmp(tag, "TEXT", 4) == 0) {
+                    if (type == "BOOK")
+                        obj.bookText = ZString(body, subSize);
+                } else if (std::memcmp(tag, "SNAM", 4) == 0) {
+                    if (type == "SNDG") {
+                        obj.soundGen.soundEditorId = ZString(body, subSize);
+                        obj.soundGen.present = true;
+                    }
                 } else if (std::memcmp(tag, "NPDT", 4) == 0) {
                     if (type == "NPC_") {
                         if (subSize == 52) {
@@ -538,11 +588,29 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                         } else {
                             return Fail(error, "invalid TES3 NPC_ NPDT subrecord size");
                         }
+                    } else if (type == "CREA") {
+                        if (subSize < 96)
+                            return Fail(error, "truncated TES3 CREA NPDT subrecord");
+                        obj.creature.present = true;
+                        obj.creature.type = LeI32(body);
+                        obj.creature.level = LeI32(body + 4);
+                        for (int i = 0; i < 8; ++i)
+                            obj.creature.attributes[i] = LeI32(body + 8 + i * 4);
+                        obj.creature.health = LeI32(body + 40);
+                        obj.creature.mana = LeI32(body + 44);
+                        obj.creature.fatigue = LeI32(body + 48);
+                        obj.creature.soul = LeI32(body + 52);
+                        obj.creature.combat = LeI32(body + 56);
+                        obj.creature.magic = LeI32(body + 60);
+                        obj.creature.stealth = LeI32(body + 64);
+                        for (int i = 0; i < 6; ++i)
+                            obj.creature.attack[i] = LeI32(body + 68 + i * 4);
+                        obj.creature.gold = LeI32(body + 92);
                     }
                 } else if (std::memcmp(tag, "AIDT", 4) == 0) {
-                    if (type == "NPC_") {
+                    if (type == "NPC_" || type == "CREA") {
                         if (subSize < 12)
-                            return Fail(error, "truncated TES3 NPC_ AIDT subrecord");
+                            return Fail(error, "truncated TES3 " + type + " AIDT subrecord");
                         obj.aiData.present = true;
                         obj.aiData.hello = LeU16(body);
                         obj.aiData.fight = body[2];
@@ -614,7 +682,10 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                         return Fail(error, "truncated TES3 FLAG subrecord");
                     if (type == "NPC_")
                         obj.female = (LeU32(body) & 0x01u) != 0;
-                    else if (type == "CONT") {
+                    else if (type == "CREA") {
+                        obj.creature.flags = LeI32(body);
+                        obj.creature.present = true;
+                    } else if (type == "CONT") {
                         obj.container.flags = LeI32(body);
                         obj.container.present = true;
                     }
@@ -639,6 +710,135 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                             obj.skill.index = LeI32(body);
                         else
                             obj.magicEffect.index = LeI32(body);
+                    } else if (type == "LEVI" || type == "LEVC") {
+                        if (subSize < 4)
+                            return Fail(error, "truncated TES3 " + type + " INDX subrecord");
+                        obj.leveledList.items.clear();
+                        obj.leveledList.items.reserve(LeU32(body));
+                        obj.leveledList.present = true;
+                    }
+                } else if (std::memcmp(tag, "INAM", 4) == 0) {
+                    if (type == "LEVI" || type == "LEVC") {
+                        EsmLevelItem item;
+                        item.editorId = ZString(body, subSize);
+                        obj.leveledList.items.push_back(std::move(item));
+                        obj.leveledList.present = true;
+                    }
+                } else if (std::memcmp(tag, "INTV", 4) == 0) {
+                    if (type == "LEVI" || type == "LEVC") {
+                        if (subSize < 2)
+                            return Fail(error, "truncated TES3 " + type + " INTV subrecord");
+                        if (!obj.leveledList.items.empty())
+                            obj.leveledList.items.back().level = static_cast<int32_t>(LeU16(body));
+                    } else if (type == "GLOB") {
+                        if (subSize < 4)
+                            return Fail(error, "truncated TES3 GLOB INTV subrecord");
+                        obj.global.intValue = LeI32(body);
+                        obj.global.present = true;
+                    } else if (type == "GMST") {
+                        if (subSize < 4)
+                            return Fail(error, "truncated TES3 GMST INTV subrecord");
+                        obj.gameSetting.intValue = LeI32(body);
+                        obj.gameSetting.type = 'i';
+                        obj.gameSetting.present = true;
+                    }
+                } else if (std::memcmp(tag, "FLTV", 4) == 0) {
+                    if (type == "GLOB") {
+                        if (subSize < 4)
+                            return Fail(error, "truncated TES3 GLOB FLTV subrecord");
+                        obj.global.floatValue = LeF32(body);
+                        obj.global.present = true;
+                    } else if (type == "GMST") {
+                        if (subSize < 4)
+                            return Fail(error, "truncated TES3 GMST FLTV subrecord");
+                        obj.gameSetting.floatValue = LeF32(body);
+                        obj.gameSetting.type = 'f';
+                        obj.gameSetting.present = true;
+                    }
+                } else if (std::memcmp(tag, "STRV", 4) == 0) {
+                    if (type == "GMST") {
+                        obj.gameSetting.stringValue = ZString(body, subSize);
+                        obj.gameSetting.type = 's';
+                        obj.gameSetting.present = true;
+                    }
+                } else if (std::memcmp(tag, "NNAM", 4) == 0) {
+                    if (type == "LEVI" || type == "LEVC") {
+                        if (subSize < 1)
+                            return Fail(error, "truncated TES3 " + type + " NNAM subrecord");
+                        obj.leveledList.chanceNone = body[0];
+                        obj.leveledList.present = true;
+                    }
+                } else if (std::memcmp(tag, "LHDT", 4) == 0) {
+                    if (type == "LIGH") {
+                        if (subSize < 24)
+                            return Fail(error, "truncated TES3 LIGH LHDT subrecord");
+                        obj.light.present = true;
+                        obj.light.weight = LeF32(body);
+                        obj.light.value = LeI32(body + 4);
+                        obj.light.time = LeI32(body + 8);
+                        obj.light.radius = LeI32(body + 12);
+                        obj.light.color = LeU32(body + 16);
+                        obj.light.flags = LeU32(body + 20);
+                    }
+                } else if (std::memcmp(tag, "DATA", 4) == 0) {
+                    if (type == "SNDG") {
+                        if (subSize < 4)
+                            return Fail(error, "truncated TES3 SNDG DATA subrecord");
+                        obj.soundGen.type = LeI32(body);
+                        obj.soundGen.present = true;
+                    } else if (type == "SOUN") {
+                        if (subSize < 3)
+                            return Fail(error, "truncated TES3 SOUN DATA subrecord");
+                        obj.sound.present = true;
+                        obj.sound.volume = body[0];
+                        obj.sound.minRange = body[1];
+                        obj.sound.maxRange = body[2];
+                    } else if (type == "LEVI" || type == "LEVC") {
+                        if (subSize < 4)
+                            return Fail(error, "truncated TES3 " + type + " DATA subrecord");
+                        obj.leveledList.flags = LeI32(body);
+                        obj.leveledList.present = true;
+                    } else if (type == "PGRD") {
+                        if (subSize < 12)
+                            return Fail(error, "truncated TES3 PGRD DATA subrecord");
+                        obj.pathgrid.gridX = LeI32(body);
+                        obj.pathgrid.gridY = LeI32(body + 4);
+                        obj.pathgrid.granularity = static_cast<int16_t>(LeU16(body + 8));
+                        obj.pathgrid.pointCount = LeU16(body + 10);
+                        obj.pathgrid.present = true;
+                    }
+                } else if (std::memcmp(tag, "PGRP", 4) == 0) {
+                    if (type == "PGRD") {
+                        if (subSize % 16 != 0)
+                            return Fail(error, "invalid TES3 PGRD PGRP subrecord size");
+                        for (size_t off = 0; off + 16 <= subSize; off += 16) {
+                            EsmPathgridPoint point;
+                            point.x = LeI32(body + off);
+                            point.y = LeI32(body + off + 4);
+                            point.z = LeI32(body + off + 8);
+                            point.autogenerated = body[off + 12];
+                            point.connectionCount = body[off + 13];
+                            obj.pathgrid.points.push_back(point);
+                        }
+                    }
+                } else if (std::memcmp(tag, "PGRC", 4) == 0) {
+                    if (type == "PGRD") {
+                        if (subSize % 4 != 0)
+                            return Fail(error, "invalid TES3 PGRD PGRC subrecord size");
+                        size_t cursor = 0;
+                        for (size_t pointIndex = 0; pointIndex < obj.pathgrid.points.size(); ++pointIndex) {
+                            const EsmPathgridPoint &point = obj.pathgrid.points[pointIndex];
+                            for (uint32_t c = 0; c < point.connectionCount; ++c) {
+                                if (cursor + 4 > subSize)
+                                    return Fail(error, "TES3 PGRD PGRC has too few connections");
+                                const uint32_t target = LeU32(body + cursor);
+                                cursor += 4;
+                                if (target < obj.pathgrid.points.size())
+                                    obj.pathgrid.edges.emplace_back(static_cast<uint32_t>(pointIndex), target);
+                            }
+                        }
+                        if (cursor != subSize)
+                            return Fail(error, "TES3 PGRD PGRC has trailing connections");
                     }
                 } else if (std::memcmp(tag, "MCDT", 4) == 0) {
                     if (type == "MISC") {
@@ -667,6 +867,27 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                         obj.item.present = true;
                         obj.item.weight = LeF32(body);
                         obj.item.value = LeI32(body + 4);
+                        if (subSize >= 24) {
+                            for (int i = 0; i < 4; ++i) {
+                                const uint8_t *fx = body + 8 + i * 4;
+                                obj.ingredientEffects[static_cast<size_t>(i)] =
+                                    static_cast<int16_t>(LeU16(fx));
+                                obj.ingredientEffectSkill[static_cast<size_t>(i)] =
+                                    static_cast<int8_t>(fx[2]);
+                                obj.ingredientEffectAttribute[static_cast<size_t>(i)] =
+                                    static_cast<int8_t>(fx[3]);
+                            }
+                        }
+                    }
+                } else if (std::memcmp(tag, "AADT", 4) == 0) {
+                    if (type == "APPA") {
+                        if (subSize < 16)
+                            return Fail(error, "truncated TES3 APPA AADT subrecord");
+                        obj.item.present = true;
+                        obj.item.type = LeI32(body);
+                        obj.item.quality = LeF32(body + 4);
+                        obj.item.weight = LeF32(body + 8);
+                        obj.item.value = LeI32(body + 12);
                     }
                 } else if (std::memcmp(tag, "ALDT", 4) == 0) {
                     if (type == "ALCH") {
@@ -851,7 +1072,9 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                         obj.magicEffect.present = true;
                     }
                 } else if (std::memcmp(tag, "ENAM", 4) == 0) {
-                    if (type == "SPEL" || type == "ENCH" || type == "ALCH") {
+                    if (type == "WEAP" || type == "ARMO" || type == "CLOT" || type == "BOOK") {
+                        obj.enchantEditorId = ZString(body, subSize);
+                    } else if (type == "SPEL" || type == "ENCH" || type == "ALCH") {
                         if (subSize < 24)
                             return Fail(error, "truncated TES3 " + type + " ENAM subrecord");
                         EsmSpellEffect effect;
@@ -897,6 +1120,10 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                     return Fail(error, "TES3 MGEF record is missing MEDT");
                 if (obj.magicEffect.index < 0)
                     return Fail(error, "TES3 MGEF record is missing INDX");
+                if (obj.magicEffect.index < kHardcodedMgefFlagCount) {
+                    obj.magicEffect.flags =
+                        (obj.magicEffect.flags & 0xE00) | kHardcodedMgefFlags[obj.magicEffect.index];
+                }
                 if (obj.editorId.empty())
                     obj.editorId = "MGEF_" + std::to_string(obj.magicEffect.index);
             }
@@ -904,7 +1131,17 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                 obj.container.present = true;
             if (type == "REGN")
                 obj.region.present = true;
-            if (!obj.editorId.empty())
+            if (type == "CREA" && !obj.creature.present) {
+                // Legacy synthetic fixtures may omit CREA NPDT; keep as a plain static prop.
+                obj.creature = EsmCreatureData{};
+            }
+            if (type == "PGRD") {
+                obj.pathgrid.cellName = obj.editorId;
+                obj.pathgrid.present = true;
+                if (!obj.pathgrid.cellName.empty())
+                    out.pathgridIndex[LowerAscii(obj.pathgrid.cellName)].push_back(out.objects.size());
+            }
+            if (!obj.editorId.empty() && type != "PGRD")
                 out.objectEditorIndex.emplace(LowerAscii(obj.editorId), out.objects.size());
             out.objectIndex[obj.formId] = out.objects.size();
             out.objects.push_back(std::move(obj));
@@ -1221,6 +1458,87 @@ const EsmLandTexture *EsmPlugin::FindLandTexture(int32_t index) const
     if (it == landTextureIndex.end() || it->second >= landTextures.size())
         return nullptr;
     return &landTextures[it->second];
+}
+
+const EsmPathgridData *EsmPlugin::FindPathgrid(const std::string &cellName) const
+{
+    const auto it = pathgridIndex.find(LowerAscii(cellName));
+    if (it == pathgridIndex.end())
+        return nullptr;
+    for (size_t index : it->second) {
+        const EsmObject &obj = objects[index];
+        if (obj.type == "PGRD" && obj.pathgrid.gridX == 0 && obj.pathgrid.gridY == 0)
+            return &obj.pathgrid;
+    }
+    for (size_t index : it->second) {
+        const EsmObject &obj = objects[index];
+        if (obj.type == "PGRD")
+            return &obj.pathgrid;
+    }
+    return nullptr;
+}
+
+const EsmPathgridData *EsmPlugin::FindPathgrid(const std::string &cellName, int32_t gridX, int32_t gridY) const
+{
+    const auto it = pathgridIndex.find(LowerAscii(cellName));
+    if (it == pathgridIndex.end())
+        return nullptr;
+    for (size_t index : it->second) {
+        const EsmObject &obj = objects[index];
+        if (obj.type == "PGRD" && obj.pathgrid.gridX == gridX && obj.pathgrid.gridY == gridY)
+            return &obj.pathgrid;
+    }
+    return nullptr;
+}
+
+bool EsmPlugin::GetGameSettingFloat(const std::string &name, float &out) const
+{
+    const EsmObject *obj = FindObjectByEditorId(name);
+    if (obj == nullptr || obj->type != "GMST" || !obj->gameSetting.present)
+        return false;
+    if (obj->gameSetting.type == 'f') {
+        out = obj->gameSetting.floatValue;
+        return true;
+    }
+    if (obj->gameSetting.type == 'i') {
+        out = static_cast<float>(obj->gameSetting.intValue);
+        return true;
+    }
+    return false;
+}
+
+bool EsmPlugin::GetGameSettingInt(const std::string &name, int &out) const
+{
+    const EsmObject *obj = FindObjectByEditorId(name);
+    if (obj == nullptr || obj->type != "GMST" || !obj->gameSetting.present)
+        return false;
+    if (obj->gameSetting.type == 'i') {
+        out = obj->gameSetting.intValue;
+        return true;
+    }
+    if (obj->gameSetting.type == 'f') {
+        out = static_cast<int>(obj->gameSetting.floatValue);
+        return true;
+    }
+    return false;
+}
+
+bool EsmPlugin::GetGameSettingString(const std::string &name, std::string &out) const
+{
+    const EsmObject *obj = FindObjectByEditorId(name);
+    if (obj == nullptr || obj->type != "GMST" || !obj->gameSetting.present || obj->gameSetting.type != 's')
+        return false;
+    out = obj->gameSetting.stringValue;
+    return true;
+}
+
+bool EsmPlugin::GetGlobalFloat(const std::string &name, float &out) const
+{
+    const EsmObject *obj = FindObjectByEditorId(name);
+    if (obj == nullptr || obj->type != "GLOB" || !obj->global.present)
+        return false;
+    out = obj->global.type == 'l' ? static_cast<float>(obj->global.intValue) : obj->global.floatValue;
+    return true;
 }
 
 bool EsmReader::ParseLand(const uint8_t *data, size_t size, EsmLandData &out, std::string &error)

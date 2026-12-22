@@ -57,6 +57,12 @@ public:
     NpcAgentState State() const { return mState; }
     const char *StateName() const { return NpcAgentStateName(mState); }
     Vec3 Position() const { return mPosition; }
+    void SetPosition(Vec3 position);
+    void SetForcedRun(bool forced) { mForcedRun = forced; }
+    bool ForcedRun() const { return mForcedRun; }
+    // Script AI package overrides (AiTravel / AiWander / AiFollow).
+    void SetTravelGoal(Vec3 goal);
+    void SetPatrolPoints(std::vector<Vec3> points);
     bool HasLineOfSight() const { return mHasLineOfSight; }
     const std::vector<Vec3> &CurrentPath() const { return mPath; }
     Vec3 CurrentGoal() const { return mGoal; }
@@ -87,6 +93,7 @@ private:
     float mStateTimer = 0.0f;
     float mStrafeDelayTimer = 0.0f;
     float mStrafeSign = 1.0f;
+    bool mForcedRun = false;
     float mHealth = 1.0f;
     bool mNeedsPath = true;
     bool mHasLineOfSight = false;

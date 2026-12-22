@@ -903,12 +903,24 @@ void TestInventoryContainersBarterTravel(const std::filesystem::path &tempDir)
     session.Character().skills[RpgSkillMercantile] = 20.0f;
     session.Character().attributes[RpgAttrLuck] = 40.0f;
     session.Character().attributes[RpgAttrPersonality] = 40.0f;
+    // Pin live merchant stats so the expected EconomySystem price is deterministic.
+    {
+        const std::string merchantRef = session.Dialogue().npcRefEditorId;
+        CHECK(session.ExecuteScriptSource("\"" + merchantRef + "\"->SetDisposition 60\n\"" + merchantRef +
+                                              "\"->SetMercantile 0\n\"" + merchantRef + "\"->SetPersonality 40\n\"" +
+                                              merchantRef + "\"->SetLuck 40\n\"" + merchantRef +
+                                              "\"->SetFatigue 100\n"));
+    }
     BarterContext ctx;
     ctx.disposition = 60;
     ctx.mercantile = 20;
     ctx.luck = 40;
     ctx.personality = 40;
     ctx.fatigueTerm = RpgSystem::FatigueTerm(session.Stats().stamina, session.Stats().maxStamina);
+    ctx.merchantMercantile = 0;
+    ctx.merchantLuck = 40;
+    ctx.merchantPersonality = 40;
+    ctx.merchantFatigueTerm = RpgSystem::FatigueTerm(100.0f, 100.0f);
     const int potionBuyPrice = EconomySystem::BuyPrice(20, ctx);
     CHECK(potionBuyPrice > 0);
     CHECK(session.DialogueBuyPrice("TestPotion") == potionBuyPrice);
@@ -970,9 +982,21 @@ void TestInventoryContainersBarterTravel(const std::filesystem::path &tempDir)
     CHECK(!session.TravelToDestination("NoSuchPlace", &error));
     CHECK(!error.empty());
     CHECK(session.CellEditorId() == "StartCell");
+    session.SetPlayerGold(0);
+    error.clear();
+    CHECK(!session.TravelToDestination("DestCell", &error));
+    CHECK(error.find("gold") != std::string::npos);
+    session.SetPlayerGold(5000);
+    const int travelFare = session.TravelCost("DestCell");
+    const float travelHours = session.TravelHours("DestCell");
+    CHECK(travelFare > 0);
+    CHECK(travelHours > 0.0f);
+    const float hourBeforeTravel = session.GameHour();
     error.clear();
     CHECK(session.TravelToDestination("DestCell", &error));
     CHECK(error.empty());
+    CHECK(session.PlayerGold() == 5000 - travelFare);
+    CHECK_NEAR(session.GameHour(), hourBeforeTravel + travelHours, 0.05f);
     CHECK(session.CellEditorId() == "DestCell");
     CHECK(session.World().cell.editorId == "DestCell");
     CHECK(session.WorldRevision() > revBefore);

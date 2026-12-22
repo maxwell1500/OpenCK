@@ -6,6 +6,7 @@
 #include <SDL_opengl.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -15,11 +16,32 @@
 #include <utility>
 #include <vector>
 
+#ifndef GL_PROGRAM_POINT_SIZE
+#define GL_PROGRAM_POINT_SIZE 0x8642
+#endif
+#ifndef GL_FRAMEBUFFER
+#define GL_FRAMEBUFFER 0x8D40
+#endif
+#ifndef GL_DEPTH_ATTACHMENT
+#define GL_DEPTH_ATTACHMENT 0x8D00
+#endif
+#ifndef GL_FRAMEBUFFER_COMPLETE
+#define GL_FRAMEBUFFER_COMPLETE 0x8CD5
+#endif
+#ifndef GL_DEPTH_COMPONENT24
+#define GL_DEPTH_COMPONENT24 0x81A6
+#endif
+
 namespace openck {
 namespace {
 
 struct GlApi {
 #define OPENCK_GL_FUNCTIONS(X)                                                                                         \
+    X(PFNGLGENFRAMEBUFFERSPROC, glGenFramebuffers)                                                                     \
+    X(PFNGLDELETEFRAMEBUFFERSPROC, glDeleteFramebuffers)                                                               \
+    X(PFNGLBINDFRAMEBUFFERPROC, glBindFramebuffer)                                                                     \
+    X(PFNGLFRAMEBUFFERTEXTURE2DPROC, glFramebufferTexture2D)                                                           \
+    X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, glCheckFramebufferStatus)                                                       \
     X(PFNGLCREATESHADERPROC, glCreateShader)                                                                           \
     X(PFNGLSHADERSOURCEPROC, glShaderSource)                                                                           \
     X(PFNGLCOMPILESHADERPROC, glCompileShader)                                                                         \
@@ -37,6 +59,8 @@ struct GlApi {
     X(PFNGLUNIFORM1IPROC, glUniform1i)                                                                                 \
     X(PFNGLUNIFORM1FPROC, glUniform1f)                                                                                 \
     X(PFNGLUNIFORM3FPROC, glUniform3f)                                                                                 \
+    X(PFNGLUNIFORM1IVPROC, glUniform1iv)                                                                               \
+    X(PFNGLUNIFORM4FVPROC, glUniform4fv)                                                                               \
     X(PFNGLUNIFORMMATRIX4FVPROC, glUniformMatrix4fv)                                                                   \
     X(PFNGLGENVERTEXARRAYSPROC, glGenVertexArrays)                                                                     \
     X(PFNGLBINDVERTEXARRAYPROC, glBindVertexArray)                                                                     \
@@ -100,27 +124,42 @@ Mat4 Perspective(float fovY, float aspect, float nearZ, float farZ)
     return r;
 }
 
-Mat4 ModelMatrix(Vec3 position, Quat q)
+Mat4 OrthoMatrix(float left, float right, float bottom, float top, float nearZ, float farZ)
+{
+    Mat4 r;
+    std::memset(r.m, 0, sizeof(r.m));
+    r.m[0] = 2.0f / (right - left);
+    r.m[5] = 2.0f / (top - bottom);
+    r.m[10] = -2.0f / (farZ - nearZ);
+    r.m[12] = -(right + left) / (right - left);
+    r.m[13] = -(top + bottom) / (top - bottom);
+    r.m[14] = -(farZ + nearZ) / (farZ - nearZ);
+    r.m[15] = 1.0f;
+    return r;
+}
+
+Mat4 ModelMatrix(Vec3 position, Quat q, float scale = 1.0f)
 {
     float len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
     if (len <= 1.0e-8f) {
         q = Quat{};
         len = 1.0f;
     }
+    const float s = std::isfinite(scale) && scale > 0.0f ? scale : 1.0f;
     const float inv = 1.0f / len;
     const float x = q.x * inv, y = q.y * inv, z = q.z * inv, w = q.w * inv;
     Mat4 r;
-    r.m[0] = 1.0f - 2.0f * (y * y + z * z);
-    r.m[1] = 2.0f * (x * y + w * z);
-    r.m[2] = 2.0f * (x * z - w * y);
+    r.m[0] = (1.0f - 2.0f * (y * y + z * z)) * s;
+    r.m[1] = 2.0f * (x * y + w * z) * s;
+    r.m[2] = 2.0f * (x * z - w * y) * s;
     r.m[3] = 0.0f;
-    r.m[4] = 2.0f * (x * y - w * z);
-    r.m[5] = 1.0f - 2.0f * (x * x + z * z);
-    r.m[6] = 2.0f * (y * z + w * x);
+    r.m[4] = 2.0f * (x * y - w * z) * s;
+    r.m[5] = (1.0f - 2.0f * (x * x + z * z)) * s;
+    r.m[6] = 2.0f * (y * z + w * x) * s;
     r.m[7] = 0.0f;
-    r.m[8] = 2.0f * (x * z + w * y);
-    r.m[9] = 2.0f * (y * z - w * x);
-    r.m[10] = 1.0f - 2.0f * (x * x + y * y);
+    r.m[8] = 2.0f * (x * z + w * y) * s;
+    r.m[9] = 2.0f * (y * z - w * x) * s;
+    r.m[10] = (1.0f - 2.0f * (x * x + y * y)) * s;
     r.m[11] = 0.0f;
     r.m[12] = position.x;
     r.m[13] = position.y;
@@ -181,7 +220,7 @@ layout(location = 4) in ivec4 aBoneIndices;
 layout(location = 5) in vec4 aBoneWeights;
 uniform mat4 uModel;
 uniform mat4 uViewProj;
-uniform mat4 uBonePalette[64];
+uniform mat4 uBonePalette[128];
 uniform int uSkinned;
 out vec3 vWorldPos;
 out vec3 vNormal;
@@ -204,6 +243,31 @@ void main() {
 }
 )GLSL";
 
+const char *kShadowVertexShader = R"GLSL(#version 330 core
+layout(location = 0) in vec3 aPos;
+layout(location = 4) in ivec4 aBoneIndices;
+layout(location = 5) in vec4 aBoneWeights;
+uniform mat4 uModel;
+uniform mat4 uLightViewProj;
+uniform mat4 uBonePalette[128];
+uniform int uSkinned;
+void main() {
+    mat4 skinMatrix = mat4(1.0);
+    if (uSkinned != 0) {
+        skinMatrix = uBonePalette[aBoneIndices.x] * aBoneWeights.x +
+                     uBonePalette[aBoneIndices.y] * aBoneWeights.y +
+                     uBonePalette[aBoneIndices.z] * aBoneWeights.z +
+                     uBonePalette[aBoneIndices.w] * aBoneWeights.w;
+    }
+    vec4 world = uModel * (skinMatrix * vec4(aPos, 1.0));
+    gl_Position = uLightViewProj * world;
+}
+)GLSL";
+
+const char *kShadowFragmentShader = R"GLSL(#version 330 core
+void main() {}
+)GLSL";
+
 const char *kLitFragmentShader = R"GLSL(#version 330 core
 in vec3 vWorldPos;
 in vec3 vNormal;
@@ -218,7 +282,16 @@ uniform float uFogStart;
 uniform float uFogEnd;
 uniform sampler2D uDiffuse;
 uniform int uHasDiffuse;
+uniform sampler2D uShadowMap;
+uniform int uShadowEnabled;
+uniform float uShadowTexel;
+uniform mat4 uLightViewProj[3];
+uniform vec3 uShadowSplits;
+uniform int uPointLightCount;
+uniform vec4 uPointLightPosRadius[8];
+uniform vec4 uPointLightColor[8];
 out vec4 fragColor;
+float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 void main() {
     vec3 N = normalize(vNormal);
     if (!gl_FrontFacing) {
@@ -226,12 +299,52 @@ void main() {
     }
     vec4 base = vColor;
     if (uHasDiffuse != 0) {
-        base.rgb *= texture(uDiffuse, vUV).rgb;
+        vec4 texel = texture(uDiffuse, vUV);
+        if (texel.a < 0.33) discard;
+        base.rgb *= texel.rgb;
+        base.a *= texel.a;
     }
     float ndl = max(dot(N, normalize(uSunDir)), 0.0);
     vec3 hemi = mix(vec3(0.55, 0.55, 0.60), vec3(1.0, 1.0, 1.0), N.y * 0.5 + 0.5);
-    vec3 light = uAmbient * hemi + uSunColor * ndl;
+    float shadow = 1.0;
+    if (uShadowEnabled != 0) {
+        // Three cascades packed side-by-side in one depth atlas (1024^2 each).
+        float camDist = distance(vWorldPos, uCameraPos);
+        int cascade = camDist < uShadowSplits.x ? 0 : ((camDist < uShadowSplits.y) ? 1 : 2);
+        if (camDist < uShadowSplits.z) {
+            vec4 clip = uLightViewProj[cascade] * vec4(vWorldPos, 1.0);
+            vec3 sc = clip.xyz / clip.w * 0.5 + 0.5;
+            if (sc.x > 0.0 && sc.x < 1.0 && sc.y > 0.0 && sc.y < 1.0 && sc.z < 1.0) {
+                float bias = 0.0016 + 0.0035 * (1.0 - ndl);
+                float tile = 1.0 / 3.0;
+                float occ = 0.0;
+                for (int x = -1; x <= 1; ++x) {
+                    for (int y = -1; y <= 1; ++y) {
+                        vec2 uv = vec2((sc.x + float(cascade)) * tile + float(x) * uShadowTexel * tile,
+                                       sc.y + float(y) * uShadowTexel);
+                        float depth = texture(uShadowMap, uv).r;
+                        occ += (sc.z - bias > depth) ? 0.0 : 1.0;
+                    }
+                }
+                shadow = occ / 9.0;
+            }
+        }
+    }
+    vec3 light = uAmbient * hemi + uSunColor * ndl * shadow;
     vec3 color = base.rgb * light;
+    for (int i = 0; i < 8; ++i) {
+        if (i >= uPointLightCount) break;
+        vec3 toLight = uPointLightPosRadius[i].xyz - vWorldPos;
+        float ld = length(toLight);
+        float radius = max(uPointLightPosRadius[i].w, 0.001);
+        // Smooth radius window with inverse-square-ish distance falloff (tuned for LHDT radii).
+        float x = clamp(ld / radius, 0.0, 1.0);
+        float x2 = x * x;
+        float window = clamp(1.0 - x2 * x2, 0.0, 1.0);
+        float att = (window * window) / (1.0 + 0.35 * ld * ld);
+        float pndl = max(dot(N, toLight / max(ld, 0.001)), 0.0);
+        color += base.rgb * uPointLightColor[i].rgb * att * (0.25 + 0.75 * pndl);
+    }
     float dist = distance(vWorldPos, uCameraPos);
     float fog = clamp((dist - uFogStart) / max(uFogEnd - uFogStart, 0.001), 0.0, 1.0);
     color = mix(color, uFogColor, fog * fog * (3.0 - 2.0 * fog));
@@ -258,14 +371,122 @@ uniform float uAspect;
 uniform vec3 uSkyZenith;
 uniform vec3 uSkyHorizon;
 uniform vec3 uGroundColor;
+uniform vec3 uSunDir;
+uniform float uDayFactor;
+uniform float uCloudCover;
+uniform float uMoonRed;
 out vec4 fragColor;
+float cloudHash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+float cloudNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = cloudHash(i);
+    float b = cloudHash(i + vec2(1.0, 0.0));
+    float c = cloudHash(i + vec2(0.0, 1.0));
+    float d = cloudHash(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
 void main() {
     vec3 dir = normalize(uCamForward + uCamRight * (vNdc.x * uAspect * uTanHalfFov) +
                          uCamUp * (vNdc.y * uTanHalfFov));
     float up = clamp(dir.y, -1.0, 1.0);
     vec3 sky = mix(uSkyHorizon, uSkyZenith, pow(clamp(up, 0.0, 1.0), 0.55));
+    if (up >= 0.0) {
+        float night = 1.0 - uDayFactor;
+        vec3 sunDir = normalize(uSunDir);
+        float sunAmt = smoothstep(0.9990, 0.9997, dot(dir, sunDir));
+        sky += vec3(1.0, 0.94, 0.80) * sunAmt * smoothstep(-0.08, 0.05, sunDir.y) * 1.8;
+        float moonAmt = smoothstep(0.9992, 0.9997, dot(dir, -sunDir));
+        vec3 moonColor = mix(vec3(0.82, 0.88, 1.0), vec3(0.86, 0.12, 0.10), clamp(uMoonRed, 0.0, 1.0));
+        sky += moonColor * moonAmt * night * 0.9;
+        vec3 cell = floor(dir * 180.0);
+        float h = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+        float star = step(0.9955, h) * clamp(up * 3.0, 0.0, 1.0) * night * (1.0 - uCloudCover);
+        sky += vec3(0.85, 0.90, 1.0) * star * 0.9;
+        if (uCloudCover > 0.01 && up > 0.015) {
+            vec2 p = dir.xz / max(up + 0.18, 0.08) * 1.8 + vec2(0.31, 0.17);
+            float n = cloudNoise(p) * 0.60 + cloudNoise(p * 2.1 + 3.7) * 0.28 +
+                      cloudNoise(p * 4.3 + 8.1) * 0.12;
+            float cover = smoothstep(1.0 - uCloudCover, 1.0 - uCloudCover + 0.35, n);
+            vec3 cloudColor = mix(uSkyHorizon, vec3(0.86, 0.88, 0.92), 0.35) * (0.45 + 0.55 * uDayFactor);
+            float horizonFade = smoothstep(0.015, 0.16, up);
+            sky = mix(sky, cloudColor, cover * 0.78 * horizonFade);
+        }
+    }
     vec3 ground = mix(uSkyHorizon, uGroundColor, clamp(-up * 2.0, 0.0, 1.0));
     fragColor = vec4(up >= 0.0 ? sky : ground, 1.0);
+}
+)GLSL";
+
+const char *kWeatherVertexShader = R"GLSL(#version 330 core
+layout(location = 0) in vec4 aSeed;
+uniform mat4 uViewProj;
+uniform vec3 uCamPos;
+uniform float uTime;
+uniform int uKind;
+uniform float uIntensity;
+out float vAlpha;
+void main() {
+    vec3 box = vec3(18.0, 12.0, 18.0);
+    float phase = aSeed.w;
+    vec3 drift = (uKind == 1) ? vec3(2.2, 0.0, 0.9) : ((uKind >= 3) ? vec3(2.6, 0.0, 1.3) : vec3(3.4, 0.0, 1.7));
+    float fallSpeed = (uKind == 1) ? 19.0 : ((uKind == 3) ? 2.2 : ((uKind == 4) ? 4.5 : 2.4));
+    vec3 local;
+    local.x = mod(aSeed.x * box.x + uTime * drift.x * (0.6 + phase) +
+                      ((uKind >= 3) ? sin(uTime * 0.9 + phase * 21.0) * 0.55 : 0.0), box.x) - box.x * 0.5;
+    local.z = mod(aSeed.z * box.z + uTime * drift.z * (0.5 + 0.7 * phase), box.z) - box.z * 0.5;
+    local.y = mod(aSeed.y * box.y - uTime * fallSpeed * (0.55 + 0.75 * phase), box.y);
+    vec3 world = uCamPos + vec3(local.x, local.y - 3.5, local.z);
+    vec4 clip = uViewProj * vec4(world, 1.0);
+    gl_Position = clip;
+    float size = (uKind == 1) ? (1.5 + 1.5 * phase) : ((uKind >= 3) ? (2.0 + 2.5 * phase) : (2.5 + 4.0 * phase));
+    gl_PointSize = clamp(size * 140.0 / max(clip.w, 0.1), 1.0, 10.0);
+    vAlpha = uIntensity * (0.35 + 0.65 * phase);
+}
+)GLSL";
+
+const char *kWeatherFragmentShader = R"GLSL(#version 330 core
+in float vAlpha;
+uniform vec3 uColor;
+uniform int uKind;
+out vec4 fragColor;
+void main() {
+    vec2 c = gl_PointCoord - vec2(0.5);
+    if (uKind == 1) {
+        if (abs(c.x) > 0.16 || abs(c.y) > 0.5) discard;
+    } else if (dot(c, c) > 0.25) {
+        discard;
+    }
+    fragColor = vec4(uColor, vAlpha * 0.7);
+}
+)GLSL";
+
+const char *kVfxVertexShader = R"GLSL(#version 330 core
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec4 aColor;
+layout(location = 2) in float aSize;
+uniform mat4 uViewProj;
+out vec4 vColor;
+void main() {
+    vec4 clip = uViewProj * vec4(aPos, 1.0);
+    gl_Position = clip;
+    gl_PointSize = clamp(aSize * 260.0 / max(clip.w, 0.1), 1.0, 160.0);
+    vColor = aColor;
+}
+)GLSL";
+
+const char *kVfxFragmentShader = R"GLSL(#version 330 core
+in vec4 vColor;
+out vec4 fragColor;
+void main() {
+    vec2 c = gl_PointCoord * 2.0 - 1.0;
+    float r2 = dot(c, c);
+    if (r2 > 1.0) discard;
+    float glow = (1.0 - r2) * (1.0 - r2);
+    fragColor = vec4(vColor.rgb * glow, vColor.a * glow);
 }
 )GLSL";
 
@@ -306,18 +527,43 @@ void main() {
 struct GlRenderer::Impl {
     GlApi gl;
     unsigned int litProgram = 0;
+    unsigned int shadowProgram = 0;
     unsigned int skyProgram = 0;
     unsigned int waterProgram = 0;
+    unsigned int weatherProgram = 0;
+    unsigned int shadowFbo = 0;
+    unsigned int shadowDepthTex = 0;
+    static constexpr int kShadowSize = 1024;
+    static constexpr int kShadowCascades = 3;
     unsigned int skyVao = 0;
+    unsigned int weatherVao = 0;
+    unsigned int weatherVbo = 0;
+    unsigned int vfxProgram = 0;
+    unsigned int vfxVao = 0;
+    unsigned int vfxVbo = 0;
     unsigned int whiteTexture = 0;
+    uint64_t lastCulledInstances = 0;
+    uint64_t lastShadowCulled = 0;
+    std::vector<size_t> cachedLightIndices;
+    std::vector<float> cachedLightRadii;
+    std::vector<Vec3> cachedLightColors;
+    const void *lightCacheData = nullptr;
+    size_t lightCacheSize = 0;
 
     int uLitModel = -1, uLitViewProj = -1, uLitCameraPos = -1, uLitSunDir = -1, uLitSunColor = -1, uLitAmbient = -1;
     int uLitFogColor = -1, uLitFogStart = -1, uLitFogEnd = -1, uLitDiffuse = -1, uLitHasDiffuse = -1;
     int uLitBones = -1, uLitSkinned = -1;
+    int uLitLightViewProj = -1, uLitShadowMap = -1, uLitShadowEnabled = -1, uLitShadowTexel = -1, uLitShadowSplits = -1;
+    int uShadowModel = -1, uShadowLightViewProj = -1, uShadowBones = -1, uShadowSkinned = -1;
+    int uLitPointCount = -1, uLitPointPosRadius = -1, uLitPointColor = -1;
     int uSkyForward = -1, uSkyRight = -1, uSkyUp = -1, uSkyTanHalfFov = -1, uSkyAspect = -1;
-    int uSkyZenith = -1, uSkyHorizon = -1, uSkyGround = -1;
+    int uSkyZenith = -1, uSkyHorizon = -1, uSkyGround = -1, uSkySunDir = -1, uSkyDayFactor = -1, uSkyCloudCover = -1;
+    int uSkyMoonRed = -1;
     int uWaterViewProj = -1, uWaterCenter = -1, uWaterHalfExtent = -1, uWaterY = -1, uWaterCameraPos = -1;
     int uWaterColor = -1, uWaterFogColor = -1, uWaterFogStart = -1, uWaterFogEnd = -1;
+    int uWeatherViewProj = -1, uWeatherCamPos = -1, uWeatherTime = -1, uWeatherKind = -1, uWeatherIntensity = -1;
+    int uVfxViewProj = -1;
+    int uWeatherColor = -1;
 
     std::unordered_map<std::string, unsigned int> textureCache;
     std::string glVersion;
@@ -492,7 +738,96 @@ bool GlRenderer::Initialize(std::string &error)
         mImpl->skyProgram = 0;
         return false;
     }
+    if (!mImpl->CompileProgram(kWeatherVertexShader, kWeatherFragmentShader, mImpl->weatherProgram, error)) {
+        mImpl->gl.glDeleteProgram(mImpl->litProgram);
+        mImpl->litProgram = 0;
+        mImpl->gl.glDeleteProgram(mImpl->skyProgram);
+        mImpl->skyProgram = 0;
+        mImpl->gl.glDeleteProgram(mImpl->waterProgram);
+        mImpl->waterProgram = 0;
+        return false;
+    }
+    if (!mImpl->CompileProgram(kVfxVertexShader, kVfxFragmentShader, mImpl->vfxProgram, error)) {
+        mImpl->gl.glDeleteProgram(mImpl->litProgram);
+        mImpl->litProgram = 0;
+        mImpl->gl.glDeleteProgram(mImpl->skyProgram);
+        mImpl->skyProgram = 0;
+        mImpl->gl.glDeleteProgram(mImpl->waterProgram);
+        mImpl->waterProgram = 0;
+        mImpl->gl.glDeleteProgram(mImpl->weatherProgram);
+        mImpl->weatherProgram = 0;
+        return false;
+    }
+    if (!mImpl->CompileProgram(kShadowVertexShader, kShadowFragmentShader, mImpl->shadowProgram, error)) {
+        mImpl->gl.glDeleteProgram(mImpl->litProgram);
+        mImpl->litProgram = 0;
+        mImpl->gl.glDeleteProgram(mImpl->skyProgram);
+        mImpl->skyProgram = 0;
+        mImpl->gl.glDeleteProgram(mImpl->waterProgram);
+        mImpl->waterProgram = 0;
+        mImpl->gl.glDeleteProgram(mImpl->weatherProgram);
+        mImpl->weatherProgram = 0;
+        return false;
+    }
+    {
+        glGenTextures(1, &mImpl->shadowDepthTex);
+        glBindTexture(GL_TEXTURE_2D, mImpl->shadowDepthTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, GlRenderer::Impl::kShadowSize * GlRenderer::Impl::kShadowCascades,
+                     GlRenderer::Impl::kShadowSize, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        mImpl->gl.glGenFramebuffers(1, &mImpl->shadowFbo);
+        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->shadowFbo);
+        mImpl->gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D,
+                                         mImpl->shadowDepthTex, 0);
+        glDrawBuffer(GL_NONE);
+        glReadBuffer(GL_NONE);
+        const GLenum status = mImpl->gl.glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
+            error = "shadow framebuffer incomplete";
+            return false;
+        }
+    }
     mImpl->gl.glGenVertexArrays(1, &mImpl->skyVao);
+    mImpl->gl.glGenVertexArrays(1, &mImpl->weatherVao);
+    mImpl->gl.glGenBuffers(1, &mImpl->weatherVbo);
+    mImpl->gl.glGenVertexArrays(1, &mImpl->vfxVao);
+    mImpl->gl.glGenBuffers(1, &mImpl->vfxVbo);
+    {
+        mImpl->gl.glBindVertexArray(mImpl->vfxVao);
+        mImpl->gl.glBindBuffer(GL_ARRAY_BUFFER, mImpl->vfxVbo);
+        mImpl->gl.glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(8 * sizeof(float)), nullptr, GL_DYNAMIC_DRAW);
+        mImpl->gl.glEnableVertexAttribArray(0);
+        mImpl->gl.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float),
+                                        reinterpret_cast<const void *>(0));
+        mImpl->gl.glEnableVertexAttribArray(1);
+        mImpl->gl.glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 8 * sizeof(float),
+                                        reinterpret_cast<const void *>(3 * sizeof(float)));
+        mImpl->gl.glEnableVertexAttribArray(2);
+        mImpl->gl.glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, 8 * sizeof(float),
+                                        reinterpret_cast<const void *>(7 * sizeof(float)));
+        mImpl->gl.glBindVertexArray(0);
+    }
+    {
+        std::vector<float> seeds;
+        seeds.reserve(900 * 4);
+        uint32_t state = 0x1234567u;
+        for (int i = 0; i < 900 * 4; ++i) {
+            state = state * 1664525u + 1013904223u;
+            seeds.push_back(static_cast<float>((state >> 8) & 0xffffu) / 65535.0f);
+        }
+        mImpl->gl.glBindVertexArray(mImpl->weatherVao);
+        mImpl->gl.glBindBuffer(GL_ARRAY_BUFFER, mImpl->weatherVbo);
+        mImpl->gl.glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(seeds.size() * sizeof(float)), seeds.data(), GL_STATIC_DRAW);
+        mImpl->gl.glEnableVertexAttribArray(0);
+        mImpl->gl.glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 16, reinterpret_cast<const void *>(0));
+        mImpl->gl.glBindVertexArray(0);
+        mImpl->gl.glBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
 
     mImpl->uLitModel = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uModel");
     mImpl->uLitViewProj = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uViewProj");
@@ -507,6 +842,18 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitHasDiffuse = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasDiffuse");
     mImpl->uLitBones = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBonePalette[0]");
     mImpl->uLitSkinned = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSkinned");
+    mImpl->uLitLightViewProj = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLightViewProj[0]");
+    mImpl->uLitShadowMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowMap");
+    mImpl->uLitShadowEnabled = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowEnabled");
+    mImpl->uLitShadowTexel = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowTexel");
+    mImpl->uLitShadowSplits = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowSplits");
+    mImpl->uShadowModel = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uModel");
+    mImpl->uShadowLightViewProj = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uLightViewProj");
+    mImpl->uShadowBones = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uBonePalette[0]");
+    mImpl->uShadowSkinned = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uSkinned");
+    mImpl->uLitPointCount = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uPointLightCount");
+    mImpl->uLitPointPosRadius = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uPointLightPosRadius[0]");
+    mImpl->uLitPointColor = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uPointLightColor[0]");
     mImpl->uSkyForward = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uCamForward");
     mImpl->uSkyRight = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uCamRight");
     mImpl->uSkyUp = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uCamUp");
@@ -515,6 +862,10 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uSkyZenith = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uSkyZenith");
     mImpl->uSkyHorizon = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uSkyHorizon");
     mImpl->uSkyGround = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uSkyGround");
+    mImpl->uSkySunDir = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uSunDir");
+    mImpl->uSkyDayFactor = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uDayFactor");
+    mImpl->uSkyCloudCover = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uCloudCover");
+    mImpl->uSkyMoonRed = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uMoonRed");
     mImpl->uWaterViewProj = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uViewProj");
     mImpl->uWaterCenter = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uCenter");
     mImpl->uWaterHalfExtent = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uHalfExtent");
@@ -524,6 +875,13 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uWaterFogColor = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uFogColor");
     mImpl->uWaterFogStart = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uFogStart");
     mImpl->uWaterFogEnd = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uFogEnd");
+    mImpl->uWeatherViewProj = mImpl->gl.glGetUniformLocation(mImpl->weatherProgram, "uViewProj");
+    mImpl->uWeatherCamPos = mImpl->gl.glGetUniformLocation(mImpl->weatherProgram, "uCamPos");
+    mImpl->uWeatherTime = mImpl->gl.glGetUniformLocation(mImpl->weatherProgram, "uTime");
+    mImpl->uWeatherKind = mImpl->gl.glGetUniformLocation(mImpl->weatherProgram, "uKind");
+    mImpl->uWeatherIntensity = mImpl->gl.glGetUniformLocation(mImpl->weatherProgram, "uIntensity");
+    mImpl->uVfxViewProj = mImpl->gl.glGetUniformLocation(mImpl->vfxProgram, "uViewProj");
+    mImpl->uWeatherColor = mImpl->gl.glGetUniformLocation(mImpl->weatherProgram, "uColor");
 
     // 1x1 white texture for untextured ranges.
     const uint8_t white[4] = {255, 255, 255, 255};
@@ -560,6 +918,14 @@ void GlRenderer::Shutdown()
         mImpl->gl.glDeleteVertexArrays(1, &mImpl->skyVao);
         mImpl->skyVao = 0;
     }
+    if (mImpl->weatherVao != 0) {
+        mImpl->gl.glDeleteVertexArrays(1, &mImpl->weatherVao);
+        mImpl->weatherVao = 0;
+    }
+    if (mImpl->weatherVbo != 0) {
+        mImpl->gl.glDeleteBuffers(1, &mImpl->weatherVbo);
+        mImpl->weatherVbo = 0;
+    }
     if (mImpl->litProgram != 0) {
         mImpl->gl.glDeleteProgram(mImpl->litProgram);
         mImpl->litProgram = 0;
@@ -571,6 +937,34 @@ void GlRenderer::Shutdown()
     if (mImpl->waterProgram != 0) {
         mImpl->gl.glDeleteProgram(mImpl->waterProgram);
         mImpl->waterProgram = 0;
+    }
+    if (mImpl->vfxProgram != 0) {
+        mImpl->gl.glDeleteProgram(mImpl->vfxProgram);
+        mImpl->vfxProgram = 0;
+    }
+    if (mImpl->vfxVbo != 0) {
+        mImpl->gl.glDeleteBuffers(1, &mImpl->vfxVbo);
+        mImpl->vfxVbo = 0;
+    }
+    if (mImpl->vfxVao != 0) {
+        mImpl->gl.glDeleteVertexArrays(1, &mImpl->vfxVao);
+        mImpl->vfxVao = 0;
+    }
+    if (mImpl->weatherProgram != 0) {
+        mImpl->gl.glDeleteProgram(mImpl->weatherProgram);
+        mImpl->weatherProgram = 0;
+    }
+    if (mImpl->shadowProgram != 0) {
+        mImpl->gl.glDeleteProgram(mImpl->shadowProgram);
+        mImpl->shadowProgram = 0;
+    }
+    if (mImpl->shadowFbo != 0) {
+        mImpl->gl.glDeleteFramebuffers(1, &mImpl->shadowFbo);
+        mImpl->shadowFbo = 0;
+    }
+    if (mImpl->shadowDepthTex != 0) {
+        glDeleteTextures(1, &mImpl->shadowDepthTex);
+        mImpl->shadowDepthTex = 0;
     }
     mImpl->initialized = false;
 }
@@ -592,6 +986,27 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
     if (model.vertices.size() > size_t(std::numeric_limits<uint32_t>::max())) {
         error = "model vertex buffer too large";
         return false;
+    }
+    {
+        Vec3 minP{model.vertices[0].px, model.vertices[0].py, model.vertices[0].pz};
+        Vec3 maxP = minP;
+        for (const NifVertex &v : model.vertices) {
+            minP.x = std::min(minP.x, v.px);
+            minP.y = std::min(minP.y, v.py);
+            minP.z = std::min(minP.z, v.pz);
+            maxP.x = std::max(maxP.x, v.px);
+            maxP.y = std::max(maxP.y, v.py);
+            maxP.z = std::max(maxP.z, v.pz);
+        }
+        out.boundsCenter = {(minP.x + maxP.x) * 0.5f, (minP.y + maxP.y) * 0.5f, (minP.z + maxP.z) * 0.5f};
+        float maxDistSq = 0.0f;
+        for (const NifVertex &v : model.vertices) {
+            const float dx = v.px - out.boundsCenter.x;
+            const float dy = v.py - out.boundsCenter.y;
+            const float dz = v.pz - out.boundsCenter.z;
+            maxDistSq = std::max(maxDistSq, dx * dx + dy * dy + dz * dz);
+        }
+        out.boundsRadius = std::sqrt(maxDistSq);
     }
 
     mImpl->gl.glGenVertexArrays(1, &out.vao);
@@ -671,7 +1086,7 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
             return false;
         }
     }
-    constexpr int kMaxBones = 64;
+    constexpr int kMaxBones = 128;
     std::vector<SkinnedVertex> sanitized = vertices;
     int maxBoneIndex = -1;
     for (SkinnedVertex &v : sanitized) {
@@ -683,7 +1098,7 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
                 v.boneIndices[k] = 0;
             } else {
                 if (v.boneIndices[k] >= static_cast<uint32_t>(kMaxBones)) {
-                    error = "skinned vertex bone index out of range (max 64 bones)";
+                    error = "skinned vertex bone index out of range (max 128 bones)";
                     return false;
                 }
                 maxBoneIndex = std::max(maxBoneIndex, static_cast<int>(v.boneIndices[k]));
@@ -748,6 +1163,17 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
     return true;
 }
 
+bool GlRenderer::UpdateSkinnedMeshVertices(RenderMesh &mesh, const std::vector<SkinnedVertex> &vertices)
+{
+    if (!mImpl || !mImpl->initialized || mesh.vbo == 0 || vertices.empty())
+        return false;
+    mImpl->gl.glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
+    mImpl->gl.glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(vertices.size() * sizeof(SkinnedVertex)), vertices.data(),
+                           GL_DYNAMIC_DRAW);
+    mImpl->gl.glBindBuffer(GL_ARRAY_BUFFER, 0);
+    return true;
+}
+
 void GlRenderer::DestroyMesh(RenderMesh &mesh)
 {
     if (!mImpl || !mImpl->initialized) {
@@ -765,47 +1191,183 @@ void GlRenderer::DestroyMesh(RenderMesh &mesh)
 
 void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMesh> &meshes, const RenderCamera &camera,
                              int width, int height, const std::vector<SkinnedDraw> &skinnedDraws,
-                             const RenderEnvironment *environment)
+                             const RenderEnvironment *environment, float timeSeconds,
+                             const std::vector<RenderVfxParticle> &vfxParticles)
 {
     if (!mImpl->initialized || width <= 0 || height <= 0)
         return;
     const RenderEnvironment env = environment != nullptr ? *environment : RenderEnvironment{};
+    const Vec3 sunDir = Normalize(env.sunDirection);
     const float aspect = height > 0 ? float(width) / float(height) : 1.0f;
     const float fovY = camera.fovY;
     const Vec3 forward = ForwardFromYawPitch(camera.yaw, camera.pitch);
     const Vec3 right = RightFromYaw(camera.yaw);
     const Vec3 up = Normalize(Cross(right, forward));
 
+    const bool exteriorCell = world.cell.exterior;
+    const Mat4 mainView = ViewMatrix(camera.eye, forward, right, up);
+    const Mat4 mainProj = Perspective(fovY, aspect, 0.05f, 200.0f);
+    const Mat4 mainViewProj = MulMat(mainProj, mainView);
+    const FrustumPlanes mainFrustum = ExtractFrustumPlanes(mainViewProj.m);
+    mImpl->lastCulledInstances = 0;
+    mImpl->lastShadowCulled = 0;
+    auto rotateByQuat = [](Vec3 v, Quat q) {
+        const float len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+        if (len <= 1.0e-8f)
+            return v;
+        const float inv = 1.0f / len;
+        const float x = q.x * inv, y = q.y * inv, z = q.z * inv, w = q.w * inv;
+        const Vec3 uv{y * v.z - z * v.y, z * v.x - x * v.z, x * v.y - y * v.x};
+        const Vec3 uuv{y * uv.z - z * uv.y, z * uv.x - x * uv.z, x * uv.y - y * uv.x};
+        return Vec3{v.x + 2.0f * (w * uv.x + uuv.x), v.y + 2.0f * (w * uv.y + uuv.y),
+                    v.z + 2.0f * (w * uv.z + uuv.z)};
+    };
+    auto instanceSphere = [&](const GameInstance &inst, const RenderMesh &mesh, Vec3 &center, float &radius) {
+        const float scale = (std::isfinite(inst.scale) && inst.scale > 0.0f) ? inst.scale : 1.0f;
+        const Vec3 offset = rotateByQuat(mesh.boundsCenter, inst.rotation);
+        center = {inst.position.x + offset.x * scale, inst.position.y + offset.y * scale,
+                  inst.position.z + offset.z * scale};
+        radius = std::max(0.05f, mesh.boundsRadius * scale);
+    };
     glViewport(0, 0, width, height);
-    glClearColor(env.fogColor.x, env.fogColor.y, env.fogColor.z, 1.0f);
+    if (exteriorCell)
+        glClearColor(env.fogColor.x, env.fogColor.y, env.fogColor.z, 1.0f);
+    else
+        glClearColor(0.02f, 0.02f, 0.025f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    // Sky gradient.
-    glDisable(GL_DEPTH_TEST);
-    glDepthMask(GL_FALSE);
-    mImpl->gl.glUseProgram(mImpl->skyProgram);
-    mImpl->gl.glUniform3f(mImpl->uSkyForward, forward.x, forward.y, forward.z);
-    mImpl->gl.glUniform3f(mImpl->uSkyRight, right.x, right.y, right.z);
-    mImpl->gl.glUniform3f(mImpl->uSkyUp, up.x, up.y, up.z);
-    mImpl->gl.glUniform1f(mImpl->uSkyTanHalfFov, std::tan(fovY * 0.5f));
-    mImpl->gl.glUniform1f(mImpl->uSkyAspect, aspect);
-    mImpl->gl.glUniform3f(mImpl->uSkyZenith, env.skyZenith.x, env.skyZenith.y, env.skyZenith.z);
-    mImpl->gl.glUniform3f(mImpl->uSkyHorizon, env.skyHorizon.x, env.skyHorizon.y, env.skyHorizon.z);
-    mImpl->gl.glUniform3f(mImpl->uSkyGround, env.groundColor.x, env.groundColor.y, env.groundColor.z);
-    mImpl->gl.glBindVertexArray(mImpl->skyVao);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+    // Sky gradient: exterior only; interior cells must never show outdoor sky through gaps.
+    if (exteriorCell) {
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        mImpl->gl.glUseProgram(mImpl->skyProgram);
+        mImpl->gl.glUniform3f(mImpl->uSkyForward, forward.x, forward.y, forward.z);
+        mImpl->gl.glUniform3f(mImpl->uSkyRight, right.x, right.y, right.z);
+        mImpl->gl.glUniform3f(mImpl->uSkyUp, up.x, up.y, up.z);
+        mImpl->gl.glUniform1f(mImpl->uSkyTanHalfFov, std::tan(fovY * 0.5f));
+        mImpl->gl.glUniform1f(mImpl->uSkyAspect, aspect);
+        mImpl->gl.glUniform3f(mImpl->uSkyZenith, env.skyZenith.x, env.skyZenith.y, env.skyZenith.z);
+        mImpl->gl.glUniform3f(mImpl->uSkyHorizon, env.skyHorizon.x, env.skyHorizon.y, env.skyHorizon.z);
+        mImpl->gl.glUniform3f(mImpl->uSkyGround, env.groundColor.x, env.groundColor.y, env.groundColor.z);
+        mImpl->gl.glUniform3f(mImpl->uSkySunDir, env.sunDirection.x, env.sunDirection.y, env.sunDirection.z);
+        mImpl->gl.glUniform1f(mImpl->uSkyDayFactor, std::clamp((env.sunDirection.y + 0.08f) / 0.30f, 0.0f, 1.0f));
+        mImpl->gl.glUniform1f(mImpl->uSkyCloudCover, std::clamp(env.cloudCover, 0.0f, 1.0f));
+        mImpl->gl.glUniform1f(mImpl->uSkyMoonRed, env.moonRed ? 1.0f : 0.0f);
+        mImpl->gl.glBindVertexArray(mImpl->skyVao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+
+    // Cascaded directional sun shadow pass (3 cascades packed in a 3072x1024 depth atlas, PCF in lit shader).
+    Mat4 shadowLightViewProj[3];
+    const float shadowSplits[3] = {8.0f, 22.0f, 60.0f};
+    bool shadowEnabled = false;
+    if (mImpl->shadowFbo != 0 && mImpl->shadowDepthTex != 0 && sunDir.y > 0.03f) {
+        const Vec3 lightForward{-sunDir.x, -sunDir.y, -sunDir.z};
+        Vec3 lightRight = Cross(lightForward, {0.0f, 1.0f, 0.0f});
+        const float lightRightLen =
+            std::sqrt(lightRight.x * lightRight.x + lightRight.y * lightRight.y + lightRight.z * lightRight.z);
+        lightRight = lightRightLen < 1.0e-4f
+                         ? Vec3{1.0f, 0.0f, 0.0f}
+                         : Vec3{lightRight.x / lightRightLen, lightRight.y / lightRightLen,
+                                lightRight.z / lightRightLen};
+        const Vec3 lightUp = Normalize(Cross(lightRight, lightForward));
+        const float cascadeHalfExtent[3] = {6.0f, 15.0f, 34.0f};
+        const float cascadeCenterDist[3] = {4.0f, 15.0f, 41.0f};
+        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->shadowFbo);
+        glDepthMask(GL_TRUE);
+        glEnable(GL_DEPTH_TEST);
+        glDisable(GL_BLEND);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(2.0f, 4.0f);
+        mImpl->gl.glUseProgram(mImpl->shadowProgram);
+        for (int cascade = 0; cascade < Impl::kShadowCascades; ++cascade) {
+            const float texelWorld = 2.0f * cascadeHalfExtent[cascade] / float(Impl::kShadowSize);
+            const float rawX = camera.eye.x + forward.x * cascadeCenterDist[cascade];
+            const float rawY = camera.eye.y + forward.y * cascadeCenterDist[cascade];
+            const float rawZ = camera.eye.z + forward.z * cascadeCenterDist[cascade];
+            const Vec3 shadowCenter{std::round(rawX / texelWorld) * texelWorld,
+                                    std::round(rawY / texelWorld) * texelWorld,
+                                    std::round(rawZ / texelWorld) * texelWorld};
+            const Vec3 lightEye{shadowCenter.x + sunDir.x * 80.0f, shadowCenter.y + sunDir.y * 80.0f,
+                                shadowCenter.z + sunDir.z * 80.0f};
+            const Mat4 lightView = ViewMatrix(lightEye, lightForward, lightRight, lightUp);
+            const Mat4 lightProj = OrthoMatrix(-cascadeHalfExtent[cascade], cascadeHalfExtent[cascade],
+                                               -cascadeHalfExtent[cascade], cascadeHalfExtent[cascade], 1.0f, 180.0f);
+            shadowLightViewProj[cascade] = MulMat(lightProj, lightView);
+            const FrustumPlanes lightFrustum = ExtractFrustumPlanes(shadowLightViewProj[cascade].m);
+            glViewport(cascade * Impl::kShadowSize, 0, Impl::kShadowSize, Impl::kShadowSize);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            mImpl->gl.glUniformMatrix4fv(mImpl->uShadowLightViewProj, 1, GL_FALSE, shadowLightViewProj[cascade].m);
+            mImpl->gl.glUniform1i(mImpl->uShadowSkinned, 0);
+            for (const GameInstance &inst : world.cell.instances) {
+                if (inst.collected || inst.disabled || inst.modelIndex >= meshes.size() || inst.assembledCharacter)
+                    continue;
+                const RenderMesh &mesh = meshes[inst.modelIndex];
+                if (mesh.vao == 0 || mesh.skinned)
+                    continue;
+                if (mesh.boundsRadius > 0.0f) {
+                    Vec3 center{};
+                    float radius = 0.0f;
+                    instanceSphere(inst, mesh, center, radius);
+                    if (!FrustumIntersectsSphere(lightFrustum, center.x, center.y, center.z, radius)) {
+                        ++mImpl->lastShadowCulled;
+                        continue;
+                    }
+                }
+                const Mat4 model = ModelMatrix(inst.position, inst.rotation, inst.scale);
+                mImpl->gl.glUniformMatrix4fv(mImpl->uShadowModel, 1, GL_FALSE, model.m);
+                mImpl->gl.glBindVertexArray(mesh.vao);
+                for (const RenderMesh::Range &range : mesh.ranges) {
+                    glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
+                                   reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
+                }
+            }
+            constexpr size_t kMaxBones = 128;
+            for (const SkinnedDraw &draw : skinnedDraws) {
+                if (draw.viewModel)
+                    continue;
+                if (draw.mesh == nullptr || draw.mesh->vao == 0 || !draw.mesh->skinned)
+                    continue;
+                if (draw.bonePalette.empty() || draw.bonePalette.size() > kMaxBones ||
+                    draw.mesh->maxBoneIndex < 0 || static_cast<size_t>(draw.mesh->maxBoneIndex) >= draw.bonePalette.size())
+                    continue;
+                const Mat4 model = ModelMatrix(draw.position, draw.rotation, draw.scale);
+                mImpl->gl.glUniformMatrix4fv(mImpl->uShadowModel, 1, GL_FALSE, model.m);
+                mImpl->gl.glUniformMatrix4fv(mImpl->uShadowBones, GLsizei(draw.bonePalette.size()), GL_FALSE,
+                                             &draw.bonePalette[0].m[0]);
+                mImpl->gl.glUniform1i(mImpl->uShadowSkinned, 1);
+                mImpl->gl.glBindVertexArray(draw.mesh->vao);
+                for (const RenderMesh::Range &range : draw.mesh->ranges) {
+                    glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
+                                   reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
+                }
+            }
+        }
+        mImpl->gl.glUniform1i(mImpl->uShadowSkinned, 0);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, width, height);
+        shadowEnabled = true;
+    }
 
     // Opaque lit scene.
     glDepthMask(GL_TRUE);
     glEnable(GL_DEPTH_TEST);
-    const Mat4 view = ViewMatrix(camera.eye, forward, right, up);
-    const Mat4 proj = Perspective(fovY, aspect, 0.05f, 200.0f);
-    const Mat4 viewProj = MulMat(proj, view);
+    const Mat4 &viewProj = mainViewProj;
 
     mImpl->gl.glUseProgram(mImpl->litProgram);
     mImpl->gl.glUniformMatrix4fv(mImpl->uLitViewProj, 1, GL_FALSE, viewProj.m);
+    mImpl->gl.glUniformMatrix4fv(mImpl->uLitLightViewProj, Impl::kShadowCascades, GL_FALSE, shadowLightViewProj[0].m);
+    mImpl->gl.glUniform3f(mImpl->uLitShadowSplits, shadowSplits[0], shadowSplits[1], shadowSplits[2]);
+    mImpl->gl.glUniform1i(mImpl->uLitShadowMap, 1);
+    mImpl->gl.glUniform1i(mImpl->uLitShadowEnabled, shadowEnabled ? 1 : 0);
+    mImpl->gl.glUniform1f(mImpl->uLitShadowTexel, 1.0f / float(Impl::kShadowSize));
+    if (mImpl->shadowDepthTex != 0) {
+        mImpl->gl.glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, mImpl->shadowDepthTex);
+        mImpl->gl.glActiveTexture(GL_TEXTURE0);
+    }
     mImpl->gl.glUniform3f(mImpl->uLitCameraPos, camera.eye.x, camera.eye.y, camera.eye.z);
-    const Vec3 sunDir = Normalize(env.sunDirection);
     mImpl->gl.glUniform3f(mImpl->uLitSunDir, sunDir.x, sunDir.y, sunDir.z);
     mImpl->gl.glUniform3f(mImpl->uLitSunColor, env.sunColor.x, env.sunColor.y, env.sunColor.z);
     mImpl->gl.glUniform3f(mImpl->uLitAmbient, env.ambient.x, env.ambient.y, env.ambient.z);
@@ -815,6 +1377,89 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     mImpl->gl.glUniform1i(mImpl->uLitDiffuse, 0);
     mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
     mImpl->gl.glActiveTexture(GL_TEXTURE0);
+
+    // Nearest LIGH fixtures as forward-lit point lights (radius/color from LHDT).
+    struct PointLightCandidate {
+        float distSq = 0.0f;
+        Vec3 position{};
+        float radius = 4.0f;
+        Vec3 color{1.0f, 0.85f, 0.65f};
+    };
+    const auto &lightInstances = world.cell.instances;
+    bool rebuildLights = mImpl->lightCacheData != lightInstances.data() ||
+                         mImpl->lightCacheSize != lightInstances.size();
+    if (!rebuildLights) {
+        for (size_t idx : mImpl->cachedLightIndices) {
+            if (idx >= lightInstances.size() || lightInstances[idx].baseType != "LIGH") {
+                rebuildLights = true;
+                break;
+            }
+        }
+    }
+    if (rebuildLights) {
+        mImpl->cachedLightIndices.clear();
+        mImpl->cachedLightRadii.clear();
+        mImpl->cachedLightColors.clear();
+        for (size_t i = 0; i < lightInstances.size(); ++i) {
+            const GameInstance &inst = lightInstances[i];
+            if (inst.baseType != "LIGH")
+                continue;
+            float radius = 4.0f;
+            Vec3 color{1.0f, 0.85f, 0.65f};
+            const EsmObject *base = world.esm.FindObjectByEditorId(inst.baseEditorId);
+            if (base != nullptr && base->type == "LIGH" && base->light.present) {
+                radius = std::clamp(static_cast<float>(base->light.radius) * 0.01f, 0.75f, 25.0f);
+                const uint32_t packed = base->light.color;
+                color = {std::min(1.5f, float(packed & 0xffu) / 210.0f),
+                         std::min(1.5f, float((packed >> 8) & 0xffu) / 210.0f),
+                         std::min(1.5f, float((packed >> 16) & 0xffu) / 210.0f)};
+            }
+            mImpl->cachedLightIndices.push_back(i);
+            mImpl->cachedLightRadii.push_back(radius);
+            mImpl->cachedLightColors.push_back(color);
+        }
+        mImpl->lightCacheData = lightInstances.data();
+        mImpl->lightCacheSize = lightInstances.size();
+    }
+    std::vector<PointLightCandidate> lightCandidates;
+    for (size_t lightSlot = 0; lightSlot < mImpl->cachedLightIndices.size(); ++lightSlot) {
+        const GameInstance &inst = lightInstances[mImpl->cachedLightIndices[lightSlot]];
+        if (inst.collected || inst.disabled)
+            continue;
+        PointLightCandidate candidate;
+        candidate.radius = mImpl->cachedLightRadii[lightSlot];
+        candidate.color = mImpl->cachedLightColors[lightSlot];
+        candidate.position = {inst.position.x, inst.position.y + 0.3f, inst.position.z};
+        const float dx = candidate.position.x - camera.eye.x;
+        const float dy = candidate.position.y - camera.eye.y;
+        const float dz = candidate.position.z - camera.eye.z;
+        candidate.distSq = dx * dx + dy * dy + dz * dz;
+        const float range = candidate.radius + 28.0f;
+        if (candidate.distSq > range * range)
+            continue;
+        lightCandidates.push_back(candidate);
+    }
+    std::sort(lightCandidates.begin(), lightCandidates.end(),
+              [](const PointLightCandidate &a, const PointLightCandidate &b) { return a.distSq < b.distSq; });
+    const int pointLightCount = static_cast<int>(std::min<size_t>(8, lightCandidates.size()));
+    float pointPosRadius[8 * 4] = {};
+    float pointColors[8 * 4] = {};
+    for (int i = 0; i < pointLightCount; ++i) {
+        const PointLightCandidate &light = lightCandidates[static_cast<size_t>(i)];
+        pointPosRadius[i * 4 + 0] = light.position.x;
+        pointPosRadius[i * 4 + 1] = light.position.y;
+        pointPosRadius[i * 4 + 2] = light.position.z;
+        pointPosRadius[i * 4 + 3] = light.radius;
+        pointColors[i * 4 + 0] = light.color.x;
+        pointColors[i * 4 + 1] = light.color.y;
+        pointColors[i * 4 + 2] = light.color.z;
+        pointColors[i * 4 + 3] = 1.0f;
+    }
+    mImpl->gl.glUniform1i(mImpl->uLitPointCount, pointLightCount);
+    if (pointLightCount > 0) {
+        mImpl->gl.glUniform4fv(mImpl->uLitPointPosRadius, pointLightCount, pointPosRadius);
+        mImpl->gl.glUniform4fv(mImpl->uLitPointColor, pointLightCount, pointColors);
+    }
 
     auto drawMeshRanges = [&](const RenderMesh &mesh) {
         for (const RenderMesh::Range &range : mesh.ranges) {
@@ -831,25 +1476,34 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     };
 
     for (const GameInstance &inst : world.cell.instances) {
-        if (inst.collected || inst.modelIndex >= meshes.size() || inst.assembledCharacter)
+        if (inst.collected || inst.disabled || inst.modelIndex >= meshes.size() || inst.assembledCharacter)
             continue;
         const RenderMesh &mesh = meshes[inst.modelIndex];
         if (mesh.vao == 0 || mesh.skinned)
             continue;
-        const Mat4 model = ModelMatrix(inst.position, inst.rotation);
+        if (mesh.boundsRadius > 0.0f) {
+            Vec3 center{};
+            float radius = 0.0f;
+            instanceSphere(inst, mesh, center, radius);
+            if (!FrustumIntersectsSphere(mainFrustum, center.x, center.y, center.z, radius)) {
+                ++mImpl->lastCulledInstances;
+                continue;
+            }
+        }
+        const Mat4 model = ModelMatrix(inst.position, inst.rotation, inst.scale);
         mImpl->gl.glUniformMatrix4fv(mImpl->uLitModel, 1, GL_FALSE, model.m);
         mImpl->gl.glBindVertexArray(mesh.vao);
         drawMeshRanges(mesh);
     }
 
-    constexpr size_t kMaxBones = 64;
+    constexpr size_t kMaxBones = 128;
     for (const SkinnedDraw &draw : skinnedDraws) {
         if (draw.mesh == nullptr || draw.mesh->vao == 0 || !draw.mesh->skinned)
             continue;
         if (draw.bonePalette.empty() || draw.bonePalette.size() > kMaxBones || draw.mesh->maxBoneIndex < 0 ||
             static_cast<size_t>(draw.mesh->maxBoneIndex) >= draw.bonePalette.size())
             continue;
-        const Mat4 model = ModelMatrix(draw.position, draw.rotation);
+        const Mat4 model = ModelMatrix(draw.position, draw.rotation, draw.scale);
         mImpl->gl.glUniformMatrix4fv(mImpl->uLitModel, 1, GL_FALSE, model.m);
         mImpl->gl.glUniformMatrix4fv(mImpl->uLitBones, GLsizei(draw.bonePalette.size()), GL_FALSE,
                                      &draw.bonePalette[0].m[0]);
@@ -859,7 +1513,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     }
     mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
 
-    if (world.hasWater) {
+    if (exteriorCell && world.hasWater) {
         // Exterior sea level: game z = 0 -> engine y = 0, depth-tested against terrain and refs.
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -868,7 +1522,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         mImpl->gl.glUniformMatrix4fv(mImpl->uWaterViewProj, 1, GL_FALSE, viewProj.m);
         mImpl->gl.glUniform3f(mImpl->uWaterCenter, camera.eye.x, 0.0f, camera.eye.z);
         mImpl->gl.glUniform1f(mImpl->uWaterHalfExtent, 2048.0f);
-        mImpl->gl.glUniform1f(mImpl->uWaterY, 0.0f);
+        mImpl->gl.glUniform1f(mImpl->uWaterY, world.waterLevel);
         mImpl->gl.glUniform3f(mImpl->uWaterCameraPos, camera.eye.x, camera.eye.y, camera.eye.z);
         mImpl->gl.glUniform3f(mImpl->uWaterColor, env.waterColor.x, env.waterColor.y, env.waterColor.z);
         mImpl->gl.glUniform3f(mImpl->uWaterFogColor, env.fogColor.x, env.fogColor.y, env.fogColor.z);
@@ -880,6 +1534,57 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         glDisable(GL_BLEND);
     }
 
+    if (exteriorCell && env.weatherKind != 0 && env.weatherIntensity > 0.0f) {
+        mImpl->gl.glUseProgram(mImpl->weatherProgram);
+        mImpl->gl.glUniformMatrix4fv(mImpl->uWeatherViewProj, 1, GL_FALSE, viewProj.m);
+        mImpl->gl.glUniform3f(mImpl->uWeatherCamPos, camera.eye.x, camera.eye.y, camera.eye.z);
+        mImpl->gl.glUniform1f(mImpl->uWeatherTime, timeSeconds);
+        mImpl->gl.glUniform1i(mImpl->uWeatherKind, env.weatherKind);
+        mImpl->gl.glUniform1f(mImpl->uWeatherIntensity, env.weatherIntensity);
+        mImpl->gl.glUniform3f(mImpl->uWeatherColor, env.weatherColor.x, env.weatherColor.y, env.weatherColor.z);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_FALSE);
+        glEnable(GL_PROGRAM_POINT_SIZE);
+        mImpl->gl.glBindVertexArray(mImpl->weatherVao);
+        glDrawArrays(GL_POINTS, 0, 900);
+        glDisable(GL_PROGRAM_POINT_SIZE);
+        glDepthMask(GL_TRUE);
+        glDisable(GL_BLEND);
+    }
+
+    if (!vfxParticles.empty() && mImpl->vfxProgram != 0 && mImpl->vfxVao != 0) {
+        // World-space additive glow particles for combat/spell VFX.
+        std::vector<float> data;
+        data.reserve(vfxParticles.size() * 8);
+        for (const RenderVfxParticle &p : vfxParticles) {
+            data.push_back(p.position.x);
+            data.push_back(p.position.y);
+            data.push_back(p.position.z);
+            data.push_back(p.r);
+            data.push_back(p.g);
+            data.push_back(p.b);
+            data.push_back(p.a);
+            data.push_back(p.size);
+        }
+        mImpl->gl.glUseProgram(mImpl->vfxProgram);
+        mImpl->gl.glUniformMatrix4fv(mImpl->uVfxViewProj, 1, GL_FALSE, viewProj.m);
+        mImpl->gl.glBindVertexArray(mImpl->vfxVao);
+        mImpl->gl.glBindBuffer(GL_ARRAY_BUFFER, mImpl->vfxVbo);
+        mImpl->gl.glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(data.size() * sizeof(float)), data.data(),
+                               GL_DYNAMIC_DRAW);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        glDepthMask(GL_FALSE);
+        glEnable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glEnable(GL_PROGRAM_POINT_SIZE);
+        glDrawArrays(GL_POINTS, 0, GLsizei(vfxParticles.size()));
+        glDisable(GL_PROGRAM_POINT_SIZE);
+        glDepthMask(GL_TRUE);
+        glDisable(GL_BLEND);
+    }
+
     mImpl->gl.glBindVertexArray(0);
     mImpl->gl.glUseProgram(0);
     glBindTexture(GL_TEXTURE_2D, 0);
@@ -887,5 +1592,8 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
 
 const std::string &GlRenderer::GlVersion() const { return mImpl->glVersion; }
 const std::string &GlRenderer::GlRendererName() const { return mImpl->glRendererName; }
+uint64_t GlRenderer::LastFrameCulledInstances() const { return mImpl ? mImpl->lastCulledInstances : 0; }
+uint64_t GlRenderer::LastFrameShadowCulled() const { return mImpl ? mImpl->lastShadowCulled : 0; }
+size_t GlRenderer::CachedLightCount() const { return mImpl ? mImpl->cachedLightIndices.size() : 0; }
 
 } // namespace openck

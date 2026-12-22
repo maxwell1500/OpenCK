@@ -392,10 +392,10 @@ struct Nif4Builder {
     }
 
     uint32_t AddShape(const char *type, const char *name, const std::vector<int32_t> &properties, int32_t dataRef,
-                      int32_t skinRef)
+                      int32_t skinRef, int32_t controllerRef = -1)
     {
         Bytes b;
-        AddNif4ObjectNet(b, name);
+        AddNif4ObjectNet(b, name, -1, controllerRef);
         AddNif4AVObject(b, properties);
         b.I32(dataRef);
         b.I32(skinRef);
@@ -790,6 +790,67 @@ std::vector<uint8_t> BuildNetImmerse4HelperNif()
     return nif.Build(root);
 }
 
+std::vector<uint8_t> BuildSkinnedMorphNif()
+{
+    Nif4Builder nif;
+    const std::vector<float> verts = {0, 0, 0, 100, 0, 0, 0, 100, 0};
+    const std::vector<float> normals = {0, 0, 1, 0, 0, 1, 0, 0, 1};
+    const std::vector<float> uvs = {0, 0, 1, 0, 0, 1};
+    const uint32_t data = nif.AddTriShapeData(verts, normals, uvs, {0, 1, 2});
+    const uint32_t morphData = nif.Add("NiMorphData", [&] {
+        Bytes b;
+        b.U32(1); // morphs
+        b.U32(3); // vertices
+        b.U8(1);  // relative
+        b.U32(1); // keys
+        b.U32(1); // linear
+        b.F32(0.0f);
+        b.F32(1.0f);
+        b.F32(0.0f); b.F32(0.0f); b.F32(0.0f);
+        b.F32(0.0f); b.F32(0.0f); b.F32(0.0f);
+        b.F32(0.0f); b.F32(0.0f); b.F32(50.0f);
+        return b;
+    }());
+    const uint32_t morpher = nif.Add("NiGeomMorpherController", [&] {
+        Bytes b;
+        AddNif4TimeController(b);
+        b.I32(static_cast<int32_t>(morphData));
+        b.U8(1);
+        return b;
+    }());
+    const uint32_t bone = nif.AddNode("NiNode", "Bone", {}, {});
+    const uint32_t skinData = nif.Add("NiSkinData", [&] {
+        Bytes b;
+        for (float v : {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f})
+            b.F32(v);
+        b.U32(1);
+        b.I32(-1);
+        for (float v : {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f})
+            b.F32(v);
+        b.F32(0.0f); b.F32(0.0f); b.F32(0.0f); b.F32(10.0f);
+        b.U16(3);
+        for (uint16_t i = 0; i < 3; ++i) {
+            b.U16(i);
+            b.F32(1.0f);
+        }
+        return b;
+    }());
+    const uint32_t skinInstance = nif.Add("NiSkinInstance", [&] {
+        Bytes b;
+        b.I32(static_cast<int32_t>(skinData));
+        b.I32(-1);
+        b.U32(1);
+        b.I32(static_cast<int32_t>(bone));
+        return b;
+    }());
+    const uint32_t shape =
+        nif.AddShape("NiTriShape", "SkinnedMorph", {}, static_cast<int32_t>(data),
+                     static_cast<int32_t>(skinInstance), static_cast<int32_t>(morpher));
+    const uint32_t root = nif.AddNode("NiNode", "Root", {},
+                                      {static_cast<int32_t>(shape), static_cast<int32_t>(bone)});
+    return nif.Build(root);
+}
+
 // ---- DDS fixture helpers ------------------------------------------------------
 
 std::vector<uint8_t> BuildDdsHeader(uint32_t width, uint32_t height, uint32_t pfFlags, uint32_t fourCC)
@@ -984,6 +1045,45 @@ void TestNetImmerse4Helpers(const std::filesystem::path &tempDir)
                 "switchSelected=1 strips=2tri texture='%s'\n",
                 model.blockCount, model.shapeCount, model.vertexCount, model.triangleCount,
                 model.shapes.empty() ? "" : model.shapes[0].diffuseTexture.c_str());
+
+    // Skinned shapes keep morph targets and derive per-target normal deltas.
+    {
+        const std::vector<uint8_t> skinnedBytes = BuildSkinnedMorphNif();
+        NifModel skinned;
+        error.clear();
+        const bool skinnedOk = NifReader::Parse(skinnedBytes.data(), skinnedBytes.size(), skinned, error);
+        CHECK(skinnedOk);
+        if (!skinnedOk)
+            std::fprintf(stderr, "skinned morph NIF parse error: %s\n", error.c_str());
+        CHECK(skinned.shapeCount == 1);
+        CHECK(skinned.shapes.size() == 1);
+        CHECK(skinned.shapeSkins.size() == 1);
+        CHECK(skinned.morphSets.size() == 1);
+        if (!skinned.shapes.empty() && !skinned.morphSets.empty() && !skinned.morphSets[0].targets.empty()) {
+            const NifShape &skinnedShape = skinned.shapes.front();
+            CHECK(skinnedShape.skinIndex == 0);
+            CHECK(skinnedShape.morphIndex == 0);
+            const NifMorphTarget &target = skinned.morphSets[0].targets.front();
+            CHECK(target.keys.size() == 1);
+            CHECK(target.vertices.size() == 9);
+            CHECK(target.normals.size() == 9);
+            float maxNormalDelta = 0.0f;
+            for (float d : target.normals)
+                maxNormalDelta = std::max(maxNormalDelta, std::fabs(d));
+            CHECK(maxNormalDelta > 1.0e-4f);
+            bool targetNormalsUnit = true;
+            for (size_t vi = 0; vi < 3 && skinnedShape.firstVertex + vi < skinned.vertices.size(); ++vi) {
+                const NifVertex &base = skinned.vertices[skinnedShape.firstVertex + vi];
+                const float nx = base.nx + target.normals[vi * 3u];
+                const float ny = base.ny + target.normals[vi * 3u + 1u];
+                const float nz = base.nz + target.normals[vi * 3u + 2u];
+                if (std::fabs(std::sqrt(nx * nx + ny * ny + nz * nz) - 1.0f) > 1.0e-2f)
+                    targetNormalsUnit = false;
+            }
+            CHECK(targetNormalsUnit);
+        }
+        std::printf("NetImmerse 4 skinned morph: skin=1 morph=1 normals=target-derived\n");
+    }
 }
 
 void TestDxtDecode()
@@ -1179,8 +1279,9 @@ void TestRealMorrowindSmoke()
             CHECK(world.esmRefCount > 250);
             CHECK(world.resolvedRefCount > 250);
             CHECK(world.skippedRefCount <= 20);
-            CHECK(world.staticBodies > 200);
-            CHECK(world.dynamicBodies > 0);
+            CHECK(world.staticBodies + world.dynamicBodies > 200);
+            CHECK(world.staticBodies > 50);
+            CHECK(world.dynamicBodies > 50);
             CHECK(world.models.size() > 50);
             CHECK(world.bsaArchives.size() >= 3);
             CHECK(world.modelErrors.empty());
@@ -1188,6 +1289,30 @@ void TestRealMorrowindSmoke()
             const CharacterState st = world.physics.GetCharacterState(world.player);
             CHECK(st.onGround);
             CHECK(st.position.y > 0.5f); // above the interior floor, not in the void
+            // TES3 XSCL ref scale and Z-up Euler rotation sign are honored; editor markers stay hidden.
+            const GameInstance *exitDoor = nullptr;
+            const GameInstance *hallDoor = nullptr;
+            bool sawNorthMarker = false;
+            for (const GameInstance &inst : world.cell.instances) {
+                if (inst.baseEditorId == "NorthMarker")
+                    sawNorthMarker = true;
+                if (inst.baseEditorId == "chargen door exit")
+                    exitDoor = &inst;
+                if (inst.baseEditorId == "chargen door hall")
+                    hallDoor = &inst;
+            }
+            CHECK(!sawNorthMarker);
+            CHECK(exitDoor != nullptr);
+            if (exitDoor != nullptr) {
+                CHECK_NEAR(exitDoor->scale, 1.2f, 1.0e-3f);
+                // 90 degrees about Y before the TES3 sign flip (±0.707); sign product identifies direction.
+                CHECK_NEAR(std::fabs(exitDoor->rotation.y), 0.7071068f, 1.0e-3f);
+                CHECK(exitDoor->rotation.y * exitDoor->rotation.w < 0.0f);
+                CHECK_NEAR(exitDoor->position.z, -9.0852f, 0.02f);
+            }
+            CHECK(hallDoor != nullptr);
+            if (hallDoor != nullptr)
+                CHECK_NEAR(hallDoor->scale, 1.02f, 1.0e-3f);
             std::printf("Morrowind census: cells=%zu objects=%zu refs=%zu resolved=%zu skipped=%zu models=%zu "
                         "static=%zu dynamic=%zu bsa=%zu spawn=(%.2f,%.2f,%.2f) grounded=1\n",
                         world.esm.cells.size(), world.esm.objects.size(), world.esmRefCount,
@@ -1291,6 +1416,164 @@ void TestRealMorrowindSmoke()
                     std::printf("Morrowind teleport: '%s' -> cell '%s' spawn=(%.2f,%.2f,%.2f) grounded=1\n",
                                 dnamDoor.c_str(), session.CellEditorId().c_str(), st.position.x, st.position.y,
                                 st.position.z);
+                }
+            }
+        }
+    }
+
+    // Real CharGen flow: spawn in the interview room, finish the interview, take papers,
+    // guard unlocks the hall door, and activating the exit load door teleports outside.
+    {
+        GameSession flow;
+        std::string flowError;
+        CHECK(flow.Initialize(realEsm.u8string(), &flowError, "Seyda Neen, Census and Excise Office"));
+        if (flow.IsInitialized()) {
+            auto findInst = [&](const char *base) -> GameInstance * {
+                for (GameInstance &inst : flow.World().cell.instances) {
+                    if (inst.baseEditorId == base)
+                        return &inst;
+                }
+                return nullptr;
+            };
+            auto aimAt = [&](Vec3 feet, Vec3 target) {
+                flow.SetPlayerPosition(feet);
+                const Vec3 eye{feet.x, feet.y + 1.5f * flow.PlayerScale(), feet.z};
+                const float dx = target.x - eye.x, dy = target.y - eye.y, dz = target.z - eye.z;
+                const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+                flow.SetPlayerAim(std::atan2(dx / len, -dz / len), std::asin(dy / len));
+            };
+            const Vec3 spawn = flow.PlayerPosition();
+            CHECK(std::fabs(spawn.x + 0.48f) < 0.2f);
+            CHECK(spawn.z > 0.8f && spawn.z < 2.0f);
+            GameInstance *paper = findInst("chargen statssheet");
+            GameInstance *socucius = findInst("chargen class");
+            GameInstance *guard = findInst("chargen door guard");
+            GameInstance *hallDoor = findInst("chargen door hall");
+            GameInstance *exitDoor = findInst("chargen door exit");
+            CHECK(paper != nullptr && socucius != nullptr && guard != nullptr && hallDoor != nullptr &&
+                  exitDoor != nullptr);
+            if (paper != nullptr && socucius != nullptr && guard != nullptr && hallDoor != nullptr &&
+                exitDoor != nullptr) {
+                flow.SetPlayerPosition(
+                    {socucius->position.x - 0.5f, socucius->position.y, socucius->position.z});
+                bool papersEnabled = false;
+                for (int i = 0; i < 400; ++i) {
+                    if (flow.MessageBoxOpen())
+                        flow.DismissMessageBox();
+                    const int menu = static_cast<int>(flow.ActiveChargenMenu());
+                    if (menu == 1 || menu == 2 || menu == 3) {
+                        const std::vector<std::string> choices = flow.ChargenMenuChoices();
+                        if (!choices.empty())
+                            flow.ConfirmChargenMenu(choices.front());
+                    } else if (menu != 0) {
+                        flow.ConfirmChargenMenu();
+                    }
+                    flow.Update(0.1f);
+                    if (!paper->disabled && flow.ActiveChargenMenu() == ChargenMenu::None &&
+                        !flow.MessageBoxOpen() && flow.PlayerMovementEnabled()) {
+                        papersEnabled = true;
+                        break;
+                    }
+                }
+                CHECK(papersEnabled);
+                if (papersEnabled) {
+                    aimAt({paper->position.x - 0.6f, paper->position.y, paper->position.z + 0.2f},
+                          {paper->position.x, paper->position.y + 0.05f, paper->position.z});
+                    CHECK(flow.Interact());
+                    CHECK(flow.ItemCount("CharGen StatsSheet") == 1);
+                    if (flow.MessageBoxOpen())
+                        flow.DismissMessageBox();
+                    flow.SetPlayerPosition(
+                        {guard->position.x - 0.5f, guard->position.y, guard->position.z});
+                    bool guardUnlocked = false;
+                    for (int i = 0; i < 100 && !guardUnlocked; ++i) {
+                        if (flow.MessageBoxOpen())
+                            flow.DismissMessageBox();
+                        flow.Update(0.1f);
+                        guardUnlocked = flow.LastMessage().find("next building") != std::string::npos;
+                    }
+                    CHECK(guardUnlocked);
+                    aimAt({hallDoor->position.x, hallDoor->position.y, hallDoor->position.z + 0.7f},
+                          {hallDoor->position.x, hallDoor->position.y + 0.8f, hallDoor->position.z});
+                    CHECK(flow.Interact());
+                    const Vec3 exitPos = exitDoor->position;
+                    aimAt({exitPos.x - 0.9f, 1.92f, exitPos.z}, exitPos);
+                    CHECK(flow.Interact());
+                    CHECK(flow.CellEditorId() == "Seyda Neen, Census and Excise Office");
+                    for (int i = 0; i < 8 && flow.CellEditorId() == "Seyda Neen, Census and Excise Office"; ++i)
+                        flow.Update(0.1f);
+                    CHECK(flow.CellEditorId() == "Seyda Neen");
+                    CHECK(flow.World().cell.exterior);
+
+                    // Returning through the Customs door must not restart the CharGen interview.
+                    std::string customsDoor;
+                    const EsmCell *ext = flow.World().esm.FindCell("Seyda Neen");
+                    if (ext != nullptr) {
+                        for (const EsmRef &ref : ext->refs) {
+                            if (ref.baseEditorId == "chargen customs door") {
+                                customsDoor = ref.editorId;
+                                break;
+                            }
+                        }
+                    }
+                    CHECK(!customsDoor.empty());
+                    flowError.clear();
+                    CHECK(!customsDoor.empty() && flow.TeleportThroughDoor(customsDoor, &flowError));
+                    CHECK(flow.CellEditorId() == "Seyda Neen, Census and Excise Office");
+                    for (int i = 0; i < 30; ++i) {
+                        if (flow.MessageBoxOpen())
+                            flow.DismissMessageBox();
+                        flow.Update(0.1f);
+                    }
+                    CHECK(flow.ActiveChargenMenu() == ChargenMenu::None);
+                    GameInstance *returnedPaper = findInst("chargen statssheet");
+                    CHECK(returnedPaper != nullptr && returnedPaper->collected && !returnedPaper->disabled);
+
+                    // Talking to Socucius again must not start a second CharGenClassNPC script.
+                    auto lowerText = [](std::string value) {
+                        for (char &ch : value)
+                            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        return value;
+                    };
+                    NpcSnapshot returnedSocucius;
+                    bool foundReturnedSocucius = false;
+                    for (const NpcSnapshot &npc : flow.Npcs()) {
+                        if (lowerText(npc.baseEditorId) == "chargen class") {
+                            returnedSocucius = npc;
+                            foundReturnedSocucius = true;
+                            break;
+                        }
+                    }
+                    CHECK(foundReturnedSocucius);
+                    if (foundReturnedSocucius) {
+                        auto talkTo = [&]() {
+                            const Vec3 feet{returnedSocucius.position.x - 0.5f, returnedSocucius.position.y,
+                                            returnedSocucius.position.z};
+                            flow.SetPlayerPosition(feet);
+                            const Vec3 eye{feet.x, feet.y + 1.5f * flow.PlayerScale(), feet.z};
+                            const Vec3 target{returnedSocucius.position.x, returnedSocucius.position.y + 1.0f,
+                                              returnedSocucius.position.z};
+                            const float dx = target.x - eye.x, dy = target.y - eye.y, dz = target.z - eye.z;
+                            const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+                            flow.SetPlayerAim(std::atan2(dx / len, -dz / len), std::asin(dy / len));
+                            return flow.Interact();
+                        };
+                        CHECK(talkTo());
+                        CHECK(flow.Dialogue().active);
+                        CHECK(lowerText(flow.Dialogue().npcName).find("socucius") != std::string::npos);
+                        flow.EndDialogue();
+                        for (int i = 0; i < 20; ++i) {
+                            if (flow.MessageBoxOpen())
+                                flow.DismissMessageBox();
+                            flow.Update(0.1f);
+                        }
+                        CHECK(flow.ActiveChargenMenu() == ChargenMenu::None);
+                        CHECK(flow.ItemCount("CharGen StatsSheet") == 1);
+                        CHECK(returnedPaper != nullptr && returnedPaper->collected && !returnedPaper->disabled);
+                        CHECK(talkTo());
+                        flow.EndDialogue();
+                        CHECK(flow.ActiveChargenMenu() == ChargenMenu::None);
+                    }
                 }
             }
         }

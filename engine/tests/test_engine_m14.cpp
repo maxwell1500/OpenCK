@@ -757,7 +757,7 @@ void TestSyntheticRpgParsing(const std::filesystem::path &tempDir)
     if (restoreHealthMgef != nullptr) {
         CHECK(restoreHealthMgef->magicEffect.school == 5);
         CHECK_NEAR(restoreHealthMgef->magicEffect.baseCost, 5.0f, 1e-5);
-        CHECK(restoreHealthMgef->magicEffect.flags == 1536);
+        CHECK(restoreHealthMgef->magicEffect.flags == 0x7c0); // hardcoded fixed flags 0x1c0 | mod 0x600
         CHECK(restoreHealthMgef->editorId == "MGEF_75");
     }
 
@@ -1028,7 +1028,7 @@ void TestRpgFormulasAndMagic(const std::filesystem::path &tempDir)
     CHECK(RpgSystem::AddSkillUse(progress, RpgSkillLongBlade, 0.5f) == 0);
     CHECK_NEAR(progress.skillProgress[RpgSkillLongBlade], 0.5f, 1e-5);
 
-    CHECK(RpgSystem::ApplyLevelUp(progress));
+    CHECK(RpgSystem::ApplyLevelUp(progress, {RpgAttrStrength, RpgAttrAgility, RpgAttrEndurance}));
     CHECK(progress.level == 2);
     CHECK(progress.levelProgress == 0);
     CHECK(progress.attributeProgress[RpgAttrStrength] == 0);
@@ -1039,9 +1039,9 @@ void TestRpgFormulasAndMagic(const std::filesystem::path &tempDir)
     const RpgDerivedStats afterLevel = RpgSystem::Derive(progress);
     CHECK_NEAR(afterLevel.maxHealth, 57.6f, 1e-4);
     CHECK(afterLevel.maxHealth > beforeLevel.maxHealth);
-    CHECK_NEAR(afterLevel.maxMagicka, 61.0f, 1e-4);
-    CHECK_NEAR(afterLevel.maxFatigue, 60.0f + 46.0f + 31.0f + 36.0f, 1e-4);
-    CHECK(!RpgSystem::ApplyLevelUp(progress));
+    CHECK_NEAR(afterLevel.maxMagicka, 60.0f, 1e-4);
+    CHECK_NEAR(afterLevel.maxFatigue, 60.0f + 46.0f + 31.0f + 35.0f, 1e-4);
+    CHECK(!RpgSystem::ApplyLevelUp(progress, {RpgAttrStrength, RpgAttrAgility, RpgAttrEndurance}));
 
     // Spell effects, potions and timed active effects.
     const EsmObject *heal = plugin.FindObjectByEditorId("heal_self");
@@ -1196,6 +1196,9 @@ void TestGameSessionRpgAndDialogue(const std::filesystem::path &tempDir)
     CHECK(session.EndDialogue());
 
     // Spellcasting: magicka cost, healing, insufficient magicka, target damage.
+    for (int schoolSkill : {RpgSkillRestoration, RpgSkillDestruction, RpgSkillAlteration, RpgSkillIllusion,
+                            RpgSkillMysticism, RpgSkillConjuration})
+        session.Character().skills[schoolSkill] = 100.0f;
     session.Stats().health = 20.0f;
     session.Stats().magicka = 60.0f;
     error.clear();
@@ -1217,6 +1220,15 @@ void TestGameSessionRpgAndDialogue(const std::filesystem::path &tempDir)
             guardBefore = &npc;
     }
     const float guardHealthBeforeMagic = guardBefore ? guardBefore->health : 0.0f;
+    {
+        // Target spells need the crosshair on the guard.
+        const Vec3 p = session.PlayerPosition();
+        const float dx = guardPos.x - p.x;
+        const float dy = (guardPos.y + 1.05f) - (p.y + 1.5f * session.PlayerScale());
+        const float dz = guardPos.z - p.z;
+        const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+        session.SetPlayerAim(std::atan2(dx / len, -dz / len), std::asin(dy / len));
+    }
     CHECK(session.SelectSpell("fire_bolt"));
     session.Stats().magicka = 50.0f;
     error.clear();
@@ -1280,9 +1292,12 @@ void TestGameSessionRpgAndDialogue(const std::filesystem::path &tempDir)
     session.SetPlayerPosition({guardPos.x, guardPos.y, guardPos.z + 1.5f});
     session.SetPlayerAim(0.0f, 0.0f);
     float guardHealthBeforeSword = guardHealthAfterMagic;
+    float guardArmorRating = 0.0f;
     for (const NpcSnapshot &npc : session.Npcs()) {
-        if (npc.baseEditorId == "NpcGuard")
+        if (npc.baseEditorId == "NpcGuard") {
             guardHealthBeforeSword = npc.health;
+            guardArmorRating = npc.armorRating;
+        }
     }
     error.clear();
     CHECK(session.MeleeAttack());
@@ -1292,8 +1307,10 @@ void TestGameSessionRpgAndDialogue(const std::filesystem::path &tempDir)
         if (npc.baseEditorId == "NpcGuard")
             guardHealthAfterSword = npc.health;
     }
-    // Female TestRace strength 50 -> chop max 20 * 1.0 = 20; cuirass AODT 50 * 0.30 = 15 rating.
-    const float expectedMitigated = RpgSystem::MitigateDamage(20.0f, 15.0f);
+    // Female TestRace strength 50 -> chop max 20 * 1.0 = 20; the guard's armor rating comes
+    // from its resolved inventory scaled by its autocalc armor skill (cuirass AODT 50).
+    CHECK(guardArmorRating > 15.0f);
+    const float expectedMitigated = RpgSystem::MitigateDamage(20.0f, guardArmorRating);
     CHECK_NEAR(guardHealthBeforeSword - guardHealthAfterSword, expectedMitigated, 1e-3);
     CHECK_NEAR(session.Character().skillProgress[RpgSkillLongBlade], 0.25f, 1e-4);
 
@@ -1307,10 +1324,27 @@ void TestGameSessionRpgAndDialogue(const std::filesystem::path &tempDir)
     session.Stats().health = 5.0f;
     session.Stats().magicka = 5.0f;
     session.Stats().stamina = 5.0f;
+    // The damaged guard is now hostile and within 25 m; resting near enemies is refused until we leave.
+    error.clear();
+    CHECK(!session.Rest(&error));
+    CHECK(error.find("enemies") != std::string::npos);
+    session.SetPlayerPosition({guardPos.x + 30.0f, guardPos.y, guardPos.z + 1.5f});
+    error.clear();
+    CHECK(!session.Rest(&error));
+    CHECK(error.find("cannot rest") != std::string::npos);
+    error.clear();
+    CHECK(session.ExecuteScriptSource("EnableRest\n", &error));
+    CHECK(error.empty());
     error.clear();
     CHECK(session.Rest(&error));
     CHECK(error.empty());
-    CHECK(session.Stats().level == oldLevel + 1);
+    // Level-up now waits for a three-attribute choice instead of boosting all eight.
+    CHECK(session.LevelUpReady());
+    const int levelBeforeChoice = session.Stats().level;
+    error.clear();
+    CHECK(session.ConfirmLevelUp({RpgAttrStrength, RpgAttrAgility, RpgAttrEndurance}, &error));
+    CHECK(error.empty());
+    CHECK(session.Stats().level == levelBeforeChoice + 1);
     CHECK(session.Character().level == oldLevel + 1);
     CHECK(session.LevelUpProgress() == 0);
     CHECK(session.Stats().maxHealth > oldMaxHealth);
@@ -1468,6 +1502,7 @@ void TestRealMorrowindRpgSmoke()
             CHECK(restoreHealth->magicEffect.school == 5);
             CHECK_NEAR(restoreHealth->magicEffect.baseCost, 5.0f, 1e-3);
             CHECK((restoreHealth->magicEffect.flags & 0x600) == 0x600);
+            CHECK((restoreHealth->magicEffect.flags & 0x1c0) == 0x1c0); // legacy fixed flags applied
         }
         CHECK(longBlade != nullptr);
         if (longBlade != nullptr) {
@@ -1494,7 +1529,8 @@ void TestRealMorrowindRpgSmoke()
             CHECK_NEAR(session.Stats().maxHealth, derived.maxHealth, 1e-4);
             CHECK_NEAR(session.Stats().maxMagicka, derived.maxMagicka, 1e-4);
             CHECK_NEAR(session.Stats().maxStamina, derived.maxFatigue, 1e-4);
-            CHECK(session.Spellbook().size() >= 50);
+            // Real sourcing: Imperial race powers (Star of the West, Voice of the Emperor), no legacy full-spell fallback.
+            CHECK(session.Spellbook().size() >= 2);
             CHECK(!session.ActiveSpellId().empty());
         }
         const double wsEnd = WorkingSetMb();

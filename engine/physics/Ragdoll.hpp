@@ -23,6 +23,11 @@ class Ragdoll {
 public:
     static constexpr size_t kPartCount = 11;
 
+    Ragdoll() = default;
+    ~Ragdoll();
+    Ragdoll(const Ragdoll &) = delete;
+    Ragdoll &operator=(const Ragdoll &) = delete;
+
     // Builds dynamic bodies for pelvis, spine, head, upper/lower arms and legs from the
     // skeleton's current world bone matrices, then links every child to its parent with
     // Jolt SwingTwistConstraints (cone + twist limits).

@@ -65,15 +65,35 @@ bool InCell(const DialogueWorldState &world, const std::string &cellPrefix)
 
 double NumericFunctionValue(int function, const DialogueActor &actor, const DialogueWorldState &world)
 {
-    // Enum values mirror OpenMW components/esm3/dialoguecondition.hpp Function.
+    // Enum values mirror OpenMW components/esm3/dialoguecondition.hpp Function (0..73).
+    if (function < 0 || function > 73)
+        return 0.0;
+    if (function >= 11 && function <= 37) {
+        // PcBlock .. PcHandToHand (skill index 0..26)
+        return world.playerSkills[static_cast<size_t>(function - 11)];
+    }
     switch (function) {
-    case 4: return 100; // Health_Percent (actor)
+    case 0: // FacReactionLowest (faction reaction matrix not parsed by EsmReader yet)
+    case 1: // FacReactionHighest
+        return 0;
+    case 2: // RankRequirement
+        return 0;
+    case 3: return actor.reputation; // Reputation
+    case 4: return actor.healthPercent; // Health_Percent (actor)
     case 5: return world.playerReputation;
     case 6: return world.playerLevel;
     case 7: return world.playerHealthPercent;
     case 8: return world.playerMagicka;
     case 9: return world.playerFatigue;
+    case 10: return world.playerAttributes[0]; // PcStrength
     case 38: return world.playerFemale ? 1 : 0; // PcGender: 0 male, 1 female
+    case 39: // PcExpelled: player expelled from the actor's faction
+        return (!actor.factionEditorId.empty() &&
+                world.expelledFactions.count(LowerAscii(actor.factionEditorId)) != 0)
+                   ? 1.0
+                   : 0.0;
+    case 40: return world.playerCommonDisease ? 1 : 0;
+    case 41: return world.playerBlightDisease ? 1 : 0;
     case 42: return world.playerClothingMod;
     case 43: return world.playerCrimeLevel;
     case 44: return actor.female == world.playerFemale ? 1 : 0; // SameSex
@@ -82,18 +102,38 @@ double NumericFunctionValue(int function, const DialogueActor &actor, const Dial
                    ? 1
                    : 0;
     case 46: return (!actor.factionEditorId.empty() && EqualsCI(actor.factionEditorId, world.playerFaction)) ? 1 : 0;
+    case 47: { // FactionRankDifference
+        if (actor.factionEditorId.empty())
+            return 0;
+        const int rank = EqualsCI(actor.factionEditorId, world.playerFaction) ? world.playerFactionRank : -1;
+        return static_cast<double>(rank - actor.rank);
+    }
     case 48: return world.detected ? 1 : 0; // Detected
-    case 49: return 0; // Alarmed
+    case 49: return (actor.hostile || actor.alarm > 0) ? 1 : 0; // Alarmed
     case 50: return world.choice; // Choice
-    case 60: return 0; // PcVampire
-    case 61: return actor.level; // Level
-    case 62: return 0; // Attacked
+    case 51: return world.playerAttributes[1]; // PcIntelligence
+    case 52: return world.playerAttributes[2]; // PcWillpower
+    case 53: return world.playerAttributes[3]; // PcAgility
+    case 54: return world.playerAttributes[4]; // PcSpeed
+    case 55: return world.playerAttributes[5]; // PcEndurance
+    case 56: return world.playerAttributes[6]; // PcPersonality
+    case 57: return world.playerAttributes[7]; // PcLuck
+    case 58: return world.playerCorprus ? 1 : 0; // PcCorprus
+    case 59: return world.weather;               // Weather
+    case 60: return world.playerVampire;         // PcVampire
+    case 61: return actor.level;                 // Level
+    case 62: return actor.attacked ? 1 : 0;      // Attacked
     case 63: return world.talkedToPlayer ? 1 : 0; // TalkedToPc
-    case 64: return world.playerHealthPercent; // PcHealth
-    case 67: return 30; // Fight
-    case 68: return 30; // Hello
-    case 69: return 0;  // Alarm
-    case 70: return 30; // Flee
+    case 64: return world.playerHealth;           // PcHealth
+    case 65: return 0;                            // CreatureTarget (NpcEntry has no combat target slot)
+    case 66: return actor.friendlyHits;           // FriendHit
+    case 67: return actor.fight;                  // Fight
+    case 68: return actor.hello;                  // Hello
+    case 69: return actor.alarm;                  // Alarm
+    case 70: return actor.flee;                   // Flee
+    case 71: return actor.hostile ? 1 : 0;        // ShouldAttack
+    case 72: return world.playerWerewolf ? 1 : 0; // Werewolf
+    case 73: return world.playerWerewolfKills;    // PcWerewolfKills
     default: return 0;
     }
 }
@@ -144,22 +184,24 @@ bool DialogueSystem::EvaluateCondition(const EsmDialogueCondition &condition, co
                                        const DialogueWorldState &world)
 {
     if (!condition.valid)
-        return true; // malformed SCVR rules are dropped by the original engine
+        return false;
     const double expected =
         condition.isFloat ? double(condition.floatValue) : double(condition.intValue);
     switch (condition.function) {
     case '1':
+        if (condition.functionNumber < 0 || condition.functionNumber > 73)
+            return false;
         return Compare(NumericFunctionValue(condition.functionNumber, actor, world), expected,
                        condition.comparison);
     case '2': { // Global variable
         const std::string name = LowerAscii(condition.variable);
         if (name == "random100")
-            return Compare(50.0, expected, condition.comparison);
+            return Compare(double(world.random100), expected, condition.comparison);
         for (const auto &entry : world.globals) {
             if (LowerAscii(entry.first) == name)
-                return Compare(double(entry.second), expected, condition.comparison);
+                return Compare(entry.second, expected, condition.comparison);
         }
-        return true; // unknown globals are ignored (matches OpenMW auto-generated globals)
+        return false; // unknown globals fail closed
     }
     case '3': // Local variable
         return EvaluateLocal(condition, actor);
@@ -187,7 +229,7 @@ bool DialogueSystem::EvaluateCondition(const EsmDialogueCondition &condition, co
     case 'C': // NotLocal: !Local(compare)
         return !EvaluateLocal(condition, actor);
     default:
-        return true;
+        return false;
     }
 }
 
@@ -288,6 +330,20 @@ std::string DialogueSystem::FormatText(const std::string &text, const DialogueAc
             replacement = world.activeCellName;
         } else if (token == "pccrimelevel") {
             replacement = std::to_string(world.playerCrimeLevel);
+        } else if (token == "nextpcrank" || token == "pcnextrank") {
+            replacement = world.playerNextRankName.empty()
+                              ? ("rank " + std::to_string(world.playerFactionRank + 1))
+                              : world.playerNextRankName;
+        } else if (token == "pcranks") {
+            replacement = world.playerFactionRankName.empty()
+                              ? ("rank " + std::to_string(world.playerFactionRank))
+                              : world.playerFactionRankName;
+        } else if (token == "pcraces") {
+            replacement = world.playerRace;
+        } else if (token == "crimegolddiscount") {
+            replacement = std::to_string(std::max(0, world.playerCrimeLevel / 2));
+        } else if (token == "crimegoldturnin") {
+            replacement = std::to_string(std::max(0, world.playerCrimeLevel));
         } else {
             replaced = false;
         }
@@ -307,12 +363,15 @@ const EsmDialogue *DialogueSystem::FindDialogue(const std::string &editorId) con
 }
 
 std::string DialogueSystem::FindGreeting(const DialogueActor &actor, const DialogueWorldState &world,
-                                         std::string *greetingTopic, std::string *resultScriptOut)
+                                         std::string *greetingTopic, std::string *resultScriptOut,
+                                         std::string *soundOut)
 {
     if (greetingTopic != nullptr)
         greetingTopic->clear();
     if (resultScriptOut != nullptr)
         resultScriptOut->clear();
+    if (soundOut != nullptr)
+        soundOut->clear();
     if (mEsm == nullptr || !EnsureLoaded(nullptr))
         return std::string();
     for (size_t i = 0; i < mEsm->dialogues.size(); ++i) {
@@ -326,6 +385,8 @@ std::string DialogueSystem::FindGreeting(const DialogueActor &actor, const Dialo
                     *greetingTopic = mEsm->dialogues[i].editorId;
                 if (resultScriptOut != nullptr)
                     *resultScriptOut = info.resultScript;
+                if (soundOut != nullptr)
+                    *soundOut = info.sound;
                 return FormatText(info.responseText, actor, world);
             }
         }
@@ -335,12 +396,14 @@ std::string DialogueSystem::FindGreeting(const DialogueActor &actor, const Dialo
 
 bool DialogueSystem::FindResponse(const std::string &topic, const DialogueActor &actor,
                                   const DialogueWorldState &world, std::string &textOut,
-                                  std::string &resultScriptOut, std::string *infoIdOut)
+                                  std::string &resultScriptOut, std::string *infoIdOut, std::string *soundOut)
 {
     textOut.clear();
     resultScriptOut.clear();
     if (infoIdOut != nullptr)
         infoIdOut->clear();
+    if (soundOut != nullptr)
+        soundOut->clear();
     if (mEsm == nullptr || !EnsureLoaded(nullptr))
         return false;
     const std::string wanted = LowerAscii(topic);
@@ -355,6 +418,8 @@ bool DialogueSystem::FindResponse(const std::string &topic, const DialogueActor 
                 resultScriptOut = info.resultScript;
                 if (infoIdOut != nullptr)
                     *infoIdOut = info.id;
+                if (soundOut != nullptr)
+                    *soundOut = info.sound;
                 return true;
             }
         }
@@ -365,7 +430,8 @@ bool DialogueSystem::FindResponse(const std::string &topic, const DialogueActor 
 
 std::vector<std::string> DialogueSystem::AvailableTopics(const DialogueActor &actor,
                                                          const DialogueWorldState &world,
-                                                         const std::string &preferredText, size_t maxTopics)
+                                                         const std::string &preferredText, size_t maxTopics,
+                                                         const std::vector<std::string> *knownTopics)
 {
     std::vector<std::string> topics;
     if (mEsm == nullptr || !EnsureLoaded(nullptr) || maxTopics == 0)
@@ -380,6 +446,17 @@ std::vector<std::string> DialogueSystem::AvailableTopics(const DialogueActor &ac
         const EsmDialogue &dialogue = mEsm->dialogues[i];
         if (dialogue.type != 0 || EqualsCI(dialogue.editorId, "Info Refusal"))
             continue;
+        bool known = knownTopics == nullptr;
+        if (!known) {
+            for (const std::string &knownTopic : *knownTopics) {
+                if (EqualsCI(knownTopic, dialogue.editorId)) {
+                    known = true;
+                    break;
+                }
+            }
+        }
+        if (!known)
+            continue;
         if (i >= mInfos.size())
             continue;
         const EsmDialogueInfo *matched = nullptr;
@@ -388,6 +465,15 @@ std::vector<std::string> DialogueSystem::AvailableTopics(const DialogueActor &ac
                 matched = &info;
                 break;
             }
+        }
+        if (matched == nullptr && knownTopics != nullptr) {
+            // Known topics remain selectable even when no INFO matches; the refusal fallback answers.
+            RankedTopic entry;
+            entry.name = dialogue.editorId;
+            if (!preferred.empty() && preferred.find(LowerAscii(dialogue.editorId)) != std::string::npos)
+                entry.score += 4;
+            ranked.push_back(std::move(entry));
+            continue;
         }
         if (matched == nullptr)
             continue;

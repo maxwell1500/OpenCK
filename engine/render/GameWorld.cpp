@@ -62,9 +62,11 @@ Vec3 GameToEnginePoint(Vec3 p)
 
 Quat EngineQuatFromGameEuler(Vec3 r)
 {
-    const Quat qx = Quat::FromAxisAngle({1.0f, 0.0f, 0.0f}, r.x);
-    const Quat qy = Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, r.y);
-    const Quat qz = Quat::FromAxisAngle({0.0f, 0.0f, 1.0f}, r.z);
+    // TES3 ESM Euler rotations use the opposite sign around each axis relative to
+    // a right-handed engine basis (OpenMW negates all three angles too).
+    const Quat qx = Quat::FromAxisAngle({1.0f, 0.0f, 0.0f}, -r.x);
+    const Quat qy = Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, -r.y);
+    const Quat qz = Quat::FromAxisAngle({0.0f, 0.0f, 1.0f}, -r.z);
     const Quat qg = Multiply(qz, Multiply(qy, qx));
     const Quat qe{qg.x, qg.z, -qg.y, qg.w};
     const float len = std::sqrt(qe.x * qe.x + qe.y * qe.y + qe.z * qe.z + qe.w * qe.w);
@@ -75,7 +77,51 @@ Quat EngineQuatFromGameEuler(Vec3 r)
 
 bool IsDynamicPickupType(const std::string &type)
 {
-    return type == "WEAP" || type == "ARMO" || type == "ALCH" || type == "AMMO";
+    return type == "WEAP" || type == "ARMO" || type == "ALCH" || type == "AMMO" || type == "MISC" ||
+           type == "BOOK" || type == "INGR" || type == "CLOT" || type == "LOCK" || type == "PROB" ||
+           type == "REPA" || type == "APPA";
+}
+
+bool IsHiddenMarkerBase(const EsmObject &base)
+{
+    if (base.type != "STAT" && base.type != "DOOR")
+        return false;
+    std::string id = base.editorId;
+    for (char &ch : id)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return id == "prisonmarker" || id == "divinemarker" || id == "templemarker" || id == "northmarker";
+}
+
+void ScaleBhkBody(BhkBodyDesc &body, float scale)
+{
+    if (scale == 1.0f)
+        return;
+    body.position = {body.position.x * scale, body.position.y * scale, body.position.z * scale};
+    body.shape.halfExtents = {body.shape.halfExtents.x * scale, body.shape.halfExtents.y * scale,
+                              body.shape.halfExtents.z * scale};
+    body.shape.radius *= scale;
+    body.shape.pointA = {body.shape.pointA.x * scale, body.shape.pointA.y * scale, body.shape.pointA.z * scale};
+    body.shape.pointB = {body.shape.pointB.x * scale, body.shape.pointB.y * scale, body.shape.pointB.z * scale};
+    for (Vec3 &p : body.shape.points)
+        p = {p.x * scale, p.y * scale, p.z * scale};
+}
+
+bool IsVisualOnlyDecor(const EsmObject &base)
+{
+    if (base.type == "LIGH")
+        return true;
+    if (base.type != "STAT" && base.type != "ACTI")
+        return false;
+    std::string key = base.editorId + " " + base.modelPath;
+    for (char &ch : key)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    static const char *const kTokens[] = {"rug",  "carpet", "tapestry", "banner", "curtain",
+                                          "cobweb", "clothesline", "decor"};
+    for (const char *token : kTokens) {
+        if (key.find(token) != std::string::npos)
+            return true;
+    }
+    return false;
 }
 
 std::string LowerAscii(std::string s)
@@ -515,6 +561,80 @@ void RebuildModelCache(const GameWorld &world, std::unordered_map<std::string, s
     }
 }
 
+uint32_t NextLeveledRandom(uint32_t &state)
+{
+    state = state * 1664525u + 1013904223u;
+    return state >> 16;
+}
+
+int Roll0To99(uint32_t &state) { return static_cast<int>(NextLeveledRandom(state) % 100u); }
+
+size_t RollBelow(size_t count, uint32_t &state)
+{
+    return count > 0 ? static_cast<size_t>(NextLeveledRandom(state) % count) : 0;
+}
+
+std::string ResolveLeveledObject(const EsmPlugin &esm, const EsmObject &list, int playerLevel, uint32_t &rngState,
+                                 int depth)
+{
+    if (depth > 8 || !list.leveledList.present || list.leveledList.items.empty())
+        return {};
+    if (Roll0To99(rngState) < list.leveledList.chanceNone)
+        return {};
+    const int level = std::max(1, playerLevel);
+    const bool allLevels = list.type == "LEVI" ? (list.leveledList.flags & 0x2) != 0  // ItemLevList::AllLevels
+                                               : (list.leveledList.flags & 0x1) != 0; // CreatureLevList::AllLevels
+    int highestLevel = 0;
+    for (const EsmLevelItem &item : list.leveledList.items) {
+        if (item.level > highestLevel && item.level <= level)
+            highestLevel = item.level;
+    }
+    std::vector<const EsmLevelItem *> candidates;
+    for (const EsmLevelItem &item : list.leveledList.items) {
+        if (level >= item.level && (allLevels || item.level == highestLevel))
+            candidates.push_back(&item);
+    }
+    if (candidates.empty())
+        return {};
+    const EsmLevelItem &picked = *candidates[RollBelow(candidates.size(), rngState)];
+    const EsmObject *object = esm.FindObjectByEditorId(picked.editorId);
+    if (object == nullptr)
+        return {};
+    if (object->type == "LEVI" || object->type == "LEVC")
+        return ResolveLeveledObject(esm, *object, level, rngState, depth + 1);
+    return object->editorId;
+}
+
+void AppendInitialInventoryItem(const EsmPlugin &esm, const std::string &itemId, int count,
+                                std::vector<std::pair<std::string, int>> &out, int playerLevel, uint32_t &rngState,
+                                bool topLevel, int depth)
+{
+    if (itemId.empty() || count == 0 || depth > 8)
+        return;
+    const EsmObject *object = esm.FindObjectByEditorId(itemId);
+    if (object != nullptr && object->type == "LEVI" && object->leveledList.present) {
+        const int absCount = std::abs(count);
+        if (topLevel && absCount > 1 && (object->leveledList.flags & 0x1)) { // Each
+            for (int i = 0; i < absCount; ++i)
+                AppendInitialInventoryItem(esm, itemId, count > 0 ? 1 : -1, out, playerLevel, rngState, true,
+                                           depth + 1);
+            return;
+        }
+        const std::string resolved = ResolveLeveledObject(esm, *object, playerLevel, rngState, 0);
+        if (resolved.empty())
+            return;
+        AppendInitialInventoryItem(esm, resolved, count, out, playerLevel, rngState, false, depth + 1);
+        return;
+    }
+    for (auto &entry : out) {
+        if (entry.first == itemId) {
+            entry.second += count;
+            return;
+        }
+    }
+    out.emplace_back(itemId, count);
+}
+
 bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, int32_t gridY, bool exterior,
                        std::unordered_map<std::string, size_t> &modelCache, StreamedCell &info, std::string &error)
 {
@@ -581,9 +701,22 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
     for (const EsmRef &ref : esmCell->refs) {
         ++info.esmRefCount;
         const EsmObject *base = world.esm.FindObject(ref.baseFormId);
+        if (base != nullptr && base->type == "LEVC") {
+            const std::string resolved = ResolveLeveledObject(world.esm, *base, world.playerLevel,
+                                                              world.leveledRngState, 0);
+            base = resolved.empty() ? nullptr : world.esm.FindObjectByEditorId(resolved);
+            if (base == nullptr) {
+                ++info.skippedRefCount;
+                continue; // chance-none or no eligible creature at this level
+            }
+        }
         if (base == nullptr) {
             ++info.skippedRefCount;
             ++info.skippedNoModelRefs;
+            continue;
+        }
+        if (IsHiddenMarkerBase(*base)) {
+            ++info.skippedRefCount;
             continue;
         }
         bool assembled = false;
@@ -614,6 +747,30 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                     ++info.placeholderNpcs;
                 }
             }
+        } else if (base->type == "CREA" && base->creature.present) {
+            std::string assemblyError;
+            const long long characterModel = EnsureCreatureModel(world, *base, &assemblyError);
+            if (characterModel >= 0) {
+                assembled = true;
+                characterModelIndex = static_cast<size_t>(characterModel);
+                ++info.assembledNpcs;
+            } else if (!base->modelPath.empty()) {
+                std::string modelError;
+                if (!LoadCachedModel(base->modelPath, world.manifest.dataDirPath, world, modelCache, modelIndex,
+                                     modelError)) {
+                    RecordModelError(world, modelError);
+                    if (world.directPlugin) {
+                        ++info.skippedRefCount;
+                        continue;
+                    }
+                    return Fail(error, "REFR '" + ref.editorId + "': " + modelError);
+                }
+                modelCache[LowerAscii(base->modelPath)] = modelIndex;
+            } else {
+                ++info.skippedRefCount;
+                ++info.skippedNoModelRefs;
+                continue;
+            }
         } else if (base->modelPath.empty()) {
             ++info.skippedRefCount;
             ++info.skippedNoModelRefs;
@@ -643,16 +800,22 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
         inst.cellGridY = gridY;
         inst.position = GameToEnginePoint(ref.position);
         inst.rotation = EngineQuatFromGameEuler(ref.rotation);
+        const float scale = std::isfinite(ref.scale) && ref.scale > 0.0f ? ref.scale : 1.0f;
+        inst.scale = scale;
 
         if (assembled) {
-            const CharacterModel &character = world.characterModels[characterModelIndex];
+            CharacterModel &character = world.characterModels[characterModelIndex];
             inst.assembledCharacter = true;
             inst.characterModelIndex = characterModelIndex;
             inst.modelIndex = 0; // assembled characters render via characterModels
+            const bool creature = base->type == "CREA";
             BodySettings settings;
-            settings.position = {inst.position.x, inst.position.y + 0.85f, inst.position.z};
+            settings.position = {inst.position.x, inst.position.y + (creature ? 0.55f : 0.85f) * scale,
+                                 inst.position.z};
             settings.rotation = inst.rotation;
-            const BodyId id = world.physics.AddBox({0.28f, 0.85f, 0.28f}, settings);
+            const Vec3 halfExtents = creature ? Vec3{0.45f * scale, 0.55f * scale, 0.45f * scale}
+                                              : Vec3{0.28f * scale, 0.85f * scale, 0.28f * scale};
+            const BodyId id = world.physics.AddBox(halfExtents, settings);
             if (!id.IsValid()) {
                 const std::string message = "character collision body failed: " + world.physics.GetLastError();
                 if (world.directPlugin) {
@@ -669,6 +832,7 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
             ci.cellExterior = exterior;
             ci.cellGridX = gridX;
             ci.cellGridY = gridY;
+            ci.scale = scale;
             ci.anim = CreateCharacterAnimator(world, character);
             inst.characterIndex = static_cast<int32_t>(world.characterInstances.size());
             world.characterInstances.push_back(std::move(ci));
@@ -680,10 +844,44 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
         }
         const GameModel &model = world.models[modelIndex];
 
+        if (base->type == "CREA") {
+            // shortcut: creatures use a fixed 0.45x1.1m box collider and static MODL mesh with no skeletal
+            // animation; upgrade when CREA animation sets are assembled.
+            BodySettings settings;
+            settings.position = {inst.position.x, inst.position.y + 0.55f * scale, inst.position.z};
+            settings.rotation = inst.rotation;
+            const BodyId id = world.physics.AddBox({0.45f * scale, 0.55f * scale, 0.45f * scale}, settings);
+            if (!id.IsValid()) {
+                const std::string message = "creature collision body failed: " + world.physics.GetLastError();
+                if (world.directPlugin) {
+                    RecordModelError(world, message);
+                    ++info.skippedRefCount;
+                    continue;
+                }
+                return Fail(error, "REFR '" + ref.editorId + "': " + message);
+            }
+            inst.dynamic = false;
+            inst.body = id;
+            world.cell.instances.push_back(std::move(inst));
+            ++info.resolvedRefCount;
+            continue;
+        }
+
+        if (IsVisualOnlyDecor(*base)) {
+            // Visual-only fixtures (lights, rugs, wall hangings): keep rendering, skip physics/navmesh.
+            inst.dynamic = false;
+            inst.visualOnly = true;
+            inst.body = BodyId{};
+            world.cell.instances.push_back(std::move(inst));
+            ++info.resolvedRefCount;
+            continue;
+        }
+
         if (model.nif.hasCollision) {
             BhkBodyDesc body = model.nif.collision;
             if (IsDynamicPickupType(base->type))
                 body.dynamic = true; // loose pickups are simulated even if their NIF authors a fixed box
+            ScaleBhkBody(body, scale);
             body.position = Add(inst.position, Rotate(inst.rotation, body.position));
             body.rotation = Multiply(inst.rotation, body.rotation);
             body.linearVelocity = Rotate(inst.rotation, body.linearVelocity);
@@ -712,12 +910,14 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                 mn[1] = std::min(mn[1], v.py); mx[1] = std::max(mx[1], v.py);
                 mn[2] = std::min(mn[2], v.pz); mx[2] = std::max(mx[2], v.pz);
             }
-            const Vec3 localCenter{0.5f * (mn[0] + mx[0]), 0.5f * (mn[1] + mx[1]), 0.5f * (mn[2] + mx[2])};
+            const float s = scale;
+            const Vec3 localCenter{0.5f * (mn[0] + mx[0]) * s, 0.5f * (mn[1] + mx[1]) * s,
+                                   0.5f * (mn[2] + mx[2]) * s};
             // Jolt's default box convex radius is 0.05 m; keep every half extent above it.
             const float minHalfExtent = 0.06f;
-            const Vec3 halfExtents{std::max(0.5f * (mx[0] - mn[0]), minHalfExtent),
-                                   std::max(0.5f * (mx[1] - mn[1]), minHalfExtent),
-                                   std::max(0.5f * (mx[2] - mn[2]), minHalfExtent)};
+            const Vec3 halfExtents{std::max(0.5f * (mx[0] - mn[0]) * s, minHalfExtent),
+                                   std::max(0.5f * (mx[1] - mn[1]) * s, minHalfExtent),
+                                   std::max(0.5f * (mx[2] - mn[2]) * s, minHalfExtent)};
             BodySettings settings;
             settings.dynamic = true;
             settings.position = Add(inst.position, Rotate(inst.rotation, localCenter));
@@ -742,7 +942,11 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
             BodySettings settings;
             settings.position = inst.position;
             settings.rotation = inst.rotation;
-            const std::vector<Vec3> positions = ModelPositions(model.nif);
+            std::vector<Vec3> positions = ModelPositions(model.nif);
+            if (scale != 1.0f) {
+                for (Vec3 &p : positions)
+                    p = {p.x * scale, p.y * scale, p.z * scale};
+            }
             const BodyId id = world.physics.AddTriangleMesh(positions, model.nif.indices, settings);
             if (!id.IsValid()) {
                 const std::string message = "static mesh body failed: " + world.physics.GetLastError();
@@ -777,6 +981,21 @@ struct SpawnCandidate {
     float startY = 0.0f;
     float minY = 0.0f;
 };
+
+bool HasSpawnClearance(const PhysicsWorld &physics, Vec3 feet)
+{
+    // Headroom for the 0.25 m radius / 1.7 m total height character capsule.
+    if (physics.CastShape(0.26f, {feet.x, feet.y + 0.28f, feet.z}, {0.0f, 1.15f, 0.0f}).hit)
+        return false;
+    constexpr float dirs[4][2] = {{1.0f, 0.0f}, {-1.0f, 0.0f}, {0.0f, 1.0f}, {0.0f, -1.0f}};
+    for (const auto &dir : dirs) {
+        const ShapeCastHit hit = physics.CastShape(0.25f, {feet.x, feet.y + 0.55f, feet.z},
+                                                   {dir[0] * 0.35f, 0.0f, dir[1] * 0.35f});
+        if (hit.hit && hit.fraction < 0.85f)
+            return false;
+    }
+    return true;
+}
 
 void FindSpawnPosition(GameWorld &world, Vec3 &out)
 {
@@ -815,6 +1034,31 @@ void FindSpawnPosition(GameWorld &world, Vec3 &out)
     }
     const Vec3 bboxCenter{0.5f * (minX + maxX), 0.5f * (minY + maxY), 0.5f * (minZ + maxZ)};
     Vec3 target = bboxCenter;
+    if (!world.cell.exterior) {
+        // Prefer the arrival point of a door that leads into this interior cell (the same
+        // destination TeleportThroughDoor uses), like vanilla new-game arrival positions.
+        for (const EsmCell &cell : world.esm.cells) {
+            if (cell.IsInterior())
+                continue;
+            for (const EsmRef &ref : cell.refs) {
+                if (!ref.hasXtel || ref.xtelCellEditorId != world.cell.editorId)
+                    continue;
+                const EsmObject *base = world.esm.FindObjectByEditorId(ref.baseEditorId);
+                if (base == nullptr || base->type != "DOOR")
+                    continue;
+                const Vec3 arrival = GameToEnginePoint(ref.xtelPosition);
+                const RayHit hit = world.physics.CastRay({arrival.x, arrival.y + 1.5f, arrival.z},
+                                                         {0.0f, -7.5f, 0.0f});
+                if (!hit.hit || hit.normal.y < 0.6f)
+                    continue;
+                const Vec3 feet{hit.point.x, hit.point.y + 0.05f, hit.point.z};
+                if (!HasSpawnClearance(world.physics, feet))
+                    continue;
+                out = feet;
+                return;
+            }
+        }
+    }
     std::vector<SpawnCandidate> candidates;
     if (world.cell.exterior) {
         const float cx = (static_cast<float>(world.cell.gridX) * kCellUnits + kCellCenterOffset) * kNifGameUnitToMeters;
@@ -839,10 +1083,12 @@ void FindSpawnPosition(GameWorld &world, Vec3 &out)
             staticHeights.push_back(inst.position.y);
         }
     }
-    float medianHeight = 0.0f;
+    float floorHeight = 0.0f;
     if (!staticHeights.empty()) {
         std::sort(staticHeights.begin(), staticHeights.end());
-        medianHeight = staticHeights[staticHeights.size() / 2];
+        // Low quantile tracks the real floor; the median sits at table/decoration height and
+        // used to pick tabletops as interior spawn surfaces.
+        floorHeight = staticHeights[staticHeights.size() * 15 / 100];
     }
     std::sort(statics.begin(), statics.end(), [&](const GameInstance *a, const GameInstance *b) {
         const float adx = a->position.x - target.x, adz = a->position.z - target.z;
@@ -861,8 +1107,11 @@ void FindSpawnPosition(GameWorld &world, Vec3 &out)
         candidates.push_back(candidate);
     }
     bool found = false;
+    bool foundAny = false;
     float bestScore = std::numeric_limits<float>::max();
+    float bestAnyScore = std::numeric_limits<float>::max();
     Vec3 best{};
+    Vec3 bestAny{};
     for (const SpawnCandidate &candidate : candidates) {
         if (!(candidate.startY > candidate.minY + 0.5f))
             continue;
@@ -873,22 +1122,56 @@ void FindSpawnPosition(GameWorld &world, Vec3 &out)
             continue;
         if (hit.point.y > candidate.startY - 0.05f)
             continue;
-        // Prefer surfaces near the cell's typical ref height (ground/dock/floor over rooftops and ceilings).
-        const float score = std::fabs(hit.point.y - medianHeight);
-        if (!found || score < bestScore) {
-            found = true;
-            bestScore = score;
-            best = {hit.point.x, hit.point.y + 0.05f, hit.point.z};
+        // Prefer surfaces near the cell's floor height (over tabletops, rooftops and ceilings).
+        const float score = std::fabs(hit.point.y - floorHeight);
+        const Vec3 feet{hit.point.x, hit.point.y + 0.05f, hit.point.z};
+        if (!foundAny || score < bestAnyScore) {
+            foundAny = true;
+            bestAnyScore = score;
+            bestAny = feet;
         }
+        if (found && score >= bestScore)
+            continue;
+        if (!HasSpawnClearance(world.physics, feet))
+            continue;
+        found = true;
+        bestScore = score;
+        best = feet;
     }
     if (found) {
         out = best;
+        return;
+    }
+    if (foundAny) {
+        out = bestAny;
         return;
     }
     out = {bboxCenter.x, minRefY + 1.0f, bboxCenter.z};
 }
 
 } // namespace
+
+std::string ResolveLeveledItemId(const EsmPlugin &esm, const std::string &listEditorId, bool creature,
+                                 int playerLevel, uint32_t &rngState)
+{
+    const EsmObject *list = esm.FindObjectByEditorId(listEditorId);
+    if (list == nullptr || (list->type != "LEVI" && list->type != "LEVC") || !list->leveledList.present)
+        return {};
+    (void)creature;
+    return ResolveLeveledObject(esm, *list, playerLevel, rngState, 0);
+}
+
+std::vector<std::pair<std::string, int>> ResolveInitialInventory(const EsmPlugin &esm, const EsmObject &base,
+                                                                 int playerLevel, uint32_t &rngState)
+{
+    std::vector<std::pair<std::string, int>> out;
+    for (const EsmNpcItem &item : base.inventory) {
+        if (item.count <= 0 || item.itemEditorId.empty())
+            continue;
+        AppendInitialInventoryItem(esm, item.itemEditorId, item.count, out, playerLevel, rngState, true, 0);
+    }
+    return out;
+}
 
 const StreamedCell *GameWorld::FindStreamedCell(int32_t gridX, int32_t gridY) const
 {
@@ -942,10 +1225,18 @@ void EnginePositionToCellGrid(Vec3 enginePosition, int32_t &gridX, int32_t &grid
 }
 
 bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::string &error,
-                   const std::string &cellOverride, int32_t cellGridX, int32_t cellGridY)
+                   const std::string &cellOverride, int32_t cellGridX, int32_t cellGridY,
+                   EsmPlugin *reuseEsm)
 {
     error.clear();
-    world.esm = EsmPlugin{};
+    bool reusedEsm = false;
+    if (reuseEsm != nullptr && !reuseEsm->cells.empty()) {
+        world.esm = std::move(*reuseEsm);
+        *reuseEsm = EsmPlugin{};
+        reusedEsm = true;
+    } else {
+        world.esm = EsmPlugin{};
+    }
     world.bsaArchives.clear();
     world.models.clear();
     world.cell = GameCell{};
@@ -991,7 +1282,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         return false;
     }
     LoadBsaArchives(world);
-    if (!EsmReader::LoadFile(world.manifest.pluginPath, world.esm, error))
+    if (!reusedEsm && !EsmReader::LoadFile(world.manifest.pluginPath, world.esm, error))
         return false;
 
     const bool hasGridOverride = cellGridX != std::numeric_limits<int32_t>::min() &&
@@ -1203,6 +1494,77 @@ void SyncDynamicInstances(GameWorld &world)
         inst.position = Add(bodyPos, Rotate(bodyRot, inst.bodyToModelPos));
         inst.rotation = Multiply(bodyRot, inst.bodyToModelRot);
     }
+}
+
+long long SpawnDroppedPickup(GameWorld &world, const EsmObject &base, Vec3 position, Quat rotation)
+{
+    if (base.modelPath.empty() || !std::isfinite(position.x) || !std::isfinite(position.y) ||
+        !std::isfinite(position.z))
+        return -1;
+    std::unordered_map<std::string, size_t> cache;
+    for (size_t i = 0; i < world.models.size(); ++i)
+        cache.emplace(LowerAscii(world.models[i].relativePath), i);
+    size_t modelIndex = 0;
+    std::string error;
+    if (!LoadCachedModel(base.modelPath, world.manifest.dataDirPath, world, cache, modelIndex, error))
+        return -1;
+    cache[LowerAscii(base.modelPath)] = modelIndex;
+    const GameModel &model = world.models[modelIndex];
+    if (model.nif.vertices.empty()) {
+        world.models.pop_back();
+        return -1;
+    }
+    float mn[3] = {std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
+                   std::numeric_limits<float>::max()};
+    float mx[3] = {-std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(),
+                   -std::numeric_limits<float>::max()};
+    for (const NifVertex &v : model.nif.vertices) {
+        mn[0] = std::min(mn[0], v.px);
+        mx[0] = std::max(mx[0], v.px);
+        mn[1] = std::min(mn[1], v.py);
+        mx[1] = std::max(mx[1], v.py);
+        mn[2] = std::min(mn[2], v.pz);
+        mx[2] = std::max(mx[2], v.pz);
+    }
+    const Vec3 localCenter{0.5f * (mn[0] + mx[0]), 0.5f * (mn[1] + mx[1]), 0.5f * (mn[2] + mx[2])};
+    const float minHalfExtent = 0.06f;
+    const Vec3 halfExtents{std::max(0.5f * (mx[0] - mn[0]), minHalfExtent),
+                           std::max(0.5f * (mx[1] - mn[1]), minHalfExtent),
+                           std::max(0.5f * (mx[2] - mn[2]), minHalfExtent)};
+    GameInstance inst;
+    inst.modelIndex = modelIndex;
+    static uint64_t droppedSerial = 1;
+    inst.refEditorId = "__dropped_" + std::to_string(droppedSerial++);
+    inst.baseEditorId = base.editorId;
+    inst.baseType = base.type;
+    inst.cellExterior = world.cell.exterior;
+    inst.cellGridX = world.cell.gridX;
+    inst.cellGridY = world.cell.gridY;
+    inst.position = position;
+    inst.rotation = rotation;
+    inst.dynamic = true;
+    BodySettings settings;
+    settings.dynamic = true;
+    settings.position = Add(inst.position, Rotate(inst.rotation, localCenter));
+    settings.rotation = inst.rotation;
+    settings.friction = 0.6f;
+    settings.restitution = 0.05f;
+    settings.linearDamping = 0.05f;
+    settings.angularDamping = 0.2f;
+    const BodyId id = world.physics.AddBox(halfExtents, settings);
+    if (!id.IsValid()) {
+        world.models.pop_back();
+        return -1;
+    }
+    inst.body = id;
+    const Vec3 bodyPos = world.physics.GetPosition(id);
+    const Quat bodyRot = world.physics.GetRotation(id);
+    inst.bodyToModelPos = Rotate(Conjugate(bodyRot), Sub(inst.position, bodyPos));
+    inst.bodyToModelRot = Multiply(Conjugate(bodyRot), inst.rotation);
+    const size_t index = world.cell.instances.size();
+    world.cell.instances.push_back(std::move(inst));
+    ++world.dynamicBodies;
+    return static_cast<long long>(index);
 }
 
 bool VerifyCellPlayer(GameWorld &world, std::string &error)

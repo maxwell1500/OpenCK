@@ -336,6 +336,8 @@ void TestInteractionsAndDoors()
     // XTEL door teleport hub -> dungeon -> hub.
     session.SetPlayerPosition({0.0f, 0.0f, -5.0f});
     CHECK(session.Interact());
+    CHECK(session.CellEditorId() == "Starter_SunforgeKeep"); // door swings before loading
+    session.Update(0.5f);
     CHECK(session.CellEditorId() == "Starter_IronvaultCatacomb");
     CHECK(session.World().cell.name == "Ironvault Catacomb");
     CHECK(session.WorldRevision() > rev0);
@@ -349,6 +351,8 @@ void TestInteractionsAndDoors()
 
     // The player lands next to the dungeon return door at (0, 0, 5.6).
     CHECK(session.Interact());
+    CHECK(session.CellEditorId() == "Starter_IronvaultCatacomb");
+    session.Update(0.5f);
     CHECK(session.CellEditorId() == "Starter_SunforgeKeep");
     CHECK(session.WorldRevision() > rev1);
     pos = session.PlayerPosition();

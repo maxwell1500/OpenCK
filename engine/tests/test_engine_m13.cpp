@@ -985,7 +985,7 @@ void TestSyntheticDialogueParsing(const std::filesystem::path &tempDir)
         overrun.Str("abc");
         CHECK(!EsmReader::ParseDialogueInfo(overrun.b.data(), overrun.b.size(), out, parseError));
 
-        // Malformed SCVR rule parses as invalid and is ignored during evaluation.
+        // Malformed SCVR rule parses as invalid and now fails closed during evaluation.
         Bytes malformedPayload;
         AddZStringSub(malformedPayload, "INAM", "bad");
         AddTes3Sub(malformedPayload, "DATA", data12);
@@ -996,7 +996,7 @@ void TestSyntheticDialogueParsing(const std::filesystem::path &tempDir)
         CHECK(out.conditions.size() == 1 && !out.conditions[0].valid);
         DialogueActor actor;
         DialogueWorldState world;
-        CHECK(DialogueSystem::EvaluateCondition(out.conditions[0], actor, world));
+        CHECK(!DialogueSystem::EvaluateCondition(out.conditions[0], actor, world));
     }
 
     // DIAL record validation: missing DATA fails the TES3 parse.
@@ -1079,10 +1079,9 @@ void TestSyntheticDialogueFiltering(const std::filesystem::path &tempDir)
     CHECK(system.FindResponse("bounty", actor, world, text, responseScript) && text == "The bandit is dead.");
     world.deadCounts.clear();
 
-    // Unknown globals are ignored (condition passes); known globals evaluate normally.
+    // Unknown globals fail closed (no false match); known globals evaluate normally.
     world.globals.clear();
-    CHECK(system.FindResponse("weather_talk", actor, world, text, responseScript) &&
-          text == "Ash storm is coming.");
+    CHECK(!system.FindResponse("weather_talk", actor, world, text, responseScript));
     world.globals["g_weather"] = 1;
     CHECK(system.FindResponse("weather_talk", actor, world, text, responseScript) &&
           text == "The weather is fair.");
@@ -1101,8 +1100,7 @@ void TestSyntheticDialogueFiltering(const std::filesystem::path &tempDir)
 
     CHECK(system.FindResponse("not_all", actor, world, text, responseScript) &&
           text == "All inverted filters pass.");
-    CHECK(system.FindResponse("float_talk", actor, world, text, responseScript) &&
-          text == "Float condition passed.");
+    CHECK(!system.FindResponse("float_talk", actor, world, text, responseScript));
     world.globals["g_float"] = 2;
     CHECK(!system.FindResponse("float_talk", actor, world, text, responseScript));
     world.globals["g_float"] = 3;
@@ -1110,8 +1108,7 @@ void TestSyntheticDialogueFiltering(const std::filesystem::path &tempDir)
           text == "Float condition passed.");
     world.globals.clear();
 
-    CHECK(system.FindResponse("malformed_talk", actor, world, text, responseScript) &&
-          text == "Malformed rule ignored.");
+    CHECK(!system.FindResponse("malformed_talk", actor, world, text, responseScript));
     CHECK(!system.FindResponse("deleted_talk", actor, world, text, responseScript));
 
     // Static filters are case-insensitive and respect actor gender/faction/rank/cell/PC faction.
@@ -1241,6 +1238,59 @@ void TestSyntheticDialogueFiltering(const std::filesystem::path &tempDir)
         }
     }
 
+    // Numeric functions and globals read live actor/world state instead of hardcoded constants.
+    {
+        world = MakeWorld("TestCell", "TestCell");
+        DialogueActor numericActor = actor;
+        numericActor.healthPercent = 40;
+        numericActor.fight = 95;
+        numericActor.hello = 85;
+        numericActor.alarm = 10;
+        numericActor.flee = 20;
+        numericActor.hostile = true;
+        auto numeric = [](int fn, char cmp, int expected) {
+            EsmDialogueCondition c;
+            c.valid = true;
+            c.function = '1';
+            c.functionNumber = fn;
+            c.comparison = cmp;
+            c.intValue = expected;
+            return c;
+        };
+        CHECK(DialogueSystem::EvaluateCondition(numeric(4, '0', 40), numericActor, world));
+        CHECK(!DialogueSystem::EvaluateCondition(numeric(4, '0', 100), numericActor, world));
+        CHECK(DialogueSystem::EvaluateCondition(numeric(67, '0', 95), numericActor, world));
+        CHECK(DialogueSystem::EvaluateCondition(numeric(68, '0', 85), numericActor, world));
+        CHECK(DialogueSystem::EvaluateCondition(numeric(69, '0', 10), numericActor, world));
+        CHECK(DialogueSystem::EvaluateCondition(numeric(70, '0', 20), numericActor, world));
+        CHECK(DialogueSystem::EvaluateCondition(numeric(49, '0', 1), numericActor, world));
+        world.playerVampire = 1;
+        CHECK(DialogueSystem::EvaluateCondition(numeric(60, '0', 1), numericActor, world));
+        world.playerVampire = 0;
+        CHECK(!DialogueSystem::EvaluateCondition(numeric(60, '0', 1), numericActor, world));
+        world.random100 = 17;
+        EsmDialogueCondition randCond;
+        randCond.valid = true;
+        randCond.function = '2';
+        randCond.variable = "Random100";
+        randCond.comparison = '0';
+        randCond.intValue = 17;
+        CHECK(DialogueSystem::EvaluateCondition(randCond, numericActor, world));
+        world.random100 = 50;
+        CHECK(!DialogueSystem::EvaluateCondition(randCond, numericActor, world));
+        world.globals["g_float"] = 2.5;
+        EsmDialogueCondition floatGlobal;
+        floatGlobal.valid = true;
+        floatGlobal.function = '2';
+        floatGlobal.variable = "g_float";
+        floatGlobal.isFloat = true;
+        floatGlobal.floatValue = 2.5f;
+        floatGlobal.comparison = '0';
+        CHECK(DialogueSystem::EvaluateCondition(floatGlobal, numericActor, world));
+        world.globals["g_float"] = 2.75;
+        CHECK(DialogueSystem::EvaluateCondition(floatGlobal, numericActor, world) == false);
+    }
+
     // AvailableTopics ranking: preferred-text mention first, then alpha; cap honored.
     world = MakeWorld("TestCell Interior", "TestCell");
     world.journalStages["test_quest"] = 10;
@@ -1313,6 +1363,13 @@ void TestSyntheticGameplayFlowAndJournal(const std::filesystem::path &tempDir)
     }
     CHECK(ContainsStringCI(session.KnownTopics(), "rumor"));
     CHECK(ContainsStringCI(session.Dialogue().topics, "rumor"));
+    // Unknown topics are hidden until AddTopic makes them known.
+    CHECK(!ContainsStringCI(session.Dialogue().topics, "advance"));
+    CHECK(!ContainsStringCI(session.Dialogue().topics, "farewell"));
+    CHECK(!ContainsStringCI(session.Dialogue().topics, "unlock"));
+    error.clear();
+    CHECK(session.ExecuteScriptSource("AddTopic \"advance\"\nAddTopic \"farewell\"\nAddTopic \"unlock\"\n", &error));
+    CHECK(error.empty());
     CHECK(ContainsStringCI(session.Dialogue().topics, "advance"));
     CHECK(ContainsStringCI(session.Dialogue().topics, "farewell"));
     CHECK(ContainsStringCI(session.Dialogue().topics, "unlock"));
@@ -1474,6 +1531,98 @@ void TestRealMorrowindDialogueSmoke()
         const double wsInfos = WorkingSetMb();
         CHECK(wsInfos < 1024.0);
 
+        // Item 12: every numeric dialogue condition function in Morrowind.esm maps to TES3 0..73.
+        {
+            std::vector<std::vector<EsmDialogueInfo>> allInfos;
+            error.clear();
+            CHECK(EsmReader::LoadAllDialogueInfos(plugin, allInfos, &error));
+            size_t numericConditions = 0;
+            size_t unhandledNumeric = 0;
+            std::map<int, size_t> functionCounts;
+            for (const std::vector<EsmDialogueInfo> &bucket : allInfos) {
+                for (const EsmDialogueInfo &info : bucket) {
+                    for (const EsmDialogueCondition &cond : info.conditions) {
+                        if (!cond.valid || cond.function != '1')
+                            continue;
+                        ++numericConditions;
+                        ++functionCounts[cond.functionNumber];
+                        if (cond.functionNumber < 0 || cond.functionNumber > 73)
+                            ++unhandledNumeric;
+                    }
+                }
+            }
+            CHECK(numericConditions >= 5000);
+            CHECK(unhandledNumeric == 0);
+            CHECK(functionCounts[39] >= 300);
+            CHECK(functionCounts[47] >= 100);
+            CHECK(functionCounts[2] >= 80);
+            CHECK(functionCounts[59] >= 60);
+            CHECK(functionCounts[66] >= 50);
+
+            DialogueActor condActor;
+            condActor.factionEditorId = "Mages Guild";
+            condActor.rank = 2;
+            condActor.reputation = 7;
+            condActor.friendlyHits = 3;
+            condActor.fight = 30;
+            condActor.hello = 20;
+            condActor.alarm = 5;
+            condActor.flee = 10;
+            condActor.attacked = 1;
+            condActor.hostile = false;
+            condActor.level = 4;
+            DialogueWorldState condWorld;
+            condWorld.playerFaction = "Mages Guild";
+            condWorld.playerFactionRank = 5;
+            condWorld.playerAttributes = {50, 60, 70, 80, 90, 100, 110, 120};
+            for (int s = 0; s < 27; ++s)
+                condWorld.playerSkills[static_cast<size_t>(s)] = static_cast<float>(10 + s);
+            condWorld.expelledFactions.insert("mages guild");
+            condWorld.playerCommonDisease = 1;
+            condWorld.weather = 6;
+            condWorld.playerWerewolfKills = 9;
+            condWorld.playerWerewolf = 1;
+            condWorld.playerHealth = 77;
+            auto numericCond = [](int function, char op, int expected) {
+                EsmDialogueCondition condition;
+                condition.valid = true;
+                condition.function = '1';
+                condition.functionNumber = function;
+                condition.comparison = op;
+                condition.intValue = expected;
+                condition.valueType = 'l';
+                return condition;
+            };
+            CHECK(DialogueSystem::EvaluateCondition(numericCond(2, '0', 0), condActor, condWorld));
+            CHECK(DialogueSystem::EvaluateCondition(numericCond(10, '0', 50), condActor, condWorld));
+            CHECK(DialogueSystem::EvaluateCondition(numericCond(11, '0', 10), condActor, condWorld));
+            CHECK(DialogueSystem::EvaluateCondition(numericCond(37, '0', 36), condActor, condWorld));
+            CHECK(DialogueSystem::EvaluateCondition(numericCond(39, '0', 1), condActor, condWorld));
+            CHECK(DialogueSystem::EvaluateCondition(numericCond(40, '0', 1), condActor, condWorld));
+            CHECK(DialogueSystem::EvaluateCondition(numericCond(47, '0', 3), condActor, condWorld));
+            CHECK(DialogueSystem::EvaluateCondition(numericCond(51, '0', 60), condActor, condWorld));
+            CHECK(DialogueSystem::EvaluateCondition(numericCond(57, '0', 120), condActor, condWorld));
+            CHECK(DialogueSystem::EvaluateCondition(numericCond(58, '0', 0), condActor, condWorld));
+            CHECK(DialogueSystem::EvaluateCondition(numericCond(59, '0', 6), condActor, condWorld));
+            CHECK(DialogueSystem::EvaluateCondition(numericCond(64, '0', 77), condActor, condWorld));
+            CHECK(DialogueSystem::EvaluateCondition(numericCond(65, '0', 0), condActor, condWorld));
+            CHECK(DialogueSystem::EvaluateCondition(numericCond(66, '0', 3), condActor, condWorld));
+            CHECK(DialogueSystem::EvaluateCondition(numericCond(71, '0', 0), condActor, condWorld));
+            CHECK(DialogueSystem::EvaluateCondition(numericCond(72, '0', 1), condActor, condWorld));
+            CHECK(DialogueSystem::EvaluateCondition(numericCond(73, '0', 9), condActor, condWorld));
+            EsmDialogueCondition missingGlobal;
+            missingGlobal.valid = true;
+            missingGlobal.function = '2';
+            missingGlobal.variable = "no_such_global";
+            missingGlobal.comparison = '0';
+            missingGlobal.intValue = 0;
+            CHECK(!DialogueSystem::EvaluateCondition(missingGlobal, condActor, condWorld));
+            std::printf("Morrowind dialogue conditions: numeric=%zu unhandled=%zu fn39=%zu fn47=%zu fn2=%zu "
+                        "fn59=%zu fn66=%zu\n",
+                        numericConditions, unhandledNumeric, functionCounts[39], functionCounts[47], functionCounts[2],
+                        functionCounts[59], functionCounts[66]);
+        }
+
         // Fargoth in Seyda Neen exterior.
         DialogueWorldState outside = MakeWorld("Seyda Neen", "Seyda Neen");
         outside.playerName = "Outlander";
@@ -1576,8 +1725,14 @@ void TestRealMorrowindDialogueSmoke()
                     socuciusName = session.Dialogue().npcName;
                     socuciusTopicCount = session.Dialogue().topics.size();
                     CHECK(ContainsCI(session.Dialogue().npcName, "Socucius"));
-                    CHECK(ContainsCI(session.Dialogue().text, "Swamp Fever"));
-                    CHECK(session.Dialogue().topics.size() >= 5);
+                    CHECK(ContainsCI(session.Dialogue().text, "Seyda Neen") ||
+                          ContainsCI(session.Dialogue().text, "Swamp Fever"));
+                    CHECK(session.Dialogue().topics.empty());
+                    error.clear();
+                    CHECK(session.ExecuteScriptSource(
+                        "AddTopic \"Morrowind\"\nAddTopic \"law in Morrowind\"\n", &error));
+                    CHECK(error.empty());
+                    CHECK(session.Dialogue().topics.size() == 2);
                     std::string chosen;
                     for (const std::string &topic : session.Dialogue().topics) {
                         if (LowerAscii(topic) == "morrowind" || LowerAscii(topic) == "law in morrowind") {

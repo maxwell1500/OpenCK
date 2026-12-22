@@ -39,6 +39,36 @@ float NpcAgent::DistanceTo(Vec3 p) const
     return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
+void NpcAgent::SetPosition(Vec3 position)
+{
+    if (!Finite(position))
+        return;
+    mPosition = position;
+    mPath.clear();
+    mNeedsPath = true;
+}
+
+void NpcAgent::SetTravelGoal(Vec3 goal)
+{
+    if (!Finite(goal))
+        return;
+    mConfig.patrolPoints.assign(1, goal);
+    mPatrolIndex = 0;
+    mGoal = goal;
+    mPath.clear();
+    mNeedsPath = true;
+    mState = NpcAgentState::Patrol;
+}
+
+void NpcAgent::SetPatrolPoints(std::vector<Vec3> points)
+{
+    mConfig.patrolPoints = std::move(points);
+    mPatrolIndex = 0;
+    mPath.clear();
+    mNeedsPath = true;
+    mState = NpcAgentState::Patrol;
+}
+
 bool NpcAgent::Initialize(const NavMesh &navMesh, const NpcAgentConfig &config, std::string *error)
 {
     mNav = nullptr;
@@ -325,6 +355,7 @@ void NpcAgent::Update(float deltaSeconds, Vec3 targetPosition, bool targetAlive,
         break;
     }
 
+    const float runScale = mForcedRun ? 1.35f : 1.0f;
     switch (mState) {
     case NpcAgentState::Patrol: {
         if (mPath.empty() || mNeedsPath) {
@@ -332,7 +363,7 @@ void NpcAgent::Update(float deltaSeconds, Vec3 targetPosition, bool targetAlive,
                 mGoal = mConfig.patrolPoints[mPatrolIndex % mConfig.patrolPoints.size()];
             RequestPath(mGoal);
         }
-        const bool arrived = FollowPath(deltaSeconds, mConfig.patrolSpeed);
+        const bool arrived = FollowPath(deltaSeconds, mConfig.patrolSpeed * runScale);
         if (arrived && !mConfig.patrolPoints.empty()) {
             mPatrolIndex = (mPatrolIndex + 1) % mConfig.patrolPoints.size();
             mGoal = mConfig.patrolPoints[mPatrolIndex];
@@ -347,19 +378,19 @@ void NpcAgent::Update(float deltaSeconds, Vec3 targetPosition, bool targetAlive,
                                           (mGoal.z - targetPosition.z) * (mGoal.z - targetPosition.z));
         if (mPath.empty() || mNeedsPath || mRepathTimer <= 0.0f || goalDrift > mConfig.targetMoveThreshold)
             RequestPath(targetPosition);
-        FollowPath(deltaSeconds, mConfig.chaseSpeed);
+        FollowPath(deltaSeconds, mConfig.chaseSpeed * runScale);
         break;
     }
     case NpcAgentState::Strafe: {
         if (mPath.empty() || mNeedsPath)
             RequestPath(mGoal);
-        FollowPath(deltaSeconds, mConfig.strafeSpeed);
+        FollowPath(deltaSeconds, mConfig.strafeSpeed * runScale);
         break;
     }
     case NpcAgentState::CoverRetreat: {
         if (mPath.empty() || mNeedsPath)
             RequestPath(mGoal);
-        FollowPath(deltaSeconds, mConfig.retreatSpeed);
+        FollowPath(deltaSeconds, mConfig.retreatSpeed * runScale);
         break;
     }
     }

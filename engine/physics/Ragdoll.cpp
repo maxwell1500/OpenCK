@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <string>
 
@@ -56,7 +57,99 @@ Vec3 Cross(Vec3 a, Vec3 b)
     return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
 }
 
+std::string LowerBoneName(std::string s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (std::isalnum(uc))
+            out.push_back(static_cast<char>(std::tolower(uc)));
+    }
+    return out;
+}
+
+bool HasLeftMarker(const std::string &name)
+{
+    return name.find("left") != std::string::npos || name.find("_l") != std::string::npos ||
+           name.rfind("l", 0) == 0 || name.rfind("bip01l", 0) == 0 || name.find("lupperarm") != std::string::npos ||
+           name.find("lforearm") != std::string::npos || name.find("lthigh") != std::string::npos ||
+           name.find("lcalf") != std::string::npos || name.find("larm") != std::string::npos ||
+           name.find("lleg") != std::string::npos || name.find("lhand") != std::string::npos ||
+           name.find("lfoot") != std::string::npos;
+}
+
+bool HasRightMarker(const std::string &name)
+{
+    return name.find("right") != std::string::npos || name.find("_r") != std::string::npos ||
+           name.rfind("r", 0) == 0 || name.rfind("bip01r", 0) == 0 || name.find("rupperarm") != std::string::npos ||
+           name.find("rforearm") != std::string::npos || name.find("rthigh") != std::string::npos ||
+           name.find("rcalf") != std::string::npos || name.find("rarm") != std::string::npos ||
+           name.find("rleg") != std::string::npos || name.find("rhand") != std::string::npos ||
+           name.find("rfoot") != std::string::npos;
+}
+
+// Maps the canonical ragdoll part names to Morrowind's "Bip01 ..." style bone names,
+// while keeping exact matches for the synthetic humanoid skeleton used in tests.
+int32_t FindPartBone(const anim::Skeleton &skeleton, const std::string &partName)
+{
+    const int32_t exact = skeleton.FindBone(partName);
+    if (exact >= 0)
+        return exact;
+    const std::string wanted = LowerBoneName(partName);
+    auto match = [&](auto predicate) -> int32_t {
+        for (size_t i = 0; i < skeleton.bones.size(); ++i) {
+            const std::string name = LowerBoneName(skeleton.bones[i].name);
+            if (predicate(name))
+                return static_cast<int32_t>(i);
+        }
+        return -1;
+    };
+    if (wanted == "pelvis")
+        return match([](const std::string &n) { return n.find("pelvis") != std::string::npos; });
+    if (wanted == "spine")
+        return match([](const std::string &n) { return n.find("spine") != std::string::npos; });
+    if (wanted == "head")
+        return match([](const std::string &n) { return n.find("head") != std::string::npos; });
+    const bool left = !partName.empty() && partName.back() == 'l';
+    if (wanted.rfind("upperarm", 0) == 0)
+        return match([&](const std::string &n) {
+            return (n.find("upperarm") != std::string::npos || n.find("upperarm") != std::string::npos) &&
+                   (left ? HasLeftMarker(n) : HasRightMarker(n));
+        });
+    if (wanted.rfind("lowerarm", 0) == 0)
+        return match([&](const std::string &n) {
+            return (n.find("forearm") != std::string::npos || n.find("lowerarm") != std::string::npos) &&
+                   (left ? HasLeftMarker(n) : HasRightMarker(n));
+        });
+    if (wanted.rfind("upperleg", 0) == 0)
+        return match([&](const std::string &n) {
+            return (n.find("upperleg") != std::string::npos || n.find("thigh") != std::string::npos) &&
+                   (left ? HasLeftMarker(n) : HasRightMarker(n));
+        });
+    if (wanted.rfind("lowerleg", 0) == 0)
+        return match([&](const std::string &n) {
+            return (n.find("lowerleg") != std::string::npos || n.find("calf") != std::string::npos ||
+                    n.find("shin") != std::string::npos) &&
+                   (left ? HasLeftMarker(n) : HasRightMarker(n));
+        });
+    return -1;
+}
+
 } // namespace
+
+Ragdoll::~Ragdoll()
+{
+    if (mWorld == nullptr)
+        return;
+    for (RagdollPart &part : mParts) {
+        if (part.body.IsValid())
+            mWorld->RemoveBody(part.body);
+        part.body = BodyId{};
+    }
+    mParts.clear();
+    mWorld = nullptr;
+}
 
 bool Ragdoll::Create(PhysicsWorld &world, const anim::Skeleton &skeleton,
                      const std::vector<anim::Mat4> &boneWorldMatrices, std::string &error)
@@ -78,7 +171,7 @@ bool Ragdoll::Create(PhysicsWorld &world, const anim::Skeleton &skeleton,
 
     int32_t boneIndices[kPartCount];
     for (size_t p = 0; p < kPartCount; ++p) {
-        boneIndices[p] = skeleton.FindBone(kPartSpecs[p].name);
+        boneIndices[p] = FindPartBone(skeleton, kPartSpecs[p].name);
         if (boneIndices[p] < 0)
             return Fail(error, std::string("ragdoll skeleton is missing bone '") + kPartSpecs[p].name + "'");
     }

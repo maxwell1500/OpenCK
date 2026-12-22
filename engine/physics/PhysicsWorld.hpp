@@ -78,6 +78,8 @@ struct CharacterInput {
     Vec3 velocity{}; // desired horizontal velocity (m/s); y is ignored
     bool jump = false; // consumed on the next fixed step
     bool crouch = false;
+    bool fly = false; // levitation: jump/crouch move vertically with no gravity
+    float jumpMultiplier = 1.0f; // Jump magic effect scales ground jump speed
 };
 
 struct CharacterState {
@@ -118,7 +120,10 @@ public:
     void SetLinearVelocity(BodyId body, Vec3 velocity);
     void SetAngularVelocity(BodyId body, Vec3 velocity);
     void SetBodyPosition(BodyId body, Vec3 position);
+    void SetBodyRotation(BodyId body, Quat rotation);
     void RemoveBody(BodyId body);
+    // Script Disable/Enable: disables collisions and physics queries without removing the body.
+    bool SetBodyEnabled(BodyId body, bool enabled);
     // Applies a world-space impulse at the body's center of mass (dynamic bodies only).
     bool ApplyImpulse(BodyId body, Vec3 impulse);
 
@@ -138,6 +143,7 @@ public:
     CharacterId AddCharacter(const CharacterSettings &settings = {});
     void SetCharacterInput(CharacterId character, const CharacterInput &input);
     void SetCharacterPosition(CharacterId character, Vec3 position);
+    bool SetCharacterScale(CharacterId character, float scale);
     CharacterState GetCharacterState(CharacterId character) const;
     // Swim mode: buoyancy toward y=0 with damped horizontal speed; jump ascends, crouch dives.
     void SetCharacterSwimming(CharacterId character, bool swimming);
