@@ -313,6 +313,10 @@ public:
     ChargenMenu ActiveChargenMenu() const;
     std::vector<std::string> ChargenMenuChoices() const;
     void ConfirmChargenMenu(const std::string &choiceId = std::string());
+    bool InventoryMenuEnabled() const;
+    bool MapMenuEnabled() const;
+    bool MagicMenuEnabled() const;
+    const std::map<std::pair<int32_t, int32_t>, std::string> &VisitedLocations() const;
     float SayTimeRemaining() const;
     bool MessageBoxOpen() const;
     const std::string &MessageBoxText() const;

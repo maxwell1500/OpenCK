@@ -1049,6 +1049,7 @@ namespace {
             bool running = true;
             bool jumpQueued = false;
             bool showJournal = false;
+            bool showMap = false;
             bool showCharacter = false;
             bool showInventory = false;
             bool showBarterWindow = false;
@@ -1099,7 +1100,7 @@ namespace {
 
             auto uiBlocksCapture = [&]() {
                 return uiState != UiState::Playing || !windowFocused || session.Dialogue().active ||
-                       session.OpenContainer().active || showJournal || showCharacter || showInventory ||
+                       session.OpenContainer().active || showJournal || showMap || showCharacter || showInventory ||
                        showBarterWindow || showTravelWindow || showRestWindow || session.MessageBoxOpen() ||
                        session.ActiveChargenMenu() != openck::ChargenMenu::None ||
                        !session.PlayerLookingEnabled();
@@ -1305,11 +1306,14 @@ namespace {
                         } else if (sym == SDLK_j && uiState != UiState::Title) {
                             showJournal = !showJournal;
                             triggerSfx("Sound/OpenCK/UI/Click");
-                        } else if (sym == SDLK_TAB && uiState != UiState::Title) {
+                        } else if (sym == SDLK_TAB && uiState != UiState::Title && session.MagicMenuEnabled()) {
                             showCharacter = !showCharacter;
                             triggerSfx("Sound/OpenCK/UI/Click");
-                        } else if (sym == SDLK_i && uiState != UiState::Title) {
+                        } else if (sym == SDLK_i && uiState != UiState::Title && session.InventoryMenuEnabled()) {
                             showInventory = !showInventory;
+                            triggerSfx("Sound/OpenCK/UI/Click");
+                        } else if (sym == SDLK_m && uiState != UiState::Title && session.MapMenuEnabled()) {
+                            showMap = !showMap;
                             triggerSfx("Sound/OpenCK/UI/Click");
                         } else if (uiState == UiState::Playing) {
                             if (sym == SDLK_SPACE) {
@@ -1454,8 +1458,8 @@ namespace {
                 if (uiState == UiState::Playing) {
                     accumulator += dt;
                     session.SetUiMenuOpen(session.Dialogue().active || session.OpenContainer().active || showJournal ||
-                                          showCharacter || showInventory || showBarterWindow || showTravelWindow ||
-                                          showRestWindow);
+                                          showMap || showCharacter || showInventory || showBarterWindow ||
+                                          showTravelWindow || showRestWindow);
                     const Uint8 *keys = SDL_GetKeyboardState(nullptr);
                     const bool alive = !session.Stats().dead;
                     const bool talking = session.Dialogue().active;
@@ -2276,6 +2280,27 @@ namespace {
                     ImGui::End();
                 }
 
+                if (showMap && uiState != UiState::Title) {
+                    ImGui::SetNextWindowPos(ImVec2(14.0f, 300.0f), ImGuiCond_FirstUseEver);
+                    ImGui::SetNextWindowSize(ImVec2(320.0f, 260.0f), ImGuiCond_FirstUseEver);
+                    ImGui::Begin("World Map", &showMap, ImGuiWindowFlags_NoCollapse);
+                    ImGui::Text("Cell: %s", world.cell.name.c_str());
+                    ImGui::Text("Grid: %d, %d", world.cell.gridX, world.cell.gridY);
+                    ImGui::Text("Exterior: %s", world.cell.exterior ? "yes" : "no");
+                    const auto &visited = session.VisitedLocations();
+                    ImGui::Separator();
+                    ImGui::Text("Visited locations: %zu", visited.size());
+                    if (visited.empty()) {
+                        ImGui::TextDisabled("No locations marked");
+                    } else {
+                        ImGui::BeginChild("##map_visited", ImVec2(0.0f, 110.0f), true);
+                        for (const auto &entry : visited)
+                            ImGui::Text("%s (%d, %d)", entry.second.c_str(), entry.first.first, entry.first.second);
+                        ImGui::EndChild();
+                    }
+                    ImGui::End();
+                }
+
                 if (session.OpenContainer().active && uiState != UiState::Title) {
                     ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always,
                                             ImVec2(0.5f, 0.5f));
@@ -2881,9 +2906,13 @@ namespace {
                         }
                     }
                     if (ImGui::Button("Journal (J)", ImVec2(280.0f, 34.0f))) showJournal = !showJournal;
-                    if (ImGui::Button("Inventory (I)", ImVec2(280.0f, 34.0f))) showInventory = !showInventory;
-                    if (ImGui::Button("Character / Spells (Tab)", ImVec2(280.0f, 34.0f)))
+                    if (ImGui::Button("Inventory (I)", ImVec2(280.0f, 34.0f)) && session.InventoryMenuEnabled())
+                        showInventory = !showInventory;
+                    if (ImGui::Button("Character / Spells (Tab)", ImVec2(280.0f, 34.0f)) &&
+                        session.MagicMenuEnabled())
                         showCharacter = !showCharacter;
+                    if (ImGui::Button("World Map (M)", ImVec2(280.0f, 34.0f)) && session.MapMenuEnabled())
+                        showMap = !showMap;
                     if (ImGui::CollapsingHeader("Settings", ImGuiTreeNodeFlags_DefaultOpen)) {
                         ImGui::SliderFloat("Mouse sensitivity", &sensitivity, 0.2f, 3.0f);
                         if (ImGui::SliderFloat("Master volume", &volume, 0.0f, 1.0f) && audioInitialized)

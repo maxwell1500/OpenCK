@@ -1245,6 +1245,7 @@ struct GameSession::Impl {
         Vec3 position{}; // engine coordinates
         float yaw = 0.0f;
     } markedLocation;
+    std::map<std::pair<int32_t, int32_t>, std::string> visitedLocations; // exterior grid -> cell name
     float breathRemaining = GameSession::kBreathSeconds;
     bool wasOnGround = true;
     bool airborne = false;
@@ -1370,6 +1371,9 @@ struct GameSession::Impl {
     float humanMaxStamina = 100.0f;
     float lastUpdateDelta = 1.0f / 60.0f;
     ChargenMenu chargenMenu = ChargenMenu::None;
+    bool inventoryMenuEnabled = true;
+    bool mapMenuEnabled = true;
+    bool magicMenuEnabled = true;
     bool uiMenuOpen = false;
     bool fastScriptTimers = false;
     float sayRemaining = 0.0f;
@@ -6456,6 +6460,19 @@ bool GameSession::Impl::ExecuteScriptCommand(const std::string &selfRef, const s
         restMenuRequested = true;
         return true;
     }
+    if (command == "showmap") {
+        const std::string prefix = LowerAscii(argStr(0));
+        if (prefix.empty() || world == nullptr)
+            return true;
+        for (const EsmCell &cell : world->esm.cells) {
+            if (cell.IsInterior())
+                continue;
+            const std::string &name = cell.fullName.empty() ? cell.editorId : cell.fullName;
+            if (LowerAscii(name).rfind(prefix, 0) == 0)
+                visitedLocations[{cell.gridX, cell.gridY}] = name;
+        }
+        return true;
+    }
     if (command == "disableplayercontrols") {
         playerMovementEnabled = false;
         playerFightingEnabled = false;
@@ -6488,6 +6505,18 @@ bool GameSession::Impl::ExecuteScriptCommand(const std::string &selfRef, const s
     }
     if (command == "enablestatsmenu") {
         chargenMenu = ChargenMenu::Stats;
+        return true;
+    }
+    if (command == "enableinventorymenu") {
+        inventoryMenuEnabled = true;
+        return true;
+    }
+    if (command == "enablemapmenu") {
+        mapMenuEnabled = true;
+        return true;
+    }
+    if (command == "enablemagicmenu") {
+        magicMenuEnabled = true;
         return true;
     }
     if (command == "enableplayerviewswitch" || command == "enablevanitymode")
@@ -8599,6 +8628,16 @@ bool GameSession::PlayerLookingEnabled() const { return mImpl && mImpl->playerLo
 ChargenMenu GameSession::ActiveChargenMenu() const
 {
     return mImpl ? mImpl->chargenMenu : ChargenMenu::None;
+}
+
+bool GameSession::InventoryMenuEnabled() const { return mImpl && mImpl->inventoryMenuEnabled; }
+bool GameSession::MapMenuEnabled() const { return mImpl && mImpl->mapMenuEnabled; }
+bool GameSession::MagicMenuEnabled() const { return mImpl && mImpl->magicMenuEnabled; }
+
+const std::map<std::pair<int32_t, int32_t>, std::string> &GameSession::VisitedLocations() const
+{
+    static const std::map<std::pair<int32_t, int32_t>, std::string> kEmpty;
+    return mImpl ? mImpl->visitedLocations : kEmpty;
 }
 
 std::vector<std::string> GameSession::ChargenMenuChoices() const
@@ -13105,6 +13144,16 @@ bool GameSession::Save(const std::string &path, std::string *error)
         out << "\"" << JsonEscape(id) << "\"";
     }
     out << "],\n";
+    out << "    \"visitedLocations\": [";
+    bool firstVisited = true;
+    for (const auto &entry : mImpl->visitedLocations) {
+        if (!firstVisited)
+            out << ", ";
+        firstVisited = false;
+        out << "{\"name\": \"" << JsonEscape(entry.second) << "\", \"gridX\": " << entry.first.first
+            << ", \"gridY\": " << entry.first.second << "}";
+    }
+    out << "],\n";
     out << "    \"mark\": {\"valid\": " << (mImpl->markedLocation.valid ? "true" : "false") << ", \"cell\": \""
         << JsonEscape(mImpl->markedLocation.cellId) << "\", \"exterior\": "
         << (mImpl->markedLocation.exterior ? "true" : "false") << ", \"gridX\": " << mImpl->markedLocation.gridX
@@ -13963,6 +14012,7 @@ bool GameSession::Load(const std::string &path, std::string *error)
     float savedVampirismDays = 0.0f;
     std::set<std::string> savedReadBooks;
     std::set<std::string> savedDisarmedTraps;
+    std::map<std::pair<int32_t, int32_t>, std::string> savedVisitedLocations;
     std::map<std::string, int> savedItemConditions;
     std::map<std::string, int> savedMerchantRestockDay;
     std::map<std::string, int> savedMerchantInitialGold;
@@ -14023,6 +14073,18 @@ bool GameSession::Load(const std::string &path, std::string *error)
                 if (entry.type != JsonValue::Type::String)
                     return Fail(error, "save 'parity.disarmedTraps' entry is not a string");
                 savedDisarmedTraps.insert(entry.string);
+            }
+        }
+        if (const JsonValue *visitedValue = parityValue->Find("visitedLocations")) {
+            if (visitedValue->type != JsonValue::Type::Array)
+                return Fail(error, "save 'parity.visitedLocations' is not an array");
+            for (const JsonValue &entry : visitedValue->array) {
+                const JsonValue *nameValue = entry.type == JsonValue::Type::Object ? entry.Find("name") : nullptr;
+                int gx = 0, gy = 0;
+                if (nameValue == nullptr || nameValue->type != JsonValue::Type::String || nameValue->string.empty() ||
+                    !JsonInt(entry.Find("gridX"), gx) || !JsonInt(entry.Find("gridY"), gy))
+                    return Fail(error, "save 'parity.visitedLocations' entry is invalid");
+                savedVisitedLocations[{static_cast<int32_t>(gx), static_cast<int32_t>(gy)}] = nameValue->string;
             }
         }
         if (!readIntMap("itemConditions", savedItemConditions) ||
@@ -14109,6 +14171,7 @@ bool GameSession::Load(const std::string &path, std::string *error)
     mImpl->markedLocation = savedMarkedLocation;
     mImpl->readBooks = std::move(savedReadBooks);
     mImpl->disarmedTraps = std::move(savedDisarmedTraps);
+    mImpl->visitedLocations = std::move(savedVisitedLocations);
     mImpl->itemConditions = std::move(savedItemConditions);
     mImpl->merchantRestockDay = std::move(savedMerchantRestockDay);
     mImpl->merchantInitialGold = std::move(savedMerchantInitialGold);
@@ -14344,9 +14407,11 @@ bool GameSession::IsScriptCommandSupported(const std::string &command)
         "aiwander", "aifollow", "aiescort", "aiactivate", "pcraiserank", "wakeuppc", "sethealth", "modhealth",
         "modcurrenthealth", "stopcombat", "startcombat", "forcegreeting", "say", "activate", "playsound3d",
         "playsound3dvp", "playsoundvp", "playloopsound3d", "playloopsound3dvp", "streammusic", "stopsound",
-        "rotate", "setangle", "lock", "dontsaveobject", "enablerest", "showrestmenu", "disableplayercontrols",
+        "rotate", "setangle", "lock", "dontsaveobject", "enablerest", "showrestmenu", "showmap",
+        "disableplayercontrols",
         "enableplayercontrols", "enableclassmenu", "enablebirthmenu", "enableracemenu", "enablestatreviewmenu",
-        "enablestatsmenu", "enableplayerviewswitch", "enablevanitymode", "enableplayermovement",
+        "enablestatsmenu", "enableinventorymenu", "enablemapmenu", "enablemagicmenu", "enableplayerviewswitch",
+        "enablevanitymode", "enableplayermovement",
         "disableplayermovement", "enableplayerlooking", "disableplayerlooking", "enableplayerfighting",
         "disableplayerfighting", "enableplayermagic", "disableplayermagic", "cast", "addsoulgem", "removesoulgem",
         "playgroup", "loopgroup", "placeatpc", "placeatme", "placeitem", "placeitemcell", "setwaterlevel",

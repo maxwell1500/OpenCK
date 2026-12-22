@@ -207,6 +207,24 @@ REQUIRED VERIFICATION (run and paste exact stdout):
   event loop ran 3 s and closed cleanly on WM_CLOSE (exit 0). GUI rendered frame
   was not visually inspected.
 
+### 2026-12-22 — Menu availability / `ShowMap` follow-up (residuals)
+
+- `EnableInventoryMenu`, `EnableMapMenu`, and `EnableMagicMenu` set per-menu availability
+  flags instead of opening menus or forcing `MenuMode == 1`. This fixes the real CharGen
+  flow (`CharGenDoorGuardTalker` returns early when `MenuMode == 1`) while keeping
+  `MenuMode` for genuinely open UI/chargen/dialogue/message windows.
+- `ShowMap` is supported (empty no-op, case-insensitive exterior-name prefix match,
+  grid-keyed visited locations persisted in optional `parity.visitedLocations`, interiors
+  ignored) and the engine has a World Map window listing visited locations.
+- Verified: M9 `174/174`; M16 `1412/1412`; 16/16 engine CTest PASS; Census auto-smoke
+  PASS (`903017 / 921600` lit, `character_panel=1`); headless Census/Seyda Neen PASS;
+  `dumpbin /dependents` zero `Qt6*.dll`.
+- Remaining limits: `EnableStatsMenu` still opens the chargen stats sheet rather than
+  toggling a separate stats-availability flag; availability flags default true, are not
+  saved, and there is no new-game/disallow-all reset; the World Map window is a visited
+  list (no rendered map/fog-of-war); `ShowMap` only matches exterior cells loaded from
+  the ESM; hotkeys `I`/`M` and map/menu buttons are not clicked by auto-smoke.
+
 ### 2026-10-31 — Five-game untouched round-trip is clean
 
 `test_fullscale_roundtrip` now loads, saves, and re-diffs every main master

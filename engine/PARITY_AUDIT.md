@@ -1215,10 +1215,13 @@ Each item below lists what landed, the regression that now guards it, and any re
     `GetSoundPlaying` tracked from PlaySound/stream commands, `Set/Mod` attributes/skills,
     `Set/Mod` magicka/fatigue. Unknown commands are recorded in `UnsupportedScriptCommands()`;
     `IsScriptCommandSupported` is the static table. M16 real script probe + coverage: 632/632
-    scripts executed, `used=59` commands, 11 explicitly documented unsupported tokens
+    scripts executed, `used=59` commands, 10 explicitly documented unsupported tokens
     (`disableplayerjumping`, `disableplayerviewswitch`, `disableteleporting`,
-    `disablevanitymode`, `enablemapmenu`, `enableplayerjumping`, `enableteleporting`, `fall`,
-    `hurtstandingactor`, `move`, `onactivate`) instead of silent fake handlers.
+    `disablevanitymode`, `enableplayerjumping`, `enableteleporting`, `fall`,
+    `hurtstandingactor`, `move`, `onactivate`) instead of silent fake handlers. The
+    `EnableInventoryMenu`/`EnableMapMenu`/`EnableMagicMenu` commands set menu-availability
+    flags without opening menus or setting `MenuMode`; `ShowMap` records prefix-matched
+    exterior cells in `visitedLocations` (persisted in `parity` save data; see §11.3).
 18. **Powers** — type-5 spells track daily use in `usedPowers`; recast fails with “already used
     today; rest to recover”; `Rest`, 24h rollover and `AdvanceGameHours` crossing midnight
     clear it; character sheet shows “(power used today – rest to recover)”. Guarded by M16
@@ -1241,7 +1244,7 @@ Each item below lists what landed, the regression that now guards it, and any re
 ## 11. Live Parity Fix Pack 2 (20 new items, 2026-12-21)
 
 All 20 items were implemented in the working tree and verified. Gates after the change:
-**16/16 CTest PASS** (M9 174 checks, M13 413, M14 461, M15 363, M16 1361);
+**16/16 CTest PASS** (M9 174 checks, M13 413, M14 461, M15 363, M16 1412 checks);
 auto-smoke Census **PASS** (lit `903017 / 921600`, `main_cull=125`, `shadow_cull=314`, `cached_lights=23`);
 headless Census `(-0.482,1.920,1.348) grounded=1 PASS`; headless Seyda Neen
 `(-122.884,0.733,696.294) grounded=1 PASS`; `dumpbin` zero `Qt6*.dll`.
@@ -1356,4 +1359,34 @@ headless Census `(-0.482,1.920,1.348) grounded=1 PASS`; headless Seyda Neen
 - Smoke: `openck_engine.exe --game "<Data Files>\Morrowind.esm" --cell "Seyda Neen, Census and Excise Office" --auto-smoke --smoke-shot "%TEMP%\openck_smoke_parity.ppm"`
 - Headless: `--headless-load "<Data Files>\Morrowind.esm" --cell "Seyda Neen, Census and Excise Office"` / `--cell "Seyda Neen"`
 - `dumpbin /dependents build\bin\RelWithDebInfo\openck_engine.exe`
+
+### 11.3 Menu / `ShowMap` follow-up (2026-12-22)
+
+- **`EnableInventoryMenu` / `EnableMapMenu` / `EnableMagicMenu`** now set per-menu
+  availability flags (`InventoryMenuEnabled`/`MapMenuEnabled`/`MagicMenuEnabled`); they do
+  not open a window and do not set `MenuMode`. `MenuMode` remains tied to genuinely open
+  menus (chargen menu, UI menu windows, dialogue, modal message). `main.cpp` consumes the
+  flags for the `I`/`Tab`/`M` hotkeys and the pause-menu buttons; the World Map window is
+  included in `uiBlocksCapture` and `SetUiMenuOpen`.
+- **Real CharGen regression:** `CharGenFatigueBarrel`, `CharGenStatsSheet`, and
+  `CharGenDoorExit` call the `Enable*Menu` commands as menu-availability checks;
+  `CharGenDoorGuardTalker` returns early when `MenuMode == 1`. M9's real CharGen flow now
+  passes (`174/174`), including guard unlock, hall door, exit teleport, and return through
+  customs.
+- **`ShowMap`**: one string argument; empty string is a no-op; case-insensitive prefix
+  match against exterior cell names (`fullName`, falling back to `editorId`); visited
+  locations are keyed by `(gridX, gridY)` and stored in `parity.visitedLocations`
+  (optional, old saves default empty). Interiors are never added. The World Map window
+  lists visited locations and the current cell grid.
+- **Verification:** M9 `174/174`; M16 `1412/1412` (includes flags/MenuMode, open-UI and
+  chargen `MenuMode`, ShowMap prefix/case/empty/interior checks, visited-location
+  save/load, and real-ESM Balmora `ShowMap`); 16/16 engine CTest PASS; Census auto-smoke
+  PASS (`character_panel=1`, `903017 / 921600` lit pixels); headless Census and Seyda Neen
+  PASS; `dumpbin /dependents` shows zero `Qt6*.dll`.
+- **Limitations:** `EnableStatsMenu` still maps to `ChargenMenu::Stats` (existing M16
+  chargen assertion) instead of a separate stats-availability flag. Availability flags
+  default to `true`, are not saved, and no new-game/disallow-all step resets them. The
+  World Map window is a flat visited-location list, not a rendered map or fog-of-war;
+  `ShowMap` only matches exterior cells present in the loaded ESM. UI hotkeys/buttons are
+  code-inspected; auto-smoke only presses `Tab`, not `I`/`M` or the map window.
 

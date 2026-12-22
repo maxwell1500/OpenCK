@@ -3442,7 +3442,7 @@ void TestRealMorrowindEndToEnd()
             {
                 static const std::set<std::string> kDocumentedUnsupported = {
                     "disableplayerjumping", "disableplayerviewswitch", "disableteleporting", "disablevanitymode",
-                    "enablemapmenu", "enableplayerjumping", "enableteleporting", "fall", "hurtstandingactor",
+                    "enableplayerjumping", "enableteleporting", "fall", "hurtstandingactor",
                     "move", "onactivate"};
                 std::vector<std::string> coverageGaps;
                 std::vector<std::string> undocumented;
@@ -5137,6 +5137,12 @@ void TestRealMorrowindEndToEnd()
         const CharacterState st = balmora.World().physics.GetCharacterState(balmora.World().player);
         CHECK(st.onGround);
         CHECK(std::isfinite(st.position.x) && std::isfinite(st.position.y) && std::isfinite(st.position.z));
+        error.clear();
+        CHECK(balmora.ExecuteScriptSource("ShowMap \"Balmora\"\n", &error));
+        CHECK(error.empty());
+        CHECK(!balmora.VisitedLocations().empty());
+        for (const auto &entry : balmora.VisitedLocations())
+            CHECK(LowerAscii(entry.second).rfind("balmora", 0) == 0);
         CHECK(WorkingSetMb() < 1024.0);
         std::printf("Morrowind M16 Balmora: cell='%s' exterior=1 assembledNpcs=%zu npcs=%zu grounded=1 "
                     "spawn=(%.2f,%.2f,%.2f) weather=%s ws=%.1fMB fatal_errors=0\n",
@@ -5525,6 +5531,9 @@ Bytes BuildParityEsm()
         refs.push_back(MakeTes3Ref(4, "ParityFollower", 200, 0, 0));
         AddTes3CellRecord(esm, "ParityDest", 0x1, 0, 0, refs);
     }
+    AddTes3CellRecord(esm, "ParityVillage", 0, 5, 5, {});
+    AddTes3CellRecord(esm, "ParityVillage, Smith", 0, 5, 6, {});
+    AddTes3CellRecord(esm, "ParityOther", 0, 6, 5, {});
     return esm;
 }
 
@@ -5903,8 +5912,11 @@ void TestParityFixPack(const std::filesystem::path &tempDir)
         CHECK(session.ItemCount("ParityIngC") == 0);
         CHECK(session.ItemCount("ParityIngB") == 1);
 
-        // Save/load parity state: read books, enchanted types, conditions and mark.
+        // Save/load parity state: read books, enchanted types, conditions, mark and visited map cells.
         const std::filesystem::path savePath = tempDir / "m16_parity_save.json";
+        error.clear();
+        CHECK(session.ExecuteScriptSource("ShowMap \"ParityVillage\"\n", &error));
+        CHECK(error.empty());
         session.SetGameHour(12.0f);
         session.Update(0.05f);
         error.clear();
@@ -5918,6 +5930,8 @@ void TestParityFixPack(const std::filesystem::path &tempDir)
         CHECK(loader.IsBookRead("ParitySkillBook"));
         CHECK(loader.ItemEnchantmentType("ParityUseAmulet") == 2);
         CHECK(loader.ItemCondition("ParityPlainBlade") == loader.ItemMaxCondition("ParityPlainBlade"));
+        CHECK(loader.VisitedLocations().size() == 2);
+        CHECK(loader.VisitedLocations().count({5, 5}) == 1);
     }
 
     // 7-9-10-11-12-16-17-20: traps, AI schedules, followers, NPC LOS, level up, rest, hazards.
@@ -6050,6 +6064,78 @@ void TestParityFixPack(const std::filesystem::path &tempDir)
         CHECK(session.Stats().health < 99.0f);
         // Rest still cleans up pending effect timers.
         session.Update(0.05f);
+    }
+
+    // Enable*Menu commands allow access to menus; they do not open them or set MenuMode.
+    {
+        GameSession session;
+        CHECK(initParity(session));
+        std::string error;
+        CHECK(GameSession::IsScriptCommandSupported("EnableInventoryMenu"));
+        CHECK(GameSession::IsScriptCommandSupported("EnableMapMenu"));
+        CHECK(GameSession::IsScriptCommandSupported("EnableMagicMenu"));
+        error.clear();
+        CHECK(session.ExecuteScriptSource(
+            "EnableInventoryMenu\n"
+            "EnableMapMenu\n"
+            "EnableMagicMenu\n"
+            "if ( MenuMode == 1 )\n  Journal \"menu_mode_enabled_only\" 1\nendif\n",
+            &error));
+        CHECK(error.empty());
+        CHECK(session.InventoryMenuEnabled());
+        CHECK(session.MapMenuEnabled());
+        CHECK(session.MagicMenuEnabled());
+        CHECK(session.GetJournalStage("menu_mode_enabled_only") == 0);
+        error.clear();
+        CHECK(session.ExecuteScriptSource(
+            "if ( MenuMode == 0 )\n  Journal \"menu_mode_closed\" 1\nendif\n", &error));
+        CHECK(error.empty());
+        CHECK(session.GetJournalStage("menu_mode_closed") == 1);
+        // A genuinely open UI menu still reports MenuMode == 1.
+        session.SetUiMenuOpen(true);
+        error.clear();
+        CHECK(session.ExecuteScriptSource(
+            "if ( MenuMode == 1 )\n  Journal \"menu_mode_ui_open\" 1\nendif\n", &error));
+        CHECK(error.empty());
+        CHECK(session.GetJournalStage("menu_mode_ui_open") == 1);
+        session.SetUiMenuOpen(false);
+        error.clear();
+        CHECK(session.ExecuteScriptSource("EnableClassMenu\n", &error));
+        CHECK(error.empty());
+        CHECK(session.ActiveChargenMenu() == ChargenMenu::Class);
+        error.clear();
+        CHECK(session.ExecuteScriptSource(
+            "if ( MenuMode == 1 )\n  Journal \"menu_mode_chargen\" 1\nendif\n", &error));
+        CHECK(error.empty());
+        CHECK(session.GetJournalStage("menu_mode_chargen") == 1);
+        session.ConfirmChargenMenu();
+        CHECK(session.ActiveChargenMenu() == ChargenMenu::None);
+        error.clear();
+        CHECK(session.ExecuteScriptSource(
+            "if ( MenuMode == 0 )\n  Journal \"menu_mode_chargen_closed\" 1\nendif\n", &error));
+        CHECK(error.empty());
+        CHECK(session.GetJournalStage("menu_mode_chargen_closed") == 1);
+
+        // ShowMap marks prefix-matched exterior cells as visited; interiors are not map markers.
+        CHECK(GameSession::IsScriptCommandSupported("ShowMap"));
+        error.clear();
+        CHECK(session.ExecuteScriptSource("ShowMap \"ParityVillage\"\n", &error));
+        CHECK(error.empty());
+        const auto &visited = session.VisitedLocations();
+        CHECK(visited.size() == 2);
+        CHECK(visited.count({5, 5}) == 1 && visited.at({5, 5}) == "ParityVillage");
+        CHECK(visited.count({5, 6}) == 1 && visited.at({5, 6}) == "ParityVillage, Smith");
+        CHECK(visited.count({6, 5}) == 0);
+        error.clear();
+        CHECK(session.ExecuteScriptSource("ShowMap \"parityvillage, s\"\nShowMap \"\"\n", &error));
+        CHECK(error.empty());
+        CHECK(session.VisitedLocations().size() == 2);
+        error.clear();
+        CHECK(session.ExecuteScriptSource("ShowMap \"Parity\"\n", &error));
+        CHECK(error.empty());
+        CHECK(session.VisitedLocations().size() == 3);
+        CHECK(session.VisitedLocations().count({6, 5}) == 1);
+        CHECK(session.VisitedLocations().count({0, 0}) == 0);
     }
 }
 
