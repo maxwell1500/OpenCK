@@ -159,6 +159,22 @@ uint64_t LandKey(int32_t gridX, int32_t gridY)
     return (uint64_t(static_cast<uint32_t>(gridX)) << 32) | uint64_t(static_cast<uint32_t>(gridY));
 }
 
+uint64_t Tes4LandKey(uint32_t worldspaceFormId, int32_t gridX, int32_t gridY)
+{
+    return (uint64_t(worldspaceFormId) << 32) | (uint64_t(uint16_t(gridX)) << 16) | uint64_t(uint16_t(gridY));
+}
+
+void FinalizeTes4LandTexturePaths(EsmPlugin &plugin)
+{
+    for (EsmLandTexture &ltex : plugin.landTextures) {
+        if (!ltex.texturePath.empty() || ltex.textureSetFormId == 0)
+            continue;
+        const auto it = plugin.textureSetPaths.find(ltex.textureSetFormId);
+        if (it != plugin.textureSetPaths.end())
+            ltex.texturePath = it->second;
+    }
+}
+
 bool IndexTes3Land(const uint8_t *payload, size_t size, int32_t &gridX, int32_t &gridY, std::string &error)
 {
     bool sawIntv = false;
@@ -1323,7 +1339,8 @@ bool IsTes4RefType(const std::string &type)
 
 bool IsKnownTes4Record(const std::string &type)
 {
-    return type == "CELL" || type == "WRLD" || IsTes4RefType(type) || IsTes4ObjectType(type);
+    return type == "CELL" || type == "WRLD" || type == "LTEX" || type == "TXST" || IsTes4RefType(type) ||
+           IsTes4ObjectType(type);
 }
 
 struct ParsedSubrecords {
@@ -1338,8 +1355,18 @@ struct ParsedSubrecords {
     size_t xtelSize = 0;
     const uint8_t *xclc = nullptr;
     size_t xclcSize = 0;
+    const uint8_t *xclw = nullptr;
+    size_t xclwSize = 0;
+    const uint8_t *dnam = nullptr;
+    size_t dnamSize = 0;
+    const uint8_t *nam4 = nullptr;
+    size_t nam4Size = 0;
     const uint8_t *xscl = nullptr;
     size_t xsclSize = 0;
+    std::string tx00;
+    bool hasTx00 = false;
+    uint32_t tnam = 0;
+    bool hasTnam = false;
 };
 
 bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::string &recordType, bool localized,
@@ -1391,6 +1418,21 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
         } else if (std::memcmp(type, "XCLC", 4) == 0) {
             out.xclc = body;
             out.xclcSize = size;
+        } else if (std::memcmp(type, "XCLW", 4) == 0) {
+            out.xclw = body;
+            out.xclwSize = size;
+        } else if (std::memcmp(type, "DNAM", 4) == 0) {
+            out.dnam = body;
+            out.dnamSize = size;
+        } else if (std::memcmp(type, "NAM4", 4) == 0) {
+            out.nam4 = body;
+            out.nam4Size = size;
+        } else if (std::memcmp(type, "TX00", 4) == 0) {
+            out.tx00 = ZString(body, size);
+            out.hasTx00 = true;
+        } else if (std::memcmp(type, "TNAM", 4) == 0 && size >= 4) {
+            out.tnam = LeU32(body);
+            out.hasTnam = true;
         } else if (std::memcmp(type, "XSCL", 4) == 0) {
             out.xscl = body;
             out.xsclSize = size;
@@ -1415,7 +1457,9 @@ struct Parser {
         const bool isRefr = IsTes4RefType(type);
         const bool isWorldspace = type == "WRLD";
         const bool isObject = !isCell && !isRefr && !isWorldspace && IsTes4ObjectType(type);
-        if (!isCell && !isRefr && !isWorldspace && !isObject) {
+        const bool isLtex = type == "LTEX";
+        const bool isTxst = type == "TXST";
+        if (!isCell && !isRefr && !isWorldspace && !isObject && !isLtex && !isTxst) {
             ++out.unknownRecordCount;
             out.unknownRecordTypes.insert(type);
             return true;
@@ -1436,6 +1480,20 @@ struct Parser {
             error = type + ": " + error;
             return false;
         }
+        if (isTxst) {
+            if (sub.hasTx00)
+                out.textureSetPaths[formId] = sub.tx00;
+            return true;
+        }
+        if (isLtex) {
+            EsmLandTexture ltex;
+            ltex.editorId = sub.editorId;
+            ltex.formId = formId;
+            ltex.textureSetFormId = sub.hasTnam ? sub.tnam : 0;
+            out.landTextureFormIndex[formId] = out.landTextures.size();
+            out.landTextures.push_back(std::move(ltex));
+            return true;
+        }
         if (isCell) {
             ++out.cellRecordCount;
             EsmCell cell;
@@ -1453,6 +1511,14 @@ struct Parser {
             }
             if (sub.data != nullptr && sub.dataSize >= 1)
                 cell.flags = sub.data[0];
+            if (sub.xclw != nullptr && sub.xclwSize >= 4) {
+                const float water = LeF32(sub.xclw);
+                // FLT_MAX is the TES4/TES5 sentinel for "use the WRLD default water height".
+                if (std::isfinite(water) && water != std::numeric_limits<float>::max()) {
+                    cell.hasWaterHeight = true;
+                    cell.waterHeight = water;
+                }
+            }
             out.cellIndex[formId] = out.cells.size();
             out.cells.push_back(std::move(cell));
             return true;
@@ -1463,6 +1529,25 @@ struct Parser {
             worldspace.formId = formId;
             worldspace.editorId = sub.editorId;
             worldspace.fullName = sub.fullName;
+            if (sub.dnam != nullptr && sub.dnamSize >= 8) {
+                const float land = LeF32(sub.dnam);
+                const float water = LeF32(sub.dnam + 4);
+                if (std::isfinite(land)) {
+                    worldspace.hasDefaultLandHeight = true;
+                    worldspace.defaultLandHeight = land;
+                }
+                if (std::isfinite(water)) {
+                    worldspace.hasWaterHeight = true;
+                    worldspace.defaultWaterHeight = water;
+                }
+            }
+            if (sub.nam4 != nullptr && sub.nam4Size >= 4) {
+                const float lodWater = LeF32(sub.nam4);
+                if (std::isfinite(lodWater)) {
+                    worldspace.hasLodWaterHeight = true;
+                    worldspace.lodWaterHeight = lodWater;
+                }
+            }
             out.worldspaces.push_back(std::move(worldspace));
             return true;
         }
@@ -1545,10 +1630,44 @@ struct Parser {
             const std::string type(typePtr, 4);
             const uint32_t flags = LeU32(data + pos + 8);
             const uint32_t formId = LeU32(data + pos + 12);
+            if (type == "LAND") {
+                const uint32_t cellFormId = current.activeCell ? current.activeCell : current.parentCell;
+                const auto cellIt = out.cellIndex.find(cellFormId);
+                if (cellIt != out.cellIndex.end() && cellIt->second < out.cells.size() &&
+                    !out.cells[cellIt->second].IsInterior()) {
+                    const EsmCell &cell = out.cells[cellIt->second];
+                    const uint8_t *payload = data + pos + kRecordHeaderSize;
+                    size_t payloadSize = dataSize;
+                    std::vector<uint8_t> inflated;
+                    if (flags & kRecordFlagCompressed) {
+                        if (!InflatePayload(payload, payloadSize, inflated, error))
+                            return false;
+                        payload = inflated.data();
+                        payloadSize = inflated.size();
+                    }
+                    EsmLandData land;
+                    if (!EsmReader::ParseTes4Land(payload, payloadSize, land, error))
+                        return false;
+                    land.gridX = cell.gridX;
+                    land.gridY = cell.gridY;
+                    land.worldspaceFormId = cell.worldspaceFormId;
+                    out.inlineLands.push_back(std::move(land));
+                }
+                pos += kRecordHeaderSize + dataSize;
+                continue;
+            }
             if (!ParseRecord(data + pos + kRecordHeaderSize, dataSize, type, flags, formId, current, error))
                 return false;
-            if (type == "CELL")
+            if (type == "CELL") {
                 current.activeCell = formId;
+                const auto cellIt = out.cellIndex.find(formId);
+                if (cellIt != out.cellIndex.end() && cellIt->second < out.cells.size()) {
+                    const EsmCell &cell = out.cells[cellIt->second];
+                    current.gridX = cell.gridX;
+                    current.gridY = cell.gridY;
+                    current.exterior = !cell.IsInterior();
+                }
+            }
             pos += kRecordHeaderSize + dataSize;
         }
         if (pos != end)
@@ -1601,6 +1720,29 @@ class DiskParser {
             const uint64_t payloadOffset = pos + kRecordHeaderSize;
             if (uint64_t(dataSize) > end - payloadOffset)
                 return Fail(error, "record extends past its container");
+            const uint32_t flags = LeU32(header.data() + 8);
+            if (type == "LAND") {
+                const uint32_t cellFormId = current.activeCell ? current.activeCell : current.parentCell;
+                const auto cellIt = out.cellIndex.find(cellFormId);
+                if (cellIt != out.cellIndex.end() && cellIt->second < out.cells.size() &&
+                    !out.cells[cellIt->second].IsInterior()) {
+                    const EsmCell &cell = out.cells[cellIt->second];
+                    const uint64_t key = Tes4LandKey(cell.worldspaceFormId, cell.gridX, cell.gridY);
+                    if (out.tes4LandIndex.find(key) == out.tes4LandIndex.end()) {
+                        EsmLandRef ref;
+                        ref.gridX = cell.gridX;
+                        ref.gridY = cell.gridY;
+                        ref.fileOffset = payloadOffset;
+                        ref.payloadSize = dataSize;
+                        ref.worldspaceFormId = cell.worldspaceFormId;
+                        ref.flags = flags;
+                        out.tes4LandIndex.emplace(key, out.lands.size());
+                        out.lands.push_back(ref);
+                    }
+                }
+                pos = payloadOffset + dataSize;
+                continue;
+            }
             if (!IsKnownTes4Record(type)) {
                 ++out.unknownRecordCount;
                 out.unknownRecordTypes.insert(type);
@@ -1612,13 +1754,20 @@ class DiskParser {
             std::vector<uint8_t> payload;
             if (!ReadAt(payloadOffset, dataSize, payload, error))
                 return false;
-            const uint32_t flags = LeU32(header.data() + 8);
             const uint32_t formId = LeU32(header.data() + 12);
             Parser parser{nullptr, 0, out, localized};
             if (!parser.ParseRecord(payload.data(), payload.size(), type, flags, formId, current, error))
                 return false;
-            if (type == "CELL")
+            if (type == "CELL") {
                 current.activeCell = formId;
+                const auto cellIt = out.cellIndex.find(formId);
+                if (cellIt != out.cellIndex.end() && cellIt->second < out.cells.size()) {
+                    const EsmCell &cell = out.cells[cellIt->second];
+                    current.gridX = cell.gridX;
+                    current.gridY = cell.gridY;
+                    current.exterior = !cell.IsInterior();
+                }
+            }
             pos = payloadOffset + dataSize;
         }
         if (pos != end)
@@ -1705,12 +1854,39 @@ const EsmCell *EsmPlugin::FindExteriorCell(int32_t gridX, int32_t gridY) const
     return nullptr;
 }
 
+const EsmCell *EsmPlugin::FindExteriorCell(uint32_t worldspaceFormId, int32_t gridX, int32_t gridY) const
+{
+    for (const EsmCell &c : cells) {
+        if (!c.IsInterior() && c.gridX == gridX && c.gridY == gridY &&
+            (worldspaceFormId == 0 || c.worldspaceFormId == worldspaceFormId))
+            return &c;
+    }
+    return nullptr;
+}
+
 const EsmLandRef *EsmPlugin::FindLandRef(int32_t gridX, int32_t gridY) const
 {
     const auto it = landIndex.find(LandKey(gridX, gridY));
     if (it == landIndex.end() || it->second >= lands.size())
         return nullptr;
     return &lands[it->second];
+}
+
+const EsmLandRef *EsmPlugin::FindLandRef(uint32_t worldspaceFormId, int32_t gridX, int32_t gridY) const
+{
+    if (format != EsmPlugin::Tes4Tes5 && worldspaceFormId == 0)
+        return FindLandRef(gridX, gridY);
+    if (worldspaceFormId != 0) {
+        const auto it = tes4LandIndex.find(Tes4LandKey(worldspaceFormId, gridX, gridY));
+        if (it == tes4LandIndex.end() || it->second >= lands.size())
+            return nullptr;
+        return &lands[it->second];
+    }
+    for (const EsmLandRef &land : lands) {
+        if (land.gridX == gridX && land.gridY == gridY)
+            return &land;
+    }
+    return nullptr;
 }
 
 const EsmLandData *EsmPlugin::FindInlineLand(int32_t gridX, int32_t gridY) const
@@ -1722,10 +1898,28 @@ const EsmLandData *EsmPlugin::FindInlineLand(int32_t gridX, int32_t gridY) const
     return nullptr;
 }
 
+const EsmLandData *EsmPlugin::FindInlineLand(uint32_t worldspaceFormId, int32_t gridX, int32_t gridY) const
+{
+    for (const EsmLandData &land : inlineLands) {
+        if (land.gridX == gridX && land.gridY == gridY &&
+            (worldspaceFormId == 0 || land.worldspaceFormId == worldspaceFormId))
+            return &land;
+    }
+    return nullptr;
+}
+
 const EsmLandTexture *EsmPlugin::FindLandTexture(int32_t index) const
 {
     const auto it = landTextureIndex.find(index);
     if (it == landTextureIndex.end() || it->second >= landTextures.size())
+        return nullptr;
+    return &landTextures[it->second];
+}
+
+const EsmLandTexture *EsmPlugin::FindLandTextureByFormId(uint32_t formId) const
+{
+    const auto it = landTextureFormIndex.find(formId);
+    if (it == landTextureFormIndex.end() || it->second >= landTextures.size())
         return nullptr;
     return &landTextures[it->second];
 }
@@ -1949,6 +2143,197 @@ bool EsmReader::LoadLand(const EsmPlugin &plugin, int32_t gridX, int32_t gridY, 
             *error = "TES3 LAND INTV grid does not match its index";
         return false;
     }
+    return true;
+}
+
+bool EsmReader::ParseTes4Land(const uint8_t *data, size_t size, EsmLandData &out, std::string &error)
+{
+    constexpr int kGrid = 33;
+    constexpr size_t kNumVerts = size_t(kGrid) * size_t(kGrid);
+    out = EsmLandData{};
+    out.tes4 = true;
+    out.gridSize = kGrid;
+    error.clear();
+    if (data == nullptr || size < 6)
+        return Fail(error, "empty or truncated TES4 LAND record");
+    size_t pos = 0;
+    size_t currentLayer = std::numeric_limits<size_t>::max();
+    while (pos + 6 <= size) {
+        const uint8_t *header = data + pos;
+        uint32_t subSize = LeU16(header + 4);
+        pos += 6;
+        if (std::memcmp(header, "XXXX", 4) == 0 && subSize == 4) {
+            if (pos + 4 > size)
+                return Fail(error, "truncated TES4 LAND XXXX subrecord");
+            subSize = LeU32(data + pos);
+            pos += 4;
+            if (pos + 6 > size)
+                return Fail(error, "missing subrecord after TES4 LAND XXXX");
+            header = data + pos;
+            const uint16_t zeroSize = LeU16(header + 4);
+            pos += 6;
+            if (zeroSize != 0)
+                return Fail(error, "TES4 LAND XXXX subrecord must be followed by a zero-size field");
+        }
+        if (size_t(subSize) > size - pos)
+            return Fail(error, "TES4 LAND subrecord extends past record");
+        const uint8_t *body = data + pos;
+        pos += subSize;
+        if (std::memcmp(header, "DATA", 4) == 0) {
+            if (subSize < 4)
+                return Fail(error, "truncated TES4 LAND DATA subrecord");
+            out.flags = LeU32(body);
+        } else if (std::memcmp(header, "VNML", 4) == 0) {
+            if (subSize < kNumVerts * 3u)
+                return Fail(error, "truncated TES4 LAND VNML subrecord");
+            out.normals.resize(kNumVerts * 3u);
+            std::memcpy(out.normals.data(), body, out.normals.size());
+            out.hasNormals = true;
+        } else if (std::memcmp(header, "VHGT", 4) == 0) {
+            if (subSize < 4u + kNumVerts + 3u)
+                return Fail(error, "truncated TES4 LAND VHGT subrecord");
+            const float offset = LeF32(body);
+            if (!std::isfinite(offset))
+                return Fail(error, "TES4 LAND VHGT height offset is not finite");
+            out.heightOffset = offset;
+            out.heights.resize(kNumVerts);
+            float minHeight = std::numeric_limits<float>::max();
+            float maxHeight = -std::numeric_limits<float>::max();
+            float rowOffset = offset;
+            for (int y = 0; y < kGrid; ++y) {
+                rowOffset += static_cast<float>(static_cast<int8_t>(body[4 + y * kGrid]));
+                float colOffset = rowOffset;
+                const float first = colOffset * 8.0f;
+                out.heights[size_t(y) * kGrid] = first;
+                minHeight = std::min(minHeight, first);
+                maxHeight = std::max(maxHeight, first);
+                for (int x = 1; x < kGrid; ++x) {
+                    colOffset += static_cast<float>(static_cast<int8_t>(body[4 + y * kGrid + x]));
+                    const float height = colOffset * 8.0f;
+                    out.heights[size_t(y) * kGrid + x] = height;
+                    minHeight = std::min(minHeight, height);
+                    maxHeight = std::max(maxHeight, height);
+                }
+            }
+            out.hasHeights = true;
+            out.minHeight = minHeight;
+            out.maxHeight = maxHeight;
+        } else if (std::memcmp(header, "VCLR", 4) == 0) {
+            if (subSize < kNumVerts * 3u)
+                return Fail(error, "truncated TES4 LAND VCLR subrecord");
+            out.colors.resize(kNumVerts * 3u);
+            std::memcpy(out.colors.data(), body, out.colors.size());
+            out.hasColors = true;
+        } else if (std::memcmp(header, "BTXT", 4) == 0 || std::memcmp(header, "ATXT", 4) == 0) {
+            if (subSize < 8)
+                return Fail(error, "truncated TES4 LAND texture layer subrecord");
+            EsmLandLayer layer;
+            layer.textureFormId = LeU32(body);
+            layer.quadrant = body[4];
+            layer.base = std::memcmp(header, "BTXT", 4) == 0;
+            layer.layer = layer.base ? 0 : body[6];
+            out.layers.push_back(std::move(layer));
+            currentLayer = out.layers.size() - 1;
+            out.hasLayers = true;
+        } else if (std::memcmp(header, "VTXT", 4) == 0) {
+            if (subSize % 8u != 0)
+                return Fail(error, "invalid TES4 LAND VTXT subrecord size");
+            if (currentLayer != std::numeric_limits<size_t>::max()) {
+                EsmLandLayer &layer = out.layers[currentLayer];
+                const size_t count = subSize / 8u;
+                layer.positions.reserve(layer.positions.size() + count);
+                layer.opacities.reserve(layer.opacities.size() + count);
+                for (size_t i = 0; i < count; ++i) {
+                    const uint8_t *entry = body + i * 8u;
+                    const uint16_t position = LeU16(entry);
+                    const float opacity = LeF32(entry + 4);
+                    if (position > 288u)
+                        return Fail(error, "TES4 LAND VTXT vertex position out of range");
+                    if (!std::isfinite(opacity))
+                        return Fail(error, "TES4 LAND VTXT opacity is not finite");
+                    layer.positions.push_back(position);
+                    layer.opacities.push_back(opacity);
+                }
+            }
+        }
+        // Unknown subrecords are skipped.
+    }
+    if (pos != size)
+        return Fail(error, "trailing bytes in TES4 LAND record");
+    if (!out.hasHeights)
+        return Fail(error, "TES4 LAND record is missing VHGT");
+    return true;
+}
+
+bool EsmReader::LoadLand(const EsmPlugin &plugin, uint32_t worldspaceFormId, int32_t gridX, int32_t gridY,
+                         EsmLandData &out, std::string *error)
+{
+    if (plugin.format != EsmPlugin::Tes4Tes5)
+        return LoadLand(plugin, gridX, gridY, out, error);
+    out = EsmLandData{};
+    if (error != nullptr)
+        error->clear();
+    if (const EsmLandData *inlineLand = plugin.FindInlineLand(worldspaceFormId, gridX, gridY)) {
+        out = *inlineLand;
+        return true;
+    }
+    const EsmLandRef *ref = plugin.FindLandRef(worldspaceFormId, gridX, gridY);
+    if (ref == nullptr) {
+        if (error != nullptr)
+            *error = "no TES4/TES5 LAND record for cell (" + std::to_string(worldspaceFormId) + "," +
+                     std::to_string(gridX) + "," + std::to_string(gridY) + ")";
+        return false;
+    }
+    if (plugin.sourcePath.empty()) {
+        if (error != nullptr)
+            *error = "ESM has no source path for lazy LAND read";
+        return false;
+    }
+    if (ref->payloadSize == 0 || ref->payloadSize > 4u * 1024u * 1024u) {
+        if (error != nullptr)
+            *error = "TES4/TES5 LAND payload size is out of range";
+        return false;
+    }
+    std::ifstream file(std::filesystem::u8path(plugin.sourcePath), std::ios::binary);
+    if (!file) {
+        if (error != nullptr)
+            *error = "cannot open ESM '" + plugin.sourcePath + "' for LAND read";
+        return false;
+    }
+    file.seekg(static_cast<std::streamoff>(ref->fileOffset), std::ios::beg);
+    if (!file) {
+        if (error != nullptr)
+            *error = "failed to seek to TES4/TES5 LAND payload";
+        return false;
+    }
+    std::vector<uint8_t> payload(ref->payloadSize);
+    if (!file.read(reinterpret_cast<char *>(payload.data()), static_cast<std::streamsize>(payload.size()))) {
+        if (error != nullptr)
+            *error = "failed to read TES4/TES5 LAND payload";
+        return false;
+    }
+    std::vector<uint8_t> inflated;
+    const uint8_t *recordData = payload.data();
+    size_t recordSize = payload.size();
+    if ((ref->flags & kRecordFlagCompressed) != 0) {
+        std::string inflateError;
+        if (!InflatePayload(payload.data(), payload.size(), inflated, inflateError)) {
+            if (error != nullptr)
+                *error = "TES4/TES5 LAND: " + inflateError;
+            return false;
+        }
+        recordData = inflated.data();
+        recordSize = inflated.size();
+    }
+    std::string parseError;
+    if (!ParseTes4Land(recordData, recordSize, out, parseError)) {
+        if (error != nullptr)
+            *error = parseError;
+        return false;
+    }
+    out.gridX = ref->gridX;
+    out.gridY = ref->gridY;
+    out.worldspaceFormId = ref->worldspaceFormId;
     return true;
 }
 
@@ -2187,6 +2572,7 @@ bool EsmReader::Parse(const uint8_t *data, size_t size, EsmPlugin &out, std::str
         return false;
     if (out.cells.empty())
         return Fail(error, "ESM contains no CELL records");
+    FinalizeTes4LandTexturePaths(out);
     return true;
 }
 
@@ -2234,6 +2620,7 @@ bool EsmReader::LoadFile(const std::string &path, EsmPlugin &out, std::string &e
             error = path + ": ESM contains no CELL records";
             return false;
         }
+        FinalizeTes4LandTexturePaths(out);
     }
     out.sourcePath = path;
     return true;

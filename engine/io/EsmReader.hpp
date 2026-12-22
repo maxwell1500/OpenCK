@@ -423,6 +423,8 @@ struct EsmCell {
     int32_t gridX = 0; // TES3 exterior grid X
     int32_t gridY = 0; // TES3 exterior grid Y
     uint32_t worldspaceFormId = 0; // TES4/TES5 WRLD grouping
+    bool hasWaterHeight = false; // TES4/TES5 XCLW
+    float waterHeight = 0.0f;    // game units (Z-up)
     std::vector<EsmRef> refs;
     bool IsInterior() const { return (flags & 0x01u) != 0; }
 };
@@ -431,11 +433,29 @@ struct EsmWorldspace {
     uint32_t formId = 0;
     std::string editorId;
     std::string fullName;
+    bool hasDefaultLandHeight = false;
+    float defaultLandHeight = 0.0f; // DNAM[0], game units
+    bool hasWaterHeight = false;
+    float defaultWaterHeight = 0.0f; // DNAM[1], game units
+    bool hasLodWaterHeight = false;
+    float lodWaterHeight = 0.0f; // NAM4, game units
 };
 
 struct EsmPlugin;
 
+// TES4/TES5 LAND texture layer (BTXT base or ATXT additional) and its VTXT vertex opacities.
+// VTXT positions are local indices into a 17x17 quadrant vertex grid (0..288).
+struct EsmLandLayer {
+    uint32_t textureFormId = 0;
+    uint8_t quadrant = 0;
+    uint8_t layer = 0;
+    bool base = false;
+    std::vector<uint16_t> positions;
+    std::vector<float> opacities;
+};
+
 // TES3 LAND record: 65x65 heightmap (game units), int8 normals, optional RGB colors and 16x16 VTEX tiles.
+// TES4/TES5 LAND records use gridSize = 33 and the same dynamic vectors (33x33).
 struct EsmLandData {
     static constexpr int kSize = 65;
     static constexpr size_t kNumVerts = 65u * 65u;
@@ -443,24 +463,31 @@ struct EsmLandData {
     static constexpr size_t kNumTextures = 16u * 16u;
     int32_t gridX = 0;
     int32_t gridY = 0;
+    uint32_t worldspaceFormId = 0;
     uint32_t flags = 0;
+    int gridSize = kSize;
+    bool tes4 = false;
     bool hasHeights = false;
     bool hasNormals = false;
     bool hasColors = false;
     bool hasTextures = false;
+    bool hasLayers = false;
     float heightOffset = 0.0f;
     float minHeight = 0.0f;
     float maxHeight = 0.0f;
-    std::vector<float> heights;     // 65*65 game units, index = x + y*65
-    std::vector<int8_t> normals;    // 65*65*3 int8
-    std::vector<uint8_t> colors;    // 65*65*3 RGB
-    std::vector<uint16_t> textures; // 16*16 VTEX, value = LTEX index + 1 (0 = default terrain texture)
+    std::vector<float> heights;     // gridSize*gridSize game units, index = x + y*gridSize
+    std::vector<int8_t> normals;    // gridSize*gridSize*3 int8
+    std::vector<uint8_t> colors;    // gridSize*gridSize*3 RGB
+    std::vector<uint16_t> textures; // TES3 16*16 VTEX, value = LTEX index + 1 (0 = default terrain texture)
+    std::vector<EsmLandLayer> layers; // TES4/TES5 BTXT/ATXT/VTXT texture layers
 };
 
 struct EsmLandTexture {
     std::string editorId;
-    int32_t index = 0;
-    std::string texturePath; // DATA path, e.g. Tx_sand_01.tga
+    int32_t index = 0; // TES3 LTEX index
+    std::string texturePath; // diffuse texture path
+    uint32_t formId = 0;     // TES4/TES5 LTEX form id
+    uint32_t textureSetFormId = 0; // TES4/TES5 LTEX TNAM -> TXST
 };
 
 struct EsmLandRef {
@@ -468,6 +495,8 @@ struct EsmLandRef {
     int32_t gridY = 0;
     uint64_t fileOffset = 0; // payload offset inside the plugin file
     uint32_t payloadSize = 0;
+    uint32_t worldspaceFormId = 0; // TES4/TES5
+    uint32_t flags = 0;            // TES4/TES5 record flags (0x40000 = compressed)
 };
 
 struct EsmPlugin {
@@ -485,9 +514,12 @@ struct EsmPlugin {
     std::unordered_map<uint32_t, size_t> cellIndex;
     std::vector<EsmLandRef> lands;
     std::unordered_map<uint64_t, size_t> landIndex;
+    std::unordered_map<uint64_t, size_t> tes4LandIndex;
     std::vector<EsmLandData> inlineLands; // populated only by in-memory Parse()
     std::vector<EsmLandTexture> landTextures;
     std::unordered_map<int32_t, size_t> landTextureIndex;
+    std::unordered_map<uint32_t, size_t> landTextureFormIndex;
+    std::unordered_map<uint32_t, std::string> textureSetPaths; // TES4/TES5 TXST formId -> TX00 diffuse path
     std::vector<EsmBodyPart> bodyParts;
     std::unordered_map<std::string, size_t> bodyPartIndex; // lowercase editor id
     std::unordered_map<std::string, size_t> objectEditorIndex; // lowercase editor id
@@ -502,9 +534,13 @@ struct EsmPlugin {
     const EsmDialogue *FindDialogue(const std::string &editorId) const;
     const EsmCell *FindCell(const std::string &editorId) const;
     const EsmCell *FindExteriorCell(int32_t gridX, int32_t gridY) const;
+    const EsmCell *FindExteriorCell(uint32_t worldspaceFormId, int32_t gridX, int32_t gridY) const;
     const EsmLandRef *FindLandRef(int32_t gridX, int32_t gridY) const;
+    const EsmLandRef *FindLandRef(uint32_t worldspaceFormId, int32_t gridX, int32_t gridY) const;
     const EsmLandData *FindInlineLand(int32_t gridX, int32_t gridY) const;
+    const EsmLandData *FindInlineLand(uint32_t worldspaceFormId, int32_t gridX, int32_t gridY) const;
     const EsmLandTexture *FindLandTexture(int32_t index) const;
+    const EsmLandTexture *FindLandTextureByFormId(uint32_t formId) const;
     const EsmPathgridData *FindPathgrid(const std::string &cellName) const;
     const EsmPathgridData *FindPathgrid(const std::string &cellName, int32_t gridX, int32_t gridY) const;
     bool GetGameSettingFloat(const std::string &name, float &out) const;
@@ -519,9 +555,14 @@ public:
     static bool Parse(const uint8_t *data, size_t size, EsmPlugin &out, std::string &error);
     // Parses one LAND record payload (INTV/DATA/VNML/VHGT/VCLR subrecords).
     static bool ParseLand(const uint8_t *data, size_t size, EsmLandData &out, std::string &error);
+    // Parses one TES4/TES5 LAND payload (33x33 VNML/VHGT/VCLR and optional BTXT/ATXT/VTXT layers).
+    static bool ParseTes4Land(const uint8_t *data, size_t size, EsmLandData &out, std::string &error);
     // Reads the LAND payload for (gridX, gridY) from the indexed plugin file (or inline Parse data).
     static bool LoadLand(const EsmPlugin &plugin, int32_t gridX, int32_t gridY, EsmLandData &out,
                          std::string *error = nullptr);
+    // TES4/TES5 worldspace-aware lazy LAND read (decompresses zlib-compressed records on demand).
+    static bool LoadLand(const EsmPlugin &plugin, uint32_t worldspaceFormId, int32_t gridX, int32_t gridY,
+                         EsmLandData &out, std::string *error = nullptr);
     // Parses one INFO record payload (INAM/PNAM/NNAM/DATA/SCVR/ONAM/...).
     static bool ParseDialogueInfo(const uint8_t *data, size_t size, EsmDialogueInfo &out, std::string &error);
     // Reads and parses every INFO record belonging to a DIAL topic (lazy by file offset, ordered by PNAM/NNAM).

@@ -1020,16 +1020,14 @@ bool ParseSseSkinPartition(BuildContext &ctx, int32_t skinRef, ParsedShapeData &
         for (const std::array<uint16_t, 3> &tri : triangles) {
             uint32_t mapped[3];
             for (int k = 0; k < 3; ++k) {
-                const uint16_t index = tri[static_cast<size_t>(k)];
-                if (!vertexMap.empty()) {
-                    if (index >= vertexMap.size())
-                        return Fail(error, "SkinPartition triangle index out of range");
-                    mapped[k] = vertexMap[index];
-                } else {
-                    mapped[k] = index;
-                }
-                if (mapped[k] >= vertexCount)
-                    return Fail(error, "SkinPartition triangle maps past vertex buffer");
+                uint32_t index = tri[static_cast<size_t>(k)];
+                // Shipped SSE triangle indices already index the global partition vertex buffer;
+                // a local index (if ever authored) falls back through the vertex map.
+                if (index >= vertexCount && !vertexMap.empty() && index < vertexMap.size())
+                    index = vertexMap[index];
+                if (index >= vertexCount)
+                    return Fail(error, "SkinPartition triangle index out of range");
+                mapped[k] = index;
             }
             indices.push_back(mapped[0]);
             indices.push_back(mapped[1]);

@@ -203,6 +203,7 @@ struct GameWorld {
     bool hasWater = false;
     float waterLevel = 0.0f;   // engine-space Y of the water surface (Set/ModWaterLevel)
     bool directPlugin = false;
+    uint32_t exteriorWorldspaceFormId = 0; // active Skyrim exterior WRLD form id
     std::map<std::string, size_t> modelErrors; // summarized NIF/model failures -> count
     // Real Morrowind character assembly (M12).
     std::map<std::string, CharacterAnimSet> characterAnimSets; // stable addresses for AnimStateMachine
@@ -234,8 +235,12 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
 bool StreamExteriorWindow(GameWorld &world, int32_t centerGridX, int32_t centerGridY, bool &changed,
                           std::string &error);
 
+// Cell edge length in game units (TES3 8192, TES4/TES5 4096).
+float CellUnitsForEsm(const EsmPlugin &esm);
+
 // Converts an engine-space position to the TES3 exterior cell grid (8192 game units per cell).
 void EnginePositionToCellGrid(Vec3 enginePosition, int32_t &gridX, int32_t &gridY);
+void EnginePositionToCellGrid(const EsmPlugin &esm, Vec3 enginePosition, int32_t &gridX, int32_t &gridY);
 
 // Copies poses of dynamic rigid bodies back to their GameInstance transforms.
 void SyncDynamicInstances(GameWorld &world);

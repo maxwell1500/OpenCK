@@ -7845,9 +7845,10 @@ bool GameSession::Impl::FindDoorTarget(const std::string &doorRefEditorId, std::
         return true;
     }
     if (door->xtelDoorRef == 0) {
-        // TES3 exterior destination: DODT carries world coordinates; cells are 8192 units square.
-        const int32_t gx = static_cast<int32_t>(std::floor(door->xtelPosition.x / 8192.0f));
-        const int32_t gy = static_cast<int32_t>(std::floor(door->xtelPosition.y / 8192.0f));
+        // TES3 exterior destination: DODT carries world coordinates.
+        const float cellUnits = CellUnitsForEsm(world->esm);
+        const int32_t gx = static_cast<int32_t>(std::floor(door->xtelPosition.x / cellUnits));
+        const int32_t gy = static_cast<int32_t>(std::floor(door->xtelPosition.y / cellUnits));
         const EsmCell *candidate = world->esm.FindExteriorCell(gx, gy);
         if (candidate == nullptr && world->esm.FindLandRef(gx, gy) == nullptr)
             return Fail(error, "TES3 door REFR '" + doorRefEditorId + "' targets exterior cell (" +
@@ -9661,8 +9662,9 @@ bool GameSession::TravelToDestination(const std::string &destination, std::strin
             targetGridX = targetCell->gridX;
             targetGridY = targetCell->gridY;
         } else {
-            targetGridX = static_cast<int32_t>(std::floor(dest.position.x / 8192.0f));
-            targetGridY = static_cast<int32_t>(std::floor(dest.position.y / 8192.0f));
+            const float cellUnits = CellUnitsForEsm(mImpl->world->esm);
+            targetGridX = static_cast<int32_t>(std::floor(dest.position.x / cellUnits));
+            targetGridY = static_cast<int32_t>(std::floor(dest.position.y / cellUnits));
         }
         const EsmCell *exterior = targetCell != nullptr
                                       ? targetCell
@@ -10937,7 +10939,7 @@ void GameSession::Update(float deltaSeconds)
     if (mImpl->world && mImpl->world->cell.exterior && mImpl->world->player.IsValid()) {
         const CharacterState st = mImpl->world->physics.GetCharacterState(mImpl->world->player);
         int32_t gx = 0, gy = 0;
-        EnginePositionToCellGrid(st.position, gx, gy);
+        EnginePositionToCellGrid(mImpl->world->esm, st.position, gx, gy);
         if (gx != mImpl->world->cell.gridX || gy != mImpl->world->cell.gridY) {
             bool changed = false;
             std::string streamError;

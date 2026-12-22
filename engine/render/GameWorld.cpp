@@ -12,6 +12,12 @@
 #include <utility>
 
 namespace openck {
+
+float CellUnitsForEsm(const EsmPlugin &esm)
+{
+    return esm.format == EsmPlugin::Tes4Tes5 ? 4096.0f : 8192.0f;
+}
+
 namespace {
 
 constexpr float kCellUnits = 8192.0f;
@@ -293,22 +299,24 @@ std::string TerrainTexturePath(const EsmPlugin &esm, uint16_t vtex)
 
 NifModel BuildTerrainModel(const EsmLandData &land, const EsmPlugin &esm)
 {
-    constexpr int kSize = EsmLandData::kSize;
-    constexpr int kQuads = kSize - 1;
-    const float step = kCellUnits / float(kQuads);
-    const float baseX = static_cast<float>(land.gridX) * kCellUnits;
-    const float baseY = static_cast<float>(land.gridY) * kCellUnits;
+    const int gridSize = land.gridSize > 1 ? land.gridSize : EsmLandData::kSize;
+    const int quads = gridSize - 1;
+    const float cellUnits = land.tes4 ? 4096.0f : CellUnitsForEsm(esm);
+    const size_t numVerts = size_t(gridSize) * size_t(gridSize);
+    const float step = cellUnits / float(quads);
+    const float baseX = static_cast<float>(land.gridX) * cellUnits;
+    const float baseY = static_cast<float>(land.gridY) * cellUnits;
 
     NifModel model;
     model.rootName = "TERRAIN";
-    model.vertexCount = kSize * kSize;
-    model.triangleCount = kQuads * kQuads * 2;
-    model.vertices.resize(size_t(kSize) * kSize);
+    model.vertexCount = static_cast<uint32_t>(numVerts);
+    model.triangleCount = static_cast<uint32_t>(quads * quads * 2);
+    model.vertices.resize(numVerts);
 
-    for (int iy = 0; iy < kSize; ++iy) {
-        for (int ix = 0; ix < kSize; ++ix) {
-            const size_t idx = size_t(iy) * kSize + size_t(ix);
-            const float height = land.heights[idx];
+    for (int iy = 0; iy < gridSize; ++iy) {
+        for (int ix = 0; ix < gridSize; ++ix) {
+            const size_t idx = size_t(iy) * gridSize + size_t(ix);
+            const float height = idx < land.heights.size() ? land.heights[idx] : 0.0f;
             const Vec3 enginePos = GameToEnginePoint({baseX + float(ix) * step, baseY + float(iy) * step, height});
             NifVertex v;
             v.px = enginePos.x;
@@ -316,7 +324,7 @@ NifModel BuildTerrainModel(const EsmLandData &land, const EsmPlugin &esm)
             v.pz = enginePos.z;
 
             Vec3 gameNormal{0.0f, 0.0f, 1.0f};
-            if (land.hasNormals && land.normals.size() >= EsmLandData::kNumVerts * 3u) {
+            if (land.hasNormals && land.normals.size() >= numVerts * 3u) {
                 const float nx = static_cast<float>(land.normals[idx * 3u]) / 127.0f;
                 const float ny = static_cast<float>(land.normals[idx * 3u + 1u]) / 127.0f;
                 const float nz = static_cast<float>(land.normals[idx * 3u + 2u]) / 127.0f;
@@ -324,13 +332,15 @@ NifModel BuildTerrainModel(const EsmLandData &land, const EsmPlugin &esm)
                 if (len > 1.0e-4f)
                     gameNormal = {nx / len, ny / len, nz / len};
             } else {
-                const int xm = std::max(0, ix - 1), xp = std::min(kSize - 1, ix + 1);
-                const int ym = std::max(0, iy - 1), yp = std::min(kSize - 1, iy + 1);
+                const int xm = std::max(0, ix - 1), xp = std::min(gridSize - 1, ix + 1);
+                const int ym = std::max(0, iy - 1), yp = std::min(gridSize - 1, iy + 1);
                 const float dhdx =
-                    (land.heights[size_t(iy) * kSize + size_t(xp)] - land.heights[size_t(iy) * kSize + size_t(xm)]) /
+                    (land.heights[size_t(iy) * gridSize + size_t(xp)] -
+                     land.heights[size_t(iy) * gridSize + size_t(xm)]) /
                     (float(xp - xm) * step);
                 const float dhdy =
-                    (land.heights[size_t(yp) * kSize + size_t(ix)] - land.heights[size_t(ym) * kSize + size_t(ix)]) /
+                    (land.heights[size_t(yp) * gridSize + size_t(ix)] -
+                     land.heights[size_t(ym) * gridSize + size_t(ix)]) /
                     (float(yp - ym) * step);
                 const float len = std::sqrt(dhdx * dhdx + dhdy * dhdy + 1.0f);
                 gameNormal = {-dhdx / len, -dhdy / len, 1.0f / len};
@@ -348,10 +358,12 @@ NifModel BuildTerrainModel(const EsmLandData &land, const EsmPlugin &esm)
             v.ny = en.y;
             v.nz = en.z;
 
-            if (land.hasColors && land.colors.size() >= EsmLandData::kNumVerts * 3u) {
+            if (land.hasColors && land.colors.size() >= numVerts * 3u) {
                 v.r = static_cast<float>(land.colors[idx * 3u]) / 255.0f;
                 v.g = static_cast<float>(land.colors[idx * 3u + 1u]) / 255.0f;
                 v.b = static_cast<float>(land.colors[idx * 3u + 2u]) / 255.0f;
+            } else if (land.tes4 && land.hasLayers) {
+                v.r = v.g = v.b = 1.0f;
             } else {
                 // Subtle grassy/earthy default when VCLR is absent.
                 v.r = 0.36f;
@@ -359,16 +371,16 @@ NifModel BuildTerrainModel(const EsmLandData &land, const EsmPlugin &esm)
                 v.b = 0.27f;
             }
             v.a = 1.0f;
-            v.u = float(ix) / float(kQuads);
-            v.v = float(iy) / float(kQuads);
+            v.u = float(ix) / float(quads);
+            v.v = float(iy) / float(quads);
             model.vertices[idx] = v;
         }
     }
 
     auto appendQuad = [&](int ix, int iy) {
-        const uint32_t v00 = static_cast<uint32_t>(iy * kSize + ix);
+        const uint32_t v00 = static_cast<uint32_t>(iy * gridSize + ix);
         const uint32_t v10 = v00 + 1u;
-        const uint32_t v01 = v00 + static_cast<uint32_t>(kSize);
+        const uint32_t v01 = v00 + static_cast<uint32_t>(gridSize);
         const uint32_t v11 = v01 + 1u;
         model.indices.push_back(v00);
         model.indices.push_back(v10);
@@ -378,16 +390,16 @@ NifModel BuildTerrainModel(const EsmLandData &land, const EsmPlugin &esm)
         model.indices.push_back(v01);
     };
 
-    if (land.hasTextures && land.textures.size() == EsmLandData::kNumTextures) {
+    if (!land.tes4 && land.hasTextures && land.textures.size() == EsmLandData::kNumTextures) {
         // 16x16 VTEX tiles: each tile covers 4x4 quads of the 64x64 quad grid.
         std::map<std::string, std::vector<std::pair<int, int>>> groups;
-        for (int iy = 0; iy < kQuads; ++iy) {
-            for (int ix = 0; ix < kQuads; ++ix) {
+        for (int iy = 0; iy < quads; ++iy) {
+            for (int ix = 0; ix < quads; ++ix) {
                 const uint16_t vtex = land.textures[size_t(iy / 4) * EsmLandData::kTextureSize + size_t(ix / 4)];
                 groups[TerrainTexturePath(esm, vtex)].push_back({ix, iy});
             }
         }
-        model.indices.reserve(size_t(kQuads) * kQuads * 6u);
+        model.indices.reserve(size_t(quads) * quads * 6u);
         for (const auto &entry : groups) {
             NifShape shape;
             shape.name = "terrain_" + std::to_string(land.gridX) + "_" + std::to_string(land.gridY) + "_" +
@@ -399,10 +411,48 @@ NifModel BuildTerrainModel(const EsmLandData &land, const EsmPlugin &esm)
             shape.indexCount = static_cast<uint32_t>(model.indices.size()) - shape.firstIndex;
             model.shapes.push_back(std::move(shape));
         }
+    } else if (land.tes4) {
+        // TES4/TES5: each quadrant has a BTXT base texture; VCLR supplies per-vertex tint.
+        std::map<uint8_t, std::string> quadrantTexture;
+        for (const EsmLandLayer &layer : land.layers) {
+            if (!layer.base)
+                continue;
+            if (quadrantTexture.find(layer.quadrant) != quadrantTexture.end())
+                continue;
+            const EsmLandTexture *ltex = esm.FindLandTextureByFormId(layer.textureFormId);
+            if (ltex != nullptr && !ltex->texturePath.empty())
+                quadrantTexture.emplace(layer.quadrant, ltex->texturePath);
+            else
+                quadrantTexture.emplace(layer.quadrant, std::string());
+        }
+        std::map<std::string, std::vector<std::pair<int, int>>> groups;
+        const int half = quads / 2;
+        for (int iy = 0; iy < quads; ++iy) {
+            for (int ix = 0; ix < quads; ++ix) {
+                const uint8_t quadrant = static_cast<uint8_t>((iy >= half ? 2 : 0) + (ix >= half ? 1 : 0));
+                std::string texturePath;
+                const auto it = quadrantTexture.find(quadrant);
+                if (it != quadrantTexture.end())
+                    texturePath = it->second;
+                groups[texturePath].push_back({ix, iy});
+            }
+        }
+        model.indices.reserve(size_t(quads) * quads * 6u);
+        for (const auto &entry : groups) {
+            NifShape shape;
+            shape.name = "terrain_" + std::to_string(land.gridX) + "_" + std::to_string(land.gridY) +
+                         (entry.first.empty() ? "" : "_" + std::to_string(model.shapes.size()));
+            shape.diffuseTexture = entry.first;
+            shape.firstIndex = static_cast<uint32_t>(model.indices.size());
+            for (const auto &quad : entry.second)
+                appendQuad(quad.first, quad.second);
+            shape.indexCount = static_cast<uint32_t>(model.indices.size()) - shape.firstIndex;
+            model.shapes.push_back(std::move(shape));
+        }
     } else {
-        model.indices.reserve(size_t(kQuads) * kQuads * 6u);
-        for (int iy = 0; iy < kQuads; ++iy) {
-            for (int ix = 0; ix < kQuads; ++ix)
+        model.indices.reserve(size_t(quads) * quads * 6u);
+        for (int iy = 0; iy < quads; ++iy) {
+            for (int ix = 0; ix < quads; ++ix)
                 appendQuad(ix, iy);
         }
         NifShape shape;
@@ -521,6 +571,7 @@ void RecomputeCounters(GameWorld &world)
     world.placeholderNpcs = 0;
     world.assembledNpcs = 0;
     world.hasWater = false;
+    world.waterLevel = 0.0f;
     for (const GameInstance &inst : world.cell.instances) {
         if (inst.body.IsValid()) {
             if (inst.dynamic)
@@ -535,8 +586,11 @@ void RecomputeCounters(GameWorld &world)
             ++world.terrainCells;
     }
     for (const StreamedCell &sc : world.streamedCells) {
-        if (sc.exterior && sc.hasWater)
+        if (sc.exterior && sc.hasWater) {
             world.hasWater = true;
+            if (sc.gridX == world.cell.gridX && sc.gridY == world.cell.gridY)
+                world.waterLevel = sc.waterLevel;
+        }
         world.placeholderNpcs += sc.placeholderNpcs;
         world.assembledNpcs += sc.assembledNpcs;
     }
@@ -662,10 +716,35 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
     }
 
     if (exterior) {
+        bool tes4Water = false;
+        float tes4WaterGame = 0.0f;
+        if (world.esm.format == EsmPlugin::Tes4Tes5) {
+            if (esmCell != nullptr && esmCell->hasWaterHeight) {
+                tes4Water = true;
+                tes4WaterGame = esmCell->waterHeight;
+            } else {
+                const uint32_t wsId = esmCell != nullptr ? esmCell->worldspaceFormId : world.exteriorWorldspaceFormId;
+                for (const EsmWorldspace &space : world.esm.worldspaces) {
+                    if (space.formId != wsId)
+                        continue;
+                    if (space.hasWaterHeight) {
+                        tes4Water = true;
+                        tes4WaterGame = space.defaultWaterHeight;
+                    } else if (space.hasLodWaterHeight) {
+                        tes4Water = true;
+                        tes4WaterGame = space.lodWaterHeight;
+                    }
+                    break;
+                }
+            }
+            info.hasWater = true; // sea-level fallback even when no WRLD/cell water height is authored
+            info.waterLevel = tes4Water ? tes4WaterGame * kNifGameUnitToMeters : 0.0f;
+        }
         EsmLandData land;
         std::string landError;
-        if (EsmReader::LoadLand(world.esm, gridX, gridY, land, &landError)) {
-            if (land.hasHeights && land.heights.size() == EsmLandData::kNumVerts) {
+        if (EsmReader::LoadLand(world.esm, world.exteriorWorldspaceFormId, gridX, gridY, land, &landError)) {
+            const int gridSize = land.gridSize > 1 ? land.gridSize : EsmLandData::kSize;
+            if (land.hasHeights && land.heights.size() == size_t(gridSize) * size_t(gridSize)) {
                 GameModel model;
                 model.relativePath = "__terrain__:" + std::to_string(gridX) + "," + std::to_string(gridY);
                 model.path = "land://" + std::to_string(gridX) + "," + std::to_string(gridY);
@@ -696,12 +775,15 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                 inst.body = id;
                 world.cell.instances.push_back(std::move(inst));
                 info.hasTerrain = true;
-                info.centerTerrainHeight = land.heights[32u + 32u * EsmLandData::kSize] * kNifGameUnitToMeters;
-                info.hasWater = land.minHeight < 0.0f;
-            } else {
+                const int mid = gridSize / 2;
+                info.centerTerrainHeight = land.heights[size_t(mid) + size_t(mid) * size_t(gridSize)] *
+                                           kNifGameUnitToMeters;
+                if (world.esm.format != EsmPlugin::Tes4Tes5)
+                    info.hasWater = land.minHeight < 0.0f;
+            } else if (world.esm.format != EsmPlugin::Tes4Tes5) {
                 info.hasWater = true; // flat ocean LAND record without VHGT
             }
-        } else {
+        } else if (world.esm.format != EsmPlugin::Tes4Tes5) {
             info.hasWater = true; // no LAND record: open ocean
         }
     }
@@ -1124,8 +1206,10 @@ void FindSpawnPosition(GameWorld &world, Vec3 &out)
     }
     std::vector<SpawnCandidate> candidates;
     if (world.cell.exterior) {
-        const float cx = (static_cast<float>(world.cell.gridX) * kCellUnits + kCellCenterOffset) * kNifGameUnitToMeters;
-        const float cy = (static_cast<float>(world.cell.gridY) * kCellUnits + kCellCenterOffset) * kNifGameUnitToMeters;
+        const float cellUnits = CellUnitsForEsm(world.esm);
+        const float centerOffset = cellUnits * 0.5f;
+        const float cx = (static_cast<float>(world.cell.gridX) * cellUnits + centerOffset) * kNifGameUnitToMeters;
+        const float cy = (static_cast<float>(world.cell.gridY) * cellUnits + centerOffset) * kNifGameUnitToMeters;
         const Vec3 exteriorCenter{cx, 0.0f, -cy};
         target = exteriorCenter;
         SpawnCandidate center;
@@ -1287,6 +1371,15 @@ void EnginePositionToCellGrid(Vec3 enginePosition, int32_t &gridX, int32_t &grid
     gridY = static_cast<int32_t>(std::floor(gameY / kCellUnits));
 }
 
+void EnginePositionToCellGrid(const EsmPlugin &esm, Vec3 enginePosition, int32_t &gridX, int32_t &gridY)
+{
+    const float units = CellUnitsForEsm(esm);
+    const float gameX = enginePosition.x / kNifGameUnitToMeters;
+    const float gameY = -enginePosition.z / kNifGameUnitToMeters;
+    gridX = static_cast<int32_t>(std::floor(gameX / units));
+    gridY = static_cast<int32_t>(std::floor(gameY / units));
+}
+
 bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::string &error,
                    const std::string &cellOverride, int32_t cellGridX, int32_t cellGridY,
                    EsmPlugin *reuseEsm)
@@ -1317,6 +1410,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     world.hasWater = false;
     world.player = CharacterId{};
     world.directPlugin = false;
+    world.exteriorWorldspaceFormId = 0;
     world.modelErrors.clear();
     world.characterInstances.clear();
     world.characterModels.clear();
@@ -1377,6 +1471,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     const bool activeExterior = hasGridOverride ? true : (sourceCell != nullptr ? !sourceCell->IsInterior() : true);
     const int32_t activeGridX = hasGridOverride ? cellGridX : (sourceCell != nullptr ? sourceCell->gridX : 0);
     const int32_t activeGridY = hasGridOverride ? cellGridY : (sourceCell != nullptr ? sourceCell->gridY : 0);
+    world.exteriorWorldspaceFormId = activeExterior && sourceCell != nullptr ? sourceCell->worldspaceFormId : 0;
 
     std::unordered_map<std::string, size_t> modelCache;
     if (!activeExterior) {
@@ -1395,8 +1490,8 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
             for (int32_t dx = -1; dx <= 1; ++dx) {
                 const int32_t gx = activeGridX + dx;
                 const int32_t gy = activeGridY + dy;
-                const EsmCell *c = world.esm.FindExteriorCell(gx, gy);
-                const bool hasLand = world.esm.FindLandRef(gx, gy) != nullptr;
+                const EsmCell *c = world.esm.FindExteriorCell(world.exteriorWorldspaceFormId, gx, gy);
+                const bool hasLand = world.esm.FindLandRef(world.exteriorWorldspaceFormId, gx, gy) != nullptr;
                 if (c == nullptr && !hasLand)
                     continue;
                 StreamedCell info;
@@ -1438,10 +1533,10 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     if (world.cell.exterior) {
         const StreamedCell *active = world.ActiveStreamedCell();
         if (active != nullptr && active->hasTerrain) {
-            const float cx =
-                (static_cast<float>(world.cell.gridX) * kCellUnits + kCellCenterOffset) * kNifGameUnitToMeters;
-            const float cy =
-                (static_cast<float>(world.cell.gridY) * kCellUnits + kCellCenterOffset) * kNifGameUnitToMeters;
+            const float cellUnits = CellUnitsForEsm(world.esm);
+            const float centerOffset = cellUnits * 0.5f;
+            const float cx = (static_cast<float>(world.cell.gridX) * cellUnits + centerOffset) * kNifGameUnitToMeters;
+            const float cy = (static_cast<float>(world.cell.gridY) * cellUnits + centerOffset) * kNifGameUnitToMeters;
             spawnPosition = {cx, active->centerTerrainHeight + 0.05f, -cy};
         } else {
             FindSpawnPosition(world, spawnPosition);
@@ -1507,8 +1602,8 @@ bool StreamExteriorWindow(GameWorld &world, int32_t centerGridX, int32_t centerG
             const int32_t gy = centerGridY + dy;
             if (world.FindStreamedCell(gx, gy) != nullptr)
                 continue;
-            const EsmCell *c = world.esm.FindExteriorCell(gx, gy);
-            const bool hasLand = world.esm.FindLandRef(gx, gy) != nullptr;
+            const EsmCell *c = world.esm.FindExteriorCell(world.exteriorWorldspaceFormId, gx, gy);
+            const bool hasLand = world.esm.FindLandRef(world.exteriorWorldspaceFormId, gx, gy) != nullptr;
             if (c == nullptr && !hasLand)
                 continue;
             StreamedCell info;
