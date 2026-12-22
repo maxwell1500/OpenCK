@@ -50,6 +50,33 @@ FetchContent_Declare(lua
     GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(lua)
+
+# zlib 1.3.1 (zlib license) and LZ4 1.10.0 (BSD-2-Clause).
+FetchContent_Declare(zlib
+    GIT_REPOSITORY https://github.com/madler/zlib.git
+    GIT_TAG v1.3.1
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(zlib)
+FetchContent_Declare(lz4
+    GIT_REPOSITORY https://github.com/lz4/lz4.git
+    GIT_TAG v1.10.0
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(lz4)
+set(openck_lz4_sources
+    ${lz4_SOURCE_DIR}/lib/lz4.c
+    ${lz4_SOURCE_DIR}/lib/lz4hc.c
+    ${lz4_SOURCE_DIR}/lib/lz4frame.c
+    ${lz4_SOURCE_DIR}/lib/xxhash.c
+)
+add_library(openck_lz4 STATIC ${openck_lz4_sources})
+target_include_directories(openck_lz4 PUBLIC ${lz4_SOURCE_DIR}/lib)
+if(MSVC)
+    set_source_files_properties(${openck_lz4_sources} PROPERTIES COMPILE_OPTIONS "/w")
+else()
+    set_source_files_properties(${openck_lz4_sources} PROPERTIES COMPILE_OPTIONS "-w")
+endif()
 if(MSVC)
     add_library(openck_lua STATIC ${lua_SOURCE_DIR}/onelua.c)
     target_compile_options(openck_lua PRIVATE /w)
@@ -171,7 +198,7 @@ add_library(openck_world STATIC
 )
 target_include_directories(openck_world PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(openck_world PRIVATE NOMINMAX)
-target_link_libraries(openck_world PUBLIC openck_physics openck_anim)
+target_link_libraries(openck_world PUBLIC openck_physics openck_anim zlibstatic openck_lz4)
 
 target_link_libraries(openck_engine PRIVATE openck_world openck_anim openck_ai openck_audio openck_game openck_script openck_physics openck_security SDL2::SDL2-static OpenGL::GL)
 if(WIN32)
@@ -263,6 +290,10 @@ if(WIN32)
     target_link_libraries(test_engine_m16 PRIVATE psapi)
 endif()
 
+add_executable(test_engine_m17 tests/test_engine_m17.cpp)
+target_compile_definitions(test_engine_m17 PRIVATE NOMINMAX)
+target_link_libraries(test_engine_m17 PRIVATE openck_world)
+
 if(BUILD_TESTS)
     add_test(NAME test_engine_m0 COMMAND test_engine_m0)
     add_test(NAME test_physics_jolt COMMAND test_physics_jolt)
@@ -280,4 +311,5 @@ if(BUILD_TESTS)
     add_test(NAME test_engine_m14 COMMAND test_engine_m14)
     add_test(NAME test_engine_m15 COMMAND test_engine_m15)
     add_test(NAME test_engine_m16 COMMAND test_engine_m16)
+    add_test(NAME test_engine_m17 COMMAND test_engine_m17)
 endif()

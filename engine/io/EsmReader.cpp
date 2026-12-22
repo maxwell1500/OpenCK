@@ -10,12 +10,15 @@
 #include <string>
 #include <vector>
 
+#include <zlib.h>
+
 namespace openck {
 namespace {
 
 constexpr size_t kRecordHeaderSize = 24;
 constexpr uint32_t kRecordFlagCompressed = 0x00040000u;
 constexpr int kMaxGroupDepth = 16;
+constexpr uint32_t kMaxKnownRecordBytes = 256u * 1024u * 1024u;
 
 // TES3 MGEF MEDT stores only modifiable flags (spellmaking/enchanting/negative light); the
 // remaining effect flags are fixed per effect index (same table as the original engine).
@@ -38,6 +41,56 @@ bool Fail(std::string &error, const std::string &message)
 {
     error = message;
     return false;
+}
+
+uint32_t LeU32(const uint8_t *p);
+
+bool InflatePayload(const uint8_t *payload, size_t payloadSize, std::vector<uint8_t> &out, std::string &error)
+{
+    constexpr uint32_t kMaxInflatedBytes = 256u * 1024u * 1024u;
+    if (payloadSize < 4)
+        return Fail(error, "truncated compressed ESM payload");
+    const uint32_t expected = LeU32(payload);
+    if (expected > kMaxInflatedBytes)
+        return Fail(error, "compressed ESM payload size is implausible");
+    z_stream stream{};
+    stream.next_in = reinterpret_cast<Bytef *>(const_cast<uint8_t *>(payload + 4));
+    stream.avail_in = static_cast<uInt>(payloadSize - 4);
+    if (inflateInit(&stream) != Z_OK)
+        return Fail(error, "cannot initialize zlib decoder");
+    std::vector<uint8_t> decoded;
+    decoded.reserve(std::min<size_t>(expected, payloadSize * 4u + 1024u));
+    uint8_t buffer[65536];
+    int result = Z_OK;
+    for (;;) {
+        stream.next_out = buffer;
+        stream.avail_out = sizeof(buffer);
+        result = inflate(&stream, Z_NO_FLUSH);
+        if (result != Z_OK && result != Z_STREAM_END) {
+            inflateEnd(&stream);
+            return Fail(error, "invalid or truncated zlib ESM stream");
+        }
+        const size_t produced = sizeof(buffer) - stream.avail_out;
+        if (produced > uint64_t(expected) - decoded.size()) {
+            inflateEnd(&stream);
+            return Fail(error, "zlib ESM uncompressed size mismatch");
+        }
+        decoded.insert(decoded.end(), buffer, buffer + produced);
+        if (result == Z_STREAM_END)
+            break;
+        if (produced == 0 && stream.avail_in == 0) {
+            inflateEnd(&stream);
+            return Fail(error, "truncated zlib ESM stream");
+        }
+    }
+    const bool trailing = stream.avail_in != 0;
+    inflateEnd(&stream);
+    if (trailing)
+        return Fail(error, "trailing bytes in compressed ESM payload");
+    if (decoded.size() != expected)
+        return Fail(error, "zlib ESM uncompressed size mismatch");
+    out = std::move(decoded);
+    return true;
 }
 
 uint32_t LeU32(const uint8_t *p)
@@ -68,6 +121,22 @@ bool IsSupportedObjectType(const std::string &type)
 }
 
 bool IsTes3ObjectType(const std::string &type) { return IsSupportedObjectType(type); }
+
+bool IsTes4ObjectType(const std::string &type)
+{
+    if (IsSupportedObjectType(type))
+        return true;
+    static const char *const extra[] = {
+        "ACHI", "ACHR", "ACBS", "ARTO", "ASPC", "ASTP", "AWPM", "CUIS", "ESHP", "EXPB",
+        "FLTS", "HAZD", "IDLM", "KEYM", "LVLN", "LVLQ", "MACT", "MSWP", "PAPF", "RFCT",
+        "SCEN", "TACT", "WRLD", "NAVI", "CLMT", "RFCT", "RGDL", "DOBJ", "EQUP", "MSTT",
+    };
+    for (const char *tag : extra) {
+        if (type == tag)
+            return true;
+    }
+    return false;
+}
 
 std::string LowerAscii(std::string s)
 {
@@ -338,6 +407,7 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
 {
     if (size < 16 || std::memcmp(data, "TES3", 4) != 0)
         return Fail(error, "not a TES3 plugin (missing TES3 header)");
+    out.format = EsmPlugin::Tes3;
     const uint32_t headerSize = LeU32(data + 4);
     if (size_t(16) + headerSize > size)
         return Fail(error, "truncated TES3 header");
@@ -1184,6 +1254,77 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
     return true;
 }
 
+struct Tes4Context {
+    uint32_t activeCell = 0;
+    uint32_t parentCell = 0;
+    uint32_t worldspace = 0;
+    int32_t gridX = 0;
+    int32_t gridY = 0;
+    bool exterior = false;
+};
+
+void EnterTes4Group(int32_t groupType, const uint8_t *header, Tes4Context &context)
+{
+    const uint32_t labelId = LeU32(header + 8);
+    if (groupType == 0) {
+        context = Tes4Context{};
+    } else if (groupType == 1) {
+        context.worldspace = labelId;
+        context.activeCell = 0;
+        context.parentCell = 0;
+        context.gridX = 0;
+        context.gridY = 0;
+        context.exterior = false;
+    } else if (groupType == 2 || groupType == 3) {
+        context.activeCell = 0;
+        context.parentCell = 0;
+        context.gridX = 0;
+        context.gridY = 0;
+        context.exterior = false;
+    } else if (groupType == 4 || groupType == 5) {
+        context.gridX = static_cast<int16_t>(LeU16(header + 8));
+        context.gridY = static_cast<int16_t>(LeU16(header + 10));
+        context.activeCell = 0;
+        context.parentCell = 0;
+        context.exterior = true;
+    } else if (groupType == 6 || groupType == 8 || groupType == 9 || groupType == 10) {
+        context.activeCell = labelId;
+        context.parentCell = labelId;
+    }
+}
+
+bool IsPrintablePathString(const uint8_t *body, size_t size)
+{
+    if (body == nullptr || size == 0)
+        return false;
+    size_t len = 0;
+    bool sawDot = false;
+    while (len < size && body[len] != 0) {
+        if (body[len] < 0x20 || body[len] > 0x7e)
+            return false;
+        if (body[len] == '.')
+            sawDot = true;
+        ++len;
+    }
+    if (len == 0 || !sawDot)
+        return false;
+    for (size_t i = len; i < size; ++i) {
+        if (body[i] != 0)
+            return false;
+    }
+    return true;
+}
+
+bool IsTes4RefType(const std::string &type)
+{
+    return type == "REFR" || type == "ACHR" || type == "ACRE";
+}
+
+bool IsKnownTes4Record(const std::string &type)
+{
+    return type == "CELL" || type == "WRLD" || IsTes4RefType(type) || IsTes4ObjectType(type);
+}
+
 struct ParsedSubrecords {
     std::string editorId;
     std::string fullName;
@@ -1194,24 +1335,49 @@ struct ParsedSubrecords {
     size_t dataSize = 0;
     const uint8_t *xtel = nullptr;
     size_t xtelSize = 0;
+    const uint8_t *xclc = nullptr;
+    size_t xclcSize = 0;
+    const uint8_t *xscl = nullptr;
+    size_t xsclSize = 0;
 };
 
-bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, ParsedSubrecords &out, std::string &error)
+bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::string &recordType, bool localized,
+                     ParsedSubrecords &out, std::string &error)
 {
     size_t pos = 0;
     while (pos + 6 <= payloadSize) {
         const char *type = reinterpret_cast<const char *>(payload + pos);
-        const uint16_t size = LeU16(payload + pos + 4);
+        uint32_t size = LeU16(payload + pos + 4);
         pos += 6;
+        if (std::memcmp(type, "XXXX", 4) == 0 && size == 4) {
+            if (pos + 4 > payloadSize)
+                return Fail(error, "truncated XXXX subrecord");
+            const uint32_t extendedSize = LeU32(payload + pos);
+            pos += 4;
+            if (pos + 6 > payloadSize)
+                return Fail(error, "missing subrecord after XXXX");
+            type = reinterpret_cast<const char *>(payload + pos);
+            const uint16_t zeroSize = LeU16(payload + pos + 4);
+            pos += 6;
+            if (zeroSize != 0)
+                return Fail(error, "XXXX subrecord must be followed by a zero-size field");
+            size = extendedSize;
+        }
         if (pos + size > payloadSize)
             return Fail(error, "subrecord extends past record payload");
         const uint8_t *body = payload + pos;
         if (std::memcmp(type, "EDID", 4) == 0) {
             out.editorId = ZString(body, size);
         } else if (std::memcmp(type, "FULL", 4) == 0) {
-            out.fullName = ZString(body, size);
+            if (!(localized && size == 4))
+                out.fullName = ZString(body, size);
         } else if (std::memcmp(type, "MODL", 4) == 0) {
-            out.modelPath = ZString(body, size);
+            // ARMO MODL is a list of ARMA form IDs, not a model path.
+            if (recordType != "ARMO" && IsPrintablePathString(body, size))
+                out.modelPath = ZString(body, size);
+        } else if (std::memcmp(type, "MOD2", 4) == 0) {
+            if (IsPrintablePathString(body, size))
+                out.modelPath = ZString(body, size);
         } else if (std::memcmp(type, "NAME", 4) == 0 && size >= 4) {
             out.name = LeU32(body);
             out.hasName = true;
@@ -1221,6 +1387,12 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, ParsedSubrecord
         } else if (std::memcmp(type, "XTEL", 4) == 0) {
             out.xtel = body;
             out.xtelSize = size;
+        } else if (std::memcmp(type, "XCLC", 4) == 0) {
+            out.xclc = body;
+            out.xclcSize = size;
+        } else if (std::memcmp(type, "XSCL", 4) == 0) {
+            out.xscl = body;
+            out.xsclSize = size;
         }
         pos += size;
     }
@@ -1233,67 +1405,102 @@ struct Parser {
     const uint8_t *data = nullptr;
     size_t size = 0;
     EsmPlugin &out;
+    bool localized = false;
 
     bool ParseRecord(const uint8_t *payload, size_t payloadSize, const std::string &type, uint32_t flags,
-                     uint32_t formId, uint32_t cellFormId, std::string &error)
+                     uint32_t formId, const Tes4Context &context, std::string &error)
     {
-        if (flags & kRecordFlagCompressed)
-            return Fail(error, "compressed ESM records are unsupported (record " + type + ")");
         const bool isCell = type == "CELL";
-        const bool isRefr = type == "REFR";
-        const bool isObject = IsSupportedObjectType(type);
-        if (!isCell && !isRefr && !isObject)
+        const bool isRefr = IsTes4RefType(type);
+        const bool isWorldspace = type == "WRLD";
+        const bool isObject = !isCell && !isRefr && !isWorldspace && IsTes4ObjectType(type);
+        if (!isCell && !isRefr && !isWorldspace && !isObject) {
+            ++out.unknownRecordCount;
+            out.unknownRecordTypes.insert(type);
             return true;
+        }
+
+        std::vector<uint8_t> inflated;
+        const uint8_t *recordPayload = payload;
+        size_t recordPayloadSize = payloadSize;
+        if (flags & kRecordFlagCompressed) {
+            if (!InflatePayload(payload, payloadSize, inflated, error))
+                return false;
+            recordPayload = inflated.data();
+            recordPayloadSize = inflated.size();
+        }
 
         ParsedSubrecords sub;
-        if (!ParseSubrecords(payload, payloadSize, sub, error)) {
+        if (!ParseSubrecords(recordPayload, recordPayloadSize, type, localized, sub, error)) {
             error = type + ": " + error;
             return false;
         }
         if (isCell) {
+            ++out.cellRecordCount;
             EsmCell cell;
             cell.formId = formId;
             cell.editorId = sub.editorId;
             cell.fullName = sub.fullName;
+            cell.worldspaceFormId = context.worldspace;
+            if (context.exterior) {
+                cell.gridX = context.gridX;
+                cell.gridY = context.gridY;
+            }
+            if (sub.xclc != nullptr && sub.xclcSize >= 8) {
+                cell.gridX = LeI32(sub.xclc);
+                cell.gridY = LeI32(sub.xclc + 4);
+            }
             if (sub.data != nullptr && sub.dataSize >= 1)
                 cell.flags = sub.data[0];
+            out.cellIndex[formId] = out.cells.size();
             out.cells.push_back(std::move(cell));
             return true;
         }
+        if (isWorldspace) {
+            ++out.worldspaceRecordCount;
+            EsmWorldspace worldspace;
+            worldspace.formId = formId;
+            worldspace.editorId = sub.editorId;
+            worldspace.fullName = sub.fullName;
+            out.worldspaces.push_back(std::move(worldspace));
+            return true;
+        }
         if (isRefr) {
+            ++out.refRecordCount;
+            const uint32_t cellFormId = context.activeCell ? context.activeCell : context.parentCell;
             if (cellFormId == 0) {
                 // REFR outside any parsed cell: not part of the minimal scene.
                 return true;
             }
-            EsmCell *cell = nullptr;
-            for (EsmCell &c : out.cells) {
-                if (c.formId == cellFormId) {
-                    cell = &c;
-                    break;
-                }
-            }
-            if (cell == nullptr)
-                return Fail(error, "REFR references unknown parent cell");
+            const auto cellIt = out.cellIndex.find(cellFormId);
+            if (cellIt == out.cellIndex.end() || cellIt->second >= out.cells.size())
+                return Fail(error, type + " references unknown parent cell");
+            EsmCell &cell = out.cells[cellIt->second];
             EsmRef ref;
             ref.formId = formId;
             ref.editorId = sub.editorId;
             if (!sub.hasName)
-                return Fail(error, "REFR missing NAME base reference");
+                return Fail(error, type + " missing NAME base reference");
             ref.baseFormId = sub.name;
             if (sub.data == nullptr || sub.dataSize < 24)
-                return Fail(error, "REFR DATA must contain position and rotation (24 bytes)");
+                return Fail(error, type + " DATA must contain position and rotation (24 bytes)");
             ref.position = {LeF32(sub.data), LeF32(sub.data + 4), LeF32(sub.data + 8)};
             ref.rotation = {LeF32(sub.data + 12), LeF32(sub.data + 16), LeF32(sub.data + 20)};
             if (!std::isfinite(ref.position.x) || !std::isfinite(ref.position.y) || !std::isfinite(ref.position.z) ||
                 !std::isfinite(ref.rotation.x) || !std::isfinite(ref.rotation.y) || !std::isfinite(ref.rotation.z))
-                return Fail(error, "REFR DATA has non-finite transform");
+                return Fail(error, type + " DATA has non-finite transform");
+            if (sub.xscl != nullptr && sub.xsclSize >= 4) {
+                const float scale = LeF32(sub.xscl);
+                if (std::isfinite(scale) && scale > 0.0f)
+                    ref.scale = scale;
+            }
             if (sub.xtel != nullptr && sub.xtelSize >= 28) {
                 ref.hasXtel = true;
                 ref.xtelDoorRef = LeU32(sub.xtel);
                 ref.xtelPosition = {LeF32(sub.xtel + 4), LeF32(sub.xtel + 8), LeF32(sub.xtel + 12)};
                 ref.xtelRotation = {LeF32(sub.xtel + 16), LeF32(sub.xtel + 20), LeF32(sub.xtel + 24)};
             }
-            cell->refs.push_back(std::move(ref));
+            cell.refs.push_back(std::move(ref));
             return true;
         }
         EsmObject obj;
@@ -1302,72 +1509,134 @@ struct Parser {
         obj.editorId = sub.editorId;
         obj.fullName = sub.fullName;
         obj.modelPath = sub.modelPath;
-        out.objectIndex[formId] = out.objects.size();
+        const size_t index = out.objects.size();
+        out.objectIndex[formId] = index;
+        if (!obj.editorId.empty())
+            out.objectEditorIndex.emplace(LowerAscii(obj.editorId), index);
         out.objects.push_back(std::move(obj));
         return true;
     }
 
-    bool WalkRange(size_t start, size_t end, uint32_t cellContext, bool insideCellGroup, int depth, std::string &error)
+    bool WalkRange(size_t start, size_t end, const Tes4Context &context, int depth, std::string &error)
     {
         if (depth > kMaxGroupDepth)
             return Fail(error, "ESM group nesting exceeds depth limit");
+        if (start > end || end > size)
+            return Fail(error, "ESM container is out of range");
         size_t pos = start;
-        uint32_t activeCell = cellContext;
-        while (pos + kRecordHeaderSize <= end) {
+        Tes4Context current = context;
+        while (pos <= end && end - pos >= kRecordHeaderSize) {
             const char *typePtr = reinterpret_cast<const char *>(data + pos);
             const uint32_t dataSize = LeU32(data + pos + 4);
-            const uint32_t flags = LeU32(data + pos + 8);
-            const uint32_t formId = LeU32(data + pos + 12);
             if (std::memcmp(typePtr, "GRUP", 4) == 0) {
-                if (dataSize < kRecordHeaderSize || pos + dataSize > end)
+                if (dataSize < kRecordHeaderSize || uint64_t(dataSize) > end - pos)
                     return Fail(error, "GRUP extends past its container");
-                const uint8_t *labelBytes = data + pos + 8;
                 const int32_t groupType = static_cast<int32_t>(LeU32(data + pos + 12));
-                uint32_t childCell = activeCell;
-                if (groupType == 6) {
-                    const uint32_t labelId = LeU32(labelBytes);
-                    for (const EsmCell &c : out.cells) {
-                        if (c.formId == labelId) {
-                            childCell = labelId;
-                            break;
-                        }
-                    }
-                } else if (insideCellGroup) {
-                    const uint32_t labelId = LeU32(labelBytes);
-                    for (const EsmCell &c : out.cells) {
-                        if (c.formId == labelId) {
-                            childCell = labelId;
-                            break;
-                        }
-                    }
-                }
-                const bool childIsCellGroup =
-                    std::memcmp(labelBytes, "CELL", 4) == 0 && groupType == 0;
-                if (!WalkRange(pos + kRecordHeaderSize, pos + dataSize, childCell, childIsCellGroup, depth + 1, error))
+                Tes4Context next = current;
+                EnterTes4Group(groupType, data + pos, next);
+                if (!WalkRange(pos + kRecordHeaderSize, pos + dataSize, next, depth + 1, error))
                     return false;
                 pos += dataSize;
                 continue;
             }
-            if (pos + kRecordHeaderSize + dataSize > end)
+            if (uint64_t(dataSize) > end - pos - kRecordHeaderSize)
                 return Fail(error, "record extends past its container");
-
             const std::string type(typePtr, 4);
-            if (type == "CELL") {
-                if (!ParseRecord(data + pos + kRecordHeaderSize, dataSize, type, flags, formId, 0, error))
-                    return false;
-                activeCell = formId;
-            } else if (type == "REFR") {
-                if (!ParseRecord(data + pos + kRecordHeaderSize, dataSize, type, flags, formId, activeCell, error))
-                    return false;
-            } else if (IsSupportedObjectType(type)) {
-                if (!ParseRecord(data + pos + kRecordHeaderSize, dataSize, type, flags, formId, activeCell, error))
-                    return false;
-            }
+            const uint32_t flags = LeU32(data + pos + 8);
+            const uint32_t formId = LeU32(data + pos + 12);
+            if (!ParseRecord(data + pos + kRecordHeaderSize, dataSize, type, flags, formId, current, error))
+                return false;
+            if (type == "CELL")
+                current.activeCell = formId;
             pos += kRecordHeaderSize + dataSize;
         }
         if (pos != end)
             return Fail(error, "trailing bytes in ESM container");
         return true;
+    }
+};
+
+class DiskParser {
+    std::ifstream file;
+    EsmPlugin &out;
+    bool localized = false;
+
+    bool ReadAt(uint64_t offset, size_t size, std::vector<uint8_t> &bytes, std::string &error)
+    {
+        file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+        if (!file)
+            return Fail(error, "ESM seek failed");
+        bytes.resize(size);
+        if (size > 0 && !file.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(size)))
+            return Fail(error, "ESM read failed");
+        return true;
+    }
+
+    bool WalkRange(uint64_t start, uint64_t end, const Tes4Context &context, int depth, std::string &error)
+    {
+        if (depth > kMaxGroupDepth)
+            return Fail(error, "ESM group nesting exceeds depth limit");
+        if (start > end)
+            return Fail(error, "ESM container is out of range");
+        uint64_t pos = start;
+        Tes4Context current = context;
+        while (pos <= end && end - pos >= kRecordHeaderSize) {
+            std::vector<uint8_t> header;
+            if (!ReadAt(pos, kRecordHeaderSize, header, error))
+                return false;
+            const std::string type(reinterpret_cast<const char *>(header.data()), 4);
+            const uint32_t dataSize = LeU32(header.data() + 4);
+            if (type == "GRUP") {
+                if (dataSize < kRecordHeaderSize || uint64_t(dataSize) > end - pos)
+                    return Fail(error, "GRUP extends past its container");
+                const int32_t groupType = static_cast<int32_t>(LeU32(header.data() + 12));
+                Tes4Context next = current;
+                EnterTes4Group(groupType, header.data(), next);
+                if (!WalkRange(pos + kRecordHeaderSize, pos + dataSize, next, depth + 1, error))
+                    return false;
+                pos += dataSize;
+                continue;
+            }
+            const uint64_t payloadOffset = pos + kRecordHeaderSize;
+            if (uint64_t(dataSize) > end - payloadOffset)
+                return Fail(error, "record extends past its container");
+            if (!IsKnownTes4Record(type)) {
+                ++out.unknownRecordCount;
+                out.unknownRecordTypes.insert(type);
+                pos = payloadOffset + dataSize;
+                continue;
+            }
+            if (dataSize > kMaxKnownRecordBytes)
+                return Fail(error, type + ": record payload is too large");
+            std::vector<uint8_t> payload;
+            if (!ReadAt(payloadOffset, dataSize, payload, error))
+                return false;
+            const uint32_t flags = LeU32(header.data() + 8);
+            const uint32_t formId = LeU32(header.data() + 12);
+            Parser parser{nullptr, 0, out, localized};
+            if (!parser.ParseRecord(payload.data(), payload.size(), type, flags, formId, current, error))
+                return false;
+            if (type == "CELL")
+                current.activeCell = formId;
+            pos = payloadOffset + dataSize;
+        }
+        if (pos != end)
+            return Fail(error, "trailing bytes in ESM container");
+        return true;
+    }
+
+public:
+    DiskParser(const std::string &path, EsmPlugin &plugin, bool pluginLocalized)
+        : out(plugin), localized(pluginLocalized)
+    {
+        file = std::ifstream(std::filesystem::u8path(path), std::ios::binary);
+    }
+
+    bool Run(uint64_t start, uint64_t end, std::string &error)
+    {
+        if (!file)
+            return Fail(error, "cannot open ESM for streaming");
+        return WalkRange(start, end, Tes4Context{}, 0, error);
     }
 };
 
@@ -1906,13 +2175,14 @@ bool EsmReader::Parse(const uint8_t *data, size_t size, EsmPlugin &out, std::str
         return Fail(error, "empty or truncated ESM file");
     if (std::memcmp(data, "TES4", 4) != 0)
         return Fail(error, "not a TES4 plugin (missing TES4 header)");
+    out.format = EsmPlugin::Tes4Tes5;
     const uint32_t headerSize = LeU32(data + 4);
     if (size_t(kRecordHeaderSize) + headerSize > size)
         return Fail(error, "truncated TES4 header");
     // The header record payload itself (HEDR, CNAM, ...) is not needed for cells.
 
-    Parser parser{data, size, out};
-    if (!parser.WalkRange(kRecordHeaderSize + headerSize, size, 0, false, 0, error))
+    Parser parser{data, size, out, (LeU32(data + 8) & 0x80u) != 0};
+    if (!parser.WalkRange(kRecordHeaderSize + headerSize, size, Tes4Context{}, 0, error))
         return false;
     if (out.cells.empty())
         return Fail(error, "ESM contains no CELL records");
@@ -1928,20 +2198,41 @@ bool EsmReader::LoadFile(const std::string &path, EsmPlugin &out, std::string &e
         return Fail(error, "cannot open ESM '" + path + "'");
     file.seekg(0, std::ios::end);
     const std::streamoff length = file.tellg();
-    if (length <= 0 || length > 512ll * 1024ll * 1024ll)
+    if (length <= 0)
         return Fail(error, "ESM '" + path + "' has an invalid size");
     file.seekg(0, std::ios::beg);
-    std::vector<uint8_t> bytes(static_cast<size_t>(length));
-    if (!file.read(reinterpret_cast<char *>(bytes.data()), length))
-        return Fail(error, "failed to read ESM '" + path + "'");
-    if (bytes.size() >= 4 && std::memcmp(bytes.data(), "TES3", 4) == 0) {
+    std::array<uint8_t, 24> header{};
+    if (!file.read(reinterpret_cast<char *>(header.data()), header.size()))
+        return Fail(error, "failed to read ESM header '" + path + "'");
+    const uint32_t dataSize = LeU32(header.data() + 4);
+    const uint64_t firstGroup = 24ull + dataSize;
+    const bool tes3 = std::memcmp(header.data(), "TES3", 4) == 0;
+    if (!tes3) {
+        if (std::memcmp(header.data(), "TES4", 4) != 0)
+            return Fail(error, "not a TES3 or TES4 plugin '" + path + "'");
+        if (firstGroup > static_cast<uint64_t>(length))
+            return Fail(error, "truncated TES4 header in '" + path + "'");
+    }
+    if (tes3) {
+        std::vector<uint8_t> bytes(static_cast<size_t>(length));
+        file.seekg(0, std::ios::beg);
+        if (!file.read(reinterpret_cast<char *>(bytes.data()), length))
+            return Fail(error, "failed to read ESM '" + path + "'");
         if (!ParseTes3(bytes.data(), bytes.size(), out, error, true)) {
             error = path + ": " + error;
             return false;
         }
-    } else if (!Parse(bytes.data(), bytes.size(), out, error)) {
-        error = path + ": " + error;
-        return false;
+    } else {
+        DiskParser parser(path, out, (LeU32(header.data() + 8) & 0x80u) != 0);
+        if (!parser.Run(firstGroup, static_cast<uint64_t>(length), error)) {
+            error = path + ": " + error;
+            return false;
+        }
+        out.format = EsmPlugin::Tes4Tes5;
+        if (out.cells.empty()) {
+            error = path + ": ESM contains no CELL records";
+            return false;
+        }
     }
     out.sourcePath = path;
     return true;

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -421,8 +422,15 @@ struct EsmCell {
     uint8_t flags = 0;
     int32_t gridX = 0; // TES3 exterior grid X
     int32_t gridY = 0; // TES3 exterior grid Y
+    uint32_t worldspaceFormId = 0; // TES4/TES5 WRLD grouping
     std::vector<EsmRef> refs;
     bool IsInterior() const { return (flags & 0x01u) != 0; }
+};
+
+struct EsmWorldspace {
+    uint32_t formId = 0;
+    std::string editorId;
+    std::string fullName;
 };
 
 struct EsmPlugin;
@@ -463,9 +471,18 @@ struct EsmLandRef {
 };
 
 struct EsmPlugin {
+    enum Format { Unknown, Tes3, Tes4Tes5 };
+    Format format = Unknown;
     std::vector<EsmObject> objects;
     std::vector<EsmCell> cells;
+    std::vector<EsmWorldspace> worldspaces;
+    size_t cellRecordCount = 0;
+    size_t refRecordCount = 0;
+    size_t worldspaceRecordCount = 0;
+    size_t unknownRecordCount = 0;
+    std::unordered_set<std::string> unknownRecordTypes;
     std::unordered_map<uint32_t, size_t> objectIndex;
+    std::unordered_map<uint32_t, size_t> cellIndex;
     std::vector<EsmLandRef> lands;
     std::unordered_map<uint64_t, size_t> landIndex;
     std::vector<EsmLandData> inlineLands; // populated only by in-memory Parse()
