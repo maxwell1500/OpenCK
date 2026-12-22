@@ -2,6 +2,7 @@
 #include "game/DialogueSystem.hpp"
 #include "render/CharacterAssembly.hpp"
 #include "script/MwScript.hpp"
+#include "script/PexVm.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -8712,6 +8713,94 @@ void GameSession::SetFastScriptTimers(bool fast)
 {
     if (mImpl)
         mImpl->fastScriptTimers = fast;
+}
+
+bool GameSession::LoadPexScript(const std::string &scriptName, PexScript &out, std::string *error) const
+{
+    if (error != nullptr)
+        error->clear();
+    out = PexScript{};
+    if (!IsInitialized() || mImpl->world == nullptr)
+        return Fail(error, "game session is not initialized");
+    std::string name = scriptName;
+    for (char &ch : name) {
+        if (ch == '\\')
+            ch = '/';
+    }
+    while (!name.empty() && name.front() == '/')
+        name.erase(name.begin());
+    const std::string lowerPrefix = LowerAscii(name);
+    if (lowerPrefix.rfind("scripts/", 0) == 0)
+        name.erase(0, 8);
+    else if (lowerPrefix.rfind("data/scripts/", 0) == 0)
+        name.erase(0, 13);
+    if (name.size() >= 4 && LowerAscii(name.substr(name.size() - 4)) == ".pex")
+        name.erase(name.size() - 4);
+    if (name.empty() || name.find("..") != std::string::npos)
+        return Fail(error, "invalid PEX script name '" + scriptName + "'");
+
+    std::error_code ec;
+    const std::filesystem::path loosePath =
+        std::filesystem::u8path(mImpl->world->manifest.dataDirPath) / "Scripts" / (name + ".pex");
+    if (std::filesystem::is_regular_file(loosePath, ec)) {
+        std::string parseError;
+        if (!PexVm::ParseFile(loosePath.u8string(), out, parseError)) {
+            if (error != nullptr)
+                *error = loosePath.u8string() + ": " + parseError;
+            return false;
+        }
+        return true;
+    }
+    const std::string archivePath = "scripts/" + name + ".pex";
+    for (const BsaReader &archive : mImpl->world->bsaArchives) {
+        std::vector<uint8_t> bytes;
+        if (!archive.Extract(archivePath, bytes, nullptr))
+            continue;
+        std::string parseError;
+        if (!PexVm::Parse(bytes.data(), bytes.size(), out, parseError)) {
+            if (error != nullptr)
+                *error = archive.Path() + ":" + archivePath + ": " + parseError;
+            return false;
+        }
+        return true;
+    }
+    return Fail(error, "PEX script '" + scriptName + "' not found in loose Scripts or BSA archives");
+}
+
+bool GameSession::ExecutePexScript(const std::string &scriptName, const std::string &functionName,
+                                   const std::vector<PexValue> &args, PexExecutionResult *result,
+                                   const std::string &stateName)
+{
+    if (!IsInitialized() || mImpl->world == nullptr) {
+        if (result != nullptr) {
+            *result = PexExecutionResult{};
+            result->error = "game session is not initialized";
+        }
+        return false;
+    }
+    PexScript script;
+    std::string error;
+    if (!LoadPexScript(scriptName, script, &error)) {
+        if (result != nullptr) {
+            *result = PexExecutionResult{};
+            result->error = error;
+        }
+        return false;
+    }
+    PexVm vm;
+    if (!vm.LoadScript(std::move(script), &error)) {
+        if (result != nullptr) {
+            *result = PexExecutionResult{};
+            result->error = error;
+        }
+        return false;
+    }
+    vm.SetHost(MakeGameSessionPexHost(*this));
+    PexExecutionResult execution = vm.Execute(functionName, stateName, args);
+    const bool ok = execution.ok;
+    if (result != nullptr)
+        *result = execution;
+    return ok;
 }
 
 bool GameSession::ExecuteScriptSource(const std::string &source, std::string *error)

@@ -6,6 +6,7 @@
 #include "game/EconomySystem.hpp"
 #include "game/RpgSystem.hpp"
 #include "render/GameWorld.hpp"
+#include "script/PexVm.hpp"
 
 #include <cstdint>
 #include <map>
@@ -261,6 +262,12 @@ public:
     static std::vector<SaveSlotInfo> ListSaveSlots();
     bool SaveToSlot(int slot, std::string *error = nullptr);
     bool LoadFromSlot(int slot, std::string *error = nullptr);
+
+    // M20 Papyrus PEX 3.2 execution: loose Data/Scripts/<name>.pex or BSA scripts/<name>.pex on demand.
+    bool LoadPexScript(const std::string &scriptName, PexScript &out, std::string *error = nullptr) const;
+    bool ExecutePexScript(const std::string &scriptName, const std::string &functionName = std::string("Fragment_0"),
+                          const std::vector<PexValue> &args = std::vector<PexValue>(),
+                          PexExecutionResult *result = nullptr, const std::string &stateName = std::string());
 
     // M16 SCPT runtime, game clock, region weather and day-night environment.
     bool ExecuteScriptSource(const std::string &source, std::string *error = nullptr);
