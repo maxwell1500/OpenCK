@@ -4757,6 +4757,29 @@ void NifViewportWidget::resetCamera()
     updateCamera();
 }
 
+void NifViewportWidget::setFreeCameraPose(const QVector3D& gameUnitsPos, float yawRadians, float pitchRadians)
+{
+    constexpr float kRadToDeg = 57.29577951308232f;
+    cameraPos = gameUnitsPos;
+    rotationY = -yawRadians * kRadToDeg;
+    rotationX = qBound(-89.0f, pitchRadians * kRadToDeg, 89.0f);
+    updateCamera();
+    if (glWidget)
+        glWidget->update();
+}
+
+float NifViewportWidget::freeCameraYawRadians() const
+{
+    constexpr float kDegToRad = 0.017453292519943295f;
+    return -rotationY * kDegToRad;
+}
+
+float NifViewportWidget::freeCameraPitchRadians() const
+{
+    constexpr float kDegToRad = 0.017453292519943295f;
+    return rotationX * kDegToRad;
+}
+
 
 QString NifViewportWidget::coordinateReadout() const
 {

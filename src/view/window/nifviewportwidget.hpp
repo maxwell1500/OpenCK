@@ -309,6 +309,11 @@ public:
     float cameraSpeedMultiplier() const { return m_cameraSpeedMultiplier; }
     /// Current free-fly camera position, in game units.
     QVector3D cameraPosition() const { return cameraPos; }
+    /// Sets the free-fly viewport camera from a Z-up game-unit position and
+    /// engine-style Y-up aim angles (radians) such as a PIE exit pose.
+    void setFreeCameraPose(const QVector3D& gameUnitsPos, float yawRadians, float pitchRadians);
+    float freeCameraYawRadians() const;
+    float freeCameraPitchRadians() const;
 
     /// Live camera / selected-reference position shown in the render toolbar.
     QString coordinateReadout() const;

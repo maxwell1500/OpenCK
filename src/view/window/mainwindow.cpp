@@ -140,6 +140,8 @@
 #include <QFrame>
 #include <QListWidget>
 #include <QProcess>
+#include <QStyle>
+#include <QPlainTextEdit>
 #include <QSettings>
 #include <QCloseEvent>
 #include <QRegularExpression>
@@ -243,6 +245,14 @@ MainWindow::MainWindow(QWidget *parent) :
     mDockManager = new ads::CDockManager(this);
 
     setupCanonicalMenus();
+    mReturnCameraOnStopAction = new QAction(tr("Return Camera on Stop"), this);
+    mReturnCameraOnStopAction->setObjectName(QStringLiteral("actionReturnCameraOnStop"));
+    mReturnCameraOnStopAction->setCheckable(true);
+    mReturnCameraOnStopAction->setChecked(true);
+    mReturnCameraOnStopAction->setToolTip(
+        tr("Move the viewport camera to the player's final pose when Play-in-Editor exits cleanly"));
+    if (ui->menuGameplay)
+        ui->menuGameplay->addAction(mReturnCameraOnStopAction);
     setupEditMenu();
     setupTerrainMenu();
     setupPrimitivePreviewMenu();
@@ -251,6 +261,7 @@ MainWindow::MainWindow(QWidget *parent) :
     setupWelcomeWidget();
     setupShortcuts();
     restoreUiState();
+    updatePieActionState();
 
     // Wire Theme menu actions to ThemeManager
     connect(ui->actionThemeDefault, &QAction::triggered, this, []() {
@@ -357,6 +368,7 @@ MainWindow::~MainWindow()
 void MainWindow::setDocument(Document* document)
 {
     mDocument = document;
+    updatePieActionState();
 }
 
 bool MainWindow::saveActiveDocument()
@@ -406,6 +418,8 @@ bool MainWindow::saveActiveDocument()
 
 void MainWindow::setData(Data* data)
 {
+    if (mPieController && mPieController->isRunning())
+        mPieController->stop();
     mData = data;
     // The data dir and material sources are per-install; a new document can
     // point at a different install, so re-derive them.
@@ -987,6 +1001,7 @@ void MainWindow::setData(Data* data)
     {
         mArchiveBrowser->setPluginProvider([this]() -> Data* { return mData; });
     }
+    updatePieActionState();
 }
 
 void MainWindow::ensureViewport()
@@ -2201,6 +2216,7 @@ bool MainWindow::openProjectManifest(const QString& projectJsonPath)
         assetBrowserWidget->setProjectRoot(projectDir);
 
     updateWindowTitle();
+    updatePieActionState();
     emit openStarterPluginRequested(QStringList{ fi.fileName() },
                                     resolvedPlugin,
                                     false,
@@ -2213,6 +2229,8 @@ bool MainWindow::openProjectManifest(const QString& projectJsonPath)
 
 void MainWindow::stopActivePreview()
 {
+    if (mPieController && mPieController->isRunning())
+        mPieController->stop();
     if (mTestPlayWindow)
     {
         mTestPlayWindow->close();
@@ -2446,6 +2464,7 @@ void MainWindow::applyShortcuts()
 
     // Restore saved toolbar state
     ToolbarCustomizationDialog::restoreToolbarConfig(ui->mainToolBar);
+    updatePieActionState();
     
     LOG_INFO("Keyboard shortcuts configured");
 }
@@ -2922,6 +2941,7 @@ void MainWindow::on_actionNewStarterGameProject_triggered()
         assetBrowserWidget->setProjectRoot(projectDir);
 
     mPendingStartCellEditorId = res.startCellEditorId;
+    updatePieActionState();
     emit openStarterPluginRequested(QStringList{ fi.fileName() },
                                     res.pluginPath,
                                     false,
@@ -2943,11 +2963,27 @@ void MainWindow::on_actionBuildGameExecutable_triggered()
 
 void MainWindow::on_actionTestPlay_triggered()
 {
+    if (mPieController && mPieController->isRunning())
+    {
+        updateStatus(tr("Stopping Play-in-Editor..."));
+        mPieController->stop();
+        return;
+    }
     if (!mData)
     {
-        QMessageBox::information(this, tr("Test Play"),
+        QMessageBox::information(this, tr("Play in Editor"),
             tr("No plugin is currently loaded.\n\n"
                "Open a plugin file via File > Data or create one via File > New Starter Game Project..."));
+        return;
+    }
+
+    QString startCell = activeCellEditorId();
+    if (startCell.isEmpty() && mHasActiveProject)
+        startCell = mActiveProject.startCell.trimmed();
+    if (startCell.isEmpty())
+    {
+        QMessageBox::information(this, tr("Play in Editor"),
+            tr("No active cell is loaded.\n\nDouble-click a cell in Cell View before starting Play-in-Editor."));
         return;
     }
 
@@ -2955,123 +2991,124 @@ void MainWindow::on_actionTestPlay_triggered()
     if (dataDir.isEmpty())
         dataDir = QDir::tempPath();
 
-    QString pluginPath = resolveCurrentPluginPath();
-    const bool hasUnsavedChanges = (mUndoStack && !mUndoStack->isClean());
-    const bool isReservedRetail = !pluginPath.isEmpty()
-        && GameOwnershipGuard::isReservedRetailMasterName(QFileInfo(pluginPath).fileName());
+    QString gameManifestPath;
+    if (mHasActiveProject && !mActiveProjectPath.isEmpty()
+        && QFileInfo(mActiveProjectPath).fileName().compare(QStringLiteral("game.json"), Qt::CaseInsensitive) == 0)
+        gameManifestPath = mActiveProjectPath;
 
-    QString launchPluginPath = pluginPath;
-    if (launchPluginPath.isEmpty() || !QFileInfo::exists(launchPluginPath) || hasUnsavedChanges)
+    const QVector3D editorPos = nifViewportWidget ? nifViewportWidget->cameraPosition()
+                                                  : QVector3D(0.0f, 0.0f, 0.0f);
+    const float yawRadians = nifViewportWidget ? nifViewportWidget->freeCameraYawRadians() : 0.0f;
+    const float pitchRadians = nifViewportWidget ? nifViewportWidget->freeCameraPitchRadians() : 0.0f;
+
+    if (!mPieController)
     {
-        if (mDocument && !isReservedRetail && !mDocument->isNewFile() && !pluginPath.isEmpty())
-        {
-            mDocument->save(pluginPath);
-            updateUndoRedoActions();
-            launchPluginPath = pluginPath;
-        }
-        else
-        {
-            const QString tempRoot = QDir::tempPath();
-            const QString snapName = isReservedRetail
-                ? QStringLiteral("openck_testplay_retail_override.esp")
-                : QStringLiteral("openck_testplay_snapshot.esp");
-            const QString snapPath = QDir(tempRoot).filePath(snapName);
-
-            if (mDocument && !isReservedRetail)
+        mPieController = new PieController(this);
+        connect(mPieController, &PieController::started, this, [this]() {
+            updateStatus(tr("Play-in-Editor running"));
+            updatePieActionState();
+        });
+        connect(mPieController, &PieController::outputLine, this, [this](const QString& line) {
+            LOG_INFO(QStringLiteral("PIE: %1").arg(line));
+            appendPieConsoleLine(line);
+        });
+        connect(mPieController, &PieController::errorOccurred, this, [this](const QString& message) {
+            LOG_WARNING(QStringLiteral("PIE: %1").arg(message));
+            appendPieConsoleLine(QStringLiteral("PIE error: ") + message);
+            updateStatus(QStringLiteral("Play-in-Editor: ") + message);
+        });
+        connect(mPieController, &PieController::exitPoseReady, this, [this](const PieExitPose& pose) {
+            mLastPieExitPose = pose;
+            mHasPieExitPose = true;
+            if (nifViewportWidget && mReturnCameraOnStopAction && mReturnCameraOnStopAction->isChecked())
             {
-                mDocument->save(snapPath);
-                launchPluginPath = snapPath;
+                const QVector3D cameraGameUnits = PieController::engineMetersToEditorGameUnits(
+                    QVector3D(pose.x, pose.y, pose.z));
+                nifViewportWidget->setFreeCameraPose(cameraGameUnits, pose.yaw, pose.pitch);
+                updateStatus(tr("Play-in-Editor stopped at %1; camera returned").arg(pose.cell));
             }
-            else if (writeTestPlaySnapshot(mData, snapPath))
-            {
-                launchPluginPath = snapPath;
-            }
-            else if (!QFileInfo::exists(launchPluginPath))
-            {
-                QMessageBox::warning(this, tr("Test Play"),
-                    tr("Unable to stage a playable plugin snapshot on disk."));
-                return;
-            }
-        }
+        });
+        connect(mPieController, &PieController::finished, this,
+                [this](int exitCode, QProcess::ExitStatus status) {
+            if (status == QProcess::CrashExit)
+                updateStatus(tr("Play-in-Editor crashed (exit code %1)").arg(exitCode));
+            else if (exitCode != 0)
+                updateStatus(tr("Play-in-Editor exited with code %1").arg(exitCode));
+            else
+                updateStatus(tr("Play-in-Editor finished"));
+            updatePieActionState();
+        });
     }
 
-    const GameOwnershipGuard::OwnershipCheckResult ownership =
-        GameOwnershipGuard::verifyExecutionAllowed(launchPluginPath);
-    if (!ownership.allowed)
+    mHasPieExitPose = false;
+    mLastPieExitPose = PieExitPose{};
+    QString error;
+    updateStatus(tr("Starting Play-in-Editor..."));
+    if (!mPieController->startFromDocument(gameManifestPath, mDocument, mData, resolveCurrentPluginPath(),
+                                           dataDir, startCell, editorPos, yawRadians, pitchRadians, false,
+                                           &error))
     {
-        QMessageBox::critical(this, tr("Test Play Blocked — Ownership Verification"),
-                              ownership.reason);
+        LOG_WARNING(QStringLiteral("PIE launch failed: %1").arg(error));
+        appendPieConsoleLine(QStringLiteral("PIE launch failed: ") + error);
+        updateStatus(tr("Play-in-Editor failed: %1").arg(error));
+        QMessageBox::warning(this, tr("Play-in-Editor Failed"), error);
+        updatePieActionState();
         return;
     }
+    updatePieActionState();
+}
 
-    QString retailFallback;
-    if (ownership.requirement == GameOwnershipGuard::OwnershipRequirement::RetailBaseRequired)
-        retailFallback = ownership.matchedInstallPath;
+bool MainWindow::canStartPlayInEditor() const
+{
+    if (!mData)
+        return false;
+    if (!activeCellEditorId().trimmed().isEmpty())
+        return true;
+    return mHasActiveProject && !mActiveProject.startCell.trimmed().isEmpty();
+}
 
-    QString startCell = activeCellEditorId();
-    if (startCell.isEmpty() && mHasActiveProject)
-        startCell = mActiveProject.startCell.trimmed();
-
-    stopActivePreview();
-    updateStatus(tr("Launching Test Play (F5 restarts with latest changes)..."));
-
-    const QString playerExe = locateOpenCkPlayerBinary();
-    if (!playerExe.isEmpty())
+void MainWindow::updatePieActionState()
+{
+    if (!ui || !ui->actionTestPlay)
+        return;
+    const QString shortcut = ui->actionTestPlay->shortcut().toString(QKeySequence::NativeText);
+    if (mPieController && mPieController->isRunning())
     {
-        auto* proc = new QProcess(this);
-        proc->setProgram(playerExe);
-        QStringList args;
-        args << QStringLiteral("--plugin") << launchPluginPath
-             << QStringLiteral("--data") << dataDir;
-        if (!startCell.isEmpty())
-            args << QStringLiteral("--cell") << startCell;
-        proc->setArguments(args);
-
-        connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-                this, [this, proc](int exitCode, QProcess::ExitStatus status) {
-            if (mActivePreviewProcess == proc)
-                mActivePreviewProcess.clear();
-            if (status == QProcess::CrashExit || exitCode != 0)
-                updateStatus(tr("Test Play exited (code %1)").arg(exitCode));
-            proc->deleteLater();
-        });
-        connect(proc, &QProcess::errorOccurred,
-                this, [this, proc](QProcess::ProcessError) {
-            if (mActivePreviewProcess == proc)
-                mActivePreviewProcess.clear();
-            updateStatus(tr("Test Play process error: %1").arg(proc->errorString()));
-            proc->deleteLater();
-        });
-
-        mActivePreviewProcess = proc;
-        proc->start();
-        if (proc->waitForStarted(3000))
-            return;
-
-        if (mActivePreviewProcess == proc)
-            mActivePreviewProcess.clear();
-        proc->disconnect(this);
-        proc->deleteLater();
-    }
-
-    auto* playerWin = new GamePlayerWindow(this);
-    playerWin->setAttribute(Qt::WA_DeleteOnClose, true);
-    playerWin->setShowTitleScreenOnStart(false);
-    playerWin->resize(1280, 720);
-
-    QString loadErr;
-    if (!playerWin->startFromPlugin(launchPluginPath, dataDir, startCell, retailFallback, &loadErr))
-    {
-        delete playerWin;
-        QMessageBox::critical(this, tr("Test Play Failed"),
-            loadErr.isEmpty() ? tr("Failed to start Test Play runtime.") : loadErr);
+        ui->actionTestPlay->setText(tr("Stop"));
+        ui->actionTestPlay->setIcon(style()->standardIcon(QStyle::SP_MediaStop));
+        ui->actionTestPlay->setToolTip(shortcut.isEmpty() ? tr("Stop Play-in-Editor")
+                                                          : tr("Stop Play-in-Editor (%1)").arg(shortcut));
+        ui->actionTestPlay->setEnabled(true);
         return;
     }
+    const bool canPlay = canStartPlayInEditor();
+    ui->actionTestPlay->setText(tr("Play"));
+    ui->actionTestPlay->setIcon(openck::IconHelper::icon(QStringLiteral("play")));
+    if (canPlay)
+        ui->actionTestPlay->setToolTip(shortcut.isEmpty() ? tr("Play in Editor")
+                                                          : tr("Play in Editor (%1)").arg(shortcut));
+    else
+        ui->actionTestPlay->setToolTip(tr("Play in Editor (unavailable: open a plugin and select a cell)"));
+    ui->actionTestPlay->setEnabled(canPlay);
+}
 
-    mTestPlayWindow = playerWin;
-    playerWin->show();
-    playerWin->raise();
-    playerWin->activateWindow();
+void MainWindow::appendPieConsoleLine(const QString& line)
+{
+    if (!mDockManager)
+        return;
+    if (!mPieConsoleDock)
+    {
+        mPieConsole = new QPlainTextEdit(this);
+        mPieConsole->setReadOnly(true);
+        mPieConsole->setMaximumBlockCount(5000);
+        mPieConsoleDock = new ads::CDockWidget(tr("PIE Console"));
+        mPieConsoleDock->setObjectName(QStringLiteral("pieConsoleDock"));
+        mPieConsoleDock->setWidget(mPieConsole);
+        mDockManager->addDockWidget(ads::BottomDockWidgetArea, mPieConsoleDock);
+    }
+    mPieConsoleDock->toggleView(true);
+    if (mPieConsole)
+        mPieConsole->appendPlainText(line);
 }
 
 QString MainWindow::activeCellEditorId() const
@@ -5037,6 +5074,7 @@ void MainWindow::configureViewportData()
 void MainWindow::loadCellIntoViewport(quint32 cellFormId)
 {
     mLoadedCellFormId = cellFormId;
+    updatePieActionState();
     if (!mData || !nifViewportWidget) return;
     configureViewportData();
 

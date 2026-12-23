@@ -11,10 +11,12 @@
 #include <DockWidget.h>
 
 #include "../../../libs/files/filepaths.hpp"
+#include "../../controller/piecontroller.hpp"
 #include "../../model/game/gameproject.hpp"
 #include "../../model/world/ckid.hpp"
 
 class Data;
+class QPlainTextEdit;
 class QListWidget;
 class QProcess;
 class UndoStack;
@@ -213,6 +215,9 @@ private:
     QString activeCellEditorId() const;
     QString resolveCurrentPluginPath() const;
     bool writeTestPlaySnapshot(Data* data, const QString& destPath) const;
+    bool canStartPlayInEditor() const;
+    void updatePieActionState();
+    void appendPieConsoleLine(const QString& line);
     quint32 mLoadedCellFormId = 0;
     QString mPendingStartCellEditorId;
     GameProject mActiveProject;
@@ -220,6 +225,12 @@ private:
     QString mActiveProjectPath;
     QPointer<QProcess> mActivePreviewProcess;
     QPointer<GamePlayerWindow> mTestPlayWindow;
+    PieController* mPieController = nullptr;
+    QAction* mReturnCameraOnStopAction = nullptr;
+    QPlainTextEdit* mPieConsole = nullptr;
+    ads::CDockWidget* mPieConsoleDock = nullptr;
+    PieExitPose mLastPieExitPose;
+    bool mHasPieExitPose = false;
     QPointer<QListWidget> mRecentProjectsList;
     QPointer<QLabel> mRecentProjectsEmptyLabel;
     bool mViewportDataConfigured = false;

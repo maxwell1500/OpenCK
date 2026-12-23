@@ -91,6 +91,16 @@ static quint64 saveKey(uint32_t tag, quint32 formId)
 
 void Document::save(const QString& savePath)
 {
+    (void)saveInternal(savePath, true);
+}
+
+bool Document::saveSnapshot(const QString& savePath)
+{
+    return saveInternal(savePath, false);
+}
+
+bool Document::saveInternal(const QString& savePath, bool updateState)
+{
     LOG_INFO(QString("Saving document to: %1").arg(savePath));
     ESMWriter writer;
 
@@ -101,7 +111,7 @@ void Document::save(const QString& savePath)
     if (!saveFile.open(QIODevice::WriteOnly))
     {
         LOG_ERROR(QString("Cannot open for writing: %1").arg(savePath));
-        return;
+        return false;
     }
 
     // Set the full TES4 header BEFORE the TES4 record is written, or the
@@ -195,15 +205,16 @@ void Document::save(const QString& savePath)
         if (!saveFile.commit())
         {
             LOG_ERROR(QString("Commit failed for %1").arg(savePath));
+            return false;
         }
-        else
+        if (updateState)
         {
             this->savePath = savePath;
             this->newFile = false;
             if (data && data->getUndoStack())
                 data->getUndoStack()->setClean();
         }
-        return;
+        return true;
     }
 
     struct RecordTypeTag {
@@ -657,8 +668,9 @@ void Document::save(const QString& savePath)
     {
         LOG_ERROR(QString("Commit failed for %1: %2")
                       .arg(savePath, saveFile.errorString()));
+        return false;
     }
-    else
+    if (updateState)
     {
         this->savePath = savePath;
         this->newFile = false;
@@ -667,6 +679,7 @@ void Document::save(const QString& savePath)
         if ((mFileFlags & 0x80) && data)
             data->getStrings().save(savePath, data->getPaths());
     }
+    return true;
 }
 
 void Document::writeCellChildrenGroups(ESMWriter& writer, quint32 cellId,

@@ -45,6 +45,9 @@ public:
     ~Document();
 
     void save(const QString& savePath);
+    // Writes the current in-memory state to a staging copy without changing
+    // the document's save path, new-file flag or undo clean state.
+    bool saveSnapshot(const QString& savePath);
 
     bool isNewFile() const;
     bool isBase() const;
@@ -65,6 +68,7 @@ public:
     Data& getData();
 
 private:
+    bool saveInternal(const QString& savePath, bool updateState);
     void createNew();
     void writeCellChildrenGroups(ESMWriter& writer, quint32 cellId,
         const SaveIndex& index, QSet<quint64>& written);

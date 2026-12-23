@@ -1233,6 +1233,15 @@ target_link_libraries(test_pexwriter PRIVATE openck_esm test_stubs Qt6::Test Qt6
 target_include_directories(test_pexwriter PRIVATE ${TEST_INCLUDE_DIRS})
 openck_add_test(test_pexwriter)
 
+# M23 Play-in-Editor controller: argument builder, exit pose JSON, live subprocess
+add_executable(test_piecontroller test_piecontroller.cpp)
+target_link_libraries(test_piecontroller PRIVATE openck_view openck_model openck_files test_stubs Qt6::Test Qt6::Widgets Qt6::OpenGL OpenGL32)
+target_include_directories(test_piecontroller PRIVATE ${TEST_INCLUDE_DIRS})
+if(WIN32)
+    target_compile_definitions(test_piecontroller PRIVATE NOMINMAX)
+endif()
+openck_add_test(test_piecontroller)
+
 # Convenience target that builds every test executable.
 #
 # The list of dependencies is derived from the tests CTest will actually run

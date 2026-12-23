@@ -1012,6 +1012,7 @@ endif()
 # ─── Library: openck_view ───────────────────────────────────────────────────
 # All UI code: windows, editors, dialogs, delegates, widgets
 set(VIEW_SOURCES
+    src/controller/piecontroller.cpp
     src/view/doc/loader.cpp
     src/view/messageboxhelper.cpp
     src/view/viewmediator.cpp
@@ -1174,6 +1175,7 @@ src/view/window/scriptmanagerdialog.cpp
 )
 
 set(VIEW_HEADERS
+    src/controller/piecontroller.hpp
     src/view/doc/loader.hpp
     src/view/messageboxhelper.hpp
     src/view/viewmediator.hpp
