@@ -79,6 +79,8 @@
 #include <QTableView>
 #include "qtformdialogmanager.hpp"
 #include "../../model/tools/formcomponentsresolver.hpp"
+#include "../../model/tools/worldspacebuilder.hpp"
+#include "../../model/tools/terrainedit.hpp"
 #include "exportdialog.hpp"
 #include "batchexportdialog.hpp"
 #include "exporttemplatesdialog.hpp"
@@ -130,6 +132,9 @@
 #include <QPushButton>
 #include <QComboBox>
 #include <QFormLayout>
+#include <QDoubleSpinBox>
+#include <QSpinBox>
+#include <QDialog>
 #include <QLineEdit>
 #include <QCheckBox>
 #include <QDialogButtonBox>
@@ -1672,6 +1677,34 @@ void MainWindow::setupEditMenu()
 
 void MainWindow::setupTerrainMenu()
 {
+    // File / World -> New Worldspace... (TES5/Skyrim SE or TES3/Morrowind)
+    QAction* newWorldAction = new QAction(tr("New Worldspace..."), this);
+    connect(newWorldAction, &QAction::triggered, this, &MainWindow::on_actionNewWorldspace_triggered);
+    if (ui->menuWorld)
+    {
+        if (ui->actionWorldspaces)
+        {
+            ui->menuWorld->insertAction(ui->actionWorldspaces, newWorldAction);
+            ui->menuWorld->insertSeparator(ui->actionWorldspaces);
+        }
+        else
+        {
+            ui->menuWorld->addAction(newWorldAction);
+        }
+    }
+    if (ui->menuFile)
+    {
+        if (ui->actionNewStarterGameProject)
+            ui->menuFile->insertAction(ui->actionNewStarterGameProject, newWorldAction);
+        else
+            ui->menuFile->addAction(newWorldAction);
+    }
+
+    QAction* importHeightAction = new QAction(tr("Import Heightmap..."), this);
+    connect(importHeightAction, &QAction::triggered, this, &MainWindow::on_actionImportHeightmap_triggered);
+    if (ui->menuTerrain)
+        ui->menuTerrain->addAction(importHeightAction);
+
     // Papyrus Script Manager (File menu equivalent)
     QAction* scriptManagerAction = new QAction(tr("Script Manager..."), this);
     connect(scriptManagerAction, &QAction::triggered, this, [this]() {
@@ -3701,6 +3734,216 @@ void MainWindow::openSpellWizard()
 
         LOG_INFO(QString("Spell '%1' created via wizard").arg(result.editorId));
     }
+}
+
+void MainWindow::on_actionNewWorldspace_triggered()
+{
+    if (!mData)
+    {
+        QMessageBox::information(this, tr("New Worldspace"),
+            tr("No document is currently loaded.\n\nOpen or create a plugin first."));
+        return;
+    }
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("New Worldspace"));
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* form = new QFormLayout();
+
+    auto* editorIdEdit = new QLineEdit(&dialog);
+    editorIdEdit->setPlaceholderText(QStringLiteral("M25_NewWorld"));
+    form->addRow(tr("Editor ID:"), editorIdEdit);
+
+    auto* displayNameEdit = new QLineEdit(&dialog);
+    displayNameEdit->setPlaceholderText(tr("Display Name"));
+    form->addRow(tr("Display Name:"), displayNameEdit);
+
+    auto* formatCombo = new QComboBox(&dialog);
+    formatCombo->addItem(tr("TES5 / Skyrim SE (33x33 LAND, 4096-unit cells)"),
+                         static_cast<int>(WorldspaceFormat::Tes5SkyrimSe));
+    formatCombo->addItem(tr("TES3 / Morrowind (65x65 LAND, 8192-unit cells)"),
+                         static_cast<int>(WorldspaceFormat::Tes3Morrowind));
+    if (mData->currentGame() == GameFormat::Game::Morrowind)
+        formatCombo->setCurrentIndex(1);
+    form->addRow(tr("Target Format:"), formatCombo);
+
+    auto* gridSpin = new QSpinBox(&dialog);
+    gridSpin->setRange(1, 5);
+    gridSpin->setValue(3);
+    form->addRow(tr("Grid Size (N x N):"), gridSpin);
+
+    auto* baseHeightSpin = new QDoubleSpinBox(&dialog);
+    baseHeightSpin->setRange(-100000.0, 100000.0);
+    baseHeightSpin->setDecimals(2);
+    baseHeightSpin->setValue(0.0);
+    baseHeightSpin->setSuffix(tr(" game units"));
+    form->addRow(tr("Base Ground Height:"), baseHeightSpin);
+
+    auto* waterHeightSpin = new QDoubleSpinBox(&dialog);
+    waterHeightSpin->setRange(-100000.0, 100000.0);
+    waterHeightSpin->setDecimals(2);
+    waterHeightSpin->setValue(0.0);
+    waterHeightSpin->setSuffix(tr(" game units"));
+    form->addRow(tr("Water Height:"), waterHeightSpin);
+
+    auto* ltexEdit = new QLineEdit(&dialog);
+    ltexEdit->setPlaceholderText(tr("Optional LTEX Editor ID (TES3: numeric LTEX index)"));
+    form->addRow(tr("Default Ground LTEX:"), ltexEdit);
+
+    auto* profileCombo = new QComboBox(&dialog);
+    profileCombo->addItem(tr("Flat"), static_cast<int>(StarterHeightProfile::Flat));
+    profileCombo->addItem(tr("Gentle hills"), static_cast<int>(StarterHeightProfile::GentleHills));
+    form->addRow(tr("Starter Height Profile:"), profileCombo);
+
+    layout->addLayout(form);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+
+    NewWorldspaceOptions options;
+    options.editorId = editorIdEdit->text().trimmed();
+    options.displayName = displayNameEdit->text().trimmed();
+    options.format = static_cast<WorldspaceFormat>(formatCombo->currentData().toInt());
+    options.gridSize = gridSpin->value();
+    options.baseGroundHeight = static_cast<float>(baseHeightSpin->value());
+    options.waterHeight = static_cast<float>(waterHeightSpin->value());
+    options.defaultGroundLtex = ltexEdit->text().trimmed();
+    options.profile = static_cast<StarterHeightProfile>(profileCombo->currentData().toInt());
+
+    NewWorldspaceResult result;
+    if (!WorldspaceBuilder::createWorldspace(*mData, options, &result))
+    {
+        QMessageBox::warning(this, tr("New Worldspace"),
+            result.error.isEmpty() ? tr("Failed to create the worldspace.") : result.error);
+        return;
+    }
+    updateStatus(tr("Created worldspace '%1': %2 x %2 exterior cells with LAND terrain")
+                     .arg(options.editorId).arg(options.gridSize));
+    LOG_INFO(QString("Created worldspace %1 (%2x%2 cells, format %3)")
+                 .arg(options.editorId).arg(options.gridSize)
+                 .arg(options.format == WorldspaceFormat::Tes5SkyrimSe ? QStringLiteral("TES5")
+                                                                       : QStringLiteral("TES3")));
+}
+
+void MainWindow::on_actionImportHeightmap_triggered()
+{
+    if (!mData)
+    {
+        QMessageBox::information(this, tr("Import Heightmap"),
+            tr("No document is currently loaded.\n\nOpen or create a plugin first."));
+        return;
+    }
+    const IdCollection<WorldspaceRecord>& worlds = mData->getWorldspaceCollection();
+    if (worlds.size() == 0)
+    {
+        QMessageBox::information(this, tr("Import Heightmap"),
+            tr("The active plugin has no TES5 worldspace to import into.\n\n"
+               "Create one with World > New Worldspace... first."));
+        return;
+    }
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Import Heightmap"));
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* form = new QFormLayout();
+
+    auto* worldCombo = new QComboBox(&dialog);
+    for (int i = 0; i < worlds.size(); ++i) {
+        const WorldspaceRecord& ws = worlds.getRecord(i).get();
+        if (!ws.editorId.isEmpty())
+            worldCombo->addItem(ws.editorId, ws.editorId);
+    }
+    if (worldCombo->count() == 0)
+    {
+        QMessageBox::information(this, tr("Import Heightmap"),
+            tr("No named worldspaces are available to import into."));
+        return;
+    }
+    form->addRow(tr("Target Worldspace:"), worldCombo);
+
+    auto* modeCombo = new QComboBox(&dialog);
+    modeCombo->addItem(tr("Image (PNG / BMP / grayscale)"), false);
+    modeCombo->addItem(tr("16-bit RAW little-endian"), true);
+    form->addRow(tr("Source Format:"), modeCombo);
+
+    auto* pathEdit = new QLineEdit(&dialog);
+    auto* pathRow = new QHBoxLayout();
+    pathRow->addWidget(pathEdit);
+    auto* browseButton = new QPushButton(tr("Browse..."), &dialog);
+    pathRow->addWidget(browseButton);
+    form->addRow(tr("Heightmap File:"), pathRow);
+    connect(browseButton, &QPushButton::clicked, &dialog, [&dialog, pathEdit]() {
+        const QString file = QFileDialog::getOpenFileName(&dialog, tr("Select Heightmap"),
+            QString(), tr("Heightmap Images (*.png *.bmp *.jpg *.jpeg *.tif *.tiff);;"
+                          "16-bit RAW (*.raw *.r16 *.bin);;All Files (*)"));
+        if (!file.isEmpty())
+            pathEdit->setText(file);
+    });
+
+    auto* rawWidthSpin = new QSpinBox(&dialog);
+    rawWidthSpin->setRange(2, 16384);
+    rawWidthSpin->setValue(64);
+    auto* rawHeightSpin = new QSpinBox(&dialog);
+    rawHeightSpin->setRange(2, 16384);
+    rawHeightSpin->setValue(64);
+    form->addRow(tr("RAW Width:"), rawWidthSpin);
+    form->addRow(tr("RAW Height:"), rawHeightSpin);
+
+    auto* minHeightSpin = new QDoubleSpinBox(&dialog);
+    minHeightSpin->setRange(-100000.0, 100000.0);
+    minHeightSpin->setDecimals(2);
+    minHeightSpin->setValue(0.0);
+    minHeightSpin->setSuffix(tr(" game units"));
+    auto* maxHeightSpin = new QDoubleSpinBox(&dialog);
+    maxHeightSpin->setRange(-100000.0, 100000.0);
+    maxHeightSpin->setDecimals(2);
+    maxHeightSpin->setValue(512.0);
+    maxHeightSpin->setSuffix(tr(" game units"));
+    form->addRow(tr("Min Height:"), minHeightSpin);
+    form->addRow(tr("Max Height:"), maxHeightSpin);
+
+    auto updateRawState = [modeCombo, rawWidthSpin, rawHeightSpin]() {
+        const bool raw = modeCombo->currentData().toBool();
+        rawWidthSpin->setEnabled(raw);
+        rawHeightSpin->setEnabled(raw);
+    };
+    connect(modeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog,
+            [updateRawState](int) { updateRawState(); });
+    updateRawState();
+
+    layout->addLayout(form);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    const QString filePath = pathEdit->text().trimmed();
+    if (filePath.isEmpty())
+    {
+        QMessageBox::warning(this, tr("Import Heightmap"), tr("Select a heightmap file first."));
+        return;
+    }
+    const QString worldId = worldCombo->currentData().toString();
+    const bool raw16 = modeCombo->currentData().toBool();
+    const float minH = static_cast<float>(minHeightSpin->value());
+    const float maxH = static_cast<float>(maxHeightSpin->value());
+    QString error;
+    if (!WorldspaceBuilder::importHeightmapFile(*mData, worldId, filePath, raw16, rawWidthSpin->value(),
+                                                rawHeightSpin->value(), minH, maxH,
+                                                mData->getUndoStack(), &error))
+    {
+        QMessageBox::warning(this, tr("Import Heightmap"),
+            error.isEmpty() ? tr("Heightmap import failed.") : error);
+        return;
+    }
+    updateStatus(tr("Imported heightmap into '%1' (seam-stitched across shared LAND borders)").arg(worldId));
+    LOG_INFO(QString("Imported heightmap %1 into worldspace %2").arg(filePath, worldId));
 }
 
 void MainWindow::on_actionWorldspaces_triggered()

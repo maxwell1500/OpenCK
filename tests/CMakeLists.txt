@@ -738,6 +738,12 @@ target_link_libraries(test_terrainblock PRIVATE openck_model test_stubs Qt6::Tes
 target_include_directories(test_terrainblock PRIVATE ${TEST_INCLUDE_DIRS})
 openck_add_test(test_terrainblock)
 
+# M25: New Worldspace builder, multi-cell heightmap import, brush seam stitch + undo
+add_executable(test_worldspace_builder test_worldspace_builder.cpp)
+target_link_libraries(test_worldspace_builder PRIVATE openck_model test_stubs Qt6::Test)
+target_include_directories(test_worldspace_builder PRIVATE ${TEST_INCLUDE_DIRS})
+openck_add_test(test_worldspace_builder)
+
 # Papyrus LSP client transport (Content-Length framing + JSON-RPC)
 add_executable(test_papyruslanguageserver test_papyruslanguageserver.cpp)
 target_link_libraries(test_papyruslanguageserver PRIVATE openck_model test_stubs Qt6::Test)

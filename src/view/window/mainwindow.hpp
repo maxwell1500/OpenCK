@@ -145,6 +145,8 @@ private slots:
     void on_actionParticleEffectsEditor_triggered();
     void openSpellWizard();
     void on_actionWorldspaces_triggered();
+    void on_actionNewWorldspace_triggered();
+    void on_actionImportHeightmap_triggered();
     void on_actionCells_triggered();
     void on_actionLandscapeEditing_triggered();
     void on_actionObjectPalette_triggered();

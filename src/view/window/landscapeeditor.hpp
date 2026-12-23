@@ -23,9 +23,11 @@ class QCheckBox;
 #include "../../../model/tools/brushdefinition.hpp"
 #include "../../../model/tools/brushalphamask.hpp"
 #include "../../../model/tools/terrainblock.hpp"
+#include "../../../libs/files/esm/landrecord.hpp"
+
+#include <QHash>
 
 class CellRecord;
-class LandRecord;
 class Data;
 class UndoStack;
 class BrushTool;
@@ -244,6 +246,8 @@ private:
     QVector<float> originalHeightmap;
     bool hasOriginalState;
     QRect strokeDirtyRect;
+    QHash<quint64, LandRecord> mStrokeLandBefore;
+    bool mStrokeHasLandSnapshot = false;
 
     // Brush ring visual projection state
     bool mBrushRingVisible = false;

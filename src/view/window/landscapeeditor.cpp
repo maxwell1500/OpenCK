@@ -36,6 +36,8 @@
 #include "../../model/tools/undostack.hpp"
 #include "../../model/tools/landscapeeditcommand.hpp"
 #include "../../model/tools/editrecordcommand.hpp"
+#include "../../model/tools/terrainedit.hpp"
+#include "../../model/tools/macrocommand.hpp"
 #include "../../model/tools/columnvalidator.hpp"
 #include "brushtool.hpp"
 #include "logger.hpp"
@@ -529,7 +531,7 @@ void LandscapeEditor::saveToLand(LandRecord* land)
     }
     land->baseHeight = (minH + maxH) / 2.0f;
 
-    float sampledHeights[33][33];
+    QVector<float> sampledHeights(landSize * landSize, 0.0f);
     for (int y = 0; y < landSize; ++y) {
         for (int x = 0; x < landSize; ++x) {
             float fx = (static_cast<float>(x) / static_cast<float>(landSize - 1)) * (mapSize - 1);
@@ -550,11 +552,10 @@ void LandscapeEditor::saveToLand(LandRecord* land)
 
             float h0 = h00 + (h10 - h00) * dx;
             float h1 = h01 + (h11 - h01) * dx;
-            sampledHeights[y][x] = h0 + (h1 - h0) * dy;
+            sampledHeights[y * landSize + x] = h0 + (h1 - h0) * dy;
         }
     }
-    land->setFromDecodedHeights(land->baseHeight, sampledHeights);
-    land->hasHeightData = true;
+    WorldTerrainEditor::encodeLandHeights(*land, sampledHeights, (minH + maxH) / 2.0f, true);
 }
 
 void LandscapeEditor::saveHeightmap(LandRecord& rec)
@@ -930,6 +931,12 @@ void LandscapeEditor::mousePressEvent(QMouseEvent* event)
                 originalHeightmap = heightmap;
                 hasOriginalState = true;
                 strokeDirtyRect = QRect(0, 0, 0, 0);
+                if (mData) {
+                    const int gridX = static_cast<qint32>(currentCell->cellX);
+                    const int gridY = static_cast<qint32>(currentCell->cellY);
+                    mStrokeLandBefore = WorldTerrainEditor::snapshotNeighborhood(*mData, gridX, gridY, 1);
+                    mStrokeHasLandSnapshot = true;
+                }
             }
             QPoint gridPos = screenToTerrain(event->pos());
             if (mPaintMode == PaintMode::PaintTexture) {
@@ -1004,16 +1011,43 @@ void LandscapeEditor::mouseReleaseEvent(QMouseEvent* event)
                             newRegion.data() + row * rw);
             }
 
-            LandscapeEditCommand* cmd = new LandscapeEditCommand(
+            LandscapeEditCommand* heightCmd = new LandscapeEditCommand(
                 &heightmap, terrainSize, rx, ry, rw, rh, origRegion, newRegion);
-            mUndoStack->push(cmd);
-            if (currentLand) {
+            QVector<TerrainCellEdit> landEdits;
+            quint32 editedLandFormId = 0;
+            if (currentLand && mData && mStrokeHasLandSnapshot) {
+                editedLandFormId = currentLand->formId;
+                const int gridX = static_cast<qint32>(currentCell ? currentCell->cellX : currentLand->cellX);
+                const int gridY = static_cast<qint32>(currentCell ? currentCell->cellY : currentLand->cellY);
                 saveToLand(currentLand);
+                landEdits = WorldTerrainEditor::stitchCellToNeighbors(*mData, *currentLand, gridX, gridY,
+                                                                     mStrokeLandBefore);
+            }
+            if (!landEdits.isEmpty()) {
+                auto* macro = new MacroCommand(QStringLiteral("Sculpt Terrain"));
+                macro->addCommand(heightCmd);
+                macro->addCommand(new TerrainStrokeCommand(mData, landEdits, QStringLiteral("Sculpt Terrain")));
+                mUndoStack->push(macro);
+                // Refresh the pointer after a base record transitioned to Modified.
+                auto& landCollection = mData->getLandCollection();
+                for (int i = 0; i < landCollection.size(); ++i) {
+                    if (landCollection.getRecord(i).get().formId == editedLandFormId) {
+                        currentLand = &landCollection.getRecord(i).get();
+                        break;
+                    }
+                }
+            } else {
+                mUndoStack->push(heightCmd);
+                if (currentLand) {
+                    saveToLand(currentLand);
+                }
             }
         }
         hasOriginalState = false;
         originalHeightmap.clear();
         strokeDirtyRect = QRect();
+        mStrokeLandBefore.clear();
+        mStrokeHasLandSnapshot = false;
     }
     dragging = false;
     setCursor(Qt::ArrowCursor);

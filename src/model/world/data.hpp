@@ -408,16 +408,19 @@ public:
     Strings& getStrings() { return m_strings; }
     const Strings& getStrings() const { return m_strings; }
 
-    /// \brief Attach a placed reference to its CELL so the save path can
-    /// emit the cell-children GRUPs instead of a flat reference list.
-    void setRefrParentCell(quint32 refrFormId, quint32 cellFormId)
+    /// \brief Attach a record (REFR/ACHR/LAND/...) to its owning CELL so the
+    /// save path emits it inside the cell-children GRUP. Pass cellFormId = 0
+    /// to detach.
+    void setRecordParentCell(NAME type, quint32 formId, quint32 cellFormId)
     {
+        if (formId == 0)
+            return;
         if (cellFormId == 0)
         {
-            m_recordParentCell.remove(refrFormId);
+            m_recordParentCell.remove(formId);
             for (int i = 0; i < m_pluginOrder.size(); ++i)
             {
-                if (m_pluginOrder[i].type == NAME('REFR') && m_pluginOrder[i].formId == refrFormId)
+                if (m_pluginOrder[i].type == type && m_pluginOrder[i].formId == formId)
                 {
                     m_pluginOrder.removeAt(i);
                     break;
@@ -426,20 +429,63 @@ public:
         }
         else
         {
-            m_recordParentCell[refrFormId] = cellFormId;
+            m_recordParentCell[formId] = cellFormId;
+            // The replay pass walks m_pluginOrder linearly and emits a CELL
+            // followed by its cell-children group. Newly built cells are added
+            // through the collections, so make sure the owning CELL precedes
+            // its newly attached child in replay order.
+            if (type != NAME('CELL') && cellFormId != 0)
+            {
+                bool cellPresent = false;
+                for (const PluginRecordRef& ref : m_pluginOrder)
+                {
+                    if (ref.type == NAME('CELL') && ref.formId == cellFormId)
+                    {
+                        cellPresent = true;
+                        break;
+                    }
+                }
+                if (!cellPresent)
+                    m_pluginOrder.append({ NAME('CELL'), cellFormId });
+            }
             bool present = false;
             for (const PluginRecordRef& ref : m_pluginOrder)
             {
-                if (ref.type == NAME('REFR') && ref.formId == refrFormId)
+                if (ref.type == type && ref.formId == formId)
                 {
                     present = true;
                     break;
                 }
             }
             if (!present)
-                m_pluginOrder.append({ NAME('REFR'), refrFormId });
+                m_pluginOrder.append({ type, formId });
         }
         m_childIndexDirty = true;
+    }
+
+    /// \brief Associate an exterior CELL with its WRLD so cellsInWorldspace()
+    /// and the editor's worldspace views resolve builder-created cells.
+    void setCellParentWorldspace(quint32 cellFormId, quint32 worldspaceFormId)
+    {
+        if (cellFormId == 0)
+            return;
+        if (worldspaceFormId == 0)
+        {
+            m_cellParentWorldspace.remove(cellFormId);
+            return;
+        }
+        const auto old = m_cellParentWorldspace.find(cellFormId);
+        if (old != m_cellParentWorldspace.end() && old.value() == worldspaceFormId)
+            return;
+        m_cellParentWorldspace[cellFormId] = worldspaceFormId;
+        QVector<quint32>& list = m_worldspaceCells[worldspaceFormId];
+        if (!list.contains(cellFormId))
+            list.append(cellFormId);
+    }
+
+    void setRefrParentCell(quint32 refrFormId, quint32 cellFormId)
+    {
+        setRecordParentCell(NAME('REFR'), refrFormId, cellFormId);
     }
 
     /// \brief Owning CELL of any placeable record (REFR/ACHR/PGRE/PHZD/...)
