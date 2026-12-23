@@ -106,9 +106,15 @@ int32_t FindPartBone(const anim::Skeleton &skeleton, const std::string &partName
         return -1;
     };
     if (wanted == "pelvis")
-        return match([](const std::string &n) { return n.find("pelvis") != std::string::npos; });
+        return match([](const std::string &n) {
+            return n.find("pelvis") != std::string::npos || n.find("groin") != std::string::npos ||
+                   n.find("hip") != std::string::npos;
+        });
     if (wanted == "spine")
-        return match([](const std::string &n) { return n.find("spine") != std::string::npos; });
+        return match([](const std::string &n) {
+            return n.find("spine") != std::string::npos || n.find("chest") != std::string::npos ||
+                   n.find("torso") != std::string::npos;
+        });
     if (wanted == "head")
         return match([](const std::string &n) { return n.find("head") != std::string::npos; });
     const bool left = !partName.empty() && partName.back() == 'l';
@@ -130,7 +136,7 @@ int32_t FindPartBone(const anim::Skeleton &skeleton, const std::string &partName
     if (wanted.rfind("lowerleg", 0) == 0)
         return match([&](const std::string &n) {
             return (n.find("lowerleg") != std::string::npos || n.find("calf") != std::string::npos ||
-                    n.find("shin") != std::string::npos) &&
+                    n.find("shin") != std::string::npos || n.find("knee") != std::string::npos) &&
                    (left ? HasLeftMarker(n) : HasRightMarker(n));
         });
     return -1;
@@ -159,7 +165,7 @@ bool Ragdoll::Create(PhysicsWorld &world, const anim::Skeleton &skeleton,
     mInitialBoneWorlds.clear();
     mInverseBindPose.clear();
     mJointCount = 0;
-    mWorld = nullptr;
+    mWorld = &world; // so the destructor removes partially created parts on failure
     mLayer = 0;
 
     if (skeleton.bones.empty() || boneWorldMatrices.size() != skeleton.bones.size())
@@ -200,6 +206,17 @@ bool Ragdoll::Create(PhysicsWorld &world, const anim::Skeleton &skeleton,
         settings.linearDamping = 0.08f;
         settings.angularDamping = 0.35f;
         settings.objectLayer = mLayer;
+        int32_t parentPart = -1;
+        if (spec.parent != nullptr) {
+            for (size_t q = 0; q < mParts.size(); ++q) {
+                if (mParts[q].name == spec.parent) {
+                    parentPart = static_cast<int32_t>(q);
+                    break;
+                }
+            }
+            if (parentPart < 0)
+                return Fail(error, std::string("ragdoll part '") + spec.name + "' has an unknown parent");
+        }
         const BodyId body = spec.box ? world.AddBox({spec.a, spec.b, spec.c}, settings)
                                      : world.AddCapsule(spec.a, spec.b, settings);
         if (!body.IsValid())
@@ -211,17 +228,7 @@ bool Ragdoll::Create(PhysicsWorld &world, const anim::Skeleton &skeleton,
         part.boneIndex = boneIndices[p];
         part.box = spec.box;
         part.body = body;
-        part.parentPart = -1;
-        if (spec.parent != nullptr) {
-            for (size_t q = 0; q < mParts.size(); ++q) {
-                if (mParts[q].name == spec.parent) {
-                    part.parentPart = static_cast<int32_t>(q);
-                    break;
-                }
-            }
-            if (part.parentPart < 0)
-                return Fail(error, std::string("ragdoll part '") + spec.name + "' has an unknown parent");
-        }
+        part.parentPart = parentPart;
         mParts.push_back(part);
         initialPositions.push_back(position);
     }
@@ -264,7 +271,6 @@ bool Ragdoll::Create(PhysicsWorld &world, const anim::Skeleton &skeleton,
         ++mJointCount;
     }
 
-    mWorld = &world;
     mInitialBoneWorlds = boneWorldMatrices;
     mInverseBindPose.resize(skeleton.bones.size());
     for (size_t i = 0; i < skeleton.bones.size(); ++i)

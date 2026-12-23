@@ -346,6 +346,7 @@ namespace {
                         const EngineCliOptions &cli) {
         openck::PhysicsWorld::InitializeJolt();
         int exitCode = 0;
+        bool directPlugin = false;
         {
             openck::GameWorld world;
             std::string error;
@@ -390,8 +391,7 @@ namespace {
                     const openck::CharacterState st = world.physics.GetCharacterState(world.player);
                     std::printf("verify: character=(%.3f, %.3f, %.3f) grounded=%d\n", st.position.x,
                                 st.position.y, st.position.z, st.onGround ? 1 : 0);
-                    std::printf(world.directPlugin ? "PASS: plugin cell loaded with zero fatal errors\n"
-                                                   : "PASS: ESM + NIFs + Jolt collision loaded with zero errors\n");
+                    directPlugin = world.directPlugin;
                     if (!cli.exitPoseFile.empty()) {
                         std::string poseError;
                         const float yaw = cli.hasYaw ? cli.yaw : 0.0f;
@@ -406,6 +406,17 @@ namespace {
                 }
             }
             std::printf("memory: working_set_mb=%.1f\n", WorkingSetMb());
+        }
+        const size_t leakedBodies = openck::PhysicsWorld::LeakedBodyCount();
+        std::printf("bodies: fatal_errors=0 leaked=%zu\n", leakedBodies);
+        if (exitCode == 0 && leakedBodies == 0) {
+            std::printf(directPlugin ? "PASS: plugin cell loaded with zero fatal errors, 0 leaked bodies\n"
+                                     : "PASS: ESM + NIFs + Jolt collision loaded with zero errors, 0 leaked bodies\n");
+        } else {
+            if (leakedBodies != 0)
+                std::fprintf(stderr, "FAIL: %zu leaked Jolt bodies\n", leakedBodies);
+            if (exitCode == 0)
+                exitCode = 1;
         }
         openck::PhysicsWorld::ShutdownJolt();
         return exitCode;
@@ -1875,32 +1886,6 @@ namespace {
                         continue;
                     }
                     if (steps == 8) accumulator = 0.0;
-                    for (size_t ciIndex = 0; ciIndex < world.characterInstances.size(); ++ciIndex) {
-                        openck::CharacterInstance &ci = world.characterInstances[ciIndex];
-                        if (!ci.dead || ci.ragdoll != nullptr || !ci.anim)
-                            continue;
-                        const openck::GameInstance *inst = nullptr;
-                        for (const openck::GameInstance &candidate : world.cell.instances) {
-                            if (candidate.assembledCharacter && candidate.characterIndex == static_cast<int>(ciIndex)) {
-                                inst = &candidate;
-                                break;
-                            }
-                        }
-                        if (inst == nullptr)
-                            continue;
-                        std::vector<openck::anim::Mat4> animWorlds;
-                        std::vector<openck::anim::Mat4> ignoredSkinning;
-                        if (!ci.anim->EvaluatePalette(animWorlds, ignoredSkinning) ||
-                            animWorlds.size() != ci.anim->GetSkeleton().bones.size())
-                            continue;
-                        const openck::anim::Mat4 model = openck::anim::Mat4::FromTRS(inst->position, inst->rotation);
-                        for (openck::anim::Mat4 &boneWorld : animWorlds)
-                            boneWorld = model * boneWorld;
-                        auto ragdoll = std::make_unique<openck::Ragdoll>();
-                        std::string ragdollError;
-                        if (ragdoll->Create(world.physics, ci.anim->GetSkeleton(), animWorlds, ragdollError))
-                            ci.ragdoll = std::move(ragdoll);
-                    }
                     for (openck::CharacterInstance &ci : world.characterInstances) {
                         const std::string &talkRef =
                             session.Dialogue().active ? session.Dialogue().npcRefEditorId : std::string();

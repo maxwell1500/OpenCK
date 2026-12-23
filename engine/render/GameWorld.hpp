@@ -220,6 +220,7 @@ struct GameWorld {
     CharacterInstance *FindCharacterForInstance(const GameInstance &inst);
     const CharacterInstance *FindCharacterForInstance(const GameInstance &inst) const;
     const CharacterAnimSet *FindCharacterAnimSet(const std::string &kind) const;
+    ~GameWorld();
 };
 
 // Options for LoadGameWorld: overlay masters, data directory override and PIE spawn.

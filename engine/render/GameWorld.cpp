@@ -1449,6 +1449,19 @@ const CharacterAnimSet *GameWorld::FindCharacterAnimSet(const std::string &kind)
     return it == characterAnimSets.end() ? nullptr : &it->second;
 }
 
+GameWorld::~GameWorld()
+{
+    // Destroy ragdolls before physics (their bodies/constraints live in physics) and
+    // release every remaining cell body explicitly so PhysicsWorld teardown sees zero.
+    characterInstances.clear();
+    for (GameInstance &inst : cell.instances) {
+        if (inst.body.IsValid())
+            physics.RemoveBody(inst.body);
+        inst.body = BodyId{};
+    }
+    cell.instances.clear();
+}
+
 void EnginePositionToCellGrid(Vec3 enginePosition, int32_t &gridX, int32_t &gridY)
 {
     const float gameX = enginePosition.x / kNifGameUnitToMeters;

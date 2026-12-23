@@ -154,6 +154,11 @@ public:
     // shortcut: accumulator is uncapped; clamp delta when frame hitches matter.
     void Advance(float deltaSeconds);
 
+    // Live rigid bodies (Jolt PhysicsSystem::GetNumBodies) and bodies left in any
+    // destroyed PhysicsWorld, for ragdoll/streaming cleanup accounting.
+    size_t LiveBodyCount() const;
+    static size_t LeakedBodyCount();
+
     const std::string &GetLastError() const;
 
     struct Impl;

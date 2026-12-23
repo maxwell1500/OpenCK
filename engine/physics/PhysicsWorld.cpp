@@ -24,6 +24,7 @@
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Constraints/Constraint.h>
 #include <Jolt/Physics/Constraints/FixedConstraint.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
 #include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
@@ -31,6 +32,7 @@
 #include <Jolt/Physics/PhysicsSystem.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <thread>
 
@@ -136,6 +138,7 @@ struct PhysicsWorld::Impl {
     ObjectVsBroadPhaseLayerFilterImpl objectVsBroadPhase;
     ObjectLayerPairFilterImpl objectPairs;
     JPH::PhysicsSystem system;
+    std::vector<JPH::Ref<JPH::Constraint>> constraints;
     std::vector<std::unique_ptr<CharacterEntry>> characters;
     double accumulator = 0.0;
     std::string lastError;
@@ -301,9 +304,45 @@ Quat Quat::FromAxisAngle(Vec3 axis, float radians) {
     return FromJolt(q);
 }
 
+namespace {
+
+std::atomic<size_t> sLeakedBodies{0};
+
+void RemoveConstraintsForBody(PhysicsWorld::Impl &impl, BodyId body) {
+    const JPH::BodyID id(body.value);
+    auto &list = impl.constraints;
+    for (auto it = list.begin(); it != list.end();) {
+        JPH::Constraint *constraint = it->GetPtr();
+        if (constraint->GetType() == JPH::EConstraintType::TwoBodyConstraint) {
+            const JPH::TwoBodyConstraint *two = static_cast<const JPH::TwoBodyConstraint *>(constraint);
+            if (two->GetBody1()->GetID() == id || two->GetBody2()->GetID() == id) {
+                impl.system.RemoveConstraint(constraint);
+                it = list.erase(it);
+                continue;
+            }
+        }
+        ++it;
+    }
+}
+
+} // namespace
+
 PhysicsWorld::PhysicsWorld() : mImpl(std::make_unique<Impl>()) {}
 
-PhysicsWorld::~PhysicsWorld() = default;
+PhysicsWorld::~PhysicsWorld() {
+    if (mImpl == nullptr)
+        return;
+    for (const JPH::Ref<JPH::Constraint> &constraint : mImpl->constraints)
+        mImpl->system.RemoveConstraint(constraint.GetPtr());
+    mImpl->constraints.clear();
+    const size_t live = mImpl->system.GetNumBodies();
+    if (live != 0)
+        sLeakedBodies.fetch_add(live, std::memory_order_relaxed);
+}
+
+size_t PhysicsWorld::LiveBodyCount() const { return mImpl != nullptr ? mImpl->system.GetNumBodies() : 0; }
+
+size_t PhysicsWorld::LeakedBodyCount() { return sLeakedBodies.load(std::memory_order_relaxed); }
 
 BodyId PhysicsWorld::AddBox(Vec3 halfExtents, const BodySettings &settings) {
     if (halfExtents.x <= 0.0f || halfExtents.y <= 0.0f || halfExtents.z <= 0.0f) {
@@ -438,6 +477,7 @@ void PhysicsWorld::RemoveBody(BodyId body) {
     if (!IsAdded(*mImpl, body)) {
         return;
     }
+    RemoveConstraintsForBody(*mImpl, body);
     JPH::BodyInterface &bodies = mImpl->system.GetBodyInterface();
     bodies.RemoveBody(JPH::BodyID(body.value));
     bodies.DestroyBody(JPH::BodyID(body.value));
@@ -560,6 +600,7 @@ bool PhysicsWorld::AddHinge(BodyId body1, BodyId body2, Vec3 anchor, Vec3 hingeA
         mImpl->lastError = "failed to create hinge constraint";
         return false;
     }
+    mImpl->constraints.emplace_back(constraint);
     mImpl->system.AddConstraint(constraint);
     return true;
 }
@@ -581,6 +622,7 @@ bool PhysicsWorld::AddFixed(BodyId body1, BodyId body2, Vec3 anchor) {
         mImpl->lastError = "failed to create fixed constraint";
         return false;
     }
+    mImpl->constraints.emplace_back(constraint);
     mImpl->system.AddConstraint(constraint);
     return true;
 }
@@ -612,6 +654,7 @@ bool PhysicsWorld::AddSwingTwist(BodyId body1, BodyId body2, Vec3 anchor, Vec3 t
         mImpl->lastError = "failed to create swing-twist constraint";
         return false;
     }
+    mImpl->constraints.emplace_back(constraint);
     mImpl->system.AddConstraint(constraint);
     return true;
 }

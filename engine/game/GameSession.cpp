@@ -36,6 +36,7 @@ constexpr float kInteractRange = 3.0f;
 constexpr float kNpcRadius = 0.35f;
 constexpr float kNpcHeight = 1.8f;
 constexpr float kNpcMeleeHeight = 1.0f;
+constexpr float kRagdollDeathImpulse = 30.0f;
 constexpr size_t kMaxNotifications = 8;
 
 void PushNotification(std::vector<std::string> &notifications, const std::string &text)
@@ -1582,7 +1583,8 @@ struct GameSession::Impl {
     bool LoadCell(const std::string &cellId, std::string *error, bool exterior = false, int32_t gridX = 0,
                   int32_t gridY = 0);
     void SyncNpcSnapshots();
-    bool DamageNpc(size_t index, float damage);
+    bool DamageNpc(size_t index, float damage, Vec3 hitDirection = {});
+    void SpawnNpcRagdoll(size_t index, Vec3 hitDirection);
     bool HasClearLineToNpc(Vec3 origin, Vec3 target, size_t npcIndex) const;
     bool FindDoorTarget(const std::string &doorRefEditorId, std::string &targetCell, Vec3 &targetPos,
                         float &targetYaw, bool &targetExterior, int32_t &targetGridX, int32_t &targetGridY,
@@ -3341,7 +3343,7 @@ void GameSession::Impl::SyncNpcSnapshots()
     }
 }
 
-bool GameSession::Impl::DamageNpc(size_t index, float damage)
+bool GameSession::Impl::DamageNpc(size_t index, float damage, Vec3 hitDirection)
 {
     if (index >= npcs.size() || !npcs[index].alive)
         return false;
@@ -3373,6 +3375,7 @@ bool GameSession::Impl::DamageNpc(size_t index, float damage)
             dialogue = DialogueState{};
         if (npc.characterIndex < world->characterInstances.size())
             world->characterInstances[npc.characterIndex].dead = true;
+        SpawnNpcRagdoll(index, hitDirection);
         const std::string deadRef = npc.refEditorId;
         const EsmObject *deadBase = world != nullptr ? world->esm.FindObjectByEditorId(npc.baseEditorId) : nullptr;
         if (deadBase != nullptr && deadBase->type == "NPC_" && !npc.summoned && owner != nullptr &&
@@ -3384,6 +3387,35 @@ bool GameSession::Impl::DamageNpc(size_t index, float damage)
     }
     SyncNpcSnapshots();
     return defeated;
+}
+
+void GameSession::Impl::SpawnNpcRagdoll(size_t index, Vec3 hitDirection)
+{
+    if (world == nullptr || index >= npcs.size())
+        return;
+    const NpcEntry &npc = npcs[index];
+    if (npc.characterIndex >= world->characterInstances.size() || npc.instanceIndex >= world->cell.instances.size())
+        return;
+    CharacterInstance &ci = world->characterInstances[npc.characterIndex];
+    if (ci.ragdoll != nullptr || ci.anim == nullptr)
+        return;
+    const GameInstance &inst = world->cell.instances[npc.instanceIndex];
+    std::vector<anim::Mat4> boneWorlds;
+    std::vector<anim::Mat4> ignoredSkinning;
+    if (!ci.anim->EvaluatePalette(boneWorlds, ignoredSkinning) ||
+        boneWorlds.size() != ci.anim->GetSkeleton().bones.size())
+        return;
+    const float scale = std::isfinite(inst.scale) && inst.scale > 0.0f ? inst.scale : 1.0f;
+    const anim::Mat4 model = anim::Mat4::FromTRS(inst.position, inst.rotation, {scale, scale, scale});
+    for (anim::Mat4 &boneWorld : boneWorlds)
+        boneWorld = model * boneWorld;
+    auto ragdoll = std::make_unique<Ragdoll>();
+    std::string ragdollError;
+    if (!ragdoll->Create(world->physics, ci.anim->GetSkeleton(), boneWorlds, ragdollError))
+        return; // incompatible rig (creature/non-humanoid): keep the Dead animation fallback
+    if (Length(hitDirection) > 1.0e-4f)
+        ragdoll->ApplyImpulse(Scale(Normalize(hitDirection), kRagdollDeathImpulse));
+    ci.ragdoll = std::move(ragdoll);
 }
 
 bool GameSession::Impl::HasClearLineToNpc(Vec3 origin, Vec3 target, size_t npcIndex) const
@@ -8640,6 +8672,7 @@ void GameSession::Impl::ProjectInteriorSkyrimNpcs()
             GameInstance &inst = world->cell.instances[instanceIndex];
             CharacterInstance &ci = world->characterInstances[charIndex];
             ci.dead = false;
+            ci.ragdoll.reset();
             entry.instanceIndex = instanceIndex;
             entry.characterIndex = charIndex;
             entry.lastCharacterPos = inst.position;
@@ -11134,7 +11167,7 @@ bool GameSession::FireWeapon()
             if (mImpl->pendingVfx.size() > 64)
                 mImpl->pendingVfx.erase(mImpl->pendingVfx.begin());
         }
-        const bool defeated = mImpl->DamageNpc(hitNpc, damage);
+        const bool defeated = mImpl->DamageNpc(hitNpc, damage, dir);
         mImpl->hitMarkerTimer = 0.25f;
         if (defeated) {
             AddXp(kNpcXpReward);
@@ -11325,7 +11358,7 @@ bool GameSession::MeleeAttack()
         mImpl->SyncNpcSnapshots();
         return true;
     }
-    const bool defeated = mImpl->DamageNpc(best, damage);
+    const bool defeated = mImpl->DamageNpc(best, damage, forward);
     mImpl->hitMarkerTimer = 0.25f;
     if (defeated) {
         AddXp(kNpcXpReward);
@@ -11474,7 +11507,7 @@ bool GameSession::MarksmanAttack(std::string *error)
     }
     mImpl->OnPlayerStrikeEnchantment(hitNpc);
     mImpl->DamageEquippedCondition("weapon");
-    const bool defeated = mImpl->DamageNpc(hitNpc, damage);
+    const bool defeated = mImpl->DamageNpc(hitNpc, damage, dir);
     mImpl->hitMarkerTimer = 0.25f;
     ShowMessage("Shot " + targetName + " for " + std::to_string(static_cast<int>(std::max(1.0f, damage))) + " damage");
     if (defeated) {
