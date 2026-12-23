@@ -536,6 +536,124 @@ NifModel BuildTerrainModelImpl(const EsmLandData &land, const EsmPlugin &esm)
     return model;
 }
 
+constexpr int kLodGridSize = 9; // 9x9 vertices per distant LOD tile
+constexpr float kLodVerticalOffset = -0.25f; // keep LOD under high-res edges (no z-fighting)
+
+NifModel BuildLodTerrainModelImpl(const EsmLandData &land, const EsmPlugin &esm)
+{
+    const int gridSize = land.gridSize > 1 ? land.gridSize : EsmLandData::kSize;
+    const int quads = kLodGridSize - 1;
+    const int sampleStep = std::max(1, (gridSize - 1) / quads);
+    const float cellUnits = land.tes4 ? 4096.0f : CellUnitsForEsm(esm);
+    const float step = cellUnits / float(quads);
+    const float baseX = static_cast<float>(land.gridX) * cellUnits;
+    const float baseY = static_cast<float>(land.gridY) * cellUnits;
+    const size_t numVerts = size_t(kLodGridSize) * size_t(kLodGridSize);
+
+    float sampled[kLodGridSize * kLodGridSize] = {};
+    float minH = std::numeric_limits<float>::max();
+    float maxH = -std::numeric_limits<float>::max();
+    for (int iy = 0; iy < kLodGridSize; ++iy) {
+        for (int ix = 0; ix < kLodGridSize; ++ix) {
+            const int sx = std::min(ix * sampleStep, gridSize - 1);
+            const int sy = std::min(iy * sampleStep, gridSize - 1);
+            const size_t idx = size_t(sy) * size_t(gridSize) + size_t(sx);
+            const float h = idx < land.heights.size() ? land.heights[idx] : 0.0f;
+            sampled[size_t(iy) * kLodGridSize + ix] = h;
+            minH = std::min(minH, h);
+            maxH = std::max(maxH, h);
+        }
+    }
+    const float hRange = std::max(1.0f, maxH - minH);
+
+    NifModel model;
+    model.rootName = "TERRAIN_LOD";
+    model.vertexCount = static_cast<uint32_t>(numVerts);
+    model.triangleCount = static_cast<uint32_t>(quads * quads * 2);
+    model.vertices.resize(numVerts);
+    const bool hasColors = land.hasColors && land.colors.size() >= size_t(gridSize) * size_t(gridSize) * 3u;
+    for (int iy = 0; iy < kLodGridSize; ++iy) {
+        for (int ix = 0; ix < kLodGridSize; ++ix) {
+            const size_t idx = size_t(iy) * kLodGridSize + size_t(ix);
+            const float h = sampled[idx];
+            const int xm = std::max(0, ix - 1), xp = std::min(quads, ix + 1);
+            const int ym = std::max(0, iy - 1), yp = std::min(quads, iy + 1);
+            const float dhdx =
+                (sampled[size_t(iy) * kLodGridSize + size_t(xp)] - sampled[size_t(iy) * kLodGridSize + size_t(xm)]) /
+                (float(xp - xm) * step);
+            const float dhdy =
+                (sampled[size_t(yp) * kLodGridSize + size_t(ix)] - sampled[size_t(ym) * kLodGridSize + size_t(ix)]) /
+                (float(yp - ym) * step);
+
+            NifVertex v;
+            const Vec3 enginePos = GameToEnginePoint({baseX + float(ix) * step, baseY + float(iy) * step, h});
+            v.px = enginePos.x;
+            v.py = enginePos.y + kLodVerticalOffset;
+            v.pz = enginePos.z;
+            Vec3 en = GameToEnginePoint({-dhdx, -dhdy, 1.0f});
+            const float nlen = std::sqrt(en.x * en.x + en.y * en.y + en.z * en.z);
+            if (nlen > 1.0e-6f) {
+                en.x /= nlen;
+                en.y /= nlen;
+                en.z /= nlen;
+            } else {
+                en = {0.0f, 1.0f, 0.0f};
+            }
+            v.nx = en.x;
+            v.ny = en.y;
+            v.nz = en.z;
+
+            if (hasColors) {
+                const int sx = std::min(ix * sampleStep, gridSize - 1);
+                const int sy = std::min(iy * sampleStep, gridSize - 1);
+                const size_t cidx = (size_t(sy) * size_t(gridSize) + size_t(sx)) * 3u;
+                v.r = static_cast<float>(land.colors[cidx]) / 255.0f;
+                v.g = static_cast<float>(land.colors[cidx + 1u]) / 255.0f;
+                v.b = static_cast<float>(land.colors[cidx + 2u]) / 255.0f;
+            } else {
+                const float t = std::clamp((h - minH) / hRange, 0.0f, 1.0f);
+                v.r = 0.28f + 0.24f * t;
+                v.g = 0.40f + 0.08f * t;
+                v.b = 0.22f + 0.20f * t;
+                if (t > 0.82f) {
+                    const float u = (t - 0.82f) / 0.18f;
+                    v.r = std::min(1.0f, v.r + 0.15f * u);
+                    v.g = std::min(1.0f, v.g + 0.13f * u);
+                    v.b = std::min(1.0f, v.b + 0.14f * u);
+                }
+            }
+            v.a = 1.0f;
+            v.u = float(ix) / float(quads);
+            v.v = float(iy) / float(quads);
+            model.vertices[idx] = v;
+        }
+    }
+
+    model.indices.reserve(size_t(quads) * size_t(quads) * 6u);
+    for (int iy = 0; iy < quads; ++iy) {
+        for (int ix = 0; ix < quads; ++ix) {
+            const uint32_t v00 = static_cast<uint32_t>(iy * kLodGridSize + ix);
+            const uint32_t v10 = v00 + 1u;
+            const uint32_t v01 = v00 + static_cast<uint32_t>(kLodGridSize);
+            const uint32_t v11 = v01 + 1u;
+            model.indices.push_back(v00);
+            model.indices.push_back(v10);
+            model.indices.push_back(v01);
+            model.indices.push_back(v10);
+            model.indices.push_back(v11);
+            model.indices.push_back(v01);
+        }
+    }
+    NifShape shape;
+    shape.name = "terrain_lod_" + std::to_string(land.gridX) + "_" + std::to_string(land.gridY);
+    shape.alphaTest = false;
+    shape.firstIndex = 0;
+    shape.indexCount = static_cast<uint32_t>(model.indices.size());
+    model.shapes.push_back(std::move(shape));
+    model.shapeCount = 1;
+    return model;
+}
+
 void AppendBox(NifModel &model, Vec3 center, Vec3 half, float r, float g, float b)
 {
     auto comp = [&](Vec3 dir) {
@@ -665,6 +783,60 @@ void RecomputeCounters(GameWorld &world)
         world.placeholderNpcs += sc.placeholderNpcs;
         world.assembledNpcs += sc.assembledNpcs;
     }
+    world.lodTerrainTileCount = world.lodTerrainTiles.size();
+}
+
+bool LoadLodTerrainTile(GameWorld &world, int32_t gridX, int32_t gridY)
+{
+    EsmLandData land;
+    std::string landError;
+    if (!EsmReader::LoadLand(world.esm, world.exteriorWorldspaceFormId, gridX, gridY, land, &landError))
+        return false;
+    const int gridSize = land.gridSize > 1 ? land.gridSize : EsmLandData::kSize;
+    if (!land.hasHeights || land.heights.size() != size_t(gridSize) * size_t(gridSize))
+        return false;
+    LodTerrainTile tile;
+    tile.gridX = gridX;
+    tile.gridY = gridY;
+    tile.mesh = BuildLodTerrainModelImpl(land, world.esm);
+    world.lodTerrainTiles.push_back(std::move(tile));
+    return true;
+}
+
+void UpdateLodTerrainRing(GameWorld &world, int32_t centerGridX, int32_t centerGridY)
+{
+    const int radius = std::clamp(world.lodRadius, 0, 8);
+    if (radius <= 1) {
+        world.lodTerrainTiles.clear();
+        world.lodTerrainTileCount = 0;
+        return;
+    }
+    auto outOfRing = [&](const LodTerrainTile &tile) {
+        const int dx = std::abs(tile.gridX - centerGridX);
+        const int dy = std::abs(tile.gridY - centerGridY);
+        return dx > radius || dy > radius || (dx <= 1 && dy <= 1);
+    };
+    world.lodTerrainTiles.erase(
+        std::remove_if(world.lodTerrainTiles.begin(), world.lodTerrainTiles.end(), outOfRing),
+        world.lodTerrainTiles.end());
+    for (int32_t dy = -radius; dy <= radius; ++dy) {
+        for (int32_t dx = -radius; dx <= radius; ++dx) {
+            if (std::abs(dx) <= 1 && std::abs(dy) <= 1)
+                continue;
+            const int32_t gx = centerGridX + dx;
+            const int32_t gy = centerGridY + dy;
+            if (world.FindLodTerrainTile(gx, gy) != nullptr)
+                continue;
+            LoadLodTerrainTile(world, gx, gy);
+        }
+    }
+    std::sort(world.lodTerrainTiles.begin(), world.lodTerrainTiles.end(),
+              [](const LodTerrainTile &a, const LodTerrainTile &b) {
+                  if (a.gridX != b.gridX)
+                      return a.gridX < b.gridX;
+                  return a.gridY < b.gridY;
+              });
+    world.lodTerrainTileCount = world.lodTerrainTiles.size();
 }
 
 void PruneUnusedModels(GameWorld &world)
@@ -1420,6 +1592,15 @@ const StreamedCell *GameWorld::ActiveStreamedCell() const
     return FindStreamedCell(cell.gridX, cell.gridY);
 }
 
+const LodTerrainTile *GameWorld::FindLodTerrainTile(int32_t gridX, int32_t gridY) const
+{
+    for (const LodTerrainTile &tile : lodTerrainTiles) {
+        if (tile.gridX == gridX && tile.gridY == gridY)
+            return &tile;
+    }
+    return nullptr;
+}
+
 bool GameWorld::IsInActiveCell(const GameInstance &inst) const
 {
     if (!cell.exterior)
@@ -1504,6 +1685,9 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     world.dynamicBodies = 0;
     world.nifWithBhk = 0;
     world.terrainCells = 0;
+    world.lodTerrainTileCount = 0;
+    world.lodTerrainTiles.clear();
+    world.lodRadius = loadOptions != nullptr ? std::clamp(loadOptions->lodRadius, 0, 8) : 3;
     world.placeholderNpcs = 0;
     world.assembledNpcs = 0;
     world.hasWater = false;
@@ -1649,6 +1833,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         world.cell.gridX = activeGridX;
         world.cell.gridY = activeGridY;
         world.cell.exterior = true;
+        UpdateLodTerrainRing(world, activeGridX, activeGridY);
     }
     RecomputeCounters(world);
 
@@ -1771,6 +1956,7 @@ bool StreamExteriorWindow(GameWorld &world, int32_t centerGridX, int32_t centerG
     world.cell.gridY = centerGridY;
     world.cell.exterior = true;
     RecomputeCounters(world);
+    UpdateLodTerrainRing(world, centerGridX, centerGridY);
     changed = true;
     return true;
 }

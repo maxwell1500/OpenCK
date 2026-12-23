@@ -82,6 +82,15 @@
 #include "../../model/tools/worldspacebuilder.hpp"
 #include "../../model/tools/worldauthoring.hpp"
 #include "../../model/tools/terrainedit.hpp"
+#include "../../model/tools/navmeshgenerator.hpp"
+#include "../../../libs/files/esm/achrrecord.hpp"
+#include "../../../libs/files/esm/landrecord.hpp"
+#include "../../../libs/files/esm/npcrecord.hpp"
+#include "../../../libs/files/esm/tes3datalayout.hpp"
+#include "../../../libs/files/nif/nifparser.hpp"
+#include <QHash>
+#include <QMatrix4x4>
+#include <QSet>
 #include "exportdialog.hpp"
 #include "batchexportdialog.hpp"
 #include "exporttemplatesdialog.hpp"
@@ -212,6 +221,409 @@ QString locateOpenCkPlayerBinary()
             return QDir::cleanPath(candidate);
     }
     return QString();
+}
+
+struct NavNifGeometry
+{
+    QVector<QVector3D> vertices;
+    QVector<unsigned int> indices;
+};
+
+QVector3D navPointFromGame(const QVector3D& p)
+{
+    return QVector3D(p.x(), p.z(), -p.y());
+}
+
+QVector3D gamePointFromNav(const QVector3D& p)
+{
+    return QVector3D(p.x(), -p.z(), p.y());
+}
+
+void collectNavNifGeometry(const Nif::Node* node, const QMatrix4x4& parent, NavNifGeometry& out)
+{
+    if (!node)
+        return;
+    const QMatrix4x4 cumulative = parent * node->transform.localMatrix();
+    for (const Nif::TriShape& shape : node->shapes)
+    {
+        if (shape.vertices.isEmpty())
+            continue;
+        const QMatrix4x4 xform = cumulative * shape.transform.localMatrix();
+        const unsigned int base = static_cast<unsigned int>(out.vertices.size());
+        for (const Nif::Vector3& v : shape.vertices)
+            out.vertices.append(xform.map(QVector3D(v.x, v.y, v.z)));
+        const int vertexCount = shape.vertices.size();
+        if (!shape.indices.isEmpty())
+        {
+            for (int i = 0; i + 2 < shape.indices.size(); i += 3)
+            {
+                const unsigned int a = shape.indices[i];
+                const unsigned int b = shape.indices[i + 1];
+                const unsigned int c = shape.indices[i + 2];
+                if (a < static_cast<unsigned int>(vertexCount) && b < static_cast<unsigned int>(vertexCount)
+                    && c < static_cast<unsigned int>(vertexCount))
+                {
+                    out.indices.append(base + a);
+                    out.indices.append(base + b);
+                    out.indices.append(base + c);
+                }
+            }
+        }
+        else
+        {
+            for (int i = 0; i + 2 < vertexCount; i += 3)
+            {
+                out.indices.append(base + static_cast<unsigned int>(i));
+                out.indices.append(base + static_cast<unsigned int>(i + 1));
+                out.indices.append(base + static_cast<unsigned int>(i + 2));
+            }
+        }
+    }
+    for (const Nif::Node* child : node->children)
+        collectNavNifGeometry(child, cumulative, out);
+}
+
+QString resolveNavNifPath(const Data& data, const QString& modelPath)
+{
+    const QString dataDir = data.getPaths().dataDir.absolutePath();
+    if (dataDir.isEmpty() || modelPath.isEmpty())
+        return QString();
+    QString norm = modelPath;
+    norm.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    QString resolved = AssetResolver::resolveOrExtract(norm, dataDir);
+    if (resolved.isEmpty() && !norm.startsWith(QStringLiteral("meshes/"), Qt::CaseInsensitive))
+        resolved = AssetResolver::resolveOrExtract(QStringLiteral("meshes/") + norm, dataDir);
+    return resolved;
+}
+
+void appendNavHeightGrid(const float* heights, int gridSize, int gx, int gy, float cellUnits,
+                         QVector<QVector3D>& verts, QVector<unsigned int>& indices)
+{
+    if (!heights || gridSize < 2)
+        return;
+    const unsigned int base = static_cast<unsigned int>(verts.size());
+    const float step = cellUnits / static_cast<float>(gridSize - 1);
+    for (int y = 0; y < gridSize; ++y)
+    {
+        for (int x = 0; x < gridSize; ++x)
+        {
+            const QVector3D game(static_cast<float>(gx) * cellUnits + static_cast<float>(x) * step,
+                                 static_cast<float>(gy) * cellUnits + static_cast<float>(y) * step,
+                                 heights[y * gridSize + x]);
+            verts.append(navPointFromGame(game));
+        }
+    }
+    for (int y = 0; y + 1 < gridSize; ++y)
+    {
+        for (int x = 0; x + 1 < gridSize; ++x)
+        {
+            const unsigned int v00 = base + static_cast<unsigned int>(y * gridSize + x);
+            const unsigned int v10 = v00 + 1u;
+            const unsigned int v01 = v00 + static_cast<unsigned int>(gridSize);
+            const unsigned int v11 = v01 + 1u;
+            indices.append(v00);
+            indices.append(v10);
+            indices.append(v01);
+            indices.append(v10);
+            indices.append(v11);
+            indices.append(v01);
+        }
+    }
+}
+
+struct CellNavMeshBakeResult
+{
+    bool ok = false;
+    QString error;
+    QVector<QVector3D> triangles; // game-space (Z-up) triangle soup for the viewport overlay
+    QVector<QVector3D> npcMarkers; // placed NPC spawn points (game space)
+    int triangleCount = 0;
+    double walkableArea = 0.0; // square game units
+    bool staticBudgetTruncated = false;
+};
+
+CellNavMeshBakeResult bakeCellNavMesh(Data& data, quint32 cellFormId)
+{
+    CellNavMeshBakeResult result;
+    QVector<QVector3D> navVerts;
+    QVector<unsigned int> navIndices;
+    QHash<QString, NavNifGeometry> geometryCache;
+    QSet<QString> failedModels;
+    // shortcut: static REFR geometry is capped so O(n^2) edge pairing stays interactive;
+    // upgrade to spatial edge hashing if full-cell navmesh over every static mesh is needed.
+    constexpr int kMaxStaticTriangles = 4096;
+    int staticTriangles = 0;
+
+    auto addModelRef = [&](const QString& modelPath, float px, float py, float pz,
+                           float rx, float ry, float rz, float scale) {
+        if (modelPath.isEmpty() || staticTriangles >= kMaxStaticTriangles)
+            return;
+        const QString resolved = resolveNavNifPath(data, modelPath);
+        if (resolved.isEmpty() || failedModels.contains(resolved))
+            return;
+        auto it = geometryCache.find(resolved);
+        if (it == geometryCache.end())
+        {
+            Nif::NifParser parser;
+            if (!parser.load(resolved))
+            {
+                failedModels.insert(resolved);
+                return;
+            }
+            NavNifGeometry geom;
+            collectNavNifGeometry(parser.getRoot(), QMatrix4x4(), geom);
+            if (geom.indices.isEmpty())
+            {
+                failedModels.insert(resolved);
+                return;
+            }
+            it = geometryCache.insert(resolved, geom);
+        }
+        const NavNifGeometry& geom = it.value();
+        QMatrix4x4 xform;
+        xform.translate(px, py, pz);
+        constexpr float kRadToDeg = 57.29577951308232f;
+        xform.rotate(rz * kRadToDeg, 0.0f, 0.0f, 1.0f);
+        xform.rotate(ry * kRadToDeg, 0.0f, 1.0f, 0.0f);
+        xform.rotate(rx * kRadToDeg, 1.0f, 0.0f, 0.0f);
+        const float safeScale = (std::isfinite(scale) && scale > 0.0f) ? scale : 1.0f;
+        xform.scale(safeScale);
+
+        const unsigned int base = static_cast<unsigned int>(navVerts.size());
+        navVerts.reserve(navVerts.size() + geom.vertices.size());
+        for (const QVector3D& v : geom.vertices)
+            navVerts.append(navPointFromGame(xform.map(v)));
+        const int triCount = geom.indices.size() / 3;
+        const int take = (std::min)(triCount, kMaxStaticTriangles - staticTriangles);
+        navIndices.reserve(navIndices.size() + take * 3);
+        for (int t = 0; t < take; ++t)
+        {
+            navIndices.append(base + geom.indices[t * 3]);
+            navIndices.append(base + geom.indices[t * 3 + 1]);
+            navIndices.append(base + geom.indices[t * 3 + 2]);
+        }
+        staticTriangles += take;
+        if (take < triCount)
+            result.staticBudgetTruncated = true;
+    };
+
+    if (data.currentGame() == GameFormat::Game::Morrowind)
+    {
+        IdCollection<Tes3Record>* cells = data.tes3CollectionFor(NAME('CELL'));
+        const Tes3Record* cell = nullptr;
+        for (int i = 0; cells && i < cells->size(); ++i)
+        {
+            if (cells->getFormId(i) == cellFormId)
+            {
+                cell = &cells->getRecord(i).get();
+                break;
+            }
+        }
+        if (!cell)
+        {
+            result.error = QStringLiteral("No active TES3 cell is loaded.");
+            return result;
+        }
+        quint32 flags = 0;
+        qint32 gx = 0, gy = 0;
+        bool hasGrid = false;
+        for (const RawSubRecord& raw : cell->rawSubRecords)
+        {
+            if (raw.name == NAME('DATA') && raw.data.size() >= 12)
+            {
+                std::memcpy(&flags, raw.data.constData(), 4);
+                std::memcpy(&gx, raw.data.constData() + 4, 4);
+                std::memcpy(&gy, raw.data.constData() + 8, 4);
+                hasGrid = true;
+                break;
+            }
+        }
+        const bool isInterior = (flags & 1u) != 0 || !hasGrid;
+        if (!isInterior)
+        {
+            IdCollection<Tes3Record>* lands = data.tes3CollectionFor(NAME('LAND'));
+            for (int i = 0; lands && i < lands->size(); ++i)
+            {
+                const Tes3Record& land = lands->getRecord(i).get();
+                qint32 lx = 0, ly = 0;
+                bool match = false;
+                QByteArray vhgt;
+                for (const RawSubRecord& raw : land.rawSubRecords)
+                {
+                    if (raw.name == NAME('INTV') && raw.data.size() >= 8)
+                    {
+                        std::memcpy(&lx, raw.data.constData(), 4);
+                        std::memcpy(&ly, raw.data.constData() + 4, 4);
+                        match = (lx == gx && ly == gy);
+                    }
+                    else if (raw.name == NAME('VHGT') && raw.data.size() >= 4 + 65 * 65)
+                    {
+                        vhgt = raw.data;
+                    }
+                }
+                if (!match || vhgt.isEmpty())
+                    continue;
+                float baseHeight = 0.0f;
+                std::memcpy(&baseHeight, vhgt.constData(), 4);
+                const qint8* deltas = reinterpret_cast<const qint8*>(vhgt.constData() + 4);
+                QVector<float> heights(65 * 65);
+                float rowUnits = baseHeight;
+                for (int r = 0; r < 65; ++r)
+                {
+                    rowUnits += static_cast<float>(deltas[r * 65]);
+                    float colUnits = rowUnits;
+                    heights[r * 65] = colUnits * 8.0f;
+                    for (int c = 1; c < 65; ++c)
+                    {
+                        colUnits += static_cast<float>(deltas[r * 65 + c]);
+                        heights[r * 65 + c] = colUnits * 8.0f;
+                    }
+                }
+                appendNavHeightGrid(heights.constData(), 65, gx, gy, 8192.0f, navVerts, navIndices);
+                break;
+            }
+        }
+
+        QSet<QString> actorIds;
+        for (NAME code : {NAME('NPC_'), NAME('CREA')})
+        {
+            IdCollection<Tes3Record>* coll = data.tes3CollectionFor(code);
+            if (!coll)
+                continue;
+            for (int i = 0; i < coll->size(); ++i)
+            {
+                const Tes3Record& rec = coll->getRecord(i).get();
+                if (!rec.editorId.isEmpty())
+                    actorIds.insert(rec.editorId.toLower());
+            }
+        }
+        for (const Tes3CellRef& ref : data.tes3CellRefs(cellFormId))
+        {
+            if (actorIds.contains(ref.baseEditorId.toLower()))
+            {
+                result.npcMarkers.append(QVector3D(ref.posX, ref.posY, ref.posZ));
+                continue;
+            }
+            const QString modelPath = data.tes3ModelPathForName(ref.baseEditorId);
+            if (modelPath.isEmpty())
+                continue;
+            addModelRef(modelPath, ref.posX, ref.posY, ref.posZ, ref.rotX, ref.rotY, ref.rotZ, ref.scale);
+        }
+    }
+    else
+    {
+        const CellRecord* cell = data.cellByFormId(cellFormId);
+        if (!cell)
+        {
+            result.error = QStringLiteral("No active cell is loaded. Open a cell in Cell View first.");
+            return result;
+        }
+        const bool isInterior = (cell->flags & 1u) != 0;
+        const bool isStarfield = data.currentGame() == GameFormat::Game::Starfield;
+        const float cellUnits = isStarfield ? 100.0f : 4096.0f;
+        const qint32 gx = static_cast<qint32>(cell->cellX);
+        const qint32 gy = static_cast<qint32>(cell->cellY);
+        if (!isInterior && !isStarfield)
+        {
+            data.ensureCellTerrainLoaded(cellFormId);
+            const auto& lands = data.getLandCollection();
+            for (int l = 0; l < lands.size(); ++l)
+            {
+                const LandRecord& land = lands.getRecord(l).get();
+                if (land.cellX != gx || land.cellY != gy)
+                    continue;
+                QVector<float> heights(33 * 33);
+                if (land.hasHeightData)
+                {
+                    float decoded[33][33];
+                    land.getDecodedHeights(decoded);
+                    for (int y = 0; y < 33; ++y)
+                        for (int x = 0; x < 33; ++x)
+                            heights[y * 33 + x] = decoded[y][x];
+                }
+                else
+                {
+                    std::fill(heights.begin(), heights.end(), land.baseHeight);
+                }
+                appendNavHeightGrid(heights.constData(), 33, gx, gy, 4096.0f, navVerts, navIndices);
+                break;
+            }
+        }
+
+        QSet<quint32> actorBaseIds;
+        const auto& npcs = data.getNpcCollection();
+        for (int i = 0; i < npcs.size(); ++i)
+        {
+            if (!npcs.getRecord(i).isDeleted())
+                actorBaseIds.insert(npcs.getRecord(i).get().formId);
+        }
+        const auto& creatures = data.getCreatureCollection();
+        for (int i = 0; i < creatures.size(); ++i)
+        {
+            if (!creatures.getRecord(i).isDeleted())
+                actorBaseIds.insert(creatures.getRecord(i).get().formId);
+        }
+
+        data.ensureCellRefsLoaded(cellFormId);
+        auto belongsToCell = [&](float px, float py, quint32 formId) {
+            const quint32 parent = data.parentCellOfRefr(formId);
+            if (parent != 0)
+                return parent == cellFormId;
+            if (isInterior)
+                return false;
+            return static_cast<qint32>(std::floor(px / cellUnits)) == gx
+                && static_cast<qint32>(std::floor(py / cellUnits)) == gy;
+        };
+        const auto& refrs = data.getRefrCollection();
+        for (int i = 0; i < refrs.size(); ++i)
+        {
+            if (refrs.getRecord(i).isDeleted())
+                continue;
+            const RefrRecord& rec = refrs.getRecord(i).get();
+            if (!belongsToCell(rec.posX, rec.posY, rec.formId))
+                continue;
+            if (actorBaseIds.contains(rec.baseId))
+            {
+                if (!rec.initiallyDisabled)
+                    result.npcMarkers.append(QVector3D(rec.posX, rec.posY, rec.posZ));
+                continue;
+            }
+            if (rec.initiallyDisabled)
+                continue;
+            const QString modelPath = data.getModelPathForFormId(rec.baseId);
+            if (modelPath.isEmpty())
+                continue;
+            addModelRef(modelPath, rec.posX, rec.posY, rec.posZ, rec.rotX, rec.rotY, rec.rotZ, rec.scale);
+        }
+        const auto& achrs = data.getAchrCollection();
+        for (int i = 0; i < achrs.size(); ++i)
+        {
+            if (achrs.getRecord(i).isDeleted())
+                continue;
+            const AchrRecord& rec = achrs.getRecord(i).get();
+            if (!belongsToCell(rec.posX, rec.posY, rec.formId))
+                continue;
+            if (!rec.initiallyDisabled)
+                result.npcMarkers.append(QVector3D(rec.posX, rec.posY, rec.posZ));
+        }
+    }
+
+    NavMeshGenerator generator;
+    const NavMeshGenerator::NavMesh nav = generator.generateFromVertices(navVerts, navIndices);
+    result.triangles.reserve(nav.triangles.size() * 3);
+    for (const NavMeshGenerator::NavTriangle& tri : nav.triangles)
+    {
+        const QVector3D a = gamePointFromNav(tri.v0);
+        const QVector3D b = gamePointFromNav(tri.v1);
+        const QVector3D c = gamePointFromNav(tri.v2);
+        result.triangles.append(a);
+        result.triangles.append(b);
+        result.triangles.append(c);
+        result.walkableArea += 0.5 * QVector3D::crossProduct(b - a, c - a).length();
+    }
+    result.triangleCount = nav.triangles.size();
+    result.ok = true;
+    return result;
 }
 
 } // namespace
@@ -1724,6 +2136,18 @@ void MainWindow::setupTerrainMenu()
             ui->menuWorld->insertAction(ui->actionWorldspaces, linkDoorsAction);
         else
             ui->menuWorld->addAction(linkDoorsAction);
+    }
+
+    QAction* bakeNavMeshAction = new QAction(tr("Bake / Toggle NavMesh Overlay"), this);
+    bakeNavMeshAction->setObjectName(QStringLiteral("actionBakeNavMeshOverlay"));
+    bakeNavMeshAction->setToolTip(tr("Bake a walkable navmesh over the active cell's static geometry and terrain, or toggle the overlay"));
+    connect(bakeNavMeshAction, &QAction::triggered, this, &MainWindow::on_actionBakeNavMesh_triggered);
+    if (ui->menuWorld)
+    {
+        if (ui->actionNavmesh)
+            ui->menuWorld->insertAction(ui->actionNavmesh, bakeNavMeshAction);
+        else
+            ui->menuWorld->addAction(bakeNavMeshAction);
     }
 
     // Papyrus Script Manager (File menu equivalent)
@@ -4423,6 +4847,81 @@ void MainWindow::on_actionPaintRoadPath_triggered()
                  .arg(worldId).arg(result.editedCellCount).arg(result.paintedTileCount));
 }
 
+void MainWindow::on_actionBakeNavMesh_triggered()
+{
+    if (!mData || !nifViewportWidget)
+    {
+        QMessageBox::information(this, tr("NavMesh Overlay"),
+            tr("No document is currently loaded.\n\nOpen or create a plugin first."));
+        return;
+    }
+    if (mLoadedCellFormId == 0)
+    {
+        updateStatus(tr("NavMesh: no active cell loaded. Open a cell in Cell View first."));
+        LOG_WARNING(QStringLiteral("NavMesh bake requested with no active cell"));
+        return;
+    }
+
+    auto overlaySummary = [this]() {
+        const double areaM2 = mNavMeshWalkableArea * 0.0001; // game unit (cm) -> m^2
+        return tr("%1 triangles, %2 u² (%3 m²), %4 NPC spawn marker(s)")
+            .arg(mNavMeshTriangleCount)
+            .arg(mNavMeshWalkableArea, 0, 'f', 0)
+            .arg(areaM2, 0, 'f', 1)
+            .arg(mNavMeshNpcMarkerCount);
+    };
+
+    if (mNavMeshOverlayBaked && mNavMeshCellFormId == mLoadedCellFormId)
+    {
+        if (mNavMeshOverlayVisible)
+        {
+            mNavMeshOverlayVisible = false;
+            nifViewportWidget->setNavmeshOverlayVisible(false);
+            const QString msg = tr("NavMesh overlay hidden: %1").arg(overlaySummary());
+            updateStatus(msg);
+            LOG_INFO(msg);
+            return;
+        }
+        mNavMeshOverlayVisible = true;
+        nifViewportWidget->setNavmeshOverlayVisible(true);
+        const QString msg = tr("NavMesh overlay shown: %1").arg(overlaySummary());
+        updateStatus(msg);
+        LOG_INFO(msg);
+        return;
+    }
+
+    updateStatus(tr("Baking NavMesh for active cell..."));
+    const CellNavMeshBakeResult result = bakeCellNavMesh(*mData, mLoadedCellFormId);
+    if (!result.ok)
+    {
+        updateStatus(tr("NavMesh bake failed: %1").arg(result.error));
+        LOG_WARNING(QString("NavMesh bake failed for cell 0x%1: %2")
+                        .arg(mLoadedCellFormId, 8, 16, QChar('0')).arg(result.error));
+        return;
+    }
+
+    nifViewportWidget->setNavmeshData(result.triangles);
+    nifViewportWidget->setNpcSpawnMarkers(result.npcMarkers);
+    mNavMeshOverlayBaked = true;
+    mNavMeshCellFormId = mLoadedCellFormId;
+    mNavMeshTriangleCount = result.triangleCount;
+    mNavMeshWalkableArea = result.walkableArea;
+    mNavMeshNpcMarkerCount = result.npcMarkers.size();
+    mNavMeshOverlayVisible = !result.triangles.isEmpty();
+    nifViewportWidget->setNavmeshOverlayVisible(mNavMeshOverlayVisible);
+
+    QString msg = tr("NavMesh baked & overlay shown: %1").arg(overlaySummary());
+    if (result.staticBudgetTruncated)
+        msg += tr(" [static geometry capped]");
+    updateStatus(msg);
+    LOG_INFO(QString("NavMesh overlay baked for cell 0x%1: triangles=%2 area_units2=%3 npc_markers=%4%5")
+                 .arg(mLoadedCellFormId, 8, 16, QChar('0'))
+                 .arg(result.triangleCount)
+                 .arg(result.walkableArea, 0, 'f', 0)
+                 .arg(result.npcMarkers.size())
+                 .arg(result.staticBudgetTruncated ? QStringLiteral(" static_capped=1") : QString()));
+}
+
 void MainWindow::on_actionWorldspaces_triggered()
 {
     if (mData)
@@ -5794,6 +6293,18 @@ void MainWindow::configureViewportData()
 void MainWindow::loadCellIntoViewport(quint32 cellFormId)
 {
     mLoadedCellFormId = cellFormId;
+    // A new cell invalidates any baked NavMesh preview; it never touched the plugin.
+    mNavMeshOverlayBaked = false;
+    mNavMeshOverlayVisible = false;
+    mNavMeshCellFormId = 0;
+    mNavMeshTriangleCount = 0;
+    mNavMeshWalkableArea = 0.0;
+    mNavMeshNpcMarkerCount = 0;
+    if (nifViewportWidget)
+    {
+        nifViewportWidget->setNavmeshOverlayVisible(false);
+        nifViewportWidget->setNpcSpawnMarkers({});
+    }
     updatePieActionState();
     if (!mData || !nifViewportWidget) return;
     configureViewportData();

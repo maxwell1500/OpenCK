@@ -109,6 +109,15 @@ struct StreamedCell {
     size_t assembledNpcs = 0;
 };
 
+// Distant terrain LOD tile: 9x9 downsampled LAND mesh outside the active 3x3 window.
+// Vertices are baked in engine world space (with a small negative Y offset so they
+// never z-fight high-res edges) and carry no collision body or NIF props.
+struct LodTerrainTile {
+    int32_t gridX = 0;
+    int32_t gridY = 0;
+    NifModel mesh;
+};
+
 // Shared bind skeleton + Idle/Walk/Attack/Dead clips per Morrowind skeleton kind.
 struct CharacterAnimSet {
     std::string kind; // "male", "female", "beast"
@@ -199,6 +208,9 @@ struct GameWorld {
     uint32_t leveledRngState = 0x1234567u;
     size_t nifWithBhk = 0;
     size_t terrainCells = 0;
+    size_t lodTerrainTileCount = 0; // distant low-res LAND ring tiles (no collision bodies)
+    int lodRadius = 3; // distant LOD ring radius in cells beyond the active 3x3 window (0 disables)
+    std::vector<LodTerrainTile> lodTerrainTiles;
     size_t placeholderNpcs = 0; // procedural placeholder fallbacks
     size_t assembledNpcs = 0;  // NPC refs rendered from assembled BODY meshes
     bool hasWater = false;
@@ -216,6 +228,8 @@ struct GameWorld {
 
     const StreamedCell *FindStreamedCell(int32_t gridX, int32_t gridY) const;
     const StreamedCell *ActiveStreamedCell() const;
+    const LodTerrainTile *FindLodTerrainTile(int32_t gridX, int32_t gridY) const;
+    size_t LodTerrainCount() const { return lodTerrainTileCount; }
     bool IsInActiveCell(const GameInstance &inst) const;
     CharacterInstance *FindCharacterForInstance(const GameInstance &inst);
     const CharacterInstance *FindCharacterForInstance(const GameInstance &inst) const;
@@ -230,6 +244,7 @@ struct GameWorldLoadOptions {
     bool hasSpawn = false;
     Vec3 spawnPosition{};                 // engine-space metres (x, y, z)
     bool groundSnap = true;               // snap spawn to the floor below unless --no-ground-snap
+    int lodRadius = 3;                    // distant LOD ring radius (0 = disabled)
 };
 
 // Spawns the cell (or 3x3 exterior neighborhood) as Jolt bodies and a character above the ground.

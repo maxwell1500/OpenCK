@@ -1,10 +1,12 @@
 #include <QTest>
 #include <QAction>
 #include <QDir>
+#include <QFileInfo>
 #include <QOpenGLWidget>
 #include <QMenu>
 #include <QMenuBar>
 #include <QPushButton>
+#include <QTemporaryDir>
 
 #include <DockAreaWidget.h>
 #include <DockManager.h>
@@ -15,6 +17,9 @@
 #include "../../libs/files/log/logger.hpp"
 #include "../../src/model/tools/undostack.hpp"
 #include "../../src/model/world/data.hpp"
+#include "../../src/model/doc/document.hpp"
+#include "../../src/model/tools/worldspacebuilder.hpp"
+#include "../../src/model/tools/undostack.hpp"
 #include "../../src/view/window/mainwindow.hpp"
 #include "../../src/view/window/nifviewportwidget.hpp"
 #include "../../src/view/window/windowlayout.hpp"
@@ -90,6 +95,7 @@ private slots:
     void testMorrowindCellViewDoubleClicksIntoViewport();
     void testSkyrimExteriorWorldspaceCellViewRendersWorld();
     void testWorldspacesDialog();
+    void testNavMeshOverlayBakeToggle();
     void testScriptingToLevelDesignHidesScriptEditor();
     void testPreferencesHasBlenderAndCommandPaletteListsIt();
 };
@@ -728,6 +734,80 @@ void TestMainWindow::testWorldspacesDialog()
         QCOMPARE(tree->model()->data(tree->model()->index(0, 1)).toString(), QStringLiteral("Tamriel"));
         QCOMPARE(tree->model()->data(tree->model()->index(0, 2)).toString(), QStringLiteral("Skyrim"));
     }
+}
+
+void TestMainWindow::testNavMeshOverlayBakeToggle()
+{
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    FilePaths paths;
+    paths.dataDir.setPath(tempDir.path());
+    paths.programDir.setPath(tempDir.path());
+    NewPluginOptions pluginOptions;
+    pluginOptions.game = GameFormat::Game::Skyrim;
+    pluginOptions.author = QStringLiteral("OpenCK_M27_UI_Test");
+    Document document(QStringList(), tempDir.filePath(QStringLiteral("m27_ui_navmesh.esp")), true,
+                      pluginOptions, paths);
+    Data& data = document.getData();
+
+    NewWorldspaceOptions worldOptions;
+    worldOptions.editorId = QStringLiteral("M27_UI_NavMesh_World");
+    worldOptions.displayName = QStringLiteral("M27 UI NavMesh World");
+    worldOptions.format = WorldspaceFormat::Tes5SkyrimSe;
+    worldOptions.gridSize = 1;
+    worldOptions.baseGroundHeight = 256.0f;
+    worldOptions.profile = StarterHeightProfile::Flat;
+    NewWorldspaceResult worldResult;
+    QVERIFY2(WorldspaceBuilder::createWorldspace(data, worldOptions, &worldResult),
+             qPrintable(worldResult.error));
+    QVERIFY(!worldResult.cellFormIds.isEmpty());
+    const quint32 cellId = worldResult.cellFormIds.first();
+
+    MainWindow window;
+    window.setData(&data);
+    auto* viewport = window.findChild<NifViewportWidget*>();
+    QVERIFY(viewport);
+
+    QAction* bakeAction = window.findChild<QAction*>(QStringLiteral("actionBakeNavMeshOverlay"));
+    QVERIFY(bakeAction);
+    QMenu* worldMenu = window.findChild<QMenu*>(QStringLiteral("menuWorld"));
+    QVERIFY(worldMenu);
+    QVERIFY(worldMenu->actions().contains(bakeAction));
+
+    int undoBefore = data.getUndoStack() ? data.getUndoStack()->undoCount() : 0;
+    window.loadCellIntoViewport(cellId);
+    QCOMPARE(window.loadedCellFormId(), cellId);
+    QVERIFY(!window.isNavMeshOverlayBaked());
+    QVERIFY(!window.isNavMeshOverlayVisible());
+
+    bakeAction->trigger();
+    QVERIFY(window.isNavMeshOverlayBaked());
+    QVERIFY(window.isNavMeshOverlayVisible());
+    QVERIFY(window.navMeshTriangleCount() > 0);
+    QVERIFY(window.navMeshWalkableArea() > 0.0);
+    QVERIFY(viewport->isNavmeshOverlayVisible());
+    QCOMPARE(viewport->navmeshTriangleCount(), window.navMeshTriangleCount());
+    const int bakedTriangles = window.navMeshTriangleCount();
+    const double bakedArea = window.navMeshWalkableArea();
+
+    // Toggle hides/shows the overlay without rebaking or mutating the plugin.
+    bakeAction->trigger();
+    QVERIFY(!window.isNavMeshOverlayVisible());
+    QVERIFY(!viewport->isNavmeshOverlayVisible());
+    QCOMPARE(window.navMeshTriangleCount(), bakedTriangles);
+    QCOMPARE(window.navMeshWalkableArea(), bakedArea);
+
+    bakeAction->trigger();
+    QVERIFY(window.isNavMeshOverlayVisible());
+    QVERIFY(viewport->isNavmeshOverlayVisible());
+    QCOMPARE(window.navMeshTriangleCount(), bakedTriangles);
+    QCOMPARE(window.navMeshWalkableArea(), bakedArea);
+    int undoAfter = data.getUndoStack() ? data.getUndoStack()->undoCount() : 0;
+    QCOMPARE(undoAfter, undoBefore);
+
+    std::printf("M27 editor navmesh overlay: cell=0x%08x triangles=%d area=%.0f toggle=ok undo_unchanged=1\n",
+                cellId, bakedTriangles, bakedArea);
+    std::fflush(stdout);
 }
 
 void TestMainWindow::testScriptingToLevelDesignHidesScriptEditor()

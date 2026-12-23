@@ -70,6 +70,7 @@ struct OverlayVBO {
     bool dirty = true;
     unsigned int primitiveMode = 0x0004; // GL_TRIANGLES
     QVector<OverlayVertex> pending;      // CPU verts staged by handlers, built in paintGL
+    float alpha = 1.0f;                  // overlay opacity (semi-transparent passes use < 1)
 
     ~OverlayVBO() { clear(); }
     void stage(const QVector<OverlayVertex>& vertices, unsigned int mode);   // CPU only, marks dirty
@@ -202,6 +203,11 @@ public:
     const Nif::NifParser* getNifParser() const;
 
     void setNavmeshData(const QVector<QVector3D>& triangles);
+    void setNavmeshOverlayVisible(bool visible);
+    bool isNavmeshOverlayVisible() const { return navmeshEnabled; }
+    int navmeshTriangleCount() const { return navmeshTriangles.size() / 3; }
+    void setNpcSpawnMarkers(const QVector<QVector3D>& markers);
+    const QVector<QVector3D>& npcSpawnMarkers() const { return m_npcSpawnMarkers; }
     void setNavmeshTopologyData(const QVector<QVector3D>& vertices,
                                 const QVector<QVector3D>& triangleFaces,
                                 const QVector<QVector3D>& regularEdges,
@@ -452,6 +458,7 @@ private:
     QVector<QVector3D> navmeshPortalEdges;
     QVector<QVector3D> navmeshWaterEdges;
     QVector<QVector3D> navmeshDisconnectedFaces;
+    QVector<QVector3D> m_npcSpawnMarkers;
     int mHighlightedTriangle = -1;
     int mSelectedNavmeshVertex = -1;
     QPair<int, int> mSelectedNavmeshEdge = { -1, -1 };
@@ -473,6 +480,7 @@ private:
     OverlayVBO m_navmeshWaterEdgesVBO;
     OverlayVBO m_navmeshVerticesVBO;
     OverlayVBO m_navmeshDisconnectedVBO;
+    OverlayVBO m_npcSpawnVBO;
     OverlayVBO m_collisionVBO;
     OverlayVBO m_axisVBO_R, m_axisVBO_G, m_axisVBO_B;
     OverlayVBO m_cellGridVBO;

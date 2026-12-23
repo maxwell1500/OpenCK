@@ -119,6 +119,7 @@ namespace {
         float pitch = 0.0f;
         std::string dataDir;
         std::string exitPoseFile;
+        int lodRadius = 3;
         std::vector<std::string> masterPaths;
     };
 
@@ -286,10 +287,10 @@ namespace {
             streamedResolved += sc.resolvedRefCount;
             streamedSkipped += sc.skippedRefCount;
         }
-        std::printf("streamed: cells=%zu terrain_cells=%zu water=%d placeholder_npcs=%zu refs=%zu resolved=%zu "
-                    "skipped=%zu\n",
-                    world.streamedCells.size(), world.terrainCells, world.hasWater ? 1 : 0, world.placeholderNpcs,
-                    streamedRefs, streamedResolved, streamedSkipped);
+        std::printf("streamed: cells=%zu terrain_cells=%zu lod_terrain_tiles=%zu water=%d placeholder_npcs=%zu "
+                    "refs=%zu resolved=%zu skipped=%zu\n",
+                    world.streamedCells.size(), world.terrainCells, world.LodTerrainCount(), world.hasWater ? 1 : 0,
+                    world.placeholderNpcs, streamedRefs, streamedResolved, streamedSkipped);
         std::printf("nifs: models=%zu vertices=%zu triangles=%zu bhk_instances=%zu\n", world.models.size(),
                     totalVertices, totalTriangles, world.nifWithBhk);
         size_t characterVertices = 0, characterTriangles = 0, characterShapes = 0, characterWeapons = 0,
@@ -356,6 +357,7 @@ namespace {
             loadOptions.hasSpawn = cli.hasSpawn;
             loadOptions.spawnPosition = cli.spawn;
             loadOptions.groundSnap = cli.groundSnap;
+            loadOptions.lodRadius = cli.lodRadius;
             std::printf("openck_engine %s --headless-load\n", kEngineVersion);
             if (!openck::LoadGameWorld(gameJson, world, error, cellOverride,
                                        std::numeric_limits<int32_t>::min(),
@@ -465,6 +467,7 @@ namespace {
         worldOptions.hasSpawn = cli.hasSpawn;
         worldOptions.spawnPosition = cli.spawn;
         worldOptions.groundSnap = cli.groundSnap;
+        worldOptions.lodRadius = cli.lodRadius;
         if (!session.Initialize(gameJson, &error, cellOverride, &worldOptions)) {
             std::fprintf(stderr, "openck_engine: load failed: %s\n", error.c_str());
             openck::PhysicsWorld::ShutdownJolt();
@@ -575,11 +578,14 @@ namespace {
                     werewolfModelIndex = static_cast<int>(wolfIndex);
             }
             std::vector<std::string> newKeys;
-            newKeys.reserve(world.models.size());
+            newKeys.reserve(world.models.size() + world.lodTerrainTiles.size());
             for (const openck::GameModel &model : world.models) {
                 std::string key = model.relativePath;
                 for (char &ch : key) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
                 newKeys.push_back(std::move(key));
+            }
+            for (const openck::LodTerrainTile &tile : world.lodTerrainTiles) {
+                newKeys.push_back("__terrain_lod__:" + std::to_string(tile.gridX) + "," + std::to_string(tile.gridY));
             }
             const openck::MeshCachePlan plan = openck::PlanMeshCacheUpdate(cachedKeys, newKeys);
             for (const std::string &removed : plan.removedKeys) {
@@ -589,7 +595,8 @@ namespace {
                     meshCache.erase(it);
                 }
             }
-            meshes.resize(world.models.size());
+            const size_t totalMeshCount = world.models.size() + world.lodTerrainTiles.size();
+            meshes.resize(totalMeshCount);
             for (size_t i = 0; i < world.models.size(); ++i) {
                 auto it = meshCache.find(newKeys[i]);
                 if (it == meshCache.end()) {
@@ -604,6 +611,23 @@ namespace {
                     it = meshCache.emplace(newKeys[i], std::move(mesh)).first;
                 }
                 meshes[i] = it->second;
+            }
+            for (size_t i = 0; i < world.lodTerrainTiles.size(); ++i) {
+                const size_t meshIndex = world.models.size() + i;
+                auto it = meshCache.find(newKeys[meshIndex]);
+                if (it == meshCache.end()) {
+                    openck::RenderMesh mesh;
+                    if (!renderer.CreateModelMesh(world.lodTerrainTiles[i].mesh, world.manifest.dataDirPath, mesh,
+                                                  meshError, &world.bsaArchives)) {
+                        std::fprintf(stderr, "openck_engine: LOD mesh upload failed for tile (%d,%d): %s\n",
+                                     world.lodTerrainTiles[i].gridX, world.lodTerrainTiles[i].gridY,
+                                     meshError.c_str());
+                        meshes.clear();
+                        return false;
+                    }
+                    it = meshCache.emplace(newKeys[meshIndex], std::move(mesh)).first;
+                }
+                meshes[meshIndex] = it->second;
             }
             std::printf("mesh cache: uploaded=%zu removed=%zu resident=%zu\n", plan.uploadIndices.size(),
                         plan.removedKeys.size(), meshCache.size());
@@ -1191,9 +1215,10 @@ namespace {
                     const double ws = WorkingSetMb();
                     peakWorkingSetMb = std::max(peakWorkingSetMb, ws);
                     std::printf("travel-benchmark load[%zu/%zu] cell=%s grid=(%d,%d) streamed_cells=%zu models=%zu "
-                                "textures=%zu texture_bytes=%llu evicted=%llu working_set_mb=%.1f\n",
+                                "lod_tiles=%zu textures=%zu texture_bytes=%llu evicted=%llu working_set_mb=%.1f\n",
                                 i + 1, cells.size(), world.cell.editorId.c_str(), world.cell.gridX, world.cell.gridY,
-                                world.streamedCells.size(), world.models.size(), renderer.CachedTextureCount(),
+                                world.streamedCells.size(), world.models.size(), world.LodTerrainCount(),
+                                renderer.CachedTextureCount(),
                                 static_cast<unsigned long long>(renderer.CachedTextureBytes()),
                                 static_cast<unsigned long long>(renderer.EvictedTextureCount()), ws);
                     std::fflush(stdout);
@@ -3433,6 +3458,7 @@ namespace {
                      "  --yaw <rad>                      initial PIE yaw in radians\n"
                      "  --pitch <rad>                    initial PIE pitch in radians (clamped +/-1.5)\n"
                      "  --data-dir <path>                override asset, BSA, loose-file and MAST lookup directory\n"
+                     "  --lod-radius <0..8>              distant terrain LOD ring radius in cells (default 3)\n"
                      "  --master <path>                  master plugin for an overlay .esp (repeatable)\n"
                      "  --exit-pose-file <path>          atomically write PIE exit pose JSON on clean quit\n"
                      "  --screenshot <file.ppm>          capture one rendered frame and exit\n"
@@ -3542,6 +3568,18 @@ int main(int argc, char **argv) {
                 return 2;
             }
             cli.dataDir = argv[++i];
+        } else if (arg == "--lod-radius") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--lod-radius requires a value 0..8\n");
+                return 2;
+            }
+            char *end = nullptr;
+            const long value = std::strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || value < 0 || value > 8) {
+                std::fprintf(stderr, "invalid --lod-radius value: %s\n", argv[i]);
+                return 2;
+            }
+            cli.lodRadius = int(value);
         } else if (arg == "--exit-pose-file") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "--exit-pose-file requires a path\n");

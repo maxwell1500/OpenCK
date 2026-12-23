@@ -16,6 +16,7 @@
 #include "src/model/tools/worldauthoring.hpp"
 #include "src/model/tools/worldspacebuilder.hpp"
 #include "src/model/tools/terrainedit.hpp"
+#include "src/model/tools/navmeshgenerator.hpp"
 #include "src/model/tools/undostack.hpp"
 #include "src/model/world/data.hpp"
 #include "src/model/world/idcollection.hpp"
@@ -410,6 +411,7 @@ private slots:
     void testFoliageScatter();
     void testRoadPainter();
     void testTes3ScatterAndRoad();
+    void testNavMeshFromLandGrid();
 };
 
 void TestWorldAuthoring::initTestCase()
@@ -1259,6 +1261,100 @@ void TestWorldAuthoring::testTes3ScatterAndRoad()
     QVERIFY(roadStack.redoCount() == 1);
 
     std::printf("M26 TES3 scatter+road: 65x65 terrain refs exact, VTEX tiles painted, seams exact, undo restored\n");
+    std::fflush(stdout);
+}
+
+void TestWorldAuthoring::testNavMeshFromLandGrid()
+{
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    FilePaths paths;
+    paths.dataDir.setPath(tempDir.path());
+    paths.programDir.setPath(tempDir.path());
+    NewPluginOptions pluginOptions;
+    pluginOptions.game = GameFormat::Game::Skyrim;
+    pluginOptions.author = QStringLiteral("OpenCK_M27_Test");
+    Document document(QStringList(), tempDir.filePath(QStringLiteral("m27_navmesh.esp")), true, pluginOptions, paths);
+    Data& data = document.getData();
+
+    NewWorldspaceOptions worldOptions;
+    worldOptions.editorId = QStringLiteral("M27_NavMesh_World");
+    worldOptions.displayName = QStringLiteral("M27 NavMesh World");
+    worldOptions.format = WorldspaceFormat::Tes5SkyrimSe;
+    worldOptions.gridSize = 1;
+    worldOptions.baseGroundHeight = 128.0f;
+    worldOptions.profile = StarterHeightProfile::Flat;
+    NewWorldspaceResult worldResult;
+    QVERIFY2(WorldspaceBuilder::createWorldspace(data, worldOptions, &worldResult),
+             qPrintable(worldResult.error));
+    QVERIFY(!worldResult.cellGrids.isEmpty());
+    const QPair<int, int> grid = worldResult.cellGrids.first();
+
+    const LandRecord* land = nullptr;
+    const IdCollection<LandRecord>& lands = data.getLandCollection();
+    for (int i = 0; i < lands.size(); ++i)
+    {
+        const LandRecord& rec = lands.getRecord(i).get();
+        if (rec.cellX == grid.first && rec.cellY == grid.second)
+        {
+            land = &rec;
+            break;
+        }
+    }
+    QVERIFY(land != nullptr);
+    QVector<float> heights;
+    WorldTerrainEditor::decodeLandHeights(*land, heights);
+    QCOMPARE(heights.size(), 33 * 33);
+
+    // Convert the M25 Z-up LAND grid to NavMeshGenerator's Y-up frame.
+    QVector<QVector3D> verts;
+    verts.reserve(33 * 33);
+    const float cellUnits = 4096.0f;
+    const float step = cellUnits / 32.0f;
+    for (int y = 0; y < 33; ++y)
+    {
+        for (int x = 0; x < 33; ++x)
+        {
+            verts.append(QVector3D(grid.first * cellUnits + x * step,
+                                   heights[y * 33 + x],
+                                   -(grid.second * cellUnits + y * step)));
+        }
+    }
+    QVector<unsigned int> indices;
+    indices.reserve(32 * 32 * 6);
+    for (int y = 0; y < 32; ++y)
+    {
+        for (int x = 0; x < 32; ++x)
+        {
+            const unsigned int v00 = static_cast<unsigned int>(y * 33 + x);
+            const unsigned int v10 = v00 + 1u;
+            const unsigned int v01 = v00 + 33u;
+            const unsigned int v11 = v01 + 1u;
+            indices << v00 << v10 << v01 << v10 << v11 << v01;
+        }
+    }
+
+    NavMeshGenerator generator;
+    const NavMeshGenerator::NavMesh mesh = generator.generateFromVertices(verts, indices);
+    QVERIFY(!mesh.triangles.isEmpty());
+    QVERIFY(mesh.triangles.size() <= 32 * 32 * 2);
+    QVERIFY(mesh.componentCount >= 1);
+    double area = 0.0;
+    bool finite = true;
+    for (const NavMeshGenerator::NavTriangle& tri : mesh.triangles)
+    {
+        finite = finite && std::isfinite(tri.v0.x()) && std::isfinite(tri.v0.y()) && std::isfinite(tri.v0.z())
+            && std::isfinite(tri.v1.x()) && std::isfinite(tri.v1.y()) && std::isfinite(tri.v1.z())
+            && std::isfinite(tri.v2.x()) && std::isfinite(tri.v2.y()) && std::isfinite(tri.v2.z());
+        area += 0.5 * QVector3D::crossProduct(tri.v1 - tri.v0, tri.v2 - tri.v0).length();
+        QVERIFY(tri.normal.y() > 0.5f);
+    }
+    QVERIFY(finite);
+    QVERIFY(area > 0.0);
+
+    std::printf("M27 navmesh from M25 LAND grid: verts=%d tris=%d/%d area=%.0f components=%d\n",
+                static_cast<int>(verts.size()), static_cast<int>(mesh.triangles.size()), 32 * 32 * 2,
+                area, mesh.componentCount);
     std::fflush(stdout);
 }
 

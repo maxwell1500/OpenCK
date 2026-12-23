@@ -76,6 +76,10 @@ public:
     void deleteViewportSelection();
     void loadCellIntoViewport(quint32 cellFormId);
     quint32 loadedCellFormId() const { return mLoadedCellFormId; }
+    bool isNavMeshOverlayBaked() const { return mNavMeshOverlayBaked; }
+    bool isNavMeshOverlayVisible() const { return mNavMeshOverlayVisible; }
+    int navMeshTriangleCount() const { return mNavMeshTriangleCount; }
+    double navMeshWalkableArea() const { return mNavMeshWalkableArea; }
     void editReferenceByDataIndex(int dataIndex);
     void onObjectDroppedIntoCell(quint32 baseFormId, const QString& baseEditorId, const QVector3D& worldPos);
     bool openProjectManifest(const QString& projectJsonPath);
@@ -150,6 +154,7 @@ private slots:
     void on_actionLinkDoors_triggered();
     void on_actionScatterProps_triggered();
     void on_actionPaintRoadPath_triggered();
+    void on_actionBakeNavMesh_triggered();
     void on_actionCells_triggered();
     void on_actionLandscapeEditing_triggered();
     void on_actionObjectPalette_triggered();
@@ -224,6 +229,12 @@ private:
     void updatePieActionState();
     void appendPieConsoleLine(const QString& line);
     quint32 mLoadedCellFormId = 0;
+    bool mNavMeshOverlayBaked = false;
+    bool mNavMeshOverlayVisible = false;
+    quint32 mNavMeshCellFormId = 0;
+    int mNavMeshTriangleCount = 0;
+    double mNavMeshWalkableArea = 0.0;
+    int mNavMeshNpcMarkerCount = 0;
     QString mPendingStartCellEditorId;
     GameProject mActiveProject;
     bool mHasActiveProject = false;

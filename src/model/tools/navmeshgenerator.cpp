@@ -183,14 +183,50 @@ QVector<NavMeshGenerator::NavTriangle> NavMeshGenerator::voxelFilter(
     QVector<bool> hasFloor(gridW * gridH, false);
     QVector<bool> blocked(gridW * gridH, false);
 
+    auto pointInTriangleXZ = [](float px, float pz, const NavTriangle& tri) {
+        const float ax = tri.v0.x(), az = tri.v0.z();
+        const float bx = tri.v1.x(), bz = tri.v1.z();
+        const float cx = tri.v2.x(), cz = tri.v2.z();
+        const float d1 = (px - bx) * (az - bz) - (ax - bx) * (pz - bz);
+        const float d2 = (px - cx) * (bz - cz) - (bx - cx) * (pz - cz);
+        const float d3 = (px - ax) * (cz - az) - (cx - ax) * (pz - az);
+        const bool hasNeg = (d1 < 0.0f) || (d2 < 0.0f) || (d3 < 0.0f);
+        const bool hasPos = (d1 > 0.0f) || (d2 > 0.0f) || (d3 > 0.0f);
+        return !(hasNeg && hasPos);
+    };
+
     for (const auto& tri : triangles) {
         if (!isWalkable(tri)) continue;
         const QVector3D c = centroid(tri);
-        const int idx = cellIndex(c.x(), c.z());
-        if (idx < 0) continue;
-        hasFloor[idx] = true;
         const float top = std::max({tri.v0.y(), tri.v1.y(), tri.v2.y()});
-        if (top > floorY[idx]) floorY[idx] = top;
+        auto markFloor = [&](int idx) {
+            if (idx < 0) return;
+            hasFloor[idx] = true;
+            if (top > floorY[idx]) floorY[idx] = top;
+        };
+        markFloor(cellIndex(c.x(), c.z()));
+        // Also mark every voxel whose center lies inside this walkable triangle:
+        // coarse terrain grids otherwise leave holes between triangle centroids.
+        int triMinX = static_cast<int>(std::floor(
+            std::min({tri.v0.x(), tri.v1.x(), tri.v2.x()}) / cellSize)) - gridMinX;
+        int triMinZ = static_cast<int>(std::floor(
+            std::min({tri.v0.z(), tri.v1.z(), tri.v2.z()}) / cellSize)) - gridMinZ;
+        int triMaxX = static_cast<int>(std::floor(
+            std::max({tri.v0.x(), tri.v1.x(), tri.v2.x()}) / cellSize)) - gridMinX;
+        int triMaxZ = static_cast<int>(std::floor(
+            std::max({tri.v0.z(), tri.v1.z(), tri.v2.z()}) / cellSize)) - gridMinZ;
+        triMinX = std::max(0, triMinX);
+        triMinZ = std::max(0, triMinZ);
+        triMaxX = std::min(gridW - 1, triMaxX);
+        triMaxZ = std::min(gridH - 1, triMaxZ);
+        for (int gz = triMinZ; gz <= triMaxZ; ++gz) {
+            const float pz = (static_cast<float>(gridMinZ + gz) + 0.5f) * cellSize;
+            for (int gx = triMinX; gx <= triMaxX; ++gx) {
+                const float px = (static_cast<float>(gridMinX + gx) + 0.5f) * cellSize;
+                if (pointInTriangleXZ(px, pz, tri))
+                    markFloor(gz * gridW + gx);
+            }
+        }
     }
 
     for (const auto& tri : triangles) {

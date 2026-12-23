@@ -1650,6 +1650,31 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         drawMeshRanges(mesh);
     }
 
+    // Distant terrain LOD ring: skip shadows, render vertex-colored with distance fog.
+    const size_t lodBase = world.models.size();
+    if (!world.lodTerrainTiles.empty() && lodBase < meshes.size()) {
+        mImpl->gl.glUniform1i(mImpl->uLitShadowEnabled, 0);
+        for (size_t i = 0; i < world.lodTerrainTiles.size(); ++i) {
+            const size_t meshIndex = lodBase + i;
+            if (meshIndex >= meshes.size())
+                break;
+            const RenderMesh &mesh = meshes[meshIndex];
+            if (mesh.vao == 0 || mesh.skinned)
+                continue;
+            if (mesh.boundsRadius > 0.0f &&
+                !FrustumIntersectsSphere(mainFrustum, mesh.boundsCenter.x, mesh.boundsCenter.y, mesh.boundsCenter.z,
+                                         mesh.boundsRadius)) {
+                ++mImpl->lastCulledInstances;
+                continue;
+            }
+            const Mat4 model = ModelMatrix({0.0f, 0.0f, 0.0f}, Quat{}, 1.0f);
+            mImpl->gl.glUniformMatrix4fv(mImpl->uLitModel, 1, GL_FALSE, model.m);
+            mImpl->gl.glBindVertexArray(mesh.vao);
+            drawMeshRanges(mesh);
+        }
+        mImpl->gl.glUniform1i(mImpl->uLitShadowEnabled, shadowEnabled ? 1 : 0);
+    }
+
     constexpr size_t kMaxBones = 128;
     for (const SkinnedDraw &draw : skinnedDraws) {
         if (draw.mesh == nullptr || draw.mesh->vao == 0 || !draw.mesh->skinned)

@@ -218,9 +218,10 @@ static const char* overlayVertexShaderSrc = R"(
 static const char* overlayFragmentShaderSrc = R"(
     #version 130
     in vec3 vColor;
+    uniform float uAlpha;
     out vec4 FragColor;
     void main() {
-        FragColor = vec4(vColor, 1.0);
+        FragColor = vec4(vColor, uAlpha);
     }
 )";
 
@@ -246,6 +247,7 @@ void OverlayVBO::draw(QOpenGLShaderProgram* shader, const QMatrix4x4& mvp) {
     if (vertexCount == 0 || !shader) return;
     shader->bind();
     shader->setUniformValue("mvp", mvp);
+    shader->setUniformValue("uAlpha", alpha);
     buffer.bind();
     shader->setAttributeBuffer(0, GL_FLOAT, offsetof(OverlayVertex, position), 3, sizeof(OverlayVertex));
     shader->enableAttributeArray(0);
@@ -1375,7 +1377,22 @@ void NifViewportWidget::setNavmeshData(const QVector<QVector3D>& triangles)
     navmeshTriangles = triangles;
     navmeshEnabled = !triangles.isEmpty();
     m_navmeshVBO.dirty = true;
-    glWidget->update();
+    if (glWidget) glWidget->update();
+}
+
+void NifViewportWidget::setNavmeshOverlayVisible(bool visible)
+{
+    if (navmeshEnabled == visible)
+        return;
+    navmeshEnabled = visible;
+    if (glWidget) glWidget->update();
+}
+
+void NifViewportWidget::setNpcSpawnMarkers(const QVector<QVector3D>& markers)
+{
+    m_npcSpawnMarkers = markers;
+    m_npcSpawnVBO.dirty = true;
+    if (glWidget) glWidget->update();
 }
 
 void NifViewportWidget::setNavmeshTopologyData(const QVector<QVector3D>& vertices,
@@ -1904,6 +1921,8 @@ void NifViewportWidget::clear()
     navmeshDisconnectedFaces.clear();
     mSelectedNavmeshVertex = -1;
     mHighlightedTriangle = -1;
+    navmeshEnabled = false;
+    m_npcSpawnMarkers.clear();
     pathWaypoints.clear();
     cellReferences.clear();
     mSelectedRefIndex = -1;
@@ -1923,6 +1942,7 @@ void NifViewportWidget::clear()
         m_navmeshWaterEdgesVBO.clear();
         m_navmeshVerticesVBO.clear();
         m_navmeshDisconnectedVBO.clear();
+        m_npcSpawnVBO.clear();
         m_pathVBO.clear();
         m_bboxVBO.clear();
         m_gridVBO.clear();
@@ -2930,6 +2950,8 @@ void NifViewportWidget::renderMesh()
     if (navmeshEnabled) {
         glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
         glDisable(GL_DEPTH_TEST);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glEnable(GL_POLYGON_OFFSET_FILL);
         glPolygonOffset(0.0f, 1.0f);
         // 1. Semi-transparent green/blue faces for reachable triangles
@@ -2943,6 +2965,7 @@ void NifViewportWidget::renderMesh()
                     QVector3D col = (triIdx % 2 == 0) ? QVector3D(0.0f, 0.9f, 0.46f) : QVector3D(0.0f, 0.6f, 1.0f);
                     verts.append({navmeshTriangles[i], col});
                 }
+                m_navmeshVBO.alpha = 0.55f;
                 m_navmeshVBO.build(verts, GL_TRIANGLES);
             }
             m_navmeshVBO.draw(m_overlayShader, mvp);
@@ -3038,6 +3061,28 @@ void NifViewportWidget::renderMesh()
             glPointSize(6.0f);
             m_navmeshVerticesVBO.draw(m_overlayShader, mvp);
             glPointSize(1.0f);
+        }
+
+        // 6. Placed NPC spawn point preview markers (cross + vertical post)
+        if (!m_npcSpawnMarkers.isEmpty()) {
+            if (m_npcSpawnVBO.dirty) {
+                QVector<OverlayVertex> verts;
+                verts.reserve(m_npcSpawnMarkers.size() * 6);
+                const QVector3D col(1.0f, 0.22f, 0.86f);
+                for (const QVector3D& p : m_npcSpawnMarkers) {
+                    verts.append({p + QVector3D(-96.0f, 0.0f, 16.0f), col});
+                    verts.append({p + QVector3D(96.0f, 0.0f, 16.0f), col});
+                    verts.append({p + QVector3D(0.0f, -96.0f, 16.0f), col});
+                    verts.append({p + QVector3D(0.0f, 96.0f, 16.0f), col});
+                    verts.append({p + QVector3D(0.0f, 0.0f, 16.0f), col});
+                    verts.append({p + QVector3D(0.0f, 0.0f, 192.0f), col});
+                }
+                m_npcSpawnVBO.alpha = 1.0f;
+                m_npcSpawnVBO.build(verts, GL_LINES);
+            }
+            glLineWidth(2.0f);
+            m_npcSpawnVBO.draw(m_overlayShader, mvp);
+            glLineWidth(1.0f);
         }
 
         glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
