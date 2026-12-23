@@ -1468,7 +1468,7 @@ void EnginePositionToCellGrid(const EsmPlugin &esm, Vec3 enginePosition, int32_t
 
 bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::string &error,
                    const std::string &cellOverride, int32_t cellGridX, int32_t cellGridY,
-                   EsmPlugin *reuseEsm)
+                   EsmPlugin *reuseEsm, const GameWorldLoadOptions *loadOptions)
 {
     error.clear();
     bool reusedEsm = false;
@@ -1524,9 +1524,34 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     } else if (!LoadGameManifest(gameJsonPath, world.manifest, error)) {
         return false;
     }
+    if (loadOptions != nullptr && !loadOptions->dataDirOverride.empty()) {
+        std::error_code dirEc;
+        std::filesystem::path overrideDir = std::filesystem::u8path(loadOptions->dataDirOverride);
+        if (overrideDir.is_relative()) {
+            const std::filesystem::path absoluteDir = std::filesystem::absolute(overrideDir, dirEc);
+            if (!dirEc)
+                overrideDir = absoluteDir;
+        }
+        world.manifest.dataDirPath = overrideDir.lexically_normal().generic_string();
+        if (!directPlugin && !world.manifest.plugin.empty()) {
+            const std::filesystem::path pluginRel = std::filesystem::u8path(world.manifest.plugin);
+            if (!pluginRel.is_absolute()) {
+                std::error_code pluginEc;
+                const std::filesystem::path candidate = overrideDir / pluginRel;
+                if (std::filesystem::is_regular_file(candidate, pluginEc))
+                    world.manifest.pluginPath = candidate.lexically_normal().generic_string();
+            }
+        }
+    }
     LoadBsaArchives(world);
-    if (!reusedEsm && !EsmReader::LoadFile(world.manifest.pluginPath, world.esm, error))
-        return false;
+    if (!reusedEsm) {
+        const std::vector<std::string> noMasters;
+        const std::vector<std::string> &masters =
+            loadOptions != nullptr ? loadOptions->masterPaths : noMasters;
+        if (!EsmReader::LoadWithOverlay(world.manifest.pluginPath, masters, world.manifest.dataDirPath,
+                                        world.esm, error))
+            return false;
+    }
 
     const bool hasGridOverride = cellGridX != std::numeric_limits<int32_t>::min() &&
                                  cellGridY != std::numeric_limits<int32_t>::min();
@@ -1629,6 +1654,15 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         }
     } else {
         FindSpawnPosition(world, spawnPosition);
+    }
+    if (loadOptions != nullptr && loadOptions->hasSpawn) {
+        spawnPosition = loadOptions->spawnPosition;
+        if (loadOptions->groundSnap) {
+            const RayHit floorHit = world.physics.CastRay({spawnPosition.x, spawnPosition.y + 0.25f, spawnPosition.z},
+                                                          {0.0f, -1.0f, 0.0f});
+            if (floorHit.hit && floorHit.normal.y >= 0.5f)
+                spawnPosition = {floorHit.point.x, floorHit.point.y + 0.05f, floorHit.point.z};
+        }
     }
     CharacterSettings character;
     character.position = spawnPosition;

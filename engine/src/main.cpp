@@ -108,6 +108,160 @@ namespace {
         return n;
     }
 
+    struct EngineCliOptions {
+        bool playInEditor = false;
+        bool hasSpawn = false;
+        openck::Vec3 spawn{};
+        bool groundSnap = true;
+        bool hasYaw = false;
+        float yaw = 0.0f;
+        bool hasPitch = false;
+        float pitch = 0.0f;
+        std::string dataDir;
+        std::string exitPoseFile;
+        std::vector<std::string> masterPaths;
+    };
+
+    bool ParseFiniteFloat(const std::string &text, float &out) {
+        const char *begin = text.c_str();
+        while (*begin != '\0' && std::isspace(static_cast<unsigned char>(*begin))) ++begin;
+        if (*begin == '\0') return false;
+        char *end = nullptr;
+        const float value = std::strtof(begin, &end);
+        if (end == begin) return false;
+        while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
+        if (*end != '\0' || !std::isfinite(value)) return false;
+        out = value;
+        return true;
+    }
+
+    bool ParseSpawnArgument(const std::string &text, openck::Vec3 &out, std::string &error) {
+        error.clear();
+        std::string parts[3];
+        size_t partIndex = 0;
+        for (char ch : text) {
+            if (ch == ',') {
+                if (partIndex >= 2) {
+                    error = "invalid --spawn value '" + text + "': expected x,y,z";
+                    return false;
+                }
+                ++partIndex;
+            } else {
+                parts[partIndex].push_back(ch);
+            }
+        }
+        if (partIndex != 2) {
+            error = "invalid --spawn value '" + text + "': expected x,y,z";
+            return false;
+        }
+        float values[3] = {0.0f, 0.0f, 0.0f};
+        for (int i = 0; i < 3; ++i) {
+            if (!ParseFiniteFloat(parts[i], values[i])) {
+                error = "invalid --spawn value '" + text + "': expected 3 finite floats x,y,z";
+                return false;
+            }
+        }
+        out = {values[0], values[1], values[2]};
+        return true;
+    }
+
+    std::string JsonEscape(const std::string &text) {
+        std::string out;
+        out.reserve(text.size() + 8);
+        for (unsigned char ch : text) {
+            switch (ch) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (ch < 0x20u) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(ch));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(ch));
+                }
+            }
+        }
+        return out;
+    }
+
+    bool WriteExitPoseFile(const std::string &path, const std::string &cellEditorId, int32_t gridX, int32_t gridY,
+                           openck::Vec3 position, float yaw, float pitch, std::string &error) {
+        error.clear();
+        if (path.empty()) {
+            error = "exit pose path is empty";
+            return false;
+        }
+        if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z) ||
+            !std::isfinite(yaw) || !std::isfinite(pitch)) {
+            error = "exit pose contains non-finite values";
+            return false;
+        }
+        pitch = std::max(-1.5f, std::min(1.5f, pitch));
+        auto number = [](float value) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.6f", static_cast<double>(value));
+            return std::string(buf);
+        };
+        const std::string json = "{\"cell\":\"" + JsonEscape(cellEditorId) + "\",\"gridX\":" +
+                                 std::to_string(gridX) + ",\"gridY\":" + std::to_string(gridY) +
+                                 ",\"x\":" + number(position.x) + ",\"y\":" + number(position.y) +
+                                 ",\"z\":" + number(position.z) + ",\"yaw\":" + number(yaw) +
+                                 ",\"pitch\":" + number(pitch) + "}";
+        const std::filesystem::path target = std::filesystem::u8path(path);
+        const std::filesystem::path temp = std::filesystem::u8path(path + ".tmp");
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            error = "cannot open exit pose temp file '" + temp.u8string() + "'";
+            return false;
+        }
+        out << json << "\n";
+        out.flush();
+        if (!out) {
+            error = "failed to write exit pose temp file '" + temp.u8string() + "'";
+            out.close();
+            std::error_code removeEc;
+            std::filesystem::remove(temp, removeEc);
+            return false;
+        }
+        out.close();
+#ifdef _WIN32
+        if (!MoveFileExW(temp.wstring().c_str(), target.wstring().c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            const DWORD code = GetLastError();
+            std::error_code removeEc;
+            std::filesystem::remove(temp, removeEc);
+            error = "cannot replace exit pose file '" + path + "' (win32 error " + std::to_string(code) + ")";
+            return false;
+        }
+#else
+        std::error_code renameEc;
+        std::filesystem::rename(temp, target, renameEc);
+        if (renameEc) {
+            std::error_code removeEc;
+            std::filesystem::remove(temp, removeEc);
+            error = "cannot replace exit pose file '" + path + "': " + renameEc.message();
+            return false;
+        }
+#endif
+        return true;
+    }
+
+    void PrintOverlaySummary(const openck::EsmPlugin &esm) {
+        if (esm.masterNames.empty() && esm.overlayObjectsOverridden == 0 && esm.overlayCellsAdded == 0 &&
+            esm.overlayRefsOverridden == 0 && esm.overlayRefsAdded == 0)
+            return;
+        std::printf("overlay: masters=%zu objects_overridden=%zu cells_added=%zu refs_overridden=%zu "
+                    "refs_added=%zu\n",
+                    esm.masterNames.size(), esm.overlayObjectsOverridden, esm.overlayCellsAdded,
+                    esm.overlayRefsOverridden, esm.overlayRefsAdded);
+    }
+
     double WorkingSetMb() {
 #ifdef _WIN32
         PROCESS_MEMORY_COUNTERS counters{};
@@ -188,25 +342,47 @@ namespace {
             std::printf("  ... %zu more error types omitted\n", errors.size() - shown);
     }
 
-    int RunHeadlessLoad(const std::string &gameJson, const std::string &cellOverride) {
+    int RunHeadlessLoad(const std::string &gameJson, const std::string &cellOverride,
+                        const EngineCliOptions &cli) {
         openck::PhysicsWorld::InitializeJolt();
         int exitCode = 0;
         {
             openck::GameWorld world;
             std::string error;
+            openck::GameWorldLoadOptions loadOptions;
+            loadOptions.masterPaths = cli.masterPaths;
+            loadOptions.dataDirOverride = cli.dataDir;
+            loadOptions.hasSpawn = cli.hasSpawn;
+            loadOptions.spawnPosition = cli.spawn;
+            loadOptions.groundSnap = cli.groundSnap;
             std::printf("openck_engine %s --headless-load\n", kEngineVersion);
-            if (!openck::LoadGameWorld(gameJson, world, error, cellOverride)) {
+            if (!openck::LoadGameWorld(gameJson, world, error, cellOverride,
+                                       std::numeric_limits<int32_t>::min(),
+                                       std::numeric_limits<int32_t>::min(), nullptr, &loadOptions)) {
                 std::fprintf(stderr, "openck_engine: headless load failed: %s\n", error.c_str());
                 exitCode = 1;
             } else {
                 std::printf("manifest: title=\"%s\" plugin=\"%s\" dataDir=\"%s\" startCell=\"%s\"\n",
                             world.manifest.title.c_str(), world.manifest.plugin.c_str(),
                             world.manifest.dataDirPath.c_str(), world.manifest.startCell.c_str());
+                PrintOverlaySummary(world.esm);
                 std::printf("esm: objects=%zu cells=%zu refs=%zu\n", world.esm.objects.size(), world.esm.cells.size(),
                             TotalEsmRefs(world.esm));
                 PrintWorldSummary(world);
-                const bool verified = world.directPlugin ? openck::VerifyCellPlayer(world, error)
-                                                         : openck::VerifyGameWorld(world, error);
+                bool verified = false;
+                if (cli.hasSpawn && !cli.groundSnap) {
+                    if (world.cell.instances.empty()) {
+                        error = "cell has no spawned REFR instances";
+                    } else if (!world.player.IsValid()) {
+                        error = "player character is invalid";
+                    } else {
+                        verified = true;
+                    }
+                } else if (world.directPlugin || cli.hasSpawn || cli.playInEditor) {
+                    verified = openck::VerifyCellPlayer(world, error);
+                } else {
+                    verified = openck::VerifyGameWorld(world, error);
+                }
                 if (!verified) {
                     std::fprintf(stderr, "FAIL: %s\n", error.c_str());
                     exitCode = 1;
@@ -216,6 +392,17 @@ namespace {
                                 st.position.y, st.position.z, st.onGround ? 1 : 0);
                     std::printf(world.directPlugin ? "PASS: plugin cell loaded with zero fatal errors\n"
                                                    : "PASS: ESM + NIFs + Jolt collision loaded with zero errors\n");
+                    if (!cli.exitPoseFile.empty()) {
+                        std::string poseError;
+                        const float yaw = cli.hasYaw ? cli.yaw : 0.0f;
+                        const float pitch = std::clamp(cli.hasPitch ? cli.pitch : 0.0f, -1.5f, 1.5f);
+                        if (!WriteExitPoseFile(cli.exitPoseFile, world.cell.editorId, world.cell.gridX,
+                                               world.cell.gridY, st.position, yaw, pitch, poseError)) {
+                            std::fprintf(stderr, "openck_engine: exit pose write failed: %s\n",
+                                         poseError.c_str());
+                            exitCode = 1;
+                        }
+                    }
                 }
             }
             std::printf("memory: working_set_mb=%.1f\n", WorkingSetMb());
@@ -255,18 +442,27 @@ namespace {
     }
 
     int RunGame(const std::string &gameJson, const std::string &cellOverride, const std::string &screenshotPath,
-                float startupHour = std::numeric_limits<float>::quiet_NaN(),
-                const std::string &startupWeather = std::string(), bool autoSmoke = false,
-                const std::string &smokeShotPath = std::string(),
-                const std::string &travelBenchmarkCells = std::string()) {
+                float startupHour, const std::string &startupWeather, bool autoSmoke,
+                const std::string &smokeShotPath, const std::string &travelBenchmarkCells,
+                const EngineCliOptions &cli) {
         openck::PhysicsWorld::InitializeJolt();
         openck::GameSession session;
         std::string error;
-        if (!session.Initialize(gameJson, &error, cellOverride)) {
+        openck::GameWorldLoadOptions worldOptions;
+        worldOptions.masterPaths = cli.masterPaths;
+        worldOptions.dataDirOverride = cli.dataDir;
+        worldOptions.hasSpawn = cli.hasSpawn;
+        worldOptions.spawnPosition = cli.spawn;
+        worldOptions.groundSnap = cli.groundSnap;
+        if (!session.Initialize(gameJson, &error, cellOverride, &worldOptions)) {
             std::fprintf(stderr, "openck_engine: load failed: %s\n", error.c_str());
             openck::PhysicsWorld::ShutdownJolt();
             return 1;
         }
+        worldOptions.hasSpawn = false;
+        if (cli.hasYaw || cli.hasPitch)
+            session.SetPlayerAim(cli.hasYaw ? cli.yaw : session.PlayerYaw(),
+                                 cli.hasPitch ? cli.pitch : session.PlayerPitch());
         session.SetFastScriptTimers(autoSmoke);
         if (std::isfinite(startupHour))
             session.SetGameHour(startupHour);
@@ -963,7 +1159,7 @@ namespace {
                 };
                 if (!cellMatches(session.World().cell.editorId, cells.front())) {
                     error.clear();
-                    if (!session.Initialize(gameJson, &error, cells.front())) {
+                    if (!session.Initialize(gameJson, &error, cells.front(), &worldOptions)) {
                         std::fprintf(stderr, "openck_engine: benchmark cell '%s' load failed: %s\n",
                                      cells.front().c_str(), error.c_str());
                         break;
@@ -1002,7 +1198,7 @@ namespace {
                                 static_cast<unsigned long long>(renderer.EvictedTextureCount()), unloadedWs);
                     std::fflush(stdout);
                     error.clear();
-                    if (!session.Initialize(gameJson, &error, cells[i + 1])) {
+                    if (!session.Initialize(gameJson, &error, cells[i + 1], &worldOptions)) {
                         std::fprintf(stderr, "openck_engine: benchmark cell '%s' load failed: %s\n",
                                      cells[i + 1].c_str(), error.c_str());
                         benchmarkOk = false;
@@ -1154,7 +1350,7 @@ namespace {
                         renderer.GlRendererName().c_str());
 
             enum class UiState { Title, Playing, Paused };
-            UiState uiState = UiState::Title;
+            UiState uiState = cli.playInEditor ? UiState::Playing : UiState::Title;
             float yaw = session.PlayerYaw();
             float pitch = session.PlayerPitch();
             float sensitivity = 1.0f;
@@ -1239,6 +1435,8 @@ namespace {
                 std::printf("mouse capture: mode=%s\n", relativeMouse ? "relative" : "poll");
                 std::fflush(stdout);
             };
+            if (uiState == UiState::Playing && !uiBlocksCapture())
+                setMouseCapture(true);
 
             auto loadGameFromPath = [&](const std::string &path, bool enterPlaying) -> bool {
                 std::string loadError;
@@ -3129,6 +3327,16 @@ namespace {
             exitCode = smokeOk ? 0 : 1;
         }
 
+        if (!cli.exitPoseFile.empty() && exitCode == 0 && session.IsInitialized()) {
+            std::string poseError;
+            if (!WriteExitPoseFile(cli.exitPoseFile, session.CellEditorId(), session.World().cell.gridX,
+                                   session.World().cell.gridY, session.PlayerPosition(), session.PlayerYaw(),
+                                   session.PlayerPitch(), poseError)) {
+                std::fprintf(stderr, "openck_engine: exit pose write failed: %s\n", poseError.c_str());
+                exitCode = 1;
+            }
+        }
+
         cleanup();
         return exitCode;
     }
@@ -3143,7 +3351,8 @@ namespace {
                  lower.compare(lower.size() - 4, 4, ".esl") == 0));
     }
 
-    bool CheckOwnershipForTarget(const std::string &targetPath, std::string &blockReason) {
+    bool CheckOwnershipForTarget(const std::string &targetPath, const std::vector<std::string> &masterPaths,
+                                 const std::string &dataDir, std::string &blockReason) {
         std::string pluginPath = targetPath;
         if (!PathEndsWithPluginExtension(targetPath)) {
             openck::GameManifest manifest;
@@ -3153,11 +3362,76 @@ namespace {
             pluginPath = manifest.pluginPath;
             if (pluginPath.empty())
                 return true;
+            if (!dataDir.empty() && !manifest.plugin.empty()) {
+                const std::filesystem::path pluginRel = std::filesystem::u8path(manifest.plugin);
+                if (!pluginRel.is_absolute()) {
+                    std::error_code ec;
+                    const std::filesystem::path candidate = std::filesystem::u8path(dataDir) / pluginRel;
+                    if (std::filesystem::is_regular_file(candidate, ec))
+                        pluginPath = candidate.lexically_normal().generic_string();
+                }
+            }
         }
-        const openck::OwnershipResult check = openck::OwnershipGuard::VerifyExecutionAllowed(pluginPath);
-        if (!check.allowed) {
-            blockReason = check.reason;
+        auto verify = [&](const std::string &path) -> bool {
+            if (path.empty())
+                return true;
+            const openck::OwnershipResult check = openck::OwnershipGuard::VerifyExecutionAllowed(path);
+            if (!check.allowed) {
+                blockReason = check.reason;
+                return false;
+            }
+            return true;
+        };
+        if (!verify(pluginPath))
             return false;
+        for (const std::string &masterPath : masterPaths) {
+            if (!verify(masterPath))
+                return false;
+        }
+        const openck::OwnershipInspection inspection = openck::OwnershipGuard::InspectPluginDependencies(pluginPath);
+        if (inspection.readable && !inspection.masterNames.empty()) {
+            std::vector<std::filesystem::path> searchDirs;
+            if (!dataDir.empty())
+                searchDirs.push_back(std::filesystem::u8path(dataDir));
+            const std::filesystem::path pluginDir = std::filesystem::u8path(pluginPath).parent_path();
+            if (!pluginDir.empty())
+                searchDirs.push_back(pluginDir);
+            for (const std::string &masterName : inspection.masterNames) {
+                std::string lowerTarget = masterName;
+                for (char &ch : lowerTarget)
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                bool resolved = false;
+                for (const std::filesystem::path &dir : searchDirs) {
+                    std::error_code ec;
+                    const std::filesystem::path direct = dir / std::filesystem::u8path(masterName);
+                    if (std::filesystem::is_regular_file(direct, ec)) {
+                        if (!verify(direct.generic_string()))
+                            return false;
+                        resolved = true;
+                        break;
+                    }
+                    std::filesystem::directory_iterator it(dir, ec);
+                    if (ec)
+                        continue;
+                    for (const std::filesystem::directory_iterator end; it != end; it.increment(ec)) {
+                        if (ec)
+                            break;
+                        if (!it->is_regular_file(ec))
+                            continue;
+                        std::string fileName = it->path().filename().u8string();
+                        for (char &ch : fileName)
+                            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        if (fileName == lowerTarget) {
+                            if (!verify(it->path().generic_string()))
+                                return false;
+                            resolved = true;
+                            break;
+                        }
+                    }
+                    if (resolved)
+                        break;
+                }
+            }
         }
         return true;
     }
@@ -3168,6 +3442,14 @@ namespace {
                      "  --game <path/to/game.json|plugin.esm>  run the cell in an OpenGL window\n"
                      "  --headless-load <game.json|plugin.esm> load ESM + NIFs + Jolt collision and verify\n"
                      "  --cell <editorId>                override start cell\n"
+                     "  --play-in-editor                 skip title and enter gameplay immediately\n"
+                     "  --spawn <x,y,z>                  PIE spawn position in engine metres\n"
+                     "  --no-ground-snap                 keep the exact --spawn pose without floor snapping\n"
+                     "  --yaw <rad>                      initial PIE yaw in radians\n"
+                     "  --pitch <rad>                    initial PIE pitch in radians (clamped +/-1.5)\n"
+                     "  --data-dir <path>                override asset, BSA, loose-file and MAST lookup directory\n"
+                     "  --master <path>                  master plugin for an overlay .esp (repeatable)\n"
+                     "  --exit-pose-file <path>          atomically write PIE exit pose JSON on clean quit\n"
                      "  --screenshot <file.ppm>          capture one rendered frame and exit\n"
                      "  --travel-benchmark <cellA,cellB,...>  load/unload cells in one GL session and report memory\n"
                      "  --auto-smoke [--smoke-shot <file.ppm>]  run scripted interactive UI smoke test and exit\n"
@@ -3187,6 +3469,7 @@ int main(int argc, char **argv) {
     std::string smokeShotPath;
     bool wantHeadlessTicks = false;
     int ticks = 0;
+    EngineCliOptions cli;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--version") {
@@ -3230,6 +3513,62 @@ int main(int argc, char **argv) {
             autoSmoke = true;
         } else if (arg == "--smoke-shot" && i + 1 < argc) {
             smokeShotPath = argv[++i];
+        } else if (arg == "--play-in-editor") {
+            cli.playInEditor = true;
+        } else if (arg == "--no-ground-snap") {
+            cli.groundSnap = false;
+        } else if (arg == "--spawn") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--spawn requires x,y,z\n");
+                return 2;
+            }
+            const std::string value = argv[++i];
+            std::string spawnError;
+            if (!ParseSpawnArgument(value, cli.spawn, spawnError)) {
+                std::fprintf(stderr, "%s\n", spawnError.c_str());
+                return 2;
+            }
+            cli.hasSpawn = true;
+        } else if (arg == "--yaw") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--yaw requires a value\n");
+                return 2;
+            }
+            const std::string value = argv[++i];
+            if (!ParseFiniteFloat(value, cli.yaw)) {
+                std::fprintf(stderr, "invalid --yaw value '%s': expected a finite number\n", value.c_str());
+                return 2;
+            }
+            cli.hasYaw = true;
+        } else if (arg == "--pitch") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--pitch requires a value\n");
+                return 2;
+            }
+            const std::string value = argv[++i];
+            if (!ParseFiniteFloat(value, cli.pitch)) {
+                std::fprintf(stderr, "invalid --pitch value '%s': expected a finite number\n", value.c_str());
+                return 2;
+            }
+            cli.hasPitch = true;
+        } else if (arg == "--data-dir") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--data-dir requires a path\n");
+                return 2;
+            }
+            cli.dataDir = argv[++i];
+        } else if (arg == "--exit-pose-file") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--exit-pose-file requires a path\n");
+                return 2;
+            }
+            cli.exitPoseFile = argv[++i];
+        } else if (arg == "--master") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--master requires a path\n");
+                return 2;
+            }
+            cli.masterPaths.push_back(argv[++i]);
         } else if (!arg.empty() && arg[0] != '-' && gamePath.empty()) {
             gamePath = arg;
         } else {
@@ -3243,16 +3582,16 @@ int main(int argc, char **argv) {
             return 2;
         }
         std::string blockReason;
-        if (!CheckOwnershipForTarget(headlessLoadPath, blockReason)) {
+        if (!CheckOwnershipForTarget(headlessLoadPath, cli.masterPaths, cli.dataDir, blockReason)) {
             std::fprintf(stderr, "Ownership verification failed: %s\n", blockReason.c_str());
             return 2;
         }
-        return RunHeadlessLoad(headlessLoadPath, cellOverride);
+        return RunHeadlessLoad(headlessLoadPath, cellOverride, cli);
     }
     if (wantHeadlessTicks) return RunHeadless(ticks);
     if (!gamePath.empty()) {
         std::string blockReason;
-        if (!CheckOwnershipForTarget(gamePath, blockReason)) {
+        if (!CheckOwnershipForTarget(gamePath, cli.masterPaths, cli.dataDir, blockReason)) {
             std::fprintf(stderr, "Ownership verification failed: %s\n", blockReason.c_str());
             return 2;
         }
@@ -3269,7 +3608,7 @@ int main(int argc, char **argv) {
 #endif
         }
         return RunGame(gamePath, cellOverride, screenshotPath, startupHour, startupWeather, autoSmoke, smokeShotPath,
-                       travelBenchmarkCells);
+                       travelBenchmarkCells, cli);
     }
     PrintUsage();
     return 2;

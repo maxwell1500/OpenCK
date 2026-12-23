@@ -433,7 +433,8 @@ void OrderDialogueInfos(std::vector<EsmDialogueInfo> &infos)
     infos = std::move(ordered);
 }
 
-bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &error, bool indexLandByOffset)
+bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &error, bool indexLandByOffset,
+               bool requireCells = true)
 {
     if (size < 16 || std::memcmp(data, "TES3", 4) != 0)
         return Fail(error, "not a TES3 plugin (missing TES3 header)");
@@ -1279,7 +1280,7 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                 OrderDialogueInfos(dialogue.infos);
         }
     }
-    if (out.cells.empty())
+    if (out.cells.empty() && requireCells)
         return Fail(error, "ESM contains no CELL records");
     return true;
 }
@@ -2525,6 +2526,407 @@ public:
     }
 };
 
+bool LoadPluginFile(const std::string &path, EsmPlugin &out, std::string &error, bool requireCells)
+{
+    out = EsmPlugin{};
+    error.clear();
+    std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
+    if (!file)
+        return Fail(error, "cannot open ESM '" + path + "'");
+    file.seekg(0, std::ios::end);
+    const std::streamoff length = file.tellg();
+    if (length <= 0)
+        return Fail(error, "ESM '" + path + "' has an invalid size");
+    file.seekg(0, std::ios::beg);
+    std::array<uint8_t, 24> header{};
+    if (!file.read(reinterpret_cast<char *>(header.data()), header.size()))
+        return Fail(error, "failed to read ESM header '" + path + "'");
+    const uint32_t dataSize = LeU32(header.data() + 4);
+    const uint64_t firstGroup = 24ull + dataSize;
+    const bool tes3 = std::memcmp(header.data(), "TES3", 4) == 0;
+    if (!tes3) {
+        if (std::memcmp(header.data(), "TES4", 4) != 0)
+            return Fail(error, "not a TES3 or TES4 plugin '" + path + "'");
+        if (firstGroup > static_cast<uint64_t>(length))
+            return Fail(error, "truncated TES4 header in '" + path + "'");
+    }
+    if (tes3) {
+        std::vector<uint8_t> bytes(static_cast<size_t>(length));
+        file.seekg(0, std::ios::beg);
+        if (!file.read(reinterpret_cast<char *>(bytes.data()), length))
+            return Fail(error, "failed to read ESM '" + path + "'");
+        if (!ParseTes3(bytes.data(), bytes.size(), out, error, true, requireCells)) {
+            error = path + ": " + error;
+            return false;
+        }
+    } else {
+        DiskParser parser(path, out, (LeU32(header.data() + 8) & 0x80u) != 0);
+        if (!parser.Run(firstGroup, static_cast<uint64_t>(length), error)) {
+            error = path + ": " + error;
+            return false;
+        }
+        out.format = EsmPlugin::Tes4Tes5;
+        if (requireCells && out.cells.empty()) {
+            error = path + ": ESM contains no CELL records";
+            return false;
+        }
+        FinalizeTes4LandTexturePaths(out);
+        FinalizeTes4ReferenceIndex(out);
+    }
+    out.sourcePath = path;
+    return true;
+}
+
+std::string MasterBaseName(const std::string &raw)
+{
+    size_t end = raw.size();
+    while (end > 0 && (raw[end - 1] == '\0' || raw[end - 1] == '\r' || raw[end - 1] == '\n' ||
+                       raw[end - 1] == ' ' || raw[end - 1] == '\t'))
+        --end;
+    std::string name = raw.substr(0, end);
+    std::replace(name.begin(), name.end(), '\\', '/');
+    const size_t slash = name.find_last_of('/');
+    if (slash != std::string::npos)
+        name = name.substr(slash + 1);
+    return name;
+}
+
+bool ReadMasterNamesFromFile(const std::string &path, std::vector<std::string> &out, std::string &error)
+{
+    out.clear();
+    error.clear();
+    std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
+    if (!file)
+        return Fail(error, "cannot open plugin '" + path + "'");
+    file.seekg(0, std::ios::end);
+    const std::streamoff length = file.tellg();
+    if (length < 16)
+        return Fail(error, "plugin '" + path + "' is too small to contain a header");
+    file.seekg(0, std::ios::beg);
+    std::array<uint8_t, 24> header{};
+    file.read(reinterpret_cast<char *>(header.data()), header.size());
+    const size_t headerRead = static_cast<size_t>(file.gcount());
+    const bool tes3 = headerRead >= 16 && std::memcmp(header.data(), "TES3", 4) == 0;
+    const bool tes4 = headerRead >= 24 && std::memcmp(header.data(), "TES4", 4) == 0;
+    if (!tes3 && !tes4)
+        return Fail(error, "plugin '" + path + "' does not start with a TES3 or TES4 header");
+    uint64_t payloadOffset = 0;
+    uint64_t payloadSize = 0;
+    if (tes3) {
+        payloadOffset = 16;
+        payloadSize = LeU32(header.data() + 4);
+    } else {
+        payloadOffset = 24;
+        payloadSize = LeU32(header.data() + 4);
+    }
+    constexpr uint64_t kMaxHeaderBytes = 64ull * 1024ull * 1024ull;
+    if (payloadSize > kMaxHeaderBytes || payloadOffset + payloadSize > static_cast<uint64_t>(length))
+        return Fail(error, "plugin '" + path + "' has an invalid header size");
+    std::vector<uint8_t> payload(static_cast<size_t>(payloadSize));
+    file.seekg(static_cast<std::streamoff>(payloadOffset), std::ios::beg);
+    if (payloadSize > 0 && !file.read(reinterpret_cast<char *>(payload.data()),
+                                       static_cast<std::streamsize>(payloadSize)))
+        return Fail(error, "failed to read plugin header '" + path + "'");
+    size_t pos = 0;
+    auto readSubHeader = [&](std::string &tag, uint32_t &size) -> bool {
+        if (tes3) {
+            if (pos + 8 > payload.size())
+                return false;
+            tag.assign(reinterpret_cast<const char *>(payload.data() + pos), 4);
+            size = LeU32(payload.data() + pos + 4);
+            pos += 8;
+        } else {
+            if (pos + 6 > payload.size())
+                return false;
+            tag.assign(reinterpret_cast<const char *>(payload.data() + pos), 4);
+            size = LeU16(payload.data() + pos + 4);
+            pos += 6;
+            if (tag == "XXXX") {
+                if (size != 4 || pos + 4 > payload.size())
+                    return false;
+                size = LeU32(payload.data() + pos);
+                pos += 4;
+                if (pos + 6 > payload.size())
+                    return false;
+                tag.assign(reinterpret_cast<const char *>(payload.data() + pos), 4);
+                const uint16_t zeroSize = LeU16(payload.data() + pos + 4);
+                if (zeroSize != 0)
+                    return false;
+                pos += 6;
+            }
+        }
+        if (size_t(size) > payload.size() - pos)
+            return false;
+        return true;
+    };
+    std::string tag;
+    uint32_t subSize = 0;
+    while (payload.size() - pos >= (tes3 ? 8u : 6u)) {
+        if (!readSubHeader(tag, subSize))
+            return Fail(error, "malformed header subrecords in '" + path + "'");
+        if (tag == "MAST") {
+            const std::string name = MasterBaseName(ZString(payload.data() + pos, subSize));
+            if (!name.empty())
+                out.push_back(name);
+        }
+        pos += subSize;
+    }
+    if (pos != payload.size())
+        return Fail(error, "trailing bytes in plugin header '" + path + "'");
+    return true;
+}
+
+void RebuildOverlayIndices(EsmPlugin &plugin)
+{
+    plugin.objectIndex.clear();
+    plugin.objectEditorIndex.clear();
+    for (size_t i = 0; i < plugin.objects.size(); ++i) {
+        const EsmObject &obj = plugin.objects[i];
+        if (obj.formId != 0)
+            plugin.objectIndex[obj.formId] = i;
+        if (!obj.editorId.empty() && obj.type != "PGRD")
+            plugin.objectEditorIndex.emplace(LowerAscii(obj.editorId), i);
+    }
+    plugin.cellIndex.clear();
+    for (size_t i = 0; i < plugin.cells.size(); ++i) {
+        if (plugin.cells[i].formId != 0)
+            plugin.cellIndex[plugin.cells[i].formId] = i;
+    }
+    plugin.refIndex.clear();
+    for (size_t ci = 0; ci < plugin.cells.size(); ++ci) {
+        const std::vector<EsmRef> &refs = plugin.cells[ci].refs;
+        for (size_t ri = 0; ri < refs.size(); ++ri) {
+            if (refs[ri].formId != 0)
+                plugin.refIndex[refs[ri].formId] = std::make_pair(ci, ri);
+        }
+    }
+}
+
+bool ApplyOverlayImpl(EsmPlugin &base, const EsmPlugin &patch, std::string &error)
+{
+    if (patch.format == EsmPlugin::Unknown)
+        return Fail(error, "overlay plugin has no TES3/TES4 format");
+    if (base.format == EsmPlugin::Unknown)
+        return Fail(error, "overlay master has no TES3/TES4 format");
+    if (base.format != patch.format)
+        return Fail(error, "overlay plugin format does not match its master");
+
+    if (base.format == EsmPlugin::Tes3) {
+        uint32_t nextObjectFormId = 0x80000000u;
+        for (const EsmObject &obj : base.objects) {
+            if (obj.formId >= nextObjectFormId)
+                nextObjectFormId = obj.formId + 1u;
+        }
+        uint32_t nextCellFormId = 0x40000000u;
+        for (const EsmCell &cell : base.cells) {
+            if (cell.formId >= nextCellFormId)
+                nextCellFormId = cell.formId + 1u;
+        }
+        uint32_t nextRefFormId = 0x20000000u;
+        for (const EsmCell &cell : base.cells) {
+            for (const EsmRef &ref : cell.refs) {
+                if (ref.formId >= nextRefFormId)
+                    nextRefFormId = ref.formId + 1u;
+            }
+        }
+
+        for (const EsmObject &src : patch.objects) {
+            size_t found = base.objects.size();
+            if (!src.editorId.empty()) {
+                const std::string key = LowerAscii(src.editorId);
+                for (size_t i = 0; i < base.objects.size(); ++i) {
+                    if (LowerAscii(base.objects[i].editorId) == key) {
+                        found = i;
+                        break;
+                    }
+                }
+            }
+            if (found < base.objects.size()) {
+                const uint32_t keepFormId = base.objects[found].formId;
+                base.objects[found] = src;
+                base.objects[found].formId = keepFormId;
+                ++base.overlayObjectsOverridden;
+            } else {
+                EsmObject copy = src;
+                copy.formId = nextObjectFormId++;
+                base.objects.push_back(std::move(copy));
+            }
+        }
+
+        for (const EsmCell &src : patch.cells) {
+            size_t found = base.cells.size();
+            if (!src.editorId.empty()) {
+                const std::string key = LowerAscii(src.editorId);
+                for (size_t i = 0; i < base.cells.size(); ++i) {
+                    if (LowerAscii(base.cells[i].editorId) == key) {
+                        found = i;
+                        break;
+                    }
+                }
+            }
+            if (found >= base.cells.size()) {
+                EsmCell copy = src;
+                copy.formId = nextCellFormId++;
+                for (EsmRef &ref : copy.refs)
+                    ref.formId = nextRefFormId++;
+                base.cells.push_back(std::move(copy));
+                ++base.overlayCellsAdded;
+                continue;
+            }
+            EsmCell &dst = base.cells[found];
+            const uint32_t keepCellFormId = dst.formId;
+            std::vector<EsmRef> existing = std::move(dst.refs);
+            dst = src;
+            dst.formId = keepCellFormId;
+            dst.refs = std::move(existing);
+            for (const EsmRef &patchRef : src.refs) {
+                size_t refFound = dst.refs.size();
+                if (!patchRef.editorId.empty()) {
+                    const std::string refKey = LowerAscii(patchRef.editorId);
+                    for (size_t i = 0; i < dst.refs.size(); ++i) {
+                        if (LowerAscii(dst.refs[i].editorId) == refKey) {
+                            refFound = i;
+                            break;
+                        }
+                    }
+                }
+                if (refFound < dst.refs.size()) {
+                    const uint32_t keepRefFormId = dst.refs[refFound].formId;
+                    dst.refs[refFound] = patchRef;
+                    dst.refs[refFound].formId = keepRefFormId;
+                    ++base.overlayRefsOverridden;
+                } else {
+                    EsmRef copy = patchRef;
+                    copy.formId = nextRefFormId++;
+                    dst.refs.push_back(std::move(copy));
+                    ++base.overlayRefsAdded;
+                }
+            }
+        }
+
+        RebuildOverlayIndices(base);
+        std::unordered_map<std::string, uint32_t> objectByEditor;
+        for (const EsmObject &obj : base.objects) {
+            if (!obj.editorId.empty())
+                objectByEditor.emplace(LowerAscii(obj.editorId), obj.formId);
+        }
+        for (EsmCell &cell : base.cells) {
+            for (EsmRef &ref : cell.refs) {
+                if (ref.baseEditorId.empty())
+                    continue;
+                const auto it = objectByEditor.find(LowerAscii(ref.baseEditorId));
+                if (it != objectByEditor.end())
+                    ref.baseFormId = it->second;
+            }
+        }
+    } else {
+        for (const EsmObject &src : patch.objects) {
+            size_t found = base.objects.size();
+            for (size_t i = 0; i < base.objects.size(); ++i) {
+                if (base.objects[i].formId == src.formId) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found < base.objects.size()) {
+                base.objects[found] = src;
+                ++base.overlayObjectsOverridden;
+            } else {
+                base.objects.push_back(src);
+            }
+        }
+
+        for (const EsmWorldspace &src : patch.worldspaces) {
+            bool replaced = false;
+            for (EsmWorldspace &dst : base.worldspaces) {
+                if (dst.formId == src.formId) {
+                    dst = src;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced)
+                base.worldspaces.push_back(src);
+        }
+
+        std::unordered_map<uint32_t, std::pair<size_t, size_t>> refPositions;
+        for (size_t ci = 0; ci < base.cells.size(); ++ci) {
+            for (size_t ri = 0; ri < base.cells[ci].refs.size(); ++ri) {
+                const uint32_t formId = base.cells[ci].refs[ri].formId;
+                if (formId != 0)
+                    refPositions[formId] = std::make_pair(ci, ri);
+            }
+        }
+
+        for (const EsmCell &srcCell : patch.cells) {
+            size_t destCellIndex = base.cells.size();
+            for (size_t ci = 0; ci < base.cells.size(); ++ci) {
+                if (base.cells[ci].formId == srcCell.formId) {
+                    destCellIndex = ci;
+                    break;
+                }
+            }
+            if (destCellIndex < base.cells.size()) {
+                EsmCell &dst = base.cells[destCellIndex];
+                std::vector<EsmRef> keepRefs = std::move(dst.refs);
+                const uint32_t keepFormId = dst.formId;
+                dst = srcCell;
+                dst.formId = keepFormId;
+                dst.refs = std::move(keepRefs);
+            } else {
+                EsmCell newCell = srcCell;
+                newCell.refs.clear();
+                base.cells.push_back(std::move(newCell));
+                destCellIndex = base.cells.size() - 1;
+                ++base.overlayCellsAdded;
+            }
+            for (const EsmRef &srcRef : srcCell.refs) {
+                const auto existing = refPositions.find(srcRef.formId);
+                if (existing != refPositions.end()) {
+                    const size_t ci = existing->second.first;
+                    const size_t ri = existing->second.second;
+                    if (ci < base.cells.size() && ri < base.cells[ci].refs.size()) {
+                        EsmRef replacement = srcRef;
+                        replacement.cellFormId = base.cells[ci].formId;
+                        base.cells[ci].refs[ri] = std::move(replacement);
+                        ++base.overlayRefsOverridden;
+                        continue;
+                    }
+                }
+                EsmRef copy = srcRef;
+                copy.cellFormId = base.cells[destCellIndex].formId;
+                const size_t newIndex = base.cells[destCellIndex].refs.size();
+                base.cells[destCellIndex].refs.push_back(std::move(copy));
+                if (srcRef.formId != 0)
+                    refPositions[srcRef.formId] = std::make_pair(destCellIndex, newIndex);
+                ++base.overlayRefsAdded;
+            }
+        }
+        RebuildOverlayIndices(base);
+    }
+    return true;
+}
+
+std::string FindFileInDirectory(const std::string &dir, const std::string &name)
+{
+    if (dir.empty() || name.empty())
+        return {};
+    std::error_code ec;
+    const std::filesystem::path base = std::filesystem::u8path(dir);
+    const std::filesystem::path direct = base / std::filesystem::u8path(name);
+    if (std::filesystem::is_regular_file(direct, ec))
+        return direct.lexically_normal().generic_string();
+    const std::string target = LowerAscii(name);
+    std::filesystem::directory_iterator it(base, ec);
+    for (const std::filesystem::directory_iterator end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec))
+            continue;
+        if (LowerAscii(it->path().filename().u8string()) == target)
+            return it->path().lexically_normal().generic_string();
+    }
+    return {};
+}
+
 } // namespace
 
 const EsmObject *EsmPlugin::FindObject(uint32_t formId) const
@@ -3349,55 +3751,97 @@ bool EsmReader::Parse(const uint8_t *data, size_t size, EsmPlugin &out, std::str
     return true;
 }
 
-bool EsmReader::LoadFile(const std::string &path, EsmPlugin &out, std::string &error)
+bool EsmReader::ReadMasterNames(const std::string &path, std::vector<std::string> &out, std::string &error)
+{
+    return ReadMasterNamesFromFile(path, out, error);
+}
+
+bool EsmReader::ApplyOverlay(EsmPlugin &base, const EsmPlugin &patch, std::string &error)
+{
+    error.clear();
+    return ApplyOverlayImpl(base, patch, error);
+}
+
+bool EsmReader::LoadWithOverlay(const std::string &path, const std::vector<std::string> &explicitMasterPaths,
+                                const std::string &searchDir, EsmPlugin &out, std::string &error)
 {
     out = EsmPlugin{};
     error.clear();
-    std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
-    if (!file)
-        return Fail(error, "cannot open ESM '" + path + "'");
-    file.seekg(0, std::ios::end);
-    const std::streamoff length = file.tellg();
-    if (length <= 0)
-        return Fail(error, "ESM '" + path + "' has an invalid size");
-    file.seekg(0, std::ios::beg);
-    std::array<uint8_t, 24> header{};
-    if (!file.read(reinterpret_cast<char *>(header.data()), header.size()))
-        return Fail(error, "failed to read ESM header '" + path + "'");
-    const uint32_t dataSize = LeU32(header.data() + 4);
-    const uint64_t firstGroup = 24ull + dataSize;
-    const bool tes3 = std::memcmp(header.data(), "TES3", 4) == 0;
-    if (!tes3) {
-        if (std::memcmp(header.data(), "TES4", 4) != 0)
-            return Fail(error, "not a TES3 or TES4 plugin '" + path + "'");
-        if (firstGroup > static_cast<uint64_t>(length))
-            return Fail(error, "truncated TES4 header in '" + path + "'");
+    std::vector<std::string> masterNames;
+    if (!ReadMasterNamesFromFile(path, masterNames, error))
+        return false;
+    std::string pluginDir = std::filesystem::u8path(path).parent_path().lexically_normal().generic_string();
+    std::vector<std::string> resolvedMasters;
+    std::vector<bool> explicitUsed(explicitMasterPaths.size(), false);
+    auto baseNameLower = [](const std::string &p) { return LowerAscii(MasterBaseName(p)); };
+    for (const std::string &rawMaster : masterNames) {
+        const std::string name = MasterBaseName(rawMaster);
+        if (name.empty())
+            continue;
+        const std::string lowerName = LowerAscii(name);
+        std::string found;
+        for (size_t i = 0; i < explicitMasterPaths.size(); ++i) {
+            if (!explicitMasterPaths[i].empty() && baseNameLower(explicitMasterPaths[i]) == lowerName) {
+                found = explicitMasterPaths[i];
+                explicitUsed[i] = true;
+                break;
+            }
+        }
+        if (found.empty())
+            found = FindFileInDirectory(searchDir, name);
+        if (found.empty())
+            found = FindFileInDirectory(pluginDir, name);
+        if (found.empty()) {
+            for (size_t i = 0; i < explicitMasterPaths.size(); ++i) {
+                if (!explicitUsed[i] && !explicitMasterPaths[i].empty()) {
+                    found = explicitMasterPaths[i];
+                    explicitUsed[i] = true;
+                    break;
+                }
+            }
+        }
+        if (found.empty()) {
+            error = "master '" + name + "' required by '" + path + "' was not found";
+            return false;
+        }
+        resolvedMasters.push_back(found);
     }
-    if (tes3) {
-        std::vector<uint8_t> bytes(static_cast<size_t>(length));
-        file.seekg(0, std::ios::beg);
-        if (!file.read(reinterpret_cast<char *>(bytes.data()), length))
-            return Fail(error, "failed to read ESM '" + path + "'");
-        if (!ParseTes3(bytes.data(), bytes.size(), out, error, true)) {
-            error = path + ": " + error;
-            return false;
+    if (masterNames.empty()) {
+        for (const std::string &masterPath : explicitMasterPaths) {
+            if (!masterPath.empty())
+                resolvedMasters.push_back(masterPath);
         }
-    } else {
-        DiskParser parser(path, out, (LeU32(header.data() + 8) & 0x80u) != 0);
-        if (!parser.Run(firstGroup, static_cast<uint64_t>(length), error)) {
-            error = path + ": " + error;
-            return false;
-        }
-        out.format = EsmPlugin::Tes4Tes5;
-        if (out.cells.empty()) {
-            error = path + ": ESM contains no CELL records";
-            return false;
-        }
-        FinalizeTes4LandTexturePaths(out);
-        FinalizeTes4ReferenceIndex(out);
     }
-    out.sourcePath = path;
+    if (resolvedMasters.empty())
+        return LoadPluginFile(path, out, error, true);
+
+    EsmPlugin merged;
+    if (!LoadPluginFile(resolvedMasters.front(), merged, error, true)) {
+        error = "master '" + resolvedMasters.front() + "': " + error;
+        return false;
+    }
+    for (size_t i = 1; i < resolvedMasters.size(); ++i) {
+        EsmPlugin extra;
+        if (!LoadPluginFile(resolvedMasters[i], extra, error, true)) {
+            error = "master '" + resolvedMasters[i] + "': " + error;
+            return false;
+        }
+        if (!ApplyOverlayImpl(merged, extra, error))
+            return false;
+    }
+    EsmPlugin patch;
+    if (!LoadPluginFile(path, patch, error, false))
+        return false;
+    if (!ApplyOverlayImpl(merged, patch, error))
+        return false;
+    merged.masterNames = masterNames;
+    out = std::move(merged);
     return true;
+}
+
+bool EsmReader::LoadFile(const std::string &path, EsmPlugin &out, std::string &error)
+{
+    return LoadPluginFile(path, out, error, true);
 }
 
 } // namespace openck

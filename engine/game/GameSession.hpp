@@ -148,7 +148,8 @@ public:
 
     // PhysicsWorld::InitializeJolt() must be called before Initialize().
     bool Initialize(const std::string &gameJsonPath, std::string *error = nullptr,
-                    const std::string &cellOverride = std::string());
+                    const std::string &cellOverride = std::string(),
+                    const GameWorldLoadOptions *loadOptions = nullptr);
     bool IsInitialized() const;
 
     GameWorld &World();

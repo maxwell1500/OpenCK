@@ -1195,6 +1195,7 @@ float NpcBaseAttributeValue(const NpcEntry &npc, int attribute)
 struct GameSession::Impl {
     GameSession *owner = nullptr;
     std::string gameJsonPath;
+    GameWorldLoadOptions loadOptions;
     std::string cellEditorId;
     std::unique_ptr<GameWorld> world;
     GenreMode genre = GenreMode::Rpg;
@@ -3251,10 +3252,11 @@ bool GameSession::Impl::LoadCell(const std::string &cellId, std::string *error, 
     std::string loadError;
     newWorld->playerLevel = std::max(1, stats.level);
     newWorld->leveledRngState = rngState;
-    const bool loaded = exterior ? LoadGameWorld(gameJsonPath, *newWorld, loadError, cellId, gridX, gridY, &carriedEsm)
+    const bool loaded = exterior ? LoadGameWorld(gameJsonPath, *newWorld, loadError, cellId, gridX, gridY,
+                                                 &carriedEsm, &loadOptions)
                                  : LoadGameWorld(gameJsonPath, *newWorld, loadError, cellId,
                                                  std::numeric_limits<int32_t>::min(),
-                                                 std::numeric_limits<int32_t>::min(), &carriedEsm);
+                                                 std::numeric_limits<int32_t>::min(), &carriedEsm, &loadOptions);
     if (!loaded) {
         if (world != nullptr) {
             if (!newWorld->esm.cells.empty())
@@ -8927,18 +8929,22 @@ bool GameSession::Impl::FindDoorTarget(const std::string &doorRefEditorId, std::
 GameSession::GameSession() : mImpl(std::make_unique<Impl>()) { mImpl->owner = this; }
 GameSession::~GameSession() = default;
 
-bool GameSession::Initialize(const std::string &gameJsonPath, std::string *error, const std::string &cellOverride)
+bool GameSession::Initialize(const std::string &gameJsonPath, std::string *error, const std::string &cellOverride,
+                             const GameWorldLoadOptions *loadOptions)
 {
     if (error != nullptr)
         error->clear();
     mImpl = std::make_unique<Impl>();
     mImpl->owner = this;
     mImpl->gameJsonPath = gameJsonPath;
+    if (loadOptions != nullptr)
+        mImpl->loadOptions = *loadOptions;
     if (!mImpl->LoadCell(cellOverride, error)) {
         mImpl = std::make_unique<Impl>();
         mImpl->owner = this;
         return false;
     }
+    mImpl->loadOptions.hasSpawn = false; // PIE spawn applies to the initial loaded cell only
     mImpl->genre = ParseGenreMode(mImpl->world->manifest.genre);
     mImpl->stats = PlayerStats{};
     mImpl->magazineSize = kDefaultMagazineSize;

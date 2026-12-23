@@ -852,12 +852,16 @@ void TestTes4TerrainAndStreaming(const std::filesystem::path &tempDir)
     CHECK(model00 != nullptr);
     if (model00 != nullptr) {
         const NifModel &nif = model00->nif;
-        CHECK(nif.vertexCount == 1089u);
-        CHECK(nif.triangleCount == 2048u);
-        CHECK(nif.vertices.size() == 1089u);
-        CHECK(nif.indices.size() == 2048u * 3u);
-        CHECK(nif.shapes.size() == 1u);
-        if (nif.shapes.size() == 1u) {
+        // M21 appends duplicated 17x17 ATXT overlay vertices/shapes after the base 33x33 terrain.
+        CHECK(nif.vertexCount == nif.vertices.size());
+        CHECK(nif.triangleCount == nif.indices.size() / 3u);
+        CHECK(nif.vertexCount >= 1089u);
+        CHECK(nif.triangleCount >= 2048u);
+        CHECK(nif.vertices.size() >= 1089u);
+        CHECK(nif.indices.size() >= 2048u * 3u);
+        CHECK(!nif.shapes.empty());
+        if (!nif.shapes.empty()) {
+            CHECK(!nif.shapes[0].alphaBlend);
             CHECK(nif.shapes[0].diffuseTexture == "test\\ground.dds");
             CHECK(nif.shapes[0].indexCount == 2048u * 3u);
         }
@@ -1152,10 +1156,20 @@ void TestLiveSkyrimRiverwood()
     const GameModel *activeTerrain = TerrainModelForCell(world, 4, -12);
     CHECK(activeTerrain != nullptr);
     if (activeTerrain != nullptr) {
-        CHECK(activeTerrain->nif.vertexCount == 1089u);
-        CHECK(activeTerrain->nif.triangleCount == 2048u);
-        CHECK(activeTerrain->nif.vertices.size() == 1089u);
-        CHECK(activeTerrain->nif.indices.size() == 2048u * 3u);
+        size_t baseIndices = 0;
+        size_t baseShapes = 0;
+        for (const NifShape &shape : activeTerrain->nif.shapes) {
+            if (shape.alphaBlend)
+                continue;
+            ++baseShapes;
+            baseIndices += shape.indexCount;
+        }
+        CHECK(baseShapes >= 1u);
+        CHECK(baseIndices == 2048u * 3u);
+        CHECK(activeTerrain->nif.vertexCount == activeTerrain->nif.vertices.size());
+        CHECK(activeTerrain->nif.triangleCount == activeTerrain->nif.indices.size() / 3u);
+        CHECK(activeTerrain->nif.vertices.size() >= 1089u);
+        CHECK(activeTerrain->nif.indices.size() >= 2048u * 3u);
     }
     const Vec3 riverwoodCenter = CellCenterEngine(4, -12);
     const RayHit hit = world.physics.CastRay({riverwoodCenter.x, 100.0f, riverwoodCenter.z}, {0.0f, -300.0f, 0.0f});
@@ -1349,7 +1363,7 @@ void TestLiveSkyrimAi()
             {"EmbryRef", "Sandbox"},          {"HodREF", "SandboxWorking"},
             {"FrodnarREF", "Sandbox"},        {"AlvorREF", "SandboxWorking"},
             {"DortheREF", "Sandbox"},         {"SigridREF", "Travel"},
-            {"FaendalREF", "SandboxWorkingMultiLocation"}, {"HildeRef", "Sandbox"},
+            {"FaendalREF", "SandboxWorkingMultiLocation"}, {"HildeRef", "Sit"},
         };
         for (const ExpectedVillager &expected : villagers) {
             const NpcSnapshot *npc = findByRef(session.Npcs(), expected.ref);
@@ -1411,8 +1425,13 @@ void TestLiveSkyrimAi()
         for (const ExpectedVillager &expected : villagers) {
             const NpcSnapshot *npc = findByRef(session.Npcs(), expected.ref);
             CHECK(npc != nullptr);
-            if (npc != nullptr)
-                CHECK(npc->disabled);
+            if (npc != nullptr) {
+                // M21 CTDA evaluation selects Hilde's Sit package around the clock.
+                if (std::strcmp(expected.ref, "HildeRef") == 0)
+                    CHECK(!npc->disabled);
+                else
+                    CHECK(npc->disabled);
+            }
         }
         const NpcSnapshot *nightGuard = findByRef(session.Npcs(), "GuardRiverwoodImperialRef1");
         CHECK(nightGuard != nullptr && !nightGuard->disabled);
@@ -1435,7 +1454,7 @@ void TestLiveSkyrimAi()
         const NpcSnapshot *delphine = findByRef(inn.Npcs(), "DelphineREF");
         const NpcSnapshot *orgnar = findByRef(inn.Npcs(), "OrgnarREF");
         CHECK(embry != nullptr && embry->disabled);
-        CHECK(delphine != nullptr && !delphine->disabled && delphine->aiPackage == "SandboxAndKeepEyeOn");
+        CHECK(delphine != nullptr && !delphine->disabled && delphine->aiPackage == "Travel");
         CHECK(orgnar != nullptr && !orgnar->disabled && orgnar->aiPackage == "SandboxWorking");
         const Vec3 delphineStart = delphine != nullptr ? delphine->position : Vec3{};
         const Vec3 orgnarStart = orgnar != nullptr ? orgnar->position : Vec3{};

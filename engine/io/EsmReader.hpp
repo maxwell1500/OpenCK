@@ -695,6 +695,11 @@ struct EsmPlugin {
     std::unordered_map<uint32_t, size_t> dialogueFormIndex; // TES5 DIAL formId -> index
     std::unordered_map<std::string, std::vector<size_t>> pathgridIndex; // lowercase cell/region name -> PGRD objects
     std::string sourcePath; // set by LoadFile() for lazy LAND/INFO reads
+    std::vector<std::string> masterNames; // MAST entries resolved by LoadWithOverlay()
+    size_t overlayObjectsOverridden = 0;
+    size_t overlayCellsAdded = 0;
+    size_t overlayRefsOverridden = 0;
+    size_t overlayRefsAdded = 0;
 
     const EsmObject *FindObject(uint32_t formId) const;
     const EsmObject *FindObjectByEditorId(const std::string &editorId) const;
@@ -723,6 +728,13 @@ struct EsmPlugin {
 class EsmReader {
 public:
     static bool LoadFile(const std::string &path, EsmPlugin &out, std::string &error);
+    // Resolves MAST entries from explicit master paths or searchDir (case-insensitive filename search),
+    // loads masters first and overlays the plugin on top. Standalone plugins load unchanged.
+    static bool LoadWithOverlay(const std::string &path, const std::vector<std::string> &explicitMasterPaths,
+                                const std::string &searchDir, EsmPlugin &out, std::string &error);
+    // Merges patch onto base: TES3 by case-insensitive editorId, TES4/TES5 by formId.
+    static bool ApplyOverlay(EsmPlugin &base, const EsmPlugin &patch, std::string &error);
+    static bool ReadMasterNames(const std::string &path, std::vector<std::string> &out, std::string &error);
     static bool Parse(const uint8_t *data, size_t size, EsmPlugin &out, std::string &error);
     // Parses one LAND record payload (INTV/DATA/VNML/VHGT/VCLR subrecords).
     static bool ParseLand(const uint8_t *data, size_t size, EsmLandData &out, std::string &error);

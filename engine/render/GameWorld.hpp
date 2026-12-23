@@ -222,6 +222,15 @@ struct GameWorld {
     const CharacterAnimSet *FindCharacterAnimSet(const std::string &kind) const;
 };
 
+// Options for LoadGameWorld: overlay masters, data directory override and PIE spawn.
+struct GameWorldLoadOptions {
+    std::vector<std::string> masterPaths; // explicit --master paths
+    std::string dataDirOverride;          // --data-dir (assets, BSA, loose files, MAST lookup)
+    bool hasSpawn = false;
+    Vec3 spawnPosition{};                 // engine-space metres (x, y, z)
+    bool groundSnap = true;               // snap spawn to the floor below unless --no-ground-snap
+};
+
 // Spawns the cell (or 3x3 exterior neighborhood) as Jolt bodies and a character above the ground.
 // PhysicsWorld::InitializeJolt() must have been called first. When cellGridX/cellGridY are provided
 // the active exterior cell is resolved by exact grid instead of by name.
@@ -229,7 +238,8 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
                    const std::string &cellOverride = std::string(),
                    int32_t cellGridX = std::numeric_limits<int32_t>::min(),
                    int32_t cellGridY = std::numeric_limits<int32_t>::min(),
-                   EsmPlugin *reuseEsm = nullptr);
+                   EsmPlugin *reuseEsm = nullptr,
+                   const GameWorldLoadOptions *loadOptions = nullptr);
 
 // Re-centers an exterior 3x3 streaming window on (centerGridX, centerGridY), unloading cells
 // outside the new window and loading only newly entered cells.
