@@ -77,6 +77,7 @@ struct NifShape {
     bool alphaTest = true; // NiAlphaProperty alpha-test flag (legacy shapes keep cutout default)
     float alphaThreshold = 0.33f; // normalized NiAlphaProperty threshold
     std::vector<NifShapePart> dismemberParts; // SSE skinned partition ranges
+    bool alphaBlend = false; // terrain ATXT overlays blend with vertex alpha over the opaque base
 };
 
 struct NifSkinBone {

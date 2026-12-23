@@ -17,6 +17,9 @@ struct DialogueActor {
     std::string baseEditorId;
     std::string name;
     std::string raceEditorId;
+    uint32_t baseFormId = 0;
+    uint32_t refFormId = 0;
+    uint32_t raceFormId = 0;
     std::string classEditorId;
     std::string factionEditorId;
     std::string scriptEditorId;
@@ -37,6 +40,7 @@ struct DialogueActor {
 };
 
 struct DialogueWorldState {
+    const EsmPlugin *esm = nullptr; // TES5 form id resolution
     std::string activeCellName;
     std::string activeCellEditorId;
     std::string playerName = "Adventurer";
@@ -75,6 +79,16 @@ struct DialogueWorldState {
     std::map<std::string, double> globals;
     std::map<std::string, int> itemCounts;
     std::map<std::string, int> deadCounts;
+    // TES5 dialogue INFo condition context.
+    uint32_t activeCellFormId = 0;
+    uint32_t activeLocationFormId = 0;
+    std::map<std::string, int> actorItemCounts;
+    bool actorDead = false;
+    bool actorInCombat = false;
+    float actorHealth = 0.0f;
+    float actorMagicka = 0.0f;
+    float actorStamina = 0.0f;
+    float timeDead = 0.0f;
 };
 
 class DialogueSystem {
@@ -100,7 +114,7 @@ public:
     // First matching INFO for a topic (type 0) or other DIAL record.
     bool FindResponse(const std::string &topic, const DialogueActor &actor, const DialogueWorldState &world,
                       std::string &textOut, std::string &resultScriptOut, std::string *infoIdOut = nullptr,
-                      std::string *soundOut = nullptr);
+                      std::string *soundOut = nullptr, const EsmDialogueInfo **matchedInfoOut = nullptr);
     // Clickable topics with a matching INFO, ranked by mention in preferredText and actor-specific entries.
     // When knownTopics is supplied, only topics the player already knows (AddTopic) are listed.
     std::vector<std::string> AvailableTopics(const DialogueActor &actor, const DialogueWorldState &world,
@@ -112,6 +126,7 @@ public:
                          const DialogueWorldState &world, std::string &textOut);
 
 private:
+    const std::vector<EsmDialogueInfo> &InfosAt(size_t index) const;
     const EsmPlugin *mEsm = nullptr;
     bool mLoaded = false;
     std::vector<std::vector<EsmDialogueInfo>> mInfos;

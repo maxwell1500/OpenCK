@@ -1,5 +1,7 @@
 #include "game/DialogueSystem.hpp"
 
+#include "game/SkyrimConditions.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -160,6 +162,16 @@ void DialogueSystem::SetPlugin(const EsmPlugin *esm)
     mInfos.clear();
 }
 
+const std::vector<EsmDialogueInfo> &DialogueSystem::InfosAt(size_t index) const
+{
+    static const std::vector<EsmDialogueInfo> kEmpty;
+    if (mEsm == nullptr || index >= mEsm->dialogues.size())
+        return kEmpty;
+    if (mEsm->dialogues[index].tes5)
+        return mEsm->dialogues[index].infos;
+    return index < mInfos.size() ? mInfos[index] : kEmpty;
+}
+
 bool DialogueSystem::EnsureLoaded(std::string *error)
 {
     if (mLoaded)
@@ -168,6 +180,10 @@ bool DialogueSystem::EnsureLoaded(std::string *error)
         if (error != nullptr)
             *error = "dialogue system has no plugin";
         return false;
+    }
+    if (mEsm->format == EsmPlugin::Tes4Tes5) {
+        mLoaded = true;
+        return true;
     }
     std::string loadError;
     if (!EsmReader::LoadAllDialogueInfos(*mEsm, mInfos, &loadError)) {
@@ -179,6 +195,63 @@ bool DialogueSystem::EnsureLoaded(std::string *error)
     mLoaded = true;
     return true;
 }
+
+namespace {
+
+bool EvaluateSkyrimInfoConditions(const EsmDialogueInfo &info, const DialogueActor &actor,
+                                  const DialogueWorldState &world, const EsmPlugin *esm)
+{
+    if (info.skyrimConditions.empty())
+        return true;
+    SkyrimConditionContext ctx;
+    ctx.esm = esm;
+    ctx.actorBaseEditorId = actor.baseEditorId;
+    ctx.actorRaceEditorId = actor.raceEditorId;
+    ctx.actorFactionEditorId = actor.factionEditorId;
+    ctx.actorBaseFormId = actor.baseFormId;
+    ctx.actorRefFormId = actor.refFormId;
+    ctx.actorRaceFormId = actor.raceFormId;
+    if (esm != nullptr) {
+        if (ctx.actorBaseFormId == 0 && !actor.baseEditorId.empty()) {
+            const EsmObject *obj = esm->FindObjectByEditorId(actor.baseEditorId);
+            if (obj != nullptr)
+                ctx.actorBaseFormId = obj->formId;
+        }
+        if (ctx.actorRefFormId == 0 && !actor.refEditorId.empty()) {
+            const EsmObject *obj = esm->FindObjectByEditorId(actor.refEditorId);
+            if (obj != nullptr)
+                ctx.actorRefFormId = obj->formId;
+        }
+        if (ctx.actorRaceFormId == 0 && !actor.raceEditorId.empty()) {
+            const EsmObject *obj = esm->FindObjectByEditorId(actor.raceEditorId);
+            if (obj != nullptr)
+                ctx.actorRaceFormId = obj->formId;
+        }
+    }
+    ctx.actorFemale = actor.female;
+    ctx.actorDead = world.actorDead;
+    ctx.actorInCombat = world.actorInCombat || actor.hostile;
+    ctx.actorHealth = world.actorHealth;
+    ctx.actorMagicka = world.actorMagicka;
+    ctx.actorStamina = world.actorStamina;
+    ctx.actorItemCounts = world.actorItemCounts;
+    ctx.inventory = world.itemCounts;
+    ctx.questStages = world.journalStages;
+    ctx.globals = world.globals;
+    ctx.activeCellFormId = world.activeCellFormId;
+    ctx.activeCellEditorId = world.activeCellEditorId;
+    ctx.activeLocationFormId = world.activeLocationFormId;
+    ctx.timeDead = world.timeDead;
+    for (const EsmSkyrimCondition &condition : info.skyrimConditions) {
+        bool supported = false;
+        const bool passed = EvaluateSkyrimCondition(condition, ctx, &supported);
+        if (!supported || !passed)
+            return false;
+    }
+    return true;
+}
+
+} // namespace
 
 bool DialogueSystem::EvaluateCondition(const EsmDialogueCondition &condition, const DialogueActor &actor,
                                        const DialogueWorldState &world)
@@ -276,6 +349,19 @@ bool DialogueSystem::MatchesInfo(const EsmDialogueInfo &info, const DialogueActo
     }
     if (actor.disposition < info.disposition)
         return false;
+    if (info.tes5) {
+        const EsmPlugin *esm = world.esm;
+        if (info.speakerFormId != 0 && esm != nullptr) {
+            const EsmObject *speaker = esm->FindObject(info.speakerFormId);
+            const std::string speakerId = speaker != nullptr ? speaker->editorId : std::string();
+            const bool refMatch = actor.refFormId != 0 && actor.refFormId == info.speakerFormId;
+            const bool baseMatch = actor.baseFormId != 0 && actor.baseFormId == info.speakerFormId;
+            if (!refMatch && !baseMatch && (speakerId.empty() || (!EqualsCI(speakerId, actor.baseEditorId) &&
+                                                                  !EqualsCI(speakerId, actor.refEditorId))))
+                return false;
+        }
+        return EvaluateSkyrimInfoConditions(info, actor, world, esm);
+    }
     for (const EsmDialogueCondition &condition : info.conditions) {
         if (!EvaluateCondition(condition, actor, world))
             return false;
@@ -377,9 +463,7 @@ std::string DialogueSystem::FindGreeting(const DialogueActor &actor, const Dialo
     for (size_t i = 0; i < mEsm->dialogues.size(); ++i) {
         if (mEsm->dialogues[i].type != 2)
             continue;
-        if (i >= mInfos.size())
-            continue;
-        for (const EsmDialogueInfo &info : mInfos[i]) {
+        for (const EsmDialogueInfo &info : InfosAt(i)) {
             if (MatchesInfo(info, actor, world)) {
                 if (greetingTopic != nullptr)
                     *greetingTopic = mEsm->dialogues[i].editorId;
@@ -396,7 +480,8 @@ std::string DialogueSystem::FindGreeting(const DialogueActor &actor, const Dialo
 
 bool DialogueSystem::FindResponse(const std::string &topic, const DialogueActor &actor,
                                   const DialogueWorldState &world, std::string &textOut,
-                                  std::string &resultScriptOut, std::string *infoIdOut, std::string *soundOut)
+                                  std::string &resultScriptOut, std::string *infoIdOut, std::string *soundOut,
+                                  const EsmDialogueInfo **matchedInfoOut)
 {
     textOut.clear();
     resultScriptOut.clear();
@@ -404,15 +489,15 @@ bool DialogueSystem::FindResponse(const std::string &topic, const DialogueActor 
         infoIdOut->clear();
     if (soundOut != nullptr)
         soundOut->clear();
+    if (matchedInfoOut != nullptr)
+        *matchedInfoOut = nullptr;
     if (mEsm == nullptr || !EnsureLoaded(nullptr))
         return false;
     const std::string wanted = LowerAscii(topic);
     for (size_t i = 0; i < mEsm->dialogues.size(); ++i) {
         if (LowerAscii(mEsm->dialogues[i].editorId) != wanted)
             continue;
-        if (i >= mInfos.size())
-            return false;
-        for (const EsmDialogueInfo &info : mInfos[i]) {
+        for (const EsmDialogueInfo &info : InfosAt(i)) {
             if (MatchesInfo(info, actor, world)) {
                 textOut = FormatText(info.responseText, actor, world);
                 resultScriptOut = info.resultScript;
@@ -420,6 +505,8 @@ bool DialogueSystem::FindResponse(const std::string &topic, const DialogueActor 
                     *infoIdOut = info.id;
                 if (soundOut != nullptr)
                     *soundOut = info.sound;
+                if (matchedInfoOut != nullptr)
+                    *matchedInfoOut = &info;
                 return true;
             }
         }
@@ -446,7 +533,7 @@ std::vector<std::string> DialogueSystem::AvailableTopics(const DialogueActor &ac
         const EsmDialogue &dialogue = mEsm->dialogues[i];
         if (dialogue.type != 0 || EqualsCI(dialogue.editorId, "Info Refusal"))
             continue;
-        bool known = knownTopics == nullptr;
+        bool known = knownTopics == nullptr || dialogue.tes5;
         if (!known) {
             for (const std::string &knownTopic : *knownTopics) {
                 if (EqualsCI(knownTopic, dialogue.editorId)) {
@@ -457,10 +544,8 @@ std::vector<std::string> DialogueSystem::AvailableTopics(const DialogueActor &ac
         }
         if (!known)
             continue;
-        if (i >= mInfos.size())
-            continue;
         const EsmDialogueInfo *matched = nullptr;
-        for (const EsmDialogueInfo &info : mInfos[i]) {
+        for (const EsmDialogueInfo &info : InfosAt(i)) {
             if (MatchesInfo(info, actor, world)) {
                 matched = &info;
                 break;
@@ -512,9 +597,7 @@ bool DialogueSystem::FindJournalText(const std::string &questId, int stage, cons
     for (size_t i = 0; i < mEsm->dialogues.size(); ++i) {
         if (mEsm->dialogues[i].type != 4 || LowerAscii(mEsm->dialogues[i].editorId) != wanted)
             continue;
-        if (i >= mInfos.size())
-            return false;
-        for (const EsmDialogueInfo &info : mInfos[i]) {
+        for (const EsmDialogueInfo &info : InfosAt(i)) {
             if (info.deleted || info.disposition != stage)
                 continue;
             textOut = FormatText(info.responseText, actor, world);

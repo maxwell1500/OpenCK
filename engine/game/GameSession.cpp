@@ -1,5 +1,6 @@
 #include "game/GameSession.hpp"
 #include "game/DialogueSystem.hpp"
+#include "game/SkyrimConditions.hpp"
 #include "render/CharacterAssembly.hpp"
 #include "script/MwScript.hpp"
 #include "script/PexVm.hpp"
@@ -1564,9 +1565,17 @@ struct GameSession::Impl {
     const EsmCell *ActiveEsmCell() const;
     DialogueActor MakeDialogueActor(const NpcEntry &npc) const;
     DialogueWorldState MakeDialogueWorldState(const NpcEntry *npc) const;
+    SkyrimConditionContext MakeSkyrimConditionContext(const NpcEntry *npc,
+                                                      const EsmObject *baseOverride = nullptr);
+    mutable const EsmPlugin *cachedGlobalsEsm = nullptr;
+    mutable std::map<std::string, double> cachedEsmGlobals;
     void AddKnownTopic(const std::string &topic);
     bool ApplyJournalStage(const std::string &id, int stage);
     void RunDialogueScript(const std::string &script);
+    bool ExecuteDialogueFragment(const EsmDialogueInfo &info);
+    uint64_t dialogueFragmentExecutions = 0;
+    uint64_t dialogueFragmentFailures = 0;
+    std::string lastDialogueFragmentError;
     bool BuildNavMesh(std::string *error);
     bool InitNpcs(std::string *error);
     bool LoadCell(const std::string &cellId, std::string *error, bool exterior = false, int32_t gridX = 0,
@@ -1630,8 +1639,16 @@ DialogueActor GameSession::Impl::MakeDialogueActor(const NpcEntry &npc) const
         const EsmObject *base = world->esm.FindObjectByEditorId(npc.baseEditorId);
         if (base != nullptr) {
             actor.baseEditorId = base->editorId;
+            actor.baseFormId = base->formId;
             if (!base->raceEditorId.empty())
                 actor.raceEditorId = base->raceEditorId;
+            if (base->type == "NPC_" && base->skyrimNpc.present && base->skyrimNpc.raceFormId != 0) {
+                const EsmObject *race = world->esm.FindObject(base->skyrimNpc.raceFormId);
+                if (race != nullptr) {
+                    actor.raceFormId = race->formId;
+                    actor.raceEditorId = race->editorId;
+                }
+            }
             actor.classEditorId = base->classEditorId;
             actor.factionEditorId = base->factionEditorId;
             actor.scriptEditorId = base->scriptEditorId;
@@ -1659,6 +1676,7 @@ DialogueActor GameSession::Impl::MakeDialogueActor(const NpcEntry &npc) const
 DialogueWorldState GameSession::Impl::MakeDialogueWorldState(const NpcEntry *npc) const
 {
     DialogueWorldState state;
+    state.esm = world != nullptr ? &world->esm : nullptr;
     if (world != nullptr) {
         state.activeCellName = world->cell.name;
         state.activeCellEditorId = world->cell.editorId;
@@ -1716,6 +1734,21 @@ DialogueWorldState GameSession::Impl::MakeDialogueWorldState(const NpcEntry *npc
     case WeatherType::Blizzard: state.weather = 9; break;
     }
     state.journalStages = questStages;
+    if (npc != nullptr) {
+        state.actorHealth = npc->health;
+        state.actorMagicka = npc->magicka;
+        state.actorStamina = npc->fatigue;
+        state.actorDead = !npc->alive;
+        state.actorInCombat = npc->hostile;
+        for (const auto &entry : npc->initialInventory) {
+            if (entry.second > 0 && !entry.first.empty())
+                state.actorItemCounts[LowerAscii(entry.first)] += entry.second;
+        }
+    }
+    if (const EsmCell *cell = ActiveEsmCell()) {
+        state.activeCellFormId = cell->formId;
+        state.activeLocationFormId = cell->locationFormId;
+    }
     if (world != nullptr) {
         for (const EsmObject &obj : world->esm.objects) {
             if (obj.type != "GLOB" || !obj.global.present || obj.editorId.empty())
@@ -1751,6 +1784,85 @@ DialogueWorldState GameSession::Impl::MakeDialogueWorldState(const NpcEntry *npc
         state.deadCounts[LowerAscii(entry.baseEditorId)] += 1;
     }
     return state;
+}
+
+SkyrimConditionContext GameSession::Impl::MakeSkyrimConditionContext(const NpcEntry *npc,
+                                                                      const EsmObject *baseOverride)
+{
+    SkyrimConditionContext ctx;
+    ctx.esm = world != nullptr ? &world->esm : nullptr;
+    const EsmObject *base = baseOverride;
+    if (base == nullptr && npc != nullptr && world != nullptr)
+        base = world->esm.FindObjectByEditorId(npc->baseEditorId);
+    if (base != nullptr) {
+        ctx.actorBaseFormId = base->formId;
+        ctx.actorBaseEditorId = base->editorId;
+        ctx.actorFemale = base->female;
+        if (base->type == "NPC_" && base->skyrimNpc.present) {
+            ctx.actorFemale = base->skyrimNpc.female;
+            if (world != nullptr) {
+                const EsmObject *race = world->esm.FindObject(base->skyrimNpc.raceFormId);
+                if (race != nullptr) {
+                    ctx.actorRaceFormId = race->formId;
+                    ctx.actorRaceEditorId = race->editorId;
+                }
+            }
+            if (npc == nullptr) {
+                for (const auto &entry : base->skyrimNpc.items) {
+                    if (entry.second <= 0 || world == nullptr)
+                        continue;
+                    const EsmObject *item = world->esm.FindObject(entry.first);
+                    if (item != nullptr && !item->editorId.empty())
+                        ctx.actorItemCounts[LowerAscii(item->editorId)] += entry.second;
+                }
+            }
+        }
+        ctx.actorFactionEditorId = base->factionEditorId;
+    }
+    if (npc != nullptr) {
+        ctx.actorHealth = npc->health;
+        ctx.actorMagicka = npc->magicka;
+        ctx.actorStamina = npc->fatigue;
+        ctx.actorDead = !npc->alive;
+        ctx.actorInCombat = npc->hostile;
+        for (const auto &entry : npc->initialInventory) {
+            if (entry.second > 0 && !entry.first.empty())
+                ctx.actorItemCounts[LowerAscii(entry.first)] += entry.second;
+        }
+    }
+    ctx.playerFemale = rpg.female;
+    ctx.playerHealth = stats.health;
+    ctx.playerMagicka = stats.magicka;
+    ctx.playerStamina = stats.stamina;
+    for (const auto &category : inventory) {
+        for (const auto &entry : category.second) {
+            if (entry.second > 0 && !entry.first.empty())
+                ctx.inventory[LowerAscii(entry.first)] += entry.second;
+        }
+    }
+    ctx.questStages = questStages;
+    if (world != nullptr && cachedGlobalsEsm != &world->esm) {
+        cachedEsmGlobals.clear();
+        cachedGlobalsEsm = &world->esm;
+        for (const EsmObject &obj : world->esm.objects) {
+            if (obj.type != "GLOB" || !obj.global.present || obj.editorId.empty())
+                continue;
+            const double value = obj.global.type == 'f' ? static_cast<double>(obj.global.floatValue)
+                                                        : static_cast<double>(obj.global.intValue);
+            cachedEsmGlobals[LowerAscii(obj.editorId)] = value;
+        }
+    }
+    ctx.globals = cachedEsmGlobals;
+    for (const auto &entry : runtimeGlobals)
+        ctx.globals[LowerAscii(entry.first)] = entry.second;
+    ctx.globals["gamehour"] = static_cast<double>(gameHour);
+    ctx.globals["timescale"] = static_cast<double>(timeScale);
+    if (const EsmCell *cell = ActiveEsmCell()) {
+        ctx.activeCellFormId = cell->formId;
+        ctx.activeCellEditorId = cell->editorId;
+        ctx.activeLocationFormId = cell->locationFormId;
+    }
+    return ctx;
 }
 
 void GameSession::Impl::AddKnownTopic(const std::string &topic)
@@ -1885,6 +1997,111 @@ void GameSession::Impl::RunDialogueScript(const std::string &script)
     MwScript::Execute(script, host);
     --scriptDepth;
     FlushPendingCellTravel();
+}
+
+bool GameSession::Impl::ExecuteDialogueFragment(const EsmDialogueInfo &info)
+{
+    if (info.vmad.fragments.empty()) {
+        ++dialogueFragmentFailures;
+        lastDialogueFragmentError = "INFO VMAD has no fragment entries";
+        return false;
+    }
+    const EsmVmAdFragment &fragment = info.vmad.fragments.front();
+    std::string scriptName = info.vmad.fragmentFile.empty() ? fragment.scriptName : info.vmad.fragmentFile;
+    if (scriptName.empty())
+        scriptName = fragment.scriptName;
+    if (scriptName.empty() || fragment.functionName.empty()) {
+        ++dialogueFragmentFailures;
+        lastDialogueFragmentError = "INFO VMAD fragment is missing script or function name";
+        return false;
+    }
+    PexScript script;
+    std::string error;
+    if (owner == nullptr || !owner->LoadPexScript(scriptName, script, &error)) {
+        ++dialogueFragmentFailures;
+        lastDialogueFragmentError = error.empty() ? ("PEX script '" + scriptName + "' not loaded") : error;
+        return false;
+    }
+    PexVm vm;
+    if (!vm.LoadScript(std::move(script), &error)) {
+        ++dialogueFragmentFailures;
+        lastDialogueFragmentError = error.empty() ? "PEX script load failed" : error;
+        return false;
+    }
+    vm.SetHost(MakeGameSessionPexHost(*owner));
+
+    const PexObject *pexObject = vm.Script().objects.empty() ? nullptr : &vm.Script().objects.front();
+    auto makeValue = [&](const EsmVmAdProperty &prop) {
+        PexValue value;
+        if (prop.typeName == "Object") {
+            value.type = PexValue::Type::Object;
+            const EsmObject *obj = world != nullptr ? world->esm.FindObject(prop.objectFormId) : nullptr;
+            if (obj != nullptr && !obj->editorId.empty()) {
+                value.stringValue = obj->editorId;
+            } else if (prop.objectFormId != 0) {
+                char buf[16];
+                std::snprintf(buf, sizeof(buf), "0x%08x", prop.objectFormId);
+                value.stringValue = buf;
+            } else {
+                value.stringValue = prop.name;
+            }
+        } else if (prop.typeName == "String") {
+            value.type = PexValue::Type::String;
+            value.stringValue = prop.stringValue;
+        } else if (prop.typeName == "Int") {
+            value.type = PexValue::Type::Int;
+            value.intValue = prop.intValue;
+        } else if (prop.typeName == "Float") {
+            value.type = PexValue::Type::Float;
+            value.floatValue = prop.floatValue;
+        } else if (prop.typeName == "Bool") {
+            value.type = PexValue::Type::Bool;
+            value.boolValue = prop.boolValue;
+        }
+        return value;
+    };
+    auto bindScript = [&](const EsmVmAdScript &vmadScript) {
+        for (const EsmVmAdProperty &prop : vmadScript.properties) {
+            const PexValue value = makeValue(prop);
+            std::string autoVar;
+            if (pexObject != nullptr) {
+                for (const PexProperty &pexProp : pexObject->properties) {
+                    if (LowerAscii(pexProp.name) == LowerAscii(prop.name) && !pexProp.autoVarName.empty()) {
+                        autoVar = pexProp.autoVarName;
+                        break;
+                    }
+                }
+            }
+            if (autoVar.empty())
+                autoVar = "::" + prop.name + "_var";
+            vm.SetVariable(autoVar, value);
+            vm.SetVariable(prop.name, value);
+        }
+    };
+    bool boundMatching = false;
+    for (const EsmVmAdScript &vmadScript : info.vmad.scripts) {
+        if (LowerAscii(vmadScript.name) != LowerAscii(fragment.scriptName))
+            continue;
+        bindScript(vmadScript);
+        boundMatching = true;
+    }
+    if (!boundMatching) {
+        for (const EsmVmAdScript &vmadScript : info.vmad.scripts)
+            bindScript(vmadScript);
+    }
+
+    PexValue speakerArg;
+    speakerArg.type = PexValue::Type::Object;
+    speakerArg.stringValue = dialogue.npcRefEditorId;
+    std::vector<PexValue> args{speakerArg};
+    PexExecutionResult execution = vm.Execute(fragment.functionName, std::string(), args);
+    if (!execution.ok) {
+        ++dialogueFragmentFailures;
+        lastDialogueFragmentError = execution.error.empty() ? "PEX fragment execution failed" : execution.error;
+        return false;
+    }
+    ++dialogueFragmentExecutions;
+    return true;
 }
 
 void GameSession::Impl::RefreshItemTypes()
@@ -7746,40 +7963,6 @@ static bool SkyrimPackageScheduleActive(const EsmSkyrimPackage &outer, const Esm
     return delta < duration;
 }
 
-// Only side-effect-free conditions we can actually answer are evaluated; anything else skips the package.
-static bool SkyrimPackageConditionsPass(const EsmSkyrimPackage &pkg)
-{
-    if (!pkg.hasConditions)
-        return true;
-    if (pkg.conditions.empty())
-        return false;
-    for (const EsmSkyrimCondition &cond : pkg.conditions) {
-        if ((cond.operatorFlags & 0x1fu) != 0)
-            return false;
-        double actual = 0.0;
-        if (cond.function == 248) {
-            // IsScenePlaying(scene): no scene system exists yet, so every scene is not playing.
-            actual = 0.0;
-        } else {
-            return false;
-        }
-        const double expected = cond.comparisonValue;
-        bool ok = false;
-        switch ((cond.operatorFlags >> 5) & 7u) {
-        case 0: ok = actual == expected; break;
-        case 1: ok = actual != expected; break;
-        case 2: ok = actual > expected; break;
-        case 3: ok = actual >= expected; break;
-        case 4: ok = actual < expected; break;
-        case 5: ok = actual <= expected; break;
-        default: ok = false; break;
-        }
-        if (!ok)
-            return false;
-    }
-    return true;
-}
-
 bool GameSession::Impl::IsEsmCellLoaded(uint32_t cellFormId) const
 {
     if (world == nullptr || cellFormId == 0)
@@ -8126,6 +8309,7 @@ void GameSession::Impl::UpdateSkyrimNpcPackageSchedule(NpcEntry &npc)
         npc.skyrimPackageApplied = true;
     };
 
+    const SkyrimConditionContext conditionContext = MakeSkyrimConditionContext(&npc);
     for (size_t i = 0; i < npc.skyrimPackages.size(); ++i) {
         const SkyrimNpcPackage &runtimePackage = npc.skyrimPackages[i];
         const EsmObject *templateObj = nullptr;
@@ -8136,7 +8320,7 @@ void GameSession::Impl::UpdateSkyrimNpcPackageSchedule(NpcEntry &npc)
         }
         const EsmSkyrimPackage *tmpl = templateObj != nullptr ? &templateObj->skyrimPackage : nullptr;
         // Template conditions are part of the reusable procedure template; only the runtime package gates it.
-        if (!SkyrimPackageConditionsPass(runtimePackage.data))
+        if (!SkyrimPackageConditionsPass(runtimePackage.data, conditionContext))
             continue;
         if (!SkyrimPackageScheduleActive(runtimePackage.data, tmpl, gameHour, gameDay))
             continue;
@@ -8269,6 +8453,7 @@ void GameSession::Impl::ProjectInteriorSkyrimNpcs()
             bool targetOk = false;
             Vec3 anchor{};
             float radius = 0.0f;
+            const SkyrimConditionContext conditionContext = MakeSkyrimConditionContext(nullptr, base);
             for (const SkyrimNpcPackage &runtimePackage : packages) {
                 const EsmObject *templateObj = nullptr;
                 if (runtimePackage.data.templateFormId != 0) {
@@ -8278,7 +8463,7 @@ void GameSession::Impl::ProjectInteriorSkyrimNpcs()
                         templateObj = nullptr;
                 }
                 const EsmSkyrimPackage *tmpl = templateObj != nullptr ? &templateObj->skyrimPackage : nullptr;
-                if (!SkyrimPackageConditionsPass(runtimePackage.data))
+                if (!SkyrimPackageConditionsPass(runtimePackage.data, conditionContext))
                     continue;
                 if (!SkyrimPackageScheduleActive(runtimePackage.data, tmpl, gameHour, gameDay))
                     continue;
@@ -10801,6 +10986,9 @@ const std::map<std::string, int> &GameSession::QuestStages() const { return mImp
 const std::vector<JournalEntry> &GameSession::JournalEntries() const { return mImpl->journalEntries; }
 
 const std::vector<std::string> &GameSession::KnownTopics() const { return mImpl->knownTopics; }
+uint64_t GameSession::DialogueFragmentExecutions() const { return mImpl->dialogueFragmentExecutions; }
+uint64_t GameSession::DialogueFragmentFailures() const { return mImpl->dialogueFragmentFailures; }
+const std::string &GameSession::LastDialogueFragmentError() const { return mImpl->lastDialogueFragmentError; }
 
 void GameSession::ShowMessage(const std::string &message)
 {
@@ -10839,16 +11027,19 @@ bool GameSession::SelectDialogueTopic(const std::string &topic, std::string *err
     std::string script;
     std::string sound;
     bool refusal = false;
-    bool matched = mImpl->dialogueSystem.FindResponse(topic, actor, ws, text, script, nullptr, &sound);
+    const EsmDialogueInfo *matchedInfo = nullptr;
+    bool matched = mImpl->dialogueSystem.FindResponse(topic, actor, ws, text, script, nullptr, &sound, &matchedInfo);
     if (!matched) {
         std::string refusalScript;
         std::string refusalSound;
+        const EsmDialogueInfo *refusalInfo = nullptr;
         if (mImpl->dialogueSystem.FindResponse("Info Refusal", actor, ws, text, refusalScript, nullptr,
-                                               &refusalSound)) {
+                                               &refusalSound, &refusalInfo)) {
             matched = true;
             refusal = true;
             script = refusalScript;
             sound = refusalSound;
+            matchedInfo = refusalInfo;
         }
     }
     if (!matched)
@@ -10860,6 +11051,8 @@ bool GameSession::SelectDialogueTopic(const std::string &topic, std::string *err
     if (!refusal)
         mImpl->AddKnownTopic(topic);
     mImpl->RunDialogueScript(script);
+    if (matchedInfo != nullptr && matchedInfo->vmad.present && !matchedInfo->vmad.fragments.empty())
+        mImpl->ExecuteDialogueFragment(*matchedInfo);
 
     // Refresh clickable topics after journal/topic changes.
     ws = mImpl->MakeDialogueWorldState(&npc);

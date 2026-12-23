@@ -74,6 +74,7 @@ struct RenderMesh {
         unsigned int texture = 0; // 0 = vertex colors only
         bool alphaTest = true;    // NIF cutouts use diffuse alpha; terrain/opaque meshes skip it
         float alphaCutoff = 0.33f;
+        bool alphaBlend = false;  // terrain detail overlays blend with vertex alpha
     };
     std::vector<Range> ranges;
 };
@@ -124,6 +125,51 @@ struct MeshCachePlan {
     std::vector<size_t> uploadIndices; // indices into newKeys
     size_t retained = 0;
 };
+
+// Pure reconciliation for the bounded GL texture cache (no GL needed; unit-testable).
+struct TextureCacheCandidate {
+    std::string key;
+    uint64_t bytes = 0;
+    int refs = 0;
+};
+
+inline std::vector<std::string> PlanTextureCachePrune(const std::vector<std::string> &residentKeys,
+                                                      const std::vector<std::string> &referencedKeys)
+{
+    std::vector<std::string> evicted;
+    auto referenced = [&](const std::string &key) {
+        return std::find(referencedKeys.begin(), referencedKeys.end(), key) != referencedKeys.end();
+    };
+    for (const std::string &key : residentKeys) {
+        if (!referenced(key))
+            evicted.push_back(key);
+    }
+    return evicted;
+}
+
+inline std::vector<std::string> PlanTextureBudgetEviction(const std::vector<TextureCacheCandidate> &lruOldestFirst,
+                                                          uint64_t budgetBytes, uint64_t *bytesAfter = nullptr)
+{
+    uint64_t total = 0;
+    for (const TextureCacheCandidate &entry : lruOldestFirst)
+        total += entry.bytes;
+    std::vector<std::string> evicted;
+    if (total > budgetBytes) {
+        for (const TextureCacheCandidate &entry : lruOldestFirst) {
+            if (total <= budgetBytes)
+                break;
+            if (entry.refs > 0)
+                continue;
+            if (std::find(evicted.begin(), evicted.end(), entry.key) != evicted.end())
+                continue;
+            evicted.push_back(entry.key);
+            total -= entry.bytes;
+        }
+    }
+    if (bytesAfter != nullptr)
+        *bytesAfter = total;
+    return evicted;
+}
 
 inline MeshCachePlan PlanMeshCacheUpdate(const std::vector<std::string> &residentKeys,
                                          const std::vector<std::string> &newKeys)
@@ -187,6 +233,12 @@ public:
     uint64_t LastFrameCulledInstances() const;
     uint64_t LastFrameShadowCulled() const;
     size_t CachedLightCount() const;
+    // Drops cached GL textures no live RenderMesh references and deletes LRU textures over budget.
+    void PruneTextures();
+    size_t CachedTextureCount() const;
+    uint64_t CachedTextureBytes() const;
+    uint64_t EvictedTextureCount() const;
+    void SetTextureCacheBudgetBytes(uint64_t bytes);
 
     struct Impl;
 

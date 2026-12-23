@@ -941,9 +941,18 @@ std::string SkyrimArmatureModel(const EsmSkyrimArmature &arma, bool female)
     return arma.femaleModel;
 }
 
+bool IsHairLikeShape(const NifShape &shape)
+{
+    const std::string name = LowerAscii(shape.name);
+    const std::string tex = LowerAscii(shape.diffuseTexture);
+    auto has = [](const std::string &value, const char *needle) { return value.find(needle) != std::string::npos; };
+    return has(name, "hair") || has(name, "brow") || has(name, "beard") || has(tex, "hair") ||
+           has(tex, "brow") || has(tex, "beard");
+}
+
 void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape &shape,
                        const anim::Skeleton &skeleton, const std::unordered_set<uint16_t> &hiddenBodyParts,
-                       const std::string &textureOverride)
+                       const std::string &textureOverride, const float *tintRgb = nullptr)
 {
     if (shape.indexCount == 0 || shape.indexCount % 3u != 0 || shape.vertexCount == 0)
         return;
@@ -978,6 +987,12 @@ void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape 
         rootBone = 0;
     for (uint32_t vi = 0; vi < shape.vertexCount; ++vi) {
         cm.mesh.vertices.push_back(part.vertices[shape.firstVertex + vi]);
+        if (tintRgb != nullptr) {
+            NifVertex &v = cm.mesh.vertices.back();
+            v.r *= tintRgb[0];
+            v.g *= tintRgb[1];
+            v.b *= tintRgb[2];
+        }
         NifVertexSkin vs;
         vs.bone = {0, 0, 0, 0};
         vs.weight = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1069,6 +1084,126 @@ void CollectSkyrimDismemberParts(const NifModel &part, std::unordered_set<uint16
     }
 }
 
+int32_t FindFirstSkyrimBone(const anim::Skeleton &skeleton, const std::vector<std::string> &candidateBones)
+{
+    for (const std::string &name : candidateBones) {
+        const int32_t index = FindBoneIndexCI(skeleton, name);
+        if (index >= 0)
+            return index;
+    }
+    return -1;
+}
+
+// Attaches a static Skyrim weapon/shield NIF (authored around origin) to a hand/attachment bone
+// in bind-model space, weighted 100% to that bone.
+bool AppendSkyrimAttachmentModel(CharacterModel &cm, const NifModel &part, const anim::Skeleton &skeleton,
+                                 const std::vector<anim::Mat4> &bindWorld,
+                                 const std::vector<std::string> &candidateBones,
+                                 const std::string &preferredTexture,
+                                 const std::vector<EsmSkyrimAltTexture> *altTextures, const EsmPlugin *esm,
+                                 const std::string &baseTexture)
+{
+    const int32_t boneIndex = FindFirstSkyrimBone(skeleton, candidateBones);
+    if (boneIndex < 0 || static_cast<size_t>(boneIndex) >= bindWorld.size())
+        return false;
+    const anim::Mat4 &boneMatrix = bindWorld[static_cast<size_t>(boneIndex)];
+    const std::unordered_set<uint16_t> noHidden;
+    bool appended = false;
+    for (const NifShape &shape : part.shapes) {
+        if (shape.indexCount == 0 || shape.indexCount % 3u != 0 || shape.vertexCount == 0)
+            continue;
+        if (shape.firstVertex + shape.vertexCount > part.vertices.size())
+            continue;
+        if (shape.firstIndex + shape.indexCount > part.indices.size())
+            continue;
+        std::vector<std::pair<uint32_t, uint32_t>> ranges;
+        if (shape.dismemberParts.empty()) {
+            ranges.push_back({0, shape.indexCount});
+        } else {
+            for (const NifShapePart &dismember : shape.dismemberParts) {
+                if (noHidden.count(dismember.bodyPart) != 0)
+                    continue;
+                if (dismember.firstIndex < shape.firstIndex)
+                    continue;
+                const uint32_t offset = dismember.firstIndex - shape.firstIndex;
+                if (offset + dismember.indexCount > shape.indexCount)
+                    continue;
+                if (dismember.indexCount > 0)
+                    ranges.push_back({offset, dismember.indexCount});
+            }
+        }
+        if (ranges.empty())
+            continue;
+        std::string texture = preferredTexture;
+        if (texture.empty() && altTextures != nullptr && esm != nullptr) {
+            const std::string wanted = LowerAscii(shape.name);
+            for (const EsmSkyrimAltTexture &alt : *altTextures) {
+                if (LowerAscii(alt.shapeName) != wanted)
+                    continue;
+                const auto texIt = esm->textureSetPaths.find(alt.textureSetFormId);
+                if (texIt != esm->textureSetPaths.end() && !texIt->second.empty()) {
+                    texture = texIt->second;
+                    break;
+                }
+            }
+        }
+        if (texture.empty())
+            texture = baseTexture.empty() ? shape.diffuseTexture : baseTexture;
+        const uint32_t baseVertex = static_cast<uint32_t>(cm.mesh.vertices.size());
+        for (uint32_t vi = 0; vi < shape.vertexCount; ++vi) {
+            const NifVertex &src = part.vertices[shape.firstVertex + vi];
+            const Vec3 p = boneMatrix.TransformPoint({src.px, src.py, src.pz});
+            Vec3 n = boneMatrix.TransformDirection({src.nx, src.ny, src.nz});
+            const float len = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+            if (len > 1.0e-8f) {
+                n.x /= len;
+                n.y /= len;
+                n.z /= len;
+            } else {
+                n = {0.0f, 1.0f, 0.0f};
+            }
+            NifVertex v = src;
+            v.px = p.x;
+            v.py = p.y;
+            v.pz = p.z;
+            v.nx = n.x;
+            v.ny = n.y;
+            v.nz = n.z;
+            cm.mesh.vertices.push_back(v);
+            NifVertexSkin vs;
+            vs.bone = {static_cast<uint32_t>(boneIndex), 0, 0, 0};
+            vs.weight = {1.0f, 0.0f, 0.0f, 0.0f};
+            cm.mesh.vertexSkin.push_back(vs);
+        }
+        NifShape outShape;
+        outShape.name = shape.name;
+        outShape.diffuseTexture = texture;
+        outShape.alphaTest = shape.alphaTest;
+        outShape.alphaThreshold = shape.alphaThreshold;
+        outShape.firstVertex = baseVertex;
+        outShape.vertexCount = shape.vertexCount;
+        outShape.firstIndex = static_cast<uint32_t>(cm.mesh.indices.size());
+        for (const auto &range : ranges) {
+            for (uint32_t k = 0; k < range.second; ++k) {
+                const uint32_t index = part.indices[shape.firstIndex + range.first + k];
+                if (index < shape.firstVertex || index - shape.firstVertex >= shape.vertexCount)
+                    continue;
+                cm.mesh.indices.push_back(baseVertex + (index - shape.firstVertex));
+            }
+        }
+        outShape.indexCount = static_cast<uint32_t>(cm.mesh.indices.size()) - outShape.firstIndex;
+        if (outShape.indexCount == 0) {
+            cm.mesh.vertices.resize(baseVertex);
+            cm.mesh.vertexSkin.resize(baseVertex);
+            cm.mesh.indices.resize(outShape.firstIndex);
+            continue;
+        }
+        cm.mesh.shapes.push_back(std::move(outShape));
+        appended = true;
+    }
+    return appended;
+}
+
 long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase, std::string *error)
 {
     const EsmPlugin &esm = world.esm;
@@ -1136,6 +1271,37 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
                 ExpandSkyrimList(esm, *item, world.playerLevel, rng, 0, armos);
         }
     }
+    // Equipped weapons/shields: outfit entries plus NPC inventory (guards keep blades in CNTO).
+    std::vector<const EsmObject *> equipCandidates = armos;
+    for (const auto &entry : npc.items) {
+        if (entry.second <= 0)
+            continue;
+        const EsmObject *item = esm.FindObject(entry.first);
+        if (item != nullptr)
+            ExpandSkyrimList(esm, *item, world.playerLevel, rng, 0, equipCandidates);
+    }
+    const EsmObject *weaponObj = nullptr;
+    const EsmObject *shieldObj = nullptr;
+    for (const EsmObject *item : equipCandidates) {
+        if (item == nullptr)
+            continue;
+        if (weaponObj == nullptr && item->type == "WEAP" && !item->modelPath.empty())
+            weaponObj = item;
+        if (shieldObj == nullptr && item->type == "ARMO" && item->skyrimArmor.present &&
+            (item->skyrimArmor.slotMask & (1u << 9)) != 0)
+            shieldObj = item;
+    }
+    bool hasHairTint = false;
+    float hairTint[3] = {1.0f, 1.0f, 1.0f};
+    if (npc.hairColorFormId != 0) {
+        const EsmObject *colorObj = esm.FindObject(npc.hairColorFormId);
+        if (colorObj != nullptr && colorObj->type == "CLFM" && colorObj->skyrimColor.present) {
+            hairTint[0] = static_cast<float>(colorObj->skyrimColor.red) / 255.0f;
+            hairTint[1] = static_cast<float>(colorObj->skyrimColor.green) / 255.0f;
+            hairTint[2] = static_cast<float>(colorObj->skyrimColor.blue) / 255.0f;
+            hasHairTint = true;
+        }
+    }
 
     struct SkyrimPart {
         size_t partIndex = 0;
@@ -1153,6 +1319,8 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
         for (const EsmObject *armorObj : armorObjects) {
             if (armorObj == nullptr || armorObj->type != "ARMO" || !armorObj->skyrimArmor.present)
                 continue;
+            if ((armorObj->skyrimArmor.slotMask & (1u << 9)) != 0)
+                continue; // shield: attached to SHIELD bone below instead of merged as body armor
             for (uint32_t armaFormId : armorObj->skyrimArmor.armatures) {
                 const EsmObject *armaObj = esm.FindObject(armaFormId);
                 if (armaObj == nullptr || armaObj->type != "ARMA" || !armaObj->skyrimArmature.present)
@@ -1313,8 +1481,10 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
                 for (size_t i = 0; i < facePart.shapes.size(); ++i) {
                     const std::string overrideTexture =
                         (static_cast<int>(i) == headShape && hasTint) ? tintRel : std::string();
+                    const float *shapeTint =
+                        (hasHairTint && IsHairLikeShape(facePart.shapes[i])) ? hairTint : nullptr;
                     AppendSkyrimShape(cm, facePart, facePart.shapes[i], animSet->skeleton, claimedBodyParts,
-                                       overrideTexture);
+                                       overrideTexture, shapeTint);
                 }
                 usedModelPaths.push_back(faceRel);
                 faceGenLoaded = cm.mesh.shapes.size() > shapesBefore;
@@ -1345,9 +1515,76 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
             }
         }
         const NifModel &part = world.partModels[partIndex];
-        for (const NifShape &shape : part.shapes)
-            AppendSkyrimShape(cm, part, shape, animSet->skeleton, claimedBodyParts, textureOverride);
+        const bool hairPart = entry.first == 3 || entry.first == 4 || entry.first == 6; // hair, beard, brows
+        for (const NifShape &shape : part.shapes) {
+            const float *shapeTint = (hasHairTint && (hairPart || IsHairLikeShape(shape))) ? hairTint : nullptr;
+            AppendSkyrimShape(cm, part, shape, animSet->skeleton, claimedBodyParts, textureOverride, shapeTint);
+        }
         usedModelPaths.push_back(hp->modelPath);
+    }
+    std::vector<anim::Transform> attachBindLocal;
+    std::vector<anim::Mat4> attachBindWorld;
+    auto ensureAttachBindWorld = [&]() {
+        if (!attachBindWorld.empty())
+            return true;
+        attachBindLocal.reserve(animSet->skeleton.bones.size());
+        for (const anim::Bone &bone : animSet->skeleton.bones)
+            attachBindLocal.push_back(bone.localBindPose);
+        return animSet->skeleton.EvaluateWorld(attachBindLocal, attachBindWorld, nullptr);
+    };
+    if (weaponObj != nullptr && !weaponObj->modelPath.empty()) {
+        size_t weaponPartIndex = 0;
+        std::string weaponError;
+        if (LoadPartModelIndex(world, weaponObj->modelPath, weaponPartIndex, weaponError) &&
+            ensureAttachBindWorld() && weaponPartIndex < world.partModels.size()) {
+            if (AppendSkyrimAttachmentModel(cm, world.partModels[weaponPartIndex], animSet->skeleton, attachBindWorld,
+                                            {"WEAPON", "NPC R Hand [RHnd]", "Weapon Bone"}, std::string(), nullptr, &esm,
+                                            std::string())) {
+                cm.hasWeapon = true;
+                cm.weaponModel = weaponObj->modelPath;
+                usedModelPaths.push_back(weaponObj->modelPath);
+            }
+        }
+    }
+    if (shieldObj != nullptr && shieldObj->skyrimArmor.present) {
+        std::string shieldModel;
+        std::string shieldBaseTexture;
+        std::vector<EsmSkyrimAltTexture> shieldAltTextures;
+        for (uint32_t armaFormId : shieldObj->skyrimArmor.armatures) {
+            const EsmObject *armaObj = esm.FindObject(armaFormId);
+            if (armaObj == nullptr || armaObj->type != "ARMA" || !armaObj->skyrimArmature.present)
+                continue;
+            if (!SkyrimArmatureAppliesToRace(armaObj->skyrimArmature, raceFormId))
+                continue;
+            const std::string modelPath = SkyrimArmatureModel(armaObj->skyrimArmature, female);
+            if (modelPath.empty())
+                continue;
+            shieldModel = modelPath;
+            shieldAltTextures = female ? armaObj->skyrimArmature.femaleAltTextures
+                                       : armaObj->skyrimArmature.maleAltTextures;
+            const uint32_t baseTexId = female ? armaObj->skyrimArmature.femaleBaseTexture
+                                              : armaObj->skyrimArmature.maleBaseTexture;
+            if (baseTexId != 0) {
+                const auto texIt = esm.textureSetPaths.find(baseTexId);
+                if (texIt != esm.textureSetPaths.end())
+                    shieldBaseTexture = texIt->second;
+            }
+            break;
+        }
+        if (!shieldModel.empty()) {
+            size_t shieldPartIndex = 0;
+            std::string shieldError;
+            if (LoadPartModelIndex(world, shieldModel, shieldPartIndex, shieldError) && ensureAttachBindWorld() &&
+                shieldPartIndex < world.partModels.size()) {
+                if (AppendSkyrimAttachmentModel(cm, world.partModels[shieldPartIndex], animSet->skeleton,
+                                                attachBindWorld, {"SHIELD", "NPC L Hand [LHnd]", "Shield Bone"},
+                                                std::string(), &shieldAltTextures, &esm, shieldBaseTexture)) {
+                    cm.hasShield = true;
+                    cm.shieldModel = shieldModel;
+                    usedModelPaths.push_back(shieldModel);
+                }
+            }
+        }
     }
     if (cm.mesh.vertices.empty() || cm.mesh.indices.empty() || cm.mesh.shapes.empty()) {
         if (error != nullptr)

@@ -297,7 +297,7 @@ std::string TerrainTexturePath(const EsmPlugin &esm, uint16_t vtex)
     return "textures/_land_default.dds";
 }
 
-NifModel BuildTerrainModel(const EsmLandData &land, const EsmPlugin &esm)
+NifModel BuildTerrainModelImpl(const EsmLandData &land, const EsmPlugin &esm)
 {
     const int gridSize = land.gridSize > 1 ? land.gridSize : EsmLandData::kSize;
     const int quads = gridSize - 1;
@@ -449,6 +449,75 @@ NifModel BuildTerrainModel(const EsmLandData &land, const EsmPlugin &esm)
             shape.indexCount = static_cast<uint32_t>(model.indices.size()) - shape.firstIndex;
             model.shapes.push_back(std::move(shape));
         }
+
+        // ATXT overlays use duplicated vertices so each layer carries its own VTXT opacity without
+        // changing the opaque base layer's vertex alpha.
+        const int layerGrid = half + 1;
+        for (const EsmLandLayer &layer : land.layers) {
+            if (layer.base)
+                continue;
+            const EsmLandTexture *ltex = esm.FindLandTextureByFormId(layer.textureFormId);
+            if (ltex == nullptr || ltex->texturePath.empty())
+                continue;
+            std::vector<float> opacity(size_t(layerGrid) * size_t(layerGrid), 0.0f);
+            bool anyOpacity = false;
+            const size_t count = std::min(layer.positions.size(), layer.opacities.size());
+            for (size_t i = 0; i < count; ++i) {
+                const uint16_t pos = layer.positions[i];
+                if (pos >= opacity.size())
+                    continue;
+                opacity[pos] = std::clamp(layer.opacities[i], 0.0f, 1.0f);
+                if (opacity[pos] > 0.0f)
+                    anyOpacity = true;
+            }
+            if (!anyOpacity)
+                continue;
+            const int qx = (layer.quadrant & 1u) ? half : 0;
+            const int qy = (layer.quadrant & 2u) ? half : 0;
+            if (qx + half > quads || qy + half > quads)
+                continue;
+            const size_t vertexBase = model.vertices.size();
+            model.vertices.reserve(model.vertices.size() + size_t(layerGrid) * size_t(layerGrid));
+            for (int ly = 0; ly < layerGrid; ++ly) {
+                for (int lx = 0; lx < layerGrid; ++lx) {
+                    NifVertex v = model.vertices[size_t(qy + ly) * gridSize + size_t(qx + lx)];
+                    v.a = opacity[size_t(ly) * layerGrid + lx];
+                    model.vertices.push_back(v);
+                }
+            }
+            NifShape shape;
+            shape.name = "terrain_layer_" + std::to_string(land.gridX) + "_" + std::to_string(land.gridY) + "_" +
+                         std::to_string(model.shapes.size());
+            shape.diffuseTexture = ltex->texturePath;
+            shape.alphaTest = false;
+            shape.alphaBlend = true;
+            shape.firstVertex = static_cast<uint32_t>(vertexBase);
+            shape.vertexCount = static_cast<uint32_t>(size_t(layerGrid) * size_t(layerGrid));
+            shape.firstIndex = static_cast<uint32_t>(model.indices.size());
+            for (int ly = 0; ly < half; ++ly) {
+                for (int lx = 0; lx < half; ++lx) {
+                    const float a00 = opacity[size_t(ly) * layerGrid + lx];
+                    const float a10 = opacity[size_t(ly) * layerGrid + lx + 1];
+                    const float a01 = opacity[size_t(ly + 1) * layerGrid + lx];
+                    const float a11 = opacity[size_t(ly + 1) * layerGrid + lx + 1];
+                    if (std::max(std::max(a00, a10), std::max(a01, a11)) <= 0.0f)
+                        continue;
+                    const uint32_t v00 = static_cast<uint32_t>(vertexBase + size_t(ly) * layerGrid + lx);
+                    const uint32_t v10 = v00 + 1u;
+                    const uint32_t v01 = v00 + static_cast<uint32_t>(layerGrid);
+                    const uint32_t v11 = v01 + 1u;
+                    model.indices.push_back(v00);
+                    model.indices.push_back(v10);
+                    model.indices.push_back(v01);
+                    model.indices.push_back(v10);
+                    model.indices.push_back(v11);
+                    model.indices.push_back(v01);
+                }
+            }
+            shape.indexCount = static_cast<uint32_t>(model.indices.size()) - shape.firstIndex;
+            if (shape.indexCount > 0)
+                model.shapes.push_back(std::move(shape));
+        }
     } else {
         model.indices.reserve(size_t(quads) * quads * 6u);
         for (int iy = 0; iy < quads; ++iy) {
@@ -461,6 +530,8 @@ NifModel BuildTerrainModel(const EsmLandData &land, const EsmPlugin &esm)
         shape.indexCount = static_cast<uint32_t>(model.indices.size());
         model.shapes.push_back(std::move(shape));
     }
+    model.vertexCount = static_cast<uint32_t>(model.vertices.size());
+    model.triangleCount = static_cast<uint32_t>(model.indices.size() / 3u);
     model.shapeCount = static_cast<uint32_t>(model.shapes.size());
     return model;
 }
@@ -754,7 +825,7 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                 GameModel model;
                 model.relativePath = "__terrain__:" + std::to_string(gridX) + "," + std::to_string(gridY);
                 model.path = "land://" + std::to_string(gridX) + "," + std::to_string(gridY);
-                model.nif = BuildTerrainModel(land, world.esm);
+                model.nif = BuildTerrainModelImpl(land, world.esm);
                 const size_t modelIndex = world.models.size();
                 world.models.push_back(std::move(model));
 
@@ -1307,6 +1378,11 @@ void FindSpawnPosition(GameWorld &world, Vec3 &out)
 }
 
 } // namespace
+
+NifModel BuildTerrainModel(const EsmLandData &land, const EsmPlugin &esm)
+{
+    return BuildTerrainModelImpl(land, esm);
+}
 
 std::string ResolveLeveledItemId(const EsmPlugin &esm, const std::string &listEditorId, bool creature,
                                  int playerLevel, uint32_t &rngState)

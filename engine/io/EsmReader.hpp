@@ -89,6 +89,52 @@ struct EsmDialogueCondition {
     bool valid = false;
 };
 
+// TES5 CTDA condition. Standard Skyrim records are 32 bytes; the Sunforge synthetic
+// fixture uses a compact 28-byte layout (function u32 at +4, param1 at +8, value f32 at +24).
+struct EsmSkyrimCondition {
+    uint8_t operatorFlags = 0; // top 3 bits: 0 ==, 1 !=, 2 >, 3 >=, 4 <, 5 <=
+    float comparisonValue = 0.0f;
+    uint16_t function = 0; // CTDA function index (Skyrim = Creation Kit id - 4096)
+    uint32_t param1 = 0;
+    uint32_t param2 = 0;
+};
+
+struct EsmVmAdProperty {
+    std::string name;
+    std::string typeName; // Object, String, Int, Float, Bool
+    uint8_t status = 1;
+    uint32_t objectFormId = 0;
+    int16_t alias = -1;
+    std::string stringValue;
+    int32_t intValue = 0;
+    float floatValue = 0.0f;
+    bool boolValue = false;
+};
+
+struct EsmVmAdScript {
+    std::string name;
+    uint8_t status = 0;
+    std::vector<EsmVmAdProperty> properties;
+};
+
+struct EsmVmAdFragment {
+    uint16_t stageIndex = 0; // QUST INDX index
+    int16_t unknown = 0;
+    int32_t logEntry = -1;
+    std::string scriptName;
+    std::string functionName;
+};
+
+struct EsmVmAd {
+    bool present = false;
+    uint16_t version = 0;
+    uint8_t objectFormat = 0;
+    std::vector<EsmVmAdScript> scripts;
+    std::string fragmentFile;
+    uint8_t fragmentFlags = 0;
+    std::vector<EsmVmAdFragment> fragments;
+};
+
 struct EsmDialogueInfo {
     std::string id;             // INAM
     std::string prev;           // PNAM
@@ -104,12 +150,18 @@ struct EsmDialogueInfo {
     std::string factionEditorId; // FNAM ("FFFF" = factionless)
     std::string cellEditorId;   // ANAM
     std::string pcFactionEditorId; // DNAM
-    std::string responseText;   // NAME
+    std::string responseText;   // NAME (TES3) or CNAM (TES5)
     std::string sound;          // SNAM
     std::string resultScript;   // BNAM
     int questStatus = 0;        // QSTN/QSTF/QSTR
     std::vector<EsmDialogueCondition> conditions; // SCVR + INTV/FLTV
     bool deleted = false;
+    // TES5 DIAL/INFO additions.
+    uint32_t formId = 0;
+    uint32_t speakerFormId = 0; // ANAM
+    bool tes5 = false;
+    EsmVmAd vmad;
+    std::vector<EsmSkyrimCondition> skyrimConditions;
 };
 
 struct EsmDialogueInfoRef {
@@ -122,6 +174,11 @@ struct EsmDialogue {
     uint8_t type = 0;     // DATA: 0 topic, 1 voice, 2 greeting, 3 persuasion, 4 journal
     std::vector<EsmDialogueInfoRef> infoRefs; // file-backed lazy INFO index
     std::vector<EsmDialogueInfo> infos;       // populated by in-memory Parse()
+    // TES5 DIAL additions.
+    uint32_t formId = 0;
+    std::string fullName;
+    uint32_t firstInfoFormId = 0; // Sunforge DIAL INAM
+    bool tes5 = false;
 };
 
 // TES3 RPG record payloads (WEAP WPDT, ARMO AODT, RACE RADT, CLAS CLDT, SKIL SKDT,
@@ -315,18 +372,16 @@ struct EsmSkyrimHeadPart {
     uint8_t dataType = 0;   // DATA
 };
 
+struct EsmSkyrimColor {
+    bool present = false;
+    uint8_t red = 0, green = 0, blue = 0;
+    uint32_t raw = 0;
+};
+
 struct EsmSkyrimPackageLocation {
     int32_t type = -1; // PLDT type: 0 ref, 1 cell, 2 package start, 3 editor loc, 6 keyword, 8/9 alias, 12 self
     uint32_t formId = 0;
     int32_t radius = 0;
-};
-
-struct EsmSkyrimCondition {
-    uint8_t operatorFlags = 0; // top 3 bits: 0 ==, 1 !=, 2 >, 3 >=, 4 <, 5 <=
-    float comparisonValue = 0.0f;
-    uint16_t function = 0; // CTDA function index (Skyrim = Creation Kit id - 4096)
-    uint32_t param1 = 0;
-    uint32_t param2 = 0;
 };
 
 struct EsmSkyrimPackage {
@@ -486,6 +541,8 @@ struct EsmObject {
     EsmSkyrimHeadPart skyrimHeadPart;
     EsmSkyrimPackage skyrimPackage;
     std::vector<uint32_t> skyrimItems; // OTFT INAM form ids
+    EsmSkyrimColor skyrimColor;        // CLFM CNAM color
+    EsmVmAd vmad;                      // TES5 VMAD scripts and fragments
 };
 
 struct EsmBodyPart {
@@ -519,6 +576,7 @@ struct EsmRef {
     uint32_t enableParentFormId = 0; // TES4/TES5 XESP parent reference
     uint32_t enableParentFlags = 0;  // XESP flags (bit 0 = opposite parent state)
     bool initiallyDisabled = false;  // TES4/TES5 record flag 0x800
+    EsmVmAd vmad;                    // TES4/TES5 VMAD scripts
 };
 
 struct EsmCell {
@@ -530,6 +588,7 @@ struct EsmCell {
     int32_t gridX = 0; // TES3 exterior grid X
     int32_t gridY = 0; // TES3 exterior grid Y
     uint32_t worldspaceFormId = 0; // TES4/TES5 WRLD grouping
+    uint32_t locationFormId = 0;   // TES4/TES5 XLCN location form id
     bool hasWaterHeight = false; // TES4/TES5 XCLW
     float waterHeight = 0.0f;    // game units (Z-up)
     std::vector<EsmRef> refs;
@@ -633,6 +692,7 @@ struct EsmPlugin {
     std::unordered_map<std::string, size_t> objectEditorIndex; // lowercase editor id
     std::vector<EsmDialogue> dialogues;
     std::unordered_map<std::string, size_t> dialogueIndex; // lowercase topic id
+    std::unordered_map<uint32_t, size_t> dialogueFormIndex; // TES5 DIAL formId -> index
     std::unordered_map<std::string, std::vector<size_t>> pathgridIndex; // lowercase cell/region name -> PGRD objects
     std::string sourcePath; // set by LoadFile() for lazy LAND/INFO reads
 

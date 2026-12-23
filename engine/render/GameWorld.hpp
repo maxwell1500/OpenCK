@@ -239,6 +239,9 @@ bool StreamExteriorWindow(GameWorld &world, int32_t centerGridX, int32_t centerG
 // Cell edge length in game units (TES3 8192, TES4/TES5 4096).
 float CellUnitsForEsm(const EsmPlugin &esm);
 
+// Builds a renderable terrain mesh (TES3 VTEX tiles or TES4/TES5 BTXT/ATXT layers).
+NifModel BuildTerrainModel(const EsmLandData &land, const EsmPlugin &esm);
+
 // Converts an engine-space position to the TES3 exterior cell grid (8192 game units per cell).
 void EnginePositionToCellGrid(Vec3 enginePosition, int32_t &gridX, int32_t &gridY);
 void EnginePositionToCellGrid(const EsmPlugin &esm, Vec3 enginePosition, int32_t &gridX, int32_t &gridY);

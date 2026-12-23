@@ -257,7 +257,8 @@ namespace {
     int RunGame(const std::string &gameJson, const std::string &cellOverride, const std::string &screenshotPath,
                 float startupHour = std::numeric_limits<float>::quiet_NaN(),
                 const std::string &startupWeather = std::string(), bool autoSmoke = false,
-                const std::string &smokeShotPath = std::string()) {
+                const std::string &smokeShotPath = std::string(),
+                const std::string &travelBenchmarkCells = std::string()) {
         openck::PhysicsWorld::InitializeJolt();
         openck::GameSession session;
         std::string error;
@@ -319,6 +320,7 @@ namespace {
             for (auto &entry : morphMeshes)
                 renderer.DestroyMesh(entry.second.mesh);
             morphMeshes.clear();
+            renderer.PruneTextures();
         };
 
         auto destroyMeshes = [&]() {
@@ -332,6 +334,7 @@ namespace {
             characterMeshes.clear();
             characterBaseSkinned.clear();
             destroyMorphMeshes();
+            renderer.PruneTextures();
             blinkTimers.clear();
             werewolfModelIndex = -1;
             werewolfAnim.reset();
@@ -448,6 +451,10 @@ namespace {
             std::printf("character mesh cache: uploaded=%zu removed=%zu resident=%zu\n",
                         charPlan.uploadIndices.size(), charPlan.removedKeys.size(), characterMeshCache.size());
             cachedCharacterKeys = std::move(newCharacterKeys);
+            renderer.PruneTextures();
+            std::printf("texture cache: resident=%zu bytes=%llu evicted=%llu\n", renderer.CachedTextureCount(),
+                        static_cast<unsigned long long>(renderer.CachedTextureBytes()),
+                        static_cast<unsigned long long>(renderer.EvictedTextureCount()));
             uploadedRevision = session.WorldRevision();
             return true;
         };
@@ -907,7 +914,8 @@ namespace {
                                                                               : session.World().manifest.title);
             window = SDL_CreateWindow(title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                       session.World().manifest.windowWidth, session.World().manifest.windowHeight,
-                                      SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+                                      SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
+                                          (travelBenchmarkCells.empty() ? 0 : SDL_WINDOW_HIDDEN));
             if (window == nullptr) {
                 std::fprintf(stderr, "openck_engine: SDL_CreateWindow failed: %s\n", SDL_GetError());
                 break;
@@ -927,6 +935,110 @@ namespace {
                 break;
             }
             rendererInit = true;
+
+            if (!travelBenchmarkCells.empty()) {
+                std::vector<std::string> cells;
+                size_t start = 0;
+                while (start <= travelBenchmarkCells.size()) {
+                    const size_t comma = travelBenchmarkCells.find(',', start);
+                    const std::string cell = travelBenchmarkCells.substr(
+                        start, comma == std::string::npos ? std::string::npos : comma - start);
+                    if (!cell.empty())
+                        cells.push_back(cell);
+                    if (comma == std::string::npos)
+                        break;
+                    start = comma + 1;
+                }
+                if (cells.empty()) {
+                    std::fprintf(stderr, "openck_engine: --travel-benchmark needs at least one cell\n");
+                    break;
+                }
+                auto cellMatches = [](const std::string &loaded, const std::string &wanted) {
+                    if (loaded.size() != wanted.size())
+                        return false;
+                    return std::equal(loaded.begin(), loaded.end(), wanted.begin(), [](char a, char b) {
+                        return std::tolower(static_cast<unsigned char>(a)) ==
+                               std::tolower(static_cast<unsigned char>(b));
+                    });
+                };
+                if (!cellMatches(session.World().cell.editorId, cells.front())) {
+                    error.clear();
+                    if (!session.Initialize(gameJson, &error, cells.front())) {
+                        std::fprintf(stderr, "openck_engine: benchmark cell '%s' load failed: %s\n",
+                                     cells.front().c_str(), error.c_str());
+                        break;
+                    }
+                }
+                bool benchmarkOk = cellMatches(session.World().cell.editorId, cells.front());
+                if (!benchmarkOk)
+                    std::fprintf(stderr, "openck_engine: benchmark cell '%s' not found (loaded '%s')\n",
+                                 cells.front().c_str(), session.World().cell.editorId.c_str());
+                if (!benchmarkOk || !rebuildMeshes(error)) {
+                    exitCode = 1;
+                    break;
+                }
+                double peakWorkingSetMb = 0.0;
+                size_t transitions = 0;
+                for (size_t i = 0; i < cells.size(); ++i) {
+                    openck::GameWorld &world = session.World();
+                    const double ws = WorkingSetMb();
+                    peakWorkingSetMb = std::max(peakWorkingSetMb, ws);
+                    std::printf("travel-benchmark load[%zu/%zu] cell=%s grid=(%d,%d) streamed_cells=%zu models=%zu "
+                                "textures=%zu texture_bytes=%llu evicted=%llu working_set_mb=%.1f\n",
+                                i + 1, cells.size(), world.cell.editorId.c_str(), world.cell.gridX, world.cell.gridY,
+                                world.streamedCells.size(), world.models.size(), renderer.CachedTextureCount(),
+                                static_cast<unsigned long long>(renderer.CachedTextureBytes()),
+                                static_cast<unsigned long long>(renderer.EvictedTextureCount()), ws);
+                    std::fflush(stdout);
+                    if (i + 1 >= cells.size())
+                        break;
+                    destroyMeshes();
+                    const double unloadedWs = WorkingSetMb();
+                    peakWorkingSetMb = std::max(peakWorkingSetMb, unloadedWs);
+                    std::printf("travel-benchmark unload[%zu] cell=%s textures=%zu texture_bytes=%llu evicted=%llu "
+                                "working_set_mb=%.1f\n",
+                                i + 1, world.cell.editorId.c_str(), renderer.CachedTextureCount(),
+                                static_cast<unsigned long long>(renderer.CachedTextureBytes()),
+                                static_cast<unsigned long long>(renderer.EvictedTextureCount()), unloadedWs);
+                    std::fflush(stdout);
+                    error.clear();
+                    if (!session.Initialize(gameJson, &error, cells[i + 1])) {
+                        std::fprintf(stderr, "openck_engine: benchmark cell '%s' load failed: %s\n",
+                                     cells[i + 1].c_str(), error.c_str());
+                        benchmarkOk = false;
+                        break;
+                    }
+                    const openck::GameWorld &nextWorld = session.World();
+                    const bool matched = cellMatches(nextWorld.cell.editorId, cells[i + 1]);
+                    const double loadedWs = WorkingSetMb();
+                    peakWorkingSetMb = std::max(peakWorkingSetMb, loadedWs);
+                    std::printf("travel-benchmark world[%zu] cell=%s matched=%d models=%zu textures=%zu "
+                                "working_set_mb=%.1f\n",
+                                i + 2, nextWorld.cell.editorId.c_str(), matched ? 1 : 0, nextWorld.models.size(),
+                                renderer.CachedTextureCount(), loadedWs);
+                    std::fflush(stdout);
+                    if (!matched) {
+                        std::fprintf(stderr, "openck_engine: benchmark cell '%s' not found (loaded '%s')\n",
+                                     cells[i + 1].c_str(), nextWorld.cell.editorId.c_str());
+                        benchmarkOk = false;
+                        break;
+                    }
+                    if (!rebuildMeshes(error)) {
+                        benchmarkOk = false;
+                        break;
+                    }
+                    ++transitions;
+                }
+                std::printf("travel-benchmark summary: cells=%zu transitions=%zu evicted_total=%llu "
+                            "peak_working_set_mb=%.1f result=%s\n",
+                            cells.size(), transitions,
+                            static_cast<unsigned long long>(renderer.EvictedTextureCount()), peakWorkingSetMb,
+                            benchmarkOk ? "PASS" : "FAIL");
+                std::fflush(stdout);
+                exitCode = benchmarkOk ? 0 : 1;
+                break;
+            }
+
             if (!rebuildMeshes(error)) break;
 
             if (!screenshotPath.empty()) {
@@ -3057,6 +3169,7 @@ namespace {
                      "  --headless-load <game.json|plugin.esm> load ESM + NIFs + Jolt collision and verify\n"
                      "  --cell <editorId>                override start cell\n"
                      "  --screenshot <file.ppm>          capture one rendered frame and exit\n"
+                     "  --travel-benchmark <cellA,cellB,...>  load/unload cells in one GL session and report memory\n"
                      "  --auto-smoke [--smoke-shot <file.ppm>]  run scripted interactive UI smoke test and exit\n"
                      "  --hour <0..24>                   initial game hour\n"
                      "  --weather <clear|cloudy|foggy|overcast|rain|thunder|ashstorm|snow|blizzard>\n"
@@ -3067,7 +3180,7 @@ namespace {
 } // namespace
 
 int main(int argc, char **argv) {
-    std::string gamePath, headlessLoadPath, cellOverride, screenshotPath;
+    std::string gamePath, headlessLoadPath, cellOverride, screenshotPath, travelBenchmarkCells;
     float startupHour = std::numeric_limits<float>::quiet_NaN();
     std::string startupWeather;
     bool autoSmoke = false;
@@ -3101,6 +3214,8 @@ int main(int argc, char **argv) {
             cellOverride = argv[++i];
         } else if (arg == "--screenshot" && i + 1 < argc) {
             screenshotPath = argv[++i];
+        } else if (arg == "--travel-benchmark" && i + 1 < argc) {
+            travelBenchmarkCells = argv[++i];
         } else if (arg == "--hour" && i + 1 < argc) {
             char *end = nullptr;
             const float value = std::strtof(argv[++i], &end);
@@ -3153,7 +3268,8 @@ int main(int argc, char **argv) {
             setenv("OPENCK_SAVE_DIR", smokeSaves.u8string().c_str(), 1);
 #endif
         }
-        return RunGame(gamePath, cellOverride, screenshotPath, startupHour, startupWeather, autoSmoke, smokeShotPath);
+        return RunGame(gamePath, cellOverride, screenshotPath, startupHour, startupWeather, autoSmoke, smokeShotPath,
+                       travelBenchmarkCells);
     }
     PrintUsage();
     return 2;

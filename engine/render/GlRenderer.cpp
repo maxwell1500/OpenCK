@@ -569,6 +569,13 @@ struct GlRenderer::Impl {
     int uWeatherColor = -1;
 
     std::unordered_map<std::string, unsigned int> textureCache;
+    std::unordered_map<std::string, uint64_t> textureBytes;
+    std::unordered_map<std::string, uint64_t> textureLastUse;
+    std::unordered_map<unsigned int, int> textureRefs;
+    uint64_t textureClock = 0;
+    uint64_t textureBytesTotal = 0;
+    uint64_t evictedTextureCount = 0;
+    uint64_t textureBudgetBytes = 512ull * 1024ull * 1024ull;
     std::string glVersion;
     std::string glRendererName;
     bool initialized = false;
@@ -629,6 +636,55 @@ struct GlRenderer::Impl {
         return true;
     }
 
+    void DeleteCachedTexture(const std::string &key)
+    {
+        const auto it = textureCache.find(key);
+        if (it == textureCache.end())
+            return;
+        if (it->second != 0)
+            glDeleteTextures(1, &it->second);
+        const auto bytesIt = textureBytes.find(key);
+        if (bytesIt != textureBytes.end()) {
+            textureBytesTotal = textureBytesTotal >= bytesIt->second ? textureBytesTotal - bytesIt->second : 0;
+            textureBytes.erase(bytesIt);
+        }
+        textureCache.erase(it);
+        textureLastUse.erase(key);
+        ++evictedTextureCount;
+    }
+
+    void EnforceTextureBudget(const std::string &protectedKey)
+    {
+        if (textureBytesTotal <= textureBudgetBytes)
+            return;
+        std::vector<TextureCacheCandidate> candidates;
+        candidates.reserve(textureCache.size());
+        for (const auto &entry : textureCache) {
+            TextureCacheCandidate candidate;
+            candidate.key = entry.first;
+            const auto bytesIt = textureBytes.find(entry.first);
+            candidate.bytes = bytesIt != textureBytes.end() ? bytesIt->second : 0;
+            if (entry.first == protectedKey) {
+                candidate.refs = 1;
+            } else {
+                const auto refIt = textureRefs.find(entry.second);
+                candidate.refs = refIt != textureRefs.end() ? refIt->second : 0;
+            }
+            candidates.push_back(std::move(candidate));
+        }
+        std::sort(candidates.begin(), candidates.end(), [&](const TextureCacheCandidate &a, const TextureCacheCandidate &b) {
+            const auto aIt = textureLastUse.find(a.key);
+            const auto bIt = textureLastUse.find(b.key);
+            const uint64_t aTick = aIt != textureLastUse.end() ? aIt->second : 0;
+            const uint64_t bTick = bIt != textureLastUse.end() ? bIt->second : 0;
+            return aTick < bTick;
+        });
+        uint64_t remaining = textureBytesTotal;
+        const std::vector<std::string> evicted = PlanTextureBudgetEviction(candidates, textureBudgetBytes, &remaining);
+        for (const std::string &key : evicted)
+            DeleteCachedTexture(key);
+    }
+
     unsigned int ResolveTexture(const std::string &texturePath, const std::string &dataDir,
                                 const std::vector<BsaReader> *bsaArchives = nullptr)
     {
@@ -641,8 +697,10 @@ struct GlRenderer::Impl {
         const std::string full = dataDir + "/" + rel;
         const std::string key = full;
         auto it = textureCache.find(key);
-        if (it != textureCache.end())
+        if (it != textureCache.end()) {
+            textureLastUse[key] = ++textureClock;
             return it->second;
+        }
         // Morrowind NIFs reference bare TGA names; retail BSAs store textures/<name>.dds.
         auto withDds = [](const std::string &name) {
             if (name.size() >= 4) {
@@ -707,6 +765,8 @@ struct GlRenderer::Impl {
         if (!loaded) {
             std::fprintf(stderr, "openck_engine: texture skipped: %s\n", error.c_str());
             textureCache[key] = 0;
+            textureBytes[key] = 0;
+            textureLastUse[key] = ++textureClock;
             return 0;
         }
         unsigned int tex = 0;
@@ -722,6 +782,12 @@ struct GlRenderer::Impl {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
         glBindTexture(GL_TEXTURE_2D, 0);
         textureCache[key] = tex;
+        const uint64_t baseBytes = uint64_t(image.width) * uint64_t(image.height) * 4u;
+        const uint64_t withMips = baseBytes + baseBytes / 3u;
+        textureBytes[key] = withMips;
+        textureBytesTotal += withMips;
+        textureLastUse[key] = ++textureClock;
+        EnforceTextureBudget(key);
         return tex;
     }
 };
@@ -931,6 +997,11 @@ void GlRenderer::Shutdown()
             glDeleteTextures(1, &entry.second);
     }
     mImpl->textureCache.clear();
+    mImpl->textureBytes.clear();
+    mImpl->textureLastUse.clear();
+    mImpl->textureRefs.clear();
+    mImpl->textureBytesTotal = 0;
+    mImpl->textureClock = 0;
     if (mImpl->whiteTexture != 0) {
         glDeleteTextures(1, &mImpl->whiteTexture);
         mImpl->whiteTexture = 0;
@@ -1065,6 +1136,9 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
         range.texture = mImpl->ResolveTexture(shape.diffuseTexture, dataDir, bsaArchives);
         range.alphaTest = shape.name.rfind("terrain_", 0) == 0 ? false : shape.alphaTest;
         range.alphaCutoff = shape.alphaThreshold;
+        range.alphaBlend = shape.alphaBlend;
+        if (range.texture != 0)
+            ++mImpl->textureRefs[range.texture];
         out.ranges.push_back(range);
     }
     if (out.ranges.empty()) {
@@ -1176,6 +1250,8 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
         range.texture = mImpl->ResolveTexture(srcRange.diffuseTexture, dataDir, bsaArchives);
         range.alphaTest = srcRange.alphaTest;
         range.alphaCutoff = srcRange.alphaCutoff;
+        if (range.texture != 0)
+            ++mImpl->textureRefs[range.texture];
         out.ranges.push_back(range);
     }
     if (out.ranges.empty()) {
@@ -1201,6 +1277,17 @@ bool GlRenderer::UpdateSkinnedMeshVertices(RenderMesh &mesh, const std::vector<S
 
 void GlRenderer::DestroyMesh(RenderMesh &mesh)
 {
+    if (mImpl && mImpl->initialized) {
+        for (const RenderMesh::Range &range : mesh.ranges) {
+            if (range.texture == 0)
+                continue;
+            const auto it = mImpl->textureRefs.find(range.texture);
+            if (it == mImpl->textureRefs.end())
+                continue;
+            if (--it->second <= 0)
+                mImpl->textureRefs.erase(it);
+        }
+    }
     if (!mImpl || !mImpl->initialized) {
         mesh = RenderMesh{};
         return;
@@ -1213,6 +1300,32 @@ void GlRenderer::DestroyMesh(RenderMesh &mesh)
         mImpl->gl.glDeleteBuffers(1, &mesh.ebo);
     mesh = RenderMesh{};
 }
+
+void GlRenderer::PruneTextures()
+{
+    if (!mImpl || !mImpl->initialized)
+        return;
+    std::vector<std::string> residentKeys;
+    std::vector<std::string> referencedKeys;
+    residentKeys.reserve(mImpl->textureCache.size());
+    referencedKeys.reserve(mImpl->textureRefs.size());
+    for (const auto &entry : mImpl->textureCache) {
+        residentKeys.push_back(entry.first);
+        if (entry.second == 0)
+            continue;
+        const auto refIt = mImpl->textureRefs.find(entry.second);
+        if (refIt != mImpl->textureRefs.end() && refIt->second > 0)
+            referencedKeys.push_back(entry.first);
+    }
+    const std::vector<std::string> evicted = PlanTextureCachePrune(residentKeys, referencedKeys);
+    for (const std::string &key : evicted)
+        mImpl->DeleteCachedTexture(key);
+}
+
+size_t GlRenderer::CachedTextureCount() const { return mImpl ? mImpl->textureCache.size() : 0; }
+uint64_t GlRenderer::CachedTextureBytes() const { return mImpl ? mImpl->textureBytesTotal : 0; }
+uint64_t GlRenderer::EvictedTextureCount() const { return mImpl ? mImpl->evictedTextureCount : 0; }
+void GlRenderer::SetTextureCacheBudgetBytes(uint64_t bytes) { if (mImpl) mImpl->textureBudgetBytes = bytes; }
 
 void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMesh> &meshes, const RenderCamera &camera,
                              int width, int height, const std::vector<SkinnedDraw> &skinnedDraws,
@@ -1343,6 +1456,8 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                 mImpl->gl.glUniformMatrix4fv(mImpl->uShadowModel, 1, GL_FALSE, model.m);
                 mImpl->gl.glBindVertexArray(mesh.vao);
                 for (const RenderMesh::Range &range : mesh.ranges) {
+                    if (range.alphaBlend)
+                        continue;
                     glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
                                    reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
                 }
@@ -1490,6 +1605,14 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
 
     auto drawMeshRanges = [&](const RenderMesh &mesh) {
         for (const RenderMesh::Range &range : mesh.ranges) {
+            if (range.alphaBlend) {
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                glDepthMask(GL_FALSE);
+            } else {
+                glDisable(GL_BLEND);
+                glDepthMask(GL_TRUE);
+            }
             mImpl->gl.glUniform1i(mImpl->uLitAlphaTest, range.alphaTest ? 1 : 0);
             mImpl->gl.glUniform1f(mImpl->uLitAlphaCutoff, range.alphaCutoff);
             if (range.texture != 0) {
@@ -1502,6 +1625,8 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
             glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
                            reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
         }
+        glDisable(GL_BLEND);
+        glDepthMask(GL_TRUE);
     };
 
     for (const GameInstance &inst : world.cell.instances) {

@@ -131,6 +131,7 @@ bool IsTes4ObjectType(const std::string &type)
         "FLTS", "HAZD", "IDLM", "KEYM", "LVLN", "LVLQ", "LVLI", "MACT", "MSWP", "PAPF", "RFCT",
         "SCEN", "TACT", "WRLD", "NAVI", "CLMT", "RGDL", "DOBJ", "EQUP", "MSTT", "FURN",
         "FLOR", "TREE", "SLGM", "SCRL", "PROJ", "ARMA", "HDPT", "OTFT", "PACK",
+        "QUST", "CLFM",
     };
     for (const char *tag : extra) {
         if (type == tag)
@@ -1290,6 +1291,7 @@ struct Tes4Context {
     int32_t gridX = 0;
     int32_t gridY = 0;
     bool exterior = false;
+    size_t activeDialogue = static_cast<size_t>(-1);
 };
 
 void EnterTes4Group(int32_t groupType, const uint8_t *header, Tes4Context &context)
@@ -1304,21 +1306,25 @@ void EnterTes4Group(int32_t groupType, const uint8_t *header, Tes4Context &conte
         context.gridX = 0;
         context.gridY = 0;
         context.exterior = false;
+        context.activeDialogue = static_cast<size_t>(-1);
     } else if (groupType == 2 || groupType == 3) {
         context.activeCell = 0;
         context.parentCell = 0;
         context.gridX = 0;
         context.gridY = 0;
         context.exterior = false;
+        context.activeDialogue = static_cast<size_t>(-1);
     } else if (groupType == 4 || groupType == 5) {
         context.gridX = static_cast<int16_t>(LeU16(header + 8));
         context.gridY = static_cast<int16_t>(LeU16(header + 10));
         context.activeCell = 0;
         context.parentCell = 0;
         context.exterior = true;
+        context.activeDialogue = static_cast<size_t>(-1);
     } else if (groupType == 6 || groupType == 8 || groupType == 9 || groupType == 10) {
         context.activeCell = labelId;
         context.parentCell = labelId;
+        context.activeDialogue = static_cast<size_t>(-1);
     }
 }
 
@@ -1351,8 +1357,8 @@ bool IsTes4RefType(const std::string &type)
 
 bool IsKnownTes4Record(const std::string &type)
 {
-    return type == "CELL" || type == "WRLD" || type == "LTEX" || type == "TXST" || IsTes4RefType(type) ||
-           IsTes4ObjectType(type);
+    return type == "CELL" || type == "WRLD" || type == "LTEX" || type == "TXST" || type == "DIAL" ||
+           type == "INFO" || IsTes4RefType(type) || IsTes4ObjectType(type);
 }
 
 void ParseTes5AlternateTextures(const uint8_t *body, size_t size, std::vector<EsmSkyrimAltTexture> &out)
@@ -1381,6 +1387,277 @@ void ParseTes5AlternateTextures(const uint8_t *body, size_t size, std::vector<Es
         if (!entry.shapeName.empty() && entry.textureSetFormId != 0)
             out.push_back(std::move(entry));
     }
+}
+
+// Deliberately bounds-checked so malformed VMAD tails never abort a plugin load.
+struct VmadReader {
+    const uint8_t *data = nullptr;
+    size_t size = 0;
+    size_t pos = 0;
+
+    bool U8(uint8_t &v)
+    {
+        if (pos + 1 > size)
+            return false;
+        v = data[pos++];
+        return true;
+    }
+    bool U16(uint16_t &v)
+    {
+        if (pos + 2 > size)
+            return false;
+        v = LeU16(data + pos);
+        pos += 2;
+        return true;
+    }
+    bool U32(uint32_t &v)
+    {
+        if (pos + 4 > size)
+            return false;
+        v = LeU32(data + pos);
+        pos += 4;
+        return true;
+    }
+    bool I16(int16_t &v)
+    {
+        uint16_t raw = 0;
+        if (!U16(raw))
+            return false;
+        v = static_cast<int16_t>(raw);
+        return true;
+    }
+    bool I32(int32_t &v)
+    {
+        uint32_t raw = 0;
+        if (!U32(raw))
+            return false;
+        v = static_cast<int32_t>(raw);
+        return true;
+    }
+    bool F32(float &v)
+    {
+        if (pos + 4 > size)
+            return false;
+        v = LeF32(data + pos);
+        pos += 4;
+        return true;
+    }
+    bool Skip(size_t count)
+    {
+        if (count > size - pos)
+            return false;
+        pos += count;
+        return true;
+    }
+    bool WString(std::string &out)
+    {
+        out.clear();
+        uint16_t length = 0;
+        if (!U16(length))
+            return false;
+        if (length == 0)
+            return true;
+        if (size_t(length) > size - pos)
+            return false;
+        out.assign(reinterpret_cast<const char *>(data + pos), length);
+        pos += length;
+        while (!out.empty() && out.back() == '\0')
+            out.pop_back();
+        return true;
+    }
+};
+
+bool ParseVmadScripts(VmadReader &reader, uint16_t version, uint16_t objectFormat,
+                      std::vector<EsmVmAdScript> &out)
+{
+    uint16_t scriptCount = 0;
+    if (!reader.U16(scriptCount) || scriptCount > 4096u)
+        return false;
+    out.reserve(scriptCount);
+    for (uint16_t si = 0; si < scriptCount; ++si) {
+        EsmVmAdScript script;
+        if (!reader.WString(script.name))
+            return false;
+        script.status = 0;
+        if (version >= 4 && !reader.U8(script.status))
+            return false;
+        uint16_t propCount = 0;
+        if (!reader.U16(propCount) || propCount > 4096u)
+            return false;
+        script.properties.reserve(propCount);
+        for (uint16_t pi = 0; pi < propCount; ++pi) {
+            EsmVmAdProperty prop;
+            if (!reader.WString(prop.name))
+                return false;
+            uint8_t propType = 0;
+            if (!reader.U8(propType))
+                return false;
+            prop.status = 1;
+            if (version >= 4 && !reader.U8(prop.status))
+                return false;
+            switch (propType) {
+            case 1: { // Object: 8 bytes, layout depends on objectFormat
+                if (reader.pos + 8 > reader.size)
+                    return false;
+                const uint8_t *raw = reader.data + reader.pos;
+                if (objectFormat == 2) {
+                    prop.alias = static_cast<int16_t>(LeU16(raw + 2));
+                    prop.objectFormId = LeU32(raw + 4);
+                } else {
+                    prop.objectFormId = LeU32(raw);
+                    prop.alias = static_cast<int16_t>(LeU16(raw + 4));
+                }
+                reader.pos += 8;
+                prop.typeName = "Object";
+                break;
+            }
+            case 2:
+                if (!reader.WString(prop.stringValue))
+                    return false;
+                prop.typeName = "String";
+                break;
+            case 3:
+                if (!reader.I32(prop.intValue))
+                    return false;
+                prop.typeName = "Int";
+                break;
+            case 4:
+                if (!reader.F32(prop.floatValue))
+                    return false;
+                prop.typeName = "Float";
+                break;
+            case 5: {
+                uint8_t flag = 0;
+                if (!reader.U8(flag))
+                    return false;
+                prop.boolValue = flag != 0;
+                prop.typeName = "Bool";
+                break;
+            }
+            case 11:
+            case 12:
+            case 13:
+            case 14:
+            case 15: { // arrays: count followed by fixed-size or wstring items
+                uint32_t count = 0;
+                if (!reader.U32(count) || count > 1000000u)
+                    return false;
+                for (uint32_t ai = 0; ai < count; ++ai) {
+                    if (propType == 12) {
+                        std::string ignored;
+                        if (!reader.WString(ignored))
+                            return false;
+                    } else {
+                        const size_t itemBytes = propType == 11 ? 8u : (propType == 15 ? 1u : 4u);
+                        if (!reader.Skip(itemBytes))
+                            return false;
+                    }
+                }
+                prop.typeName = "Array";
+                break;
+            }
+            default:
+                return false;
+            }
+            script.properties.push_back(std::move(prop));
+        }
+        out.push_back(std::move(script));
+    }
+    return true;
+}
+
+bool ParseVmad(const uint8_t *body, size_t size, const std::string &recordType, EsmVmAd &out)
+{
+    out = EsmVmAd{};
+    if (body == nullptr || size < 6)
+        return false;
+    VmadReader reader{body, size, 0};
+    uint16_t objectFormat = 0;
+    if (!reader.U16(out.version) || !reader.U16(objectFormat))
+        return false;
+    out.objectFormat = static_cast<uint8_t>(objectFormat);
+    if (!ParseVmadScripts(reader, out.version, objectFormat, out.scripts))
+        return false;
+    out.present = true;
+    if (reader.pos >= reader.size)
+        return true;
+    if (recordType == "INFO" || recordType == "PACK") {
+        uint8_t unknown = 0;
+        if (!reader.U8(unknown) || !reader.U8(out.fragmentFlags))
+            return false;
+        if (!reader.WString(out.fragmentFile))
+            return false;
+        const uint8_t flags = out.fragmentFlags;
+        for (int bit = 0; bit < 8; ++bit) {
+            if ((flags & (1u << bit)) == 0)
+                continue;
+            EsmVmAdFragment fragment;
+            uint8_t fragUnknown = 0;
+            if (!reader.U8(fragUnknown) || !reader.WString(fragment.scriptName) ||
+                !reader.WString(fragment.functionName))
+                return false;
+            out.fragments.push_back(std::move(fragment));
+        }
+        return true;
+    }
+    if (recordType == "QUST") {
+        uint8_t unknown = 0;
+        uint16_t fragmentCount = 0;
+        if (!reader.U8(unknown) || !reader.U16(fragmentCount) || fragmentCount > 4096u)
+            return false;
+        if (!reader.WString(out.fragmentFile))
+            return false;
+        out.fragments.reserve(fragmentCount);
+        for (uint16_t i = 0; i < fragmentCount; ++i) {
+            EsmVmAdFragment fragment;
+            uint8_t fragUnknown = 0;
+            if (!reader.U16(fragment.stageIndex) || !reader.I16(fragment.unknown) ||
+                !reader.I32(fragment.logEntry) || !reader.U8(fragUnknown) ||
+                !reader.WString(fragment.scriptName) || !reader.WString(fragment.functionName))
+                return false;
+            out.fragments.push_back(std::move(fragment));
+        }
+        if (reader.pos < reader.size) {
+            uint16_t aliasCount = 0;
+            if (!reader.U16(aliasCount) || aliasCount > 4096u)
+                return false;
+            for (uint16_t a = 0; a < aliasCount; ++a) {
+                uint8_t object[8] = {};
+                uint16_t aliasVersion = 0, aliasObjFormat = 0;
+                for (int k = 0; k < 8; ++k)
+                    if (!reader.U8(object[k]))
+                        return false;
+                if (!reader.U16(aliasVersion) || !reader.U16(aliasObjFormat))
+                    return false;
+                std::vector<EsmVmAdScript> ignored;
+                if (!ParseVmadScripts(reader, aliasVersion, aliasObjFormat, ignored))
+                    return false;
+            }
+        }
+        return true;
+    }
+    return true; // unknown trailing sections are ignored for other record types
+}
+
+bool ParseSkyrimCtda(const uint8_t *body, size_t size, EsmSkyrimCondition &out)
+{
+    out = EsmSkyrimCondition{};
+    if (body == nullptr || size < 20)
+        return false;
+    out.operatorFlags = body[0];
+    if (size == 28) {
+        // Sunforge compact layout: function index u32 at +4, param1 at +8, value f32 at +24.
+        out.function = static_cast<uint16_t>(LeU32(body + 4) & 0xffffu);
+        out.param1 = LeU32(body + 8);
+        out.param2 = LeU32(body + 12);
+        out.comparisonValue = LeF32(body + 24);
+    } else {
+        out.comparisonValue = LeF32(body + 4);
+        out.function = LeU16(body + 8);
+        out.param1 = LeU32(body + 12);
+        out.param2 = LeU32(body + 16);
+    }
+    return true;
 }
 
 struct ParsedSubrecords {
@@ -1469,6 +1746,22 @@ struct ParsedSubrecords {
     bool hasXesp = false;
     uint32_t xespParent = 0;
     uint32_t xespFlags = 0;
+    // TES5 dialog / VMAD / cell location / CLFM / GLOB captures.
+    const uint8_t *cnam = nullptr;
+    size_t cnamSize = 0;
+    const uint8_t *vmad = nullptr;
+    size_t vmadSize = 0;
+    uint32_t xlcn = 0;
+    bool hasXlcn = false;
+    uint32_t dialFirstInfo = 0;
+    bool hasDialFirstInfo = false;
+    uint32_t infoSpeaker = 0;
+    bool hasInfoSpeaker = false;
+    std::vector<EsmSkyrimCondition> ctdaConditions;
+    char globType = 0;
+    bool hasGlobType = false;
+    float globValue = 0.0f;
+    bool hasGlobValue = false;
 };
 
 bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::string &recordType, bool localized,
@@ -1538,6 +1831,15 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
         } else if (std::memcmp(type, "XSCL", 4) == 0) {
             out.xscl = body;
             out.xsclSize = size;
+        } else if (std::memcmp(type, "CNAM", 4) == 0) {
+            out.cnam = body;
+            out.cnamSize = size;
+        } else if (std::memcmp(type, "VMAD", 4) == 0) {
+            out.vmad = body;
+            out.vmadSize = size;
+        } else if (std::memcmp(type, "XLCN", 4) == 0 && size >= 4) {
+            out.xlcn = LeU32(body);
+            out.hasXlcn = true;
         }
         if (recordType == "NPC_") {
             if (std::memcmp(type, "ACBS", 4) == 0) {
@@ -1669,15 +1971,29 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
                     out.ptdaRef = target;
             } else if (std::memcmp(type, "CTDA", 4) == 0) {
                 out.hasCtda = true;
-                if (size >= 20) {
-                    EsmSkyrimCondition cond;
-                    cond.operatorFlags = body[0];
-                    cond.comparisonValue = LeF32(body + 4);
-                    cond.function = LeU16(body + 8);
-                    cond.param1 = LeU32(body + 12);
-                    cond.param2 = LeU32(body + 16);
-                    out.packConditions.push_back(cond);
-                }
+            }
+        }
+        if (recordType == "DIAL" && std::memcmp(type, "INAM", 4) == 0 && size >= 4) {
+            out.dialFirstInfo = LeU32(body);
+            out.hasDialFirstInfo = true;
+        }
+        if (recordType == "INFO" && std::memcmp(type, "ANAM", 4) == 0 && size >= 4) {
+            out.infoSpeaker = LeU32(body);
+            out.hasInfoSpeaker = true;
+        }
+        if (std::memcmp(type, "CTDA", 4) == 0) {
+            out.hasCtda = true;
+            EsmSkyrimCondition cond;
+            if (ParseSkyrimCtda(body, size, cond))
+                out.ctdaConditions.push_back(cond);
+        }
+        if (recordType == "GLOB") {
+            if (std::memcmp(type, "FNAM", 4) == 0 && size >= 1) {
+                out.globType = static_cast<char>(body[0]);
+                out.hasGlobType = true;
+            } else if (std::memcmp(type, "FLTV", 4) == 0 && size >= 4) {
+                out.globValue = LeF32(body);
+                out.hasGlobValue = true;
             }
         }
         if (std::memcmp(type, "XESP", 4) == 0 && size >= 8) {
@@ -1704,10 +2020,13 @@ struct Parser {
         const bool isCell = type == "CELL";
         const bool isRefr = IsTes4RefType(type);
         const bool isWorldspace = type == "WRLD";
-        const bool isObject = !isCell && !isRefr && !isWorldspace && IsTes4ObjectType(type);
+        const bool isDial = type == "DIAL";
+        const bool isInfo = type == "INFO";
+        const bool isObject =
+            !isCell && !isRefr && !isWorldspace && !isDial && !isInfo && IsTes4ObjectType(type);
         const bool isLtex = type == "LTEX";
         const bool isTxst = type == "TXST";
-        if (!isCell && !isRefr && !isWorldspace && !isObject && !isLtex && !isTxst) {
+        if (!isCell && !isRefr && !isWorldspace && !isObject && !isLtex && !isTxst && !isDial && !isInfo) {
             ++out.unknownRecordCount;
             out.unknownRecordTypes.insert(type);
             return true;
@@ -1767,6 +2086,8 @@ struct Parser {
                     cell.waterHeight = water;
                 }
             }
+            if (sub.hasXlcn)
+                cell.locationFormId = sub.xlcn;
             out.cellIndex[formId] = out.cells.size();
             out.cells.push_back(std::move(cell));
             return true;
@@ -1840,7 +2161,50 @@ struct Parser {
                 ref.xtelPosition = {LeF32(sub.xtel + 4), LeF32(sub.xtel + 8), LeF32(sub.xtel + 12)};
                 ref.xtelRotation = {LeF32(sub.xtel + 16), LeF32(sub.xtel + 20), LeF32(sub.xtel + 24)};
             }
+            if (sub.vmad != nullptr && !ParseVmad(sub.vmad, sub.vmadSize, type, ref.vmad))
+                return Fail(error, type + " has malformed VMAD");
             cell.refs.push_back(std::move(ref));
+            return true;
+        }
+        if (isDial) {
+            EsmDialogue dialogue;
+            dialogue.tes5 = true;
+            dialogue.formId = formId;
+            dialogue.editorId = sub.editorId;
+            dialogue.fullName = sub.fullName;
+            dialogue.firstInfoFormId = sub.hasDialFirstInfo ? sub.dialFirstInfo : 0;
+            const std::string key = LowerAscii(dialogue.editorId);
+            const size_t index = out.dialogues.size();
+            if (!key.empty())
+                out.dialogueIndex.emplace(key, index);
+            out.dialogueFormIndex[formId] = index;
+            out.dialogues.push_back(std::move(dialogue));
+            return true;
+        }
+        if (isInfo) {
+            EsmDialogueInfo info;
+            info.tes5 = true;
+            info.formId = formId;
+            if (sub.cnam != nullptr && !(localized && sub.cnamSize == 4))
+                info.responseText = ZString(sub.cnam, sub.cnamSize);
+            if (sub.hasInfoSpeaker)
+                info.speakerFormId = sub.infoSpeaker;
+            info.skyrimConditions = std::move(sub.ctdaConditions);
+            if (sub.vmad != nullptr && !ParseVmad(sub.vmad, sub.vmadSize, "INFO", info.vmad))
+                return Fail(error, "INFO has malformed VMAD");
+            size_t dialogueIndex = static_cast<size_t>(-1);
+            if (context.activeDialogue < out.dialogues.size()) {
+                dialogueIndex = context.activeDialogue;
+            } else {
+                for (size_t i = 0; i < out.dialogues.size(); ++i) {
+                    if (out.dialogues[i].tes5 && out.dialogues[i].firstInfoFormId == formId) {
+                        dialogueIndex = i;
+                        break;
+                    }
+                }
+            }
+            if (dialogueIndex < out.dialogues.size())
+                out.dialogues[dialogueIndex].infos.push_back(std::move(info));
             return true;
         }
         EsmObject obj;
@@ -1939,8 +2303,25 @@ struct Parser {
             pkg.locations = std::move(sub.pldtLocations);
             pkg.targetRefFormId = sub.ptdaRef;
             pkg.hasConditions = sub.hasCtda;
-            pkg.conditions = std::move(sub.packConditions);
+            pkg.conditions = std::move(sub.ctdaConditions);
+        } else if (type == "CLFM") {
+            if (sub.cnam != nullptr && sub.cnamSize >= 3) {
+                obj.skyrimColor.present = true;
+                obj.skyrimColor.red = sub.cnam[0];
+                obj.skyrimColor.green = sub.cnam[1];
+                obj.skyrimColor.blue = sub.cnam[2];
+                obj.skyrimColor.raw = sub.cnamSize >= 4 ? LeU32(sub.cnam) : 0;
+            }
+        } else if (type == "GLOB") {
+            obj.global.present = true;
+            obj.global.type = sub.hasGlobType ? sub.globType : 'f';
+            if (sub.hasGlobValue) {
+                obj.global.floatValue = sub.globValue;
+                obj.global.intValue = static_cast<int32_t>(sub.globValue);
+            }
         }
+        if (sub.vmad != nullptr && !ParseVmad(sub.vmad, sub.vmadSize, type, obj.vmad))
+            return Fail(error, type + " has malformed VMAD");
         const size_t index = out.objects.size();
         out.objectIndex[formId] = index;
         if (!obj.editorId.empty())
@@ -2004,7 +2385,11 @@ struct Parser {
             }
             if (!ParseRecord(data + pos + kRecordHeaderSize, dataSize, type, flags, formId, current, error))
                 return false;
-            if (type == "CELL") {
+            if (type == "DIAL") {
+                const auto dialogueIt = out.dialogueFormIndex.find(formId);
+                if (dialogueIt != out.dialogueFormIndex.end())
+                    current.activeDialogue = dialogueIt->second;
+            } else if (type == "CELL") {
                 current.activeCell = formId;
                 const auto cellIt = out.cellIndex.find(formId);
                 if (cellIt != out.cellIndex.end() && cellIt->second < out.cells.size()) {
@@ -2104,7 +2489,11 @@ class DiskParser {
             Parser parser{nullptr, 0, out, localized};
             if (!parser.ParseRecord(payload.data(), payload.size(), type, flags, formId, current, error))
                 return false;
-            if (type == "CELL") {
+            if (type == "DIAL") {
+                const auto dialogueIt = out.dialogueFormIndex.find(formId);
+                if (dialogueIt != out.dialogueFormIndex.end())
+                    current.activeDialogue = dialogueIt->second;
+            } else if (type == "CELL") {
                 current.activeCell = formId;
                 const auto cellIt = out.cellIndex.find(formId);
                 if (cellIt != out.cellIndex.end() && cellIt->second < out.cells.size()) {

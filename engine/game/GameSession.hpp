@@ -306,6 +306,9 @@ public:
     bool EndDialogue();
     bool SelectDialogueTopic(const std::string &topic, std::string *error = nullptr);
     const std::vector<std::string> &KnownTopics() const;
+    uint64_t DialogueFragmentExecutions() const;
+    uint64_t DialogueFragmentFailures() const;
+    const std::string &LastDialogueFragmentError() const;
 
     bool FireWeapon();
     bool MeleeAttack();
