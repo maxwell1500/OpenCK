@@ -1165,9 +1165,18 @@ void NewGameTemplateDialog::setupUi()
 
     mSchemaCombo = new QComboBox(this);
     mSchemaCombo->setObjectName(QStringLiteral("templateSchemaCombo"));
-    mSchemaCombo->addItems(GameTemplate::supportedSchemaNames());
-    mSchemaCombo->setCurrentIndex(2); // Skyrim default
-    form->addRow(tr("Target Schema:"), mSchemaCombo);
+    mSchemaCombo->addItem(tr("TES5 / Skyrim SE"), static_cast<int>(GameFormat::Game::Skyrim));
+    mSchemaCombo->addItem(tr("TES3 / Morrowind"), static_cast<int>(GameFormat::Game::Morrowind));
+    mSchemaCombo->setCurrentIndex(0); // TES5 / Skyrim SE default
+    form->addRow(tr("Target Engine Format:"), mSchemaCombo);
+
+    mGenreCombo = new QComboBox(this);
+    mGenreCombo->setObjectName(QStringLiteral("templateGenreCombo"));
+    mGenreCombo->addItem(tr("RPG"), QStringLiteral("rpg"));
+    mGenreCombo->addItem(tr("Shooter"), QStringLiteral("shooter"));
+    mGenreCombo->addItem(tr("Hybrid"), QStringLiteral("hybrid"));
+    mGenreCombo->setCurrentIndex(0);
+    form->addRow(tr("Genre:"), mGenreCombo);
 
     mPluginNameEdit = new QLineEdit(this);
     mPluginNameEdit->setObjectName(QStringLiteral("templatePluginNameEdit"));
@@ -1187,8 +1196,9 @@ void NewGameTemplateDialog::setupUi()
     layout->addLayout(form);
 
     mSummaryLabel = new QLabel(
-        tr("Creates an original standalone .esm (0 retail masters) plus copyright-clean procedural .nif meshes, "
-           "playable cells, NPCs, weapons, quests, dialogue, and ObScript logic."),
+        tr("Creates an original standalone .esm (0 retail masters) with a real 3x3 exterior worldspace, "
+           "seam-stitched LAND terrain, a painted road, scattered starter props, a linked interior cell, "
+           "procedural .nif meshes, NPCs, weapons, quests, dialogue, and script logic."),
         this);
     mSummaryLabel->setWordWrap(true);
     layout->addWidget(mSummaryLabel);
@@ -1239,7 +1249,8 @@ GameTemplateConfig NewGameTemplateDialog::config() const
 {
     GameTemplateConfig cfg;
     cfg.kind = static_cast<GameTemplateKind>(mTemplateCombo->currentData().toInt());
-    cfg.schemaFormat = GameTemplate::schemaFromIndex(mSchemaCombo->currentIndex());
+    cfg.schemaFormat = static_cast<GameFormat::Game>(mSchemaCombo->currentData().toInt());
+    cfg.genre = mGenreCombo->currentData().toString();
     cfg.gameTitle = mTitleEdit->text().trimmed();
     cfg.author = mAuthorEdit->text().trimmed();
     cfg.esmFileName = mPluginNameEdit->text().trimmed();

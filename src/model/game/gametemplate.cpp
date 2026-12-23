@@ -1,6 +1,8 @@
 #include "gametemplate.hpp"
 
 #include "../doc/document.hpp"
+#include "../tools/worldspacebuilder.hpp"
+#include "../tools/worldauthoring.hpp"
 #include "../world/data.hpp"
 #include "../../../libs/components/tesfullname.hpp"
 #include "../../../libs/components/tier1_components.hpp"
@@ -15,6 +17,7 @@
 #include "../../../libs/files/esm/doorrecord.hpp"
 #include "../../../libs/files/esm/glob.hpp"
 #include "../../../libs/files/esm/inforecord.hpp"
+#include "../../../libs/files/esm/ltexrecord.hpp"
 #include "../../../libs/files/esm/npcrecord.hpp"
 #include "../../../libs/files/esm/pexwriter.hpp"
 #include "../../../libs/files/esm/questrecord.hpp"
@@ -1004,6 +1007,253 @@ void addTes3Glob(Data& data, const QString& editorId, float val)
     data.tes3CollectionFor(NAME('GLOB'))->add(rec);
 }
 
+bool appendStarterTes5Exterior(Data& data,
+                               const GameTemplateConfig& config,
+                               quint32 hubCellFormId,
+                               quint32 doorBaseFormId,
+                               GameTemplateResult& result)
+{
+    auto fail = [&](const QString& message) {
+        result.ok = false;
+        result.error = message;
+        return false;
+    };
+    const bool isFantasy = (config.kind != GameTemplateKind::SciFiShooterStarter);
+    const QString prefix = isFantasy ? QStringLiteral("Starter_Sunforge") : QStringLiteral("Starter_Orbital");
+    const QString groundLtexId = prefix + QStringLiteral("_GroundLtex");
+    const QString roadLtexId = prefix + QStringLiteral("_RoadLtex");
+    auto addLtex = [&](const QString& editorId) -> bool {
+        LtexRecord ltex;
+        ltex.blank();
+        ltex.editorId = editorId;
+        ltex.formId = data.createNewRecord(CkId::Type_Ltex_, editorId);
+        ltex.iconPath.clear();
+        return data.addLtex(ltex);
+    };
+    if (!addLtex(groundLtexId) || !addLtex(roadLtexId))
+        return fail(QStringLiteral("failed to register starter terrain LTEX records"));
+
+    NewWorldspaceOptions wsOptions;
+    wsOptions.editorId = prefix + QStringLiteral("World");
+    wsOptions.displayName = isFantasy ? QStringLiteral("Sunforge Vale") : QStringLiteral("Orbital Rim");
+    wsOptions.format = WorldspaceFormat::Tes5SkyrimSe;
+    wsOptions.gridSize = 3;
+    wsOptions.baseGroundHeight = 256.0f;
+    wsOptions.waterHeight = 0.0f;
+    wsOptions.defaultGroundLtex = groundLtexId;
+    wsOptions.profile = StarterHeightProfile::GentleHills;
+    NewWorldspaceResult wsResult;
+    if (!WorldspaceBuilder::createWorldspace(data, wsOptions, &wsResult))
+        return fail(QStringLiteral("starter exterior worldspace failed: %1").arg(wsResult.error));
+
+    quint32 centerCellFormId = 0;
+    for (int i = 0; i < wsResult.cellGrids.size(); ++i)
+    {
+        if (wsResult.cellGrids.at(i).first == 0 && wsResult.cellGrids.at(i).second == 0)
+        {
+            centerCellFormId = wsResult.cellFormIds.at(i);
+            break;
+        }
+    }
+    if (centerCellFormId == 0)
+        return fail(QStringLiteral("starter exterior worldspace has no cell (0,0)"));
+    result.exteriorWorldEditorId = wsOptions.editorId;
+    result.exteriorStartCellEditorId = wsOptions.editorId + QStringLiteral("_Cell_0_0");
+
+    const QVector<QPointF> roadPoints = {
+        QPointF(-1800.0, -1400.0),
+        QPointF(-300.0, 700.0),
+        QPointF(1700.0, 1500.0),
+        QPointF(3500.0, -600.0),
+        QPointF(5600.0, 1200.0),
+    };
+    RoadPaintResult roadResult;
+    if (!paintRoadPath(data, wsOptions.editorId, roadPoints, 220.0f, 170.0f, true, roadLtexId,
+                       nullptr, &roadResult))
+        return fail(QStringLiteral("starter road paint failed: %1").arg(roadResult.error));
+
+    QVector<BaseObjectRef> scatterPropsList;
+    scatterPropsList.append(BaseObjectRef{ 0, QStringLiteral("Starter_KeepPillar") });
+    scatterPropsList.append(BaseObjectRef{
+        0, isFantasy ? QStringLiteral("Starter_SunforgeBeacon") : QStringLiteral("Starter_ReactorCoreProp") });
+    ScatterPropsOptions scatterOpts;
+    scatterOpts.count = 10;
+    scatterOpts.seed = 0x5711ull;
+    scatterOpts.radius = 1300.0f;
+    scatterOpts.minSpacing = 180.0f;
+    scatterOpts.minScale = 0.8f;
+    scatterOpts.maxScale = 1.2f;
+    ScatterPropsResult scatterResult;
+    if (!scatterProps(data, wsOptions.editorId, 700.0f, 700.0f, scatterPropsList, scatterOpts, nullptr,
+                      &scatterResult))
+        return fail(QStringLiteral("starter prop scatter failed: %1").arg(scatterResult.error));
+
+    float gateZ = 256.0f;
+    const IdCollection<LandRecord>& lands = data.getLandCollection();
+    for (int i = 0; i < lands.size(); ++i)
+    {
+        const LandRecord& land = lands.getRecord(i).get();
+        if (land.cellX == 0 && land.cellY == 0)
+        {
+            gateZ = land.sampleHeight(2600.0f / 4096.0f, 900.0f / 4096.0f);
+            break;
+        }
+    }
+
+    RefrRecord extDoor;
+    extDoor.blank();
+    extDoor.formId = data.createNewRecord(CkId::Type_Refr_, QStringLiteral("Starter_ExteriorGateRef"));
+    extDoor.editorId = QStringLiteral("Starter_ExteriorGateRef");
+    extDoor.baseId = doorBaseFormId;
+    extDoor.posX = 2600.0f;
+    extDoor.posY = 900.0f;
+    extDoor.posZ = gateZ;
+    extDoor.scale = 1.0f;
+    if (!data.addRef(extDoor))
+        return fail(QStringLiteral("failed to place starter exterior gate"));
+    data.setRefrParentCell(extDoor.formId, centerCellFormId);
+
+    RefrRecord intDoor;
+    intDoor.blank();
+    intDoor.formId = data.createNewRecord(CkId::Type_Refr_, QStringLiteral("Starter_HubGateRef"));
+    intDoor.editorId = QStringLiteral("Starter_HubGateRef");
+    intDoor.baseId = doorBaseFormId;
+    intDoor.posX = -480.0f;
+    intDoor.posY = -450.0f;
+    intDoor.posZ = 0.0f;
+    intDoor.scale = 1.0f;
+    if (!data.addRef(intDoor))
+        return fail(QStringLiteral("failed to place starter interior gate"));
+    data.setRefrParentCell(intDoor.formId, hubCellFormId);
+
+    DoorLinkOptions linkOptions;
+    linkOptions.arrivalOffset = 128.0f;
+    linkOptions.bidirectional = true;
+    DoorLinkResult linkResult;
+    if (!linkDoorsBidirectional(data,
+                                DoorRef{ centerCellFormId, extDoor.formId, {}, -1 },
+                                DoorRef{ hubCellFormId, intDoor.formId, {}, -1 },
+                                linkOptions, nullptr, &linkResult))
+        return fail(QStringLiteral("starter door link failed: %1").arg(linkResult.error));
+    return true;
+}
+
+bool appendStarterTes3Exterior(Data& data,
+                               const GameTemplateConfig& config,
+                               const QString& hubCellEditorId,
+                               const QString& doorBaseEditorId,
+                               GameTemplateResult& result)
+{
+    auto fail = [&](const QString& message) {
+        result.ok = false;
+        result.error = message;
+        return false;
+    };
+    const bool isFantasy = (config.kind != GameTemplateKind::SciFiShooterStarter);
+    const QString prefix = isFantasy ? QStringLiteral("Starter_Sunforge") : QStringLiteral("Starter_Orbital");
+    const QString groundLtexId = prefix + QStringLiteral("_GroundLtex");
+    const QString roadLtexId = prefix + QStringLiteral("_RoadLtex");
+    auto addLtex = [&](const QString& editorId, int index) -> bool {
+        Tes3Record ltex;
+        initTes3NamedRecord(ltex, NAME('LTEX'), data.nextTes3FormId(), editorId);
+        QByteArray intv(4, '\0');
+        std::memcpy(intv.data(), &index, 4);
+        addTes3Sub(ltex, NAME('INTV'), intv);
+        ltex.parseComponents();
+        if (IdCollection<Tes3Record>* ltexes = data.tes3CollectionFor(NAME('LTEX')))
+            ltexes->add(ltex);
+        return true;
+    };
+    if (!addLtex(groundLtexId, 1) || !addLtex(roadLtexId, 2))
+        return fail(QStringLiteral("failed to register starter TES3 terrain LTEX records"));
+
+    NewWorldspaceOptions wsOptions;
+    wsOptions.editorId = prefix + QStringLiteral("World");
+    wsOptions.displayName = isFantasy ? QStringLiteral("Sunforge Vale") : QStringLiteral("Orbital Rim");
+    wsOptions.format = WorldspaceFormat::Tes3Morrowind;
+    wsOptions.gridSize = 3;
+    wsOptions.baseGroundHeight = 256.0f;
+    wsOptions.waterHeight = 0.0f;
+    wsOptions.defaultGroundLtex = QStringLiteral("1");
+    wsOptions.profile = StarterHeightProfile::GentleHills;
+    NewWorldspaceResult wsResult;
+    if (!WorldspaceBuilder::createWorldspace(data, wsOptions, &wsResult))
+        return fail(QStringLiteral("starter TES3 exterior worldspace failed: %1").arg(wsResult.error));
+    result.exteriorWorldEditorId = wsOptions.editorId;
+    result.exteriorStartCellEditorId = wsOptions.editorId + QStringLiteral("_Cell_0_0");
+
+    const QVector<QPointF> roadPoints = {
+        QPointF(-1800.0, -1400.0),
+        QPointF(-300.0, 700.0),
+        QPointF(1700.0, 1500.0),
+        QPointF(3500.0, -600.0),
+        QPointF(5600.0, 1200.0),
+    };
+    RoadPaintResult roadResult;
+    if (!paintRoadPath(data, wsOptions.editorId, roadPoints, 220.0f, 170.0f, true, roadLtexId,
+                       nullptr, &roadResult))
+        return fail(QStringLiteral("starter TES3 road paint failed: %1").arg(roadResult.error));
+
+    QVector<BaseObjectRef> scatterPropsList;
+    scatterPropsList.append(BaseObjectRef{ 0, QStringLiteral("Starter_KeepPillar") });
+    ScatterPropsOptions scatterOpts;
+    scatterOpts.count = 10;
+    scatterOpts.seed = 0x5711ull;
+    scatterOpts.radius = 1300.0f;
+    scatterOpts.minSpacing = 180.0f;
+    scatterOpts.minScale = 0.8f;
+    scatterOpts.maxScale = 1.2f;
+    ScatterPropsResult scatterResult;
+    if (!scatterProps(data, wsOptions.editorId, 700.0f, 700.0f, scatterPropsList, scatterOpts, nullptr,
+                      &scatterResult))
+        return fail(QStringLiteral("starter TES3 prop scatter failed: %1").arg(scatterResult.error));
+
+    IdCollection<Tes3Record>* cells = data.tes3CollectionFor(NAME('CELL'));
+    if (!cells)
+        return fail(QStringLiteral("TES3 CELL collection missing"));
+    const QString centerCellEditorId = wsOptions.editorId + QStringLiteral("_Cell_0_0");
+    int hubIndex = -1;
+    int extIndex = -1;
+    for (int i = 0; i < cells->size(); ++i)
+    {
+        const Tes3Record& cell = cells->getRecord(i).get();
+        if (cell.editorId == hubCellEditorId)
+            hubIndex = i;
+        else if (cell.editorId == centerCellEditorId)
+            extIndex = i;
+    }
+    if (hubIndex < 0 || extIndex < 0)
+        return fail(QStringLiteral("starter TES3 interior/exterior cells missing for door link"));
+
+    const quint32 hubCellFormId = cells->getRecord(hubIndex).get().formId;
+    const quint32 extCellFormId = cells->getRecord(extIndex).get().formId;
+
+    const int extRefIndex = data.tes3CellRefs(extCellFormId).size();
+    Tes3Record extCellAfter = cells->getRecord(extIndex).get();
+    appendTes3CellPlacedRef(extCellAfter, static_cast<quint32>(extRefIndex + 1), doorBaseEditorId,
+                            2600.0f, 900.0f, 256.0f);
+    extCellAfter.parseComponents();
+    cells->getRecord(extIndex).setModified(extCellAfter);
+
+    const int hubRefIndex = data.tes3CellRefs(hubCellFormId).size();
+    Tes3Record hubCellAfter = cells->getRecord(hubIndex).get();
+    appendTes3CellPlacedRef(hubCellAfter, static_cast<quint32>(hubRefIndex + 1), doorBaseEditorId,
+                            -480.0f, -450.0f, 0.0f);
+    hubCellAfter.parseComponents();
+    cells->getRecord(hubIndex).setModified(hubCellAfter);
+
+    DoorLinkOptions linkOptions;
+    linkOptions.arrivalOffset = 128.0f;
+    linkOptions.bidirectional = true;
+    DoorLinkResult linkResult;
+    if (!linkDoorsBidirectional(data,
+                                DoorRef{ hubCellFormId, 0, {}, hubRefIndex },
+                                DoorRef{ extCellFormId, 0, {}, extRefIndex },
+                                linkOptions, nullptr, &linkResult))
+        return fail(QStringLiteral("starter TES3 door link failed: %1").arg(linkResult.error));
+    return true;
+}
+
 void populateTes3(Data& data, const GameTemplateConfig& config, GameTemplateResult& result)
 {
     if (config.kind == GameTemplateKind::BlankOriginal)
@@ -1138,6 +1388,9 @@ void populateTes3(Data& data, const GameTemplateConfig& config, GameTemplateResu
         cell.parseComponents();
         data.tes3CollectionFor(NAME('CELL'))->add(cell);
     }
+
+    if (!appendStarterTes3Exterior(data, config, hubCell, doorA, result))
+        return;
 
     result.ok = true;
 }
@@ -2519,6 +2772,12 @@ GameTemplateResult GameTemplate::populateData(Data& data,
                  0.0f, -560.0f, 0.0f, 0.0f, 0.0f, kPi, 1.0f,
                  makeXtelPayload(hubDoorRefId, 0.0f, 450.0f, 0.0f, 0.0f, 0.0f, kPi),
                  dungeonDoorRefId);
+
+    if (config.schemaFormat == GameFormat::Game::Skyrim)
+    {
+        if (!appendStarterTes5Exterior(data, config, hubCell.formId, doorAId, result))
+            return result;
+    }
 
     result.startCellEditorId = hubCell.editorId;
     result.ok = true;

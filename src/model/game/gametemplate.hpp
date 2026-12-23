@@ -23,6 +23,7 @@ struct GameTemplateConfig
     QString author = QStringLiteral("OpenCK Creator");
     QString esmFileName;   // Derived via slug + ".esm" if empty
     QString outputDataDir; // Target Data directory (e.g. .../Data)
+    QString genre = QStringLiteral("rpg"); // "rpg", "shooter", "hybrid"
 };
 
 struct GameTemplateResult
@@ -30,6 +31,8 @@ struct GameTemplateResult
     bool ok = false;
     QString pluginPath;
     QString startCellEditorId;
+    QString exteriorStartCellEditorId; // center cell of the generated 3x3 exterior worldspace
+    QString exteriorWorldEditorId;     // editor id of the generated 3x3 exterior worldspace
     QStringList generatedMeshes; // Relative paths e.g. "meshes/openck_starter/keep_floor.nif"
     QStringList warnings;
     QString error;

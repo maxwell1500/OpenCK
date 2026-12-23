@@ -137,6 +137,7 @@ private:
     QLineEdit* mAuthorEdit = nullptr;
     QComboBox* mTemplateCombo = nullptr;
     QComboBox* mSchemaCombo = nullptr;
+    QComboBox* mGenreCombo = nullptr;
     QLineEdit* mPluginNameEdit = nullptr;
     QLineEdit* mOutputDirEdit = nullptr;
     QLabel* mSummaryLabel = nullptr;

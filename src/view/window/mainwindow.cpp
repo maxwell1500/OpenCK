@@ -3391,7 +3391,7 @@ void MainWindow::on_actionNewStarterGameProject_triggered()
         proj.version = QStringLiteral("1.0.0");
         proj.schemaFormat = cfg.schemaFormat;
         proj.schemaName = GameFormat::gameName(cfg.schemaFormat);
-        proj.genre = genreFromTemplateKind(cfg.kind);
+        proj.genre = cfg.genre.trimmed().isEmpty() ? genreFromTemplateKind(cfg.kind) : cfg.genre.trimmed();
         proj.workspaceDataDir = dataDir;
         proj.pluginFileName = fi.fileName();
         proj.startCell = res.startCellEditorId;

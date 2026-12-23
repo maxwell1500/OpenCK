@@ -52,6 +52,76 @@ QString normalizeGenre(const QString& rawGenre)
     return QStringLiteral("rpg");
 }
 
+bool isProhibitedQtArtifactFile(const QString& fileName)
+{
+    const QString lower = fileName.trimmed().toLower();
+    if (lower == QLatin1String("opengl32sw.dll"))
+        return true;
+    if (!lower.endsWith(QLatin1String(".dll")))
+        return false;
+    return lower.startsWith(QLatin1String("qt6"))
+        || lower.startsWith(QLatin1String("qt5"))
+        || lower.startsWith(QLatin1String("qtadvanceddocking"));
+}
+
+bool isProhibitedQtPluginDirName(const QString& dirName)
+{
+    static const QStringList kDirs = {
+        QStringLiteral("platforms"),
+        QStringLiteral("styles"),
+        QStringLiteral("imageformats"),
+        QStringLiteral("tls"),
+    };
+    return kDirs.contains(dirName.trimmed().toLower());
+}
+
+void purgeProhibitedQtArtifacts(const QString& outputDirPath)
+{
+    const QDir root(outputDirPath);
+    for (const QString& dirName : { QStringLiteral("platforms"), QStringLiteral("styles"),
+                                    QStringLiteral("imageformats"), QStringLiteral("tls") }) {
+        const QString candidate = root.filePath(dirName);
+        if (QDir(candidate).exists())
+            QDir(candidate).removeRecursively();
+    }
+    QStringList filesToRemove;
+    QDirIterator it(outputDirPath, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        it.next();
+        if (isProhibitedQtArtifactFile(it.fileName()))
+            filesToRemove.append(it.filePath());
+    }
+    for (const QString& path : filesToRemove)
+        QFile::remove(path);
+}
+
+QString canonicalSchemaName(const QString& requested, GameFormat::Game detected)
+{
+    const QString lower = requested.trimmed().toLower();
+    if (!lower.isEmpty()) {
+        if (lower.contains(QLatin1String("morrowind")) || lower.contains(QLatin1String("tes3")))
+            return QStringLiteral("Morrowind");
+        if (lower.contains(QLatin1String("skyrim")) || lower.contains(QLatin1String("tes5")))
+            return QStringLiteral("Skyrim");
+        if (lower.contains(QLatin1String("oblivion")) || lower.contains(QLatin1String("tes4")))
+            return QStringLiteral("Oblivion");
+        if (lower.contains(QLatin1String("fallout4")) || lower.contains(QLatin1String("fallout 4"))
+            || lower.contains(QLatin1String("fo4")))
+            return QStringLiteral("Fallout4");
+        if (lower.contains(QLatin1String("starfield")))
+            return QStringLiteral("Starfield");
+        return requested.trimmed();
+    }
+    switch (detected) {
+    case GameFormat::Game::Morrowind: return QStringLiteral("Morrowind");
+    case GameFormat::Game::Oblivion:  return QStringLiteral("Oblivion");
+    case GameFormat::Game::Skyrim:    return QStringLiteral("Skyrim");
+    case GameFormat::Game::Fallout4:  return QStringLiteral("Fallout4");
+    case GameFormat::Game::Starfield: return QStringLiteral("Starfield");
+    default:                          return QStringLiteral("Skyrim");
+    }
+}
+
 QString copyOptionalBrandingFile(const QString& srcPath,
                                  const QString& outputDirPath,
                                  const QString& baseName,
@@ -1024,6 +1094,7 @@ GameExportResult GameExporter::exportGame(const GameExportOptions& options,
         result.error = QStringLiteral("Failed to create export directories under '%1'.").arg(outputDirPath);
         return result;
     }
+    purgeProhibitedQtArtifacts(outputDirPath);
     result.outputDir = outputDirPath;
 
     // Copy executable -> <outputDir>/<GameSlug>.exe and only clean non-Qt runtime DLLs.
@@ -1336,21 +1407,31 @@ GameExportResult GameExporter::exportGame(const GameExportOptions& options,
         }
     }
 
-    // Post-copy verification: zero Qt6 runtime DLLs anywhere in the exported game folder.
+    // Post-copy verification: zero Qt runtime DLLs/plugin dirs or software GL DLLs in the exported folder.
     {
         QDirIterator verifyQt(outputDirPath, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
         while (verifyQt.hasNext())
         {
             verifyQt.next();
-            const QString lower = verifyQt.fileName().toLower();
-            if (lower.endsWith(QStringLiteral(".dll"))
-                && (lower.startsWith(QStringLiteral("qt6"))
-                    || lower.startsWith(QStringLiteral("qtadvanceddocking"))))
+            if (isProhibitedQtArtifactFile(verifyQt.fileName()))
             {
                 result.ok = false;
                 result.error = QStringLiteral(
-                    "Post-export verification failed: prohibited Qt runtime '%1' found in exported game folder.")
+                    "Post-export verification failed: prohibited Qt/software GL runtime '%1' found in exported game folder.")
                                    .arg(verifyQt.filePath());
+                return result;
+            }
+        }
+        QDirIterator verifyQtDirs(outputDirPath, QDir::Dirs | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+        while (verifyQtDirs.hasNext())
+        {
+            verifyQtDirs.next();
+            if (isProhibitedQtPluginDirName(verifyQtDirs.fileName()))
+            {
+                result.ok = false;
+                result.error = QStringLiteral(
+                    "Post-export verification failed: prohibited Qt plugin directory '%1' found in exported game folder.")
+                                   .arg(verifyQtDirs.filePath());
                 return result;
             }
         }
@@ -1359,13 +1440,7 @@ GameExportResult GameExporter::exportGame(const GameExportOptions& options,
     // 4. Write <outputDir>/game.json
     const bool requiresRetail =
         (result.ownershipCheck.requirement == GameOwnershipGuard::OwnershipRequirement::RetailBaseRequired);
-    QString schemaName = options.schemaName.trimmed();
-    if (schemaName.isEmpty())
-    {
-        schemaName = (detectedGame != GameFormat::Game::Unknown)
-            ? GameFormat::gameName(detectedGame)
-            : QStringLiteral("Skyrim");
-    }
+    const QString schemaName = canonicalSchemaName(options.schemaName, detectedGame);
 
     QJsonObject jsonObj;
     jsonObj.insert(QStringLiteral("formatVersion"), 1);

@@ -750,6 +750,15 @@ target_link_libraries(test_worldauthoring PRIVATE openck_model test_stubs Qt6::T
 target_include_directories(test_worldauthoring PRIVATE ${TEST_INCLUDE_DIRS})
 openck_add_test(test_worldauthoring)
 
+# M28: full end-to-end creator acceptance (TES5 tools + TES3 smoke + zero-Qt export)
+add_executable(test_creator_e2e test_creator_e2e.cpp)
+target_link_libraries(test_creator_e2e PRIVATE openck_model openck_files test_stubs Qt6::Test)
+target_include_directories(test_creator_e2e PRIVATE ${TEST_INCLUDE_DIRS})
+if(WIN32)
+    target_compile_definitions(test_creator_e2e PRIVATE NOMINMAX)
+endif()
+openck_add_test(test_creator_e2e)
+
 # Papyrus LSP client transport (Content-Length framing + JSON-RPC)
 add_executable(test_papyruslanguageserver test_papyruslanguageserver.cpp)
 target_link_libraries(test_papyruslanguageserver PRIVATE openck_model test_stubs Qt6::Test)
