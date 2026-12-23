@@ -741,8 +741,10 @@ bool WorldspaceBuilder::createWorldspace(Data& data, const NewWorldspaceOptions&
         cell.code = NAME('CELL');
         cell.formId = data.nextTes3FormId();
         cell.editorId = cellId;
-        cell.flags = 0;
         cell.nameIndex = 0;
+        cell.nameRaw = cellId.toLatin1();
+        cell.nameRaw.append('\0');
+        cell.flags = 0;
         cell.loadOrder = {NAME('NAME'), NAME('DATA')};
         QByteArray cellData(12, '\0');
         PutU32(cellData, 0, 0); // exterior cell flags

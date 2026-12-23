@@ -744,6 +744,12 @@ target_link_libraries(test_worldspace_builder PRIVATE openck_model test_stubs Qt
 target_include_directories(test_worldspace_builder PRIVATE ${TEST_INCLUDE_DIRS})
 openck_add_test(test_worldspace_builder)
 
+# M26: bi-directional door linker, foliage/prop scatter brush, road/path painter
+add_executable(test_worldauthoring test_worldauthoring.cpp)
+target_link_libraries(test_worldauthoring PRIVATE openck_model test_stubs Qt6::Test)
+target_include_directories(test_worldauthoring PRIVATE ${TEST_INCLUDE_DIRS})
+openck_add_test(test_worldauthoring)
+
 # Papyrus LSP client transport (Content-Length framing + JSON-RPC)
 add_executable(test_papyruslanguageserver test_papyruslanguageserver.cpp)
 target_link_libraries(test_papyruslanguageserver PRIVATE openck_model test_stubs Qt6::Test)

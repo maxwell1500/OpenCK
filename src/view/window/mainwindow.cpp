@@ -80,6 +80,7 @@
 #include "qtformdialogmanager.hpp"
 #include "../../model/tools/formcomponentsresolver.hpp"
 #include "../../model/tools/worldspacebuilder.hpp"
+#include "../../model/tools/worldauthoring.hpp"
 #include "../../model/tools/terrainedit.hpp"
 #include "exportdialog.hpp"
 #include "batchexportdialog.hpp"
@@ -1704,6 +1705,26 @@ void MainWindow::setupTerrainMenu()
     connect(importHeightAction, &QAction::triggered, this, &MainWindow::on_actionImportHeightmap_triggered);
     if (ui->menuTerrain)
         ui->menuTerrain->addAction(importHeightAction);
+
+    QAction* scatterPropsAction = new QAction(tr("Scatter Foliage / Props..."), this);
+    connect(scatterPropsAction, &QAction::triggered, this, &MainWindow::on_actionScatterProps_triggered);
+    if (ui->menuTerrain)
+        ui->menuTerrain->addAction(scatterPropsAction);
+
+    QAction* paintRoadAction = new QAction(tr("Paint Road Path..."), this);
+    connect(paintRoadAction, &QAction::triggered, this, &MainWindow::on_actionPaintRoadPath_triggered);
+    if (ui->menuTerrain)
+        ui->menuTerrain->addAction(paintRoadAction);
+
+    QAction* linkDoorsAction = new QAction(tr("Link Two Doors..."), this);
+    connect(linkDoorsAction, &QAction::triggered, this, &MainWindow::on_actionLinkDoors_triggered);
+    if (ui->menuWorld)
+    {
+        if (ui->actionWorldspaces)
+            ui->menuWorld->insertAction(ui->actionWorldspaces, linkDoorsAction);
+        else
+            ui->menuWorld->addAction(linkDoorsAction);
+    }
 
     // Papyrus Script Manager (File menu equivalent)
     QAction* scriptManagerAction = new QAction(tr("Script Manager..."), this);
@@ -3944,6 +3965,462 @@ void MainWindow::on_actionImportHeightmap_triggered()
     }
     updateStatus(tr("Imported heightmap into '%1' (seam-stitched across shared LAND borders)").arg(worldId));
     LOG_INFO(QString("Imported heightmap %1 into worldspace %2").arg(filePath, worldId));
+}
+
+void MainWindow::on_actionLinkDoors_triggered()
+{
+    if (!mData)
+    {
+        QMessageBox::information(this, tr("Link Two Doors"),
+            tr("No document is currently loaded.\n\nOpen or create a plugin first."));
+        return;
+    }
+
+    struct DoorChoice
+    {
+        quint32 cellFormId = 0;
+        QString cellLabel;
+        QString doorLabel;
+        DoorRef ref;
+    };
+    QVector<DoorChoice> choices;
+
+    if (mData->currentGame() == GameFormat::Game::Morrowind)
+    {
+        IdCollection<Tes3Record>* cells = mData->tes3CollectionFor(NAME('CELL'));
+        IdCollection<Tes3Record>* doors = mData->tes3CollectionFor(NAME('DOOR'));
+        QSet<QString> doorIds;
+        if (doors)
+        {
+            for (int i = 0; i < doors->size(); ++i)
+                doorIds.insert(doors->getRecord(i).get().editorId.toLower());
+        }
+        if (cells)
+        {
+            for (int i = 0; i < cells->size(); ++i)
+            {
+                const Tes3Record& cell = cells->getRecord(i).get();
+                const QVector<Tes3CellRef> refs = mData->tes3CellRefs(cell.formId);
+                for (int r = 0; r < refs.size(); ++r)
+                {
+                    if (!doorIds.contains(refs[r].baseEditorId.toLower()))
+                        continue;
+                    DoorChoice choice;
+                    choice.cellFormId = cell.formId;
+                    choice.cellLabel = cell.editorId;
+                    choice.doorLabel = QStringLiteral("%1 #%2").arg(refs[r].baseEditorId).arg(r + 1);
+                    choice.ref.cellFormId = cell.formId;
+                    choice.ref.refIndex = r;
+                    choice.ref.refEditorId = refs[r].baseEditorId;
+                    choices.append(choice);
+                }
+            }
+        }
+    }
+    else
+    {
+        QSet<quint32> doorIds;
+        const IdCollection<DoorRecord>& doors = mData->getDoorCollection();
+        for (int i = 0; i < doors.size(); ++i)
+            if (!doors.getRecord(i).isDeleted())
+                doorIds.insert(doors.getRecord(i).get().formId);
+        const IdCollection<RefrRecord>& refrs = mData->getRefrCollection();
+        for (int i = 0; i < refrs.size(); ++i)
+        {
+            const RefrRecord& rec = refrs.getRecord(i).get();
+            if (!doorIds.contains(rec.baseId))
+                continue;
+            const quint32 cellId = mData->parentCellOfRefr(rec.formId);
+            if (cellId == 0)
+                continue;
+            const CellRecord* cell = mData->cellByFormId(cellId);
+            DoorChoice choice;
+            choice.cellFormId = cellId;
+            choice.cellLabel = cell ? cell->editorId : QStringLiteral("0x%1").arg(cellId, 8, 16, QChar('0'));
+            choice.doorLabel = rec.editorId.isEmpty()
+                ? QStringLiteral("0x%1").arg(rec.formId, 8, 16, QChar('0'))
+                : rec.editorId;
+            choice.ref.cellFormId = cellId;
+            choice.ref.refFormId = rec.formId;
+            choice.ref.refEditorId = rec.editorId;
+            choices.append(choice);
+        }
+    }
+    if (choices.isEmpty())
+    {
+        QMessageBox::information(this, tr("Link Two Doors"),
+            tr("No placed DOOR references were found in loaded cells.\n\n"
+               "Place a DOOR reference in a cell first."));
+        return;
+    }
+
+    QVector<QPair<quint32, QString>> cells;
+    for (const DoorChoice& choice : choices)
+    {
+        bool seen = false;
+        for (const auto& cell : cells)
+        {
+            if (cell.first == choice.cellFormId)
+            {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen)
+            cells.append({ choice.cellFormId, choice.cellLabel });
+    }
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Link Two Doors"));
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* form = new QFormLayout();
+
+    auto* sourceCellCombo = new QComboBox(&dialog);
+    auto* sourceDoorCombo = new QComboBox(&dialog);
+    auto* targetCellCombo = new QComboBox(&dialog);
+    auto* targetDoorCombo = new QComboBox(&dialog);
+    for (int i = 0; i < cells.size(); ++i)
+    {
+        sourceCellCombo->addItem(cells[i].second, i);
+        targetCellCombo->addItem(cells[i].second, i);
+    }
+    auto fillDoors = [&choices, &cells](QComboBox* cellCombo, QComboBox* doorCombo) {
+        doorCombo->clear();
+        const int cellIndex = cellCombo->currentData().toInt();
+        if (cellIndex < 0 || cellIndex >= cells.size())
+            return;
+        const quint32 cellId = cells[cellIndex].first;
+        for (int i = 0; i < choices.size(); ++i)
+        {
+            if (choices[i].cellFormId == cellId)
+                doorCombo->addItem(choices[i].doorLabel, i);
+        }
+    };
+    connect(sourceCellCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog,
+            [sourceCellCombo, sourceDoorCombo, fillDoors](int) { fillDoors(sourceCellCombo, sourceDoorCombo); });
+    connect(targetCellCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog,
+            [targetCellCombo, targetDoorCombo, fillDoors](int) { fillDoors(targetCellCombo, targetDoorCombo); });
+    sourceCellCombo->setCurrentIndex(0);
+    targetCellCombo->setCurrentIndex(cells.size() > 1 ? cells.size() - 1 : 0);
+    fillDoors(sourceCellCombo, sourceDoorCombo);
+    fillDoors(targetCellCombo, targetDoorCombo);
+
+    form->addRow(tr("Source Cell:"), sourceCellCombo);
+    form->addRow(tr("Source Door:"), sourceDoorCombo);
+    form->addRow(tr("Target Cell:"), targetCellCombo);
+    form->addRow(tr("Target Door:"), targetDoorCombo);
+
+    auto* offsetSpin = new QDoubleSpinBox(&dialog);
+    offsetSpin->setRange(-10000.0, 10000.0);
+    offsetSpin->setDecimals(2);
+    offsetSpin->setValue(96.0);
+    offsetSpin->setSuffix(tr(" game units"));
+    form->addRow(tr("Arrival Offset:"), offsetSpin);
+
+    auto* bidirectionalCheck = new QCheckBox(tr("Bi-directional (link both doors)"), &dialog);
+    bidirectionalCheck->setChecked(true);
+    form->addRow(tr("Direction:"), bidirectionalCheck);
+
+    layout->addLayout(form);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    const int srcIndex = sourceDoorCombo->currentData().toInt();
+    const int dstIndex = targetDoorCombo->currentData().toInt();
+    if (srcIndex < 0 || srcIndex >= choices.size() || dstIndex < 0 || dstIndex >= choices.size())
+    {
+        QMessageBox::warning(this, tr("Link Two Doors"), tr("Select a source and target door."));
+        return;
+    }
+    DoorLinkOptions options;
+    options.arrivalOffset = static_cast<float>(offsetSpin->value());
+    options.bidirectional = bidirectionalCheck->isChecked();
+    DoorLinkResult result;
+    if (!linkDoorsBidirectional(*mData, choices[srcIndex].ref, choices[dstIndex].ref, options,
+                                mData->getUndoStack(), &result))
+    {
+        QMessageBox::warning(this, tr("Link Two Doors"),
+            result.error.isEmpty() ? tr("Failed to link the selected doors.") : result.error);
+        return;
+    }
+    updateStatus(tr("Linked door '%1' to '%2'%3")
+                     .arg(choices[srcIndex].doorLabel, choices[dstIndex].doorLabel,
+                          options.bidirectional ? tr(" (bi-directional)") : tr(" (one-way)")));
+    LOG_INFO(QString("Linked doors %1 -> %2 (bidirectional=%3, offset=%4)")
+                 .arg(choices[srcIndex].doorLabel, choices[dstIndex].doorLabel)
+                 .arg(options.bidirectional ? 1 : 0).arg(options.arrivalOffset));
+}
+
+void MainWindow::on_actionScatterProps_triggered()
+{
+    if (!mData)
+    {
+        QMessageBox::information(this, tr("Scatter Foliage / Props"),
+            tr("No document is currently loaded.\n\nOpen or create a plugin first."));
+        return;
+    }
+    QStringList worlds;
+    if (mData->currentGame() == GameFormat::Game::Morrowind)
+    {
+        QSet<QString> prefixes;
+        IdCollection<Tes3Record>* cells = mData->tes3CollectionFor(NAME('CELL'));
+        if (cells)
+        {
+            for (int i = 0; i < cells->size(); ++i)
+            {
+                const QString id = cells->getRecord(i).get().editorId;
+                const int pos = id.indexOf(QStringLiteral("_Cell_"), 0, Qt::CaseInsensitive);
+                if (pos > 0)
+                    prefixes.insert(id.left(pos));
+            }
+        }
+        worlds = QStringList(prefixes.begin(), prefixes.end());
+        worlds.sort(Qt::CaseInsensitive);
+    }
+    else
+    {
+        const IdCollection<WorldspaceRecord>& ws = mData->getWorldspaceCollection();
+        for (int i = 0; i < ws.size(); ++i)
+            if (!ws.getRecord(i).isDeleted() && !ws.getRecord(i).get().editorId.isEmpty())
+                worlds.append(ws.getRecord(i).get().editorId);
+    }
+    if (worlds.isEmpty())
+    {
+        QMessageBox::information(this, tr("Scatter Foliage / Props"),
+            tr("No worldspace with exterior cells is available.\n\n"
+               "Create one with World > New Worldspace... first."));
+        return;
+    }
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Scatter Foliage / Props"));
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* form = new QFormLayout();
+    auto* worldCombo = new QComboBox(&dialog);
+    worldCombo->addItems(worlds);
+    form->addRow(tr("Worldspace:"), worldCombo);
+    auto* propsEdit = new QLineEdit(&dialog);
+    propsEdit->setPlaceholderText(tr("TREE/FLOR/STAT Editor IDs or 0xFormIDs, comma-separated"));
+    form->addRow(tr("Props:"), propsEdit);
+
+    auto* centerXSpin = new QDoubleSpinBox(&dialog);
+    centerXSpin->setRange(-10000000.0, 10000000.0);
+    centerXSpin->setDecimals(2);
+    form->addRow(tr("Center X:"), centerXSpin);
+    auto* centerYSpin = new QDoubleSpinBox(&dialog);
+    centerYSpin->setRange(-10000000.0, 10000000.0);
+    centerYSpin->setDecimals(2);
+    form->addRow(tr("Center Y:"), centerYSpin);
+    auto* radiusSpin = new QDoubleSpinBox(&dialog);
+    radiusSpin->setRange(1.0, 1000000.0);
+    radiusSpin->setDecimals(2);
+    radiusSpin->setValue(512.0);
+    form->addRow(tr("Radius:"), radiusSpin);
+    auto* countSpin = new QSpinBox(&dialog);
+    countSpin->setRange(1, 100000);
+    countSpin->setValue(16);
+    form->addRow(tr("Count:"), countSpin);
+    auto* seedEdit = new QLineEdit(QStringLiteral("1"), &dialog);
+    form->addRow(tr("Seed:"), seedEdit);
+    auto* spacingSpin = new QDoubleSpinBox(&dialog);
+    spacingSpin->setRange(0.0, 100000.0);
+    spacingSpin->setDecimals(2);
+    spacingSpin->setValue(64.0);
+    form->addRow(tr("Min Spacing:"), spacingSpin);
+    auto* minScaleSpin = new QDoubleSpinBox(&dialog);
+    minScaleSpin->setRange(0.01, 100.0);
+    minScaleSpin->setDecimals(3);
+    minScaleSpin->setValue(0.85);
+    form->addRow(tr("Min Scale:"), minScaleSpin);
+    auto* maxScaleSpin = new QDoubleSpinBox(&dialog);
+    maxScaleSpin->setRange(0.01, 100.0);
+    maxScaleSpin->setDecimals(3);
+    maxScaleSpin->setValue(1.15);
+    form->addRow(tr("Max Scale:"), maxScaleSpin);
+
+    layout->addLayout(form);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+
+    QVector<BaseObjectRef> props;
+    const QRegularExpression separators(QStringLiteral("[,;\\s]+"));
+    const QStringList tokens = propsEdit->text().split(separators, Qt::SkipEmptyParts);
+    for (const QString& token : tokens)
+    {
+        BaseObjectRef ref;
+        if (token.startsWith(QStringLiteral("0x"), Qt::CaseInsensitive))
+        {
+            bool ok = false;
+            const uint value = token.mid(2).toUInt(&ok, 16);
+            if (ok && value != 0)
+                ref.formId = value;
+        }
+        if (ref.formId == 0)
+            ref.editorId = token;
+        props.append(ref);
+    }
+    if (props.isEmpty())
+    {
+        QMessageBox::warning(this, tr("Scatter Foliage / Props"),
+            tr("Enter at least one TREE/FLOR/STAT/object Editor ID or 0xFormID."));
+        return;
+    }
+    bool seedOk = false;
+    const quint64 seed = seedEdit->text().trimmed().toULongLong(&seedOk, 0);
+    if (!seedOk)
+    {
+        QMessageBox::warning(this, tr("Scatter Foliage / Props"), tr("Seed must be an unsigned integer."));
+        return;
+    }
+    ScatterPropsOptions options;
+    options.count = countSpin->value();
+    options.seed = seed;
+    options.radius = static_cast<float>(radiusSpin->value());
+    options.minSpacing = static_cast<float>(spacingSpin->value());
+    options.minScale = static_cast<float>(minScaleSpin->value());
+    options.maxScale = static_cast<float>(maxScaleSpin->value());
+    const QString worldId = worldCombo->currentText();
+    ScatterPropsResult result;
+    if (!scatterProps(*mData, worldId, static_cast<float>(centerXSpin->value()),
+                      static_cast<float>(centerYSpin->value()), props, options,
+                      mData->getUndoStack(), &result))
+    {
+        QMessageBox::warning(this, tr("Scatter Foliage / Props"),
+            result.error.isEmpty() ? tr("Failed to scatter props.") : result.error);
+        return;
+    }
+    updateStatus(tr("Scattered %1 props in '%2' onto terrain heights").arg(result.placedCount).arg(worldId));
+    LOG_INFO(QString("Scattered %1 props in worldspace %2 (seed=%3)")
+                 .arg(result.placedCount).arg(worldId).arg(seed));
+}
+
+void MainWindow::on_actionPaintRoadPath_triggered()
+{
+    if (!mData)
+    {
+        QMessageBox::information(this, tr("Paint Road Path"),
+            tr("No document is currently loaded.\n\nOpen or create a plugin first."));
+        return;
+    }
+    QStringList worlds;
+    if (mData->currentGame() == GameFormat::Game::Morrowind)
+    {
+        QSet<QString> prefixes;
+        IdCollection<Tes3Record>* cells = mData->tes3CollectionFor(NAME('CELL'));
+        if (cells)
+        {
+            for (int i = 0; i < cells->size(); ++i)
+            {
+                const QString id = cells->getRecord(i).get().editorId;
+                const int pos = id.indexOf(QStringLiteral("_Cell_"), 0, Qt::CaseInsensitive);
+                if (pos > 0)
+                    prefixes.insert(id.left(pos));
+            }
+        }
+        worlds = QStringList(prefixes.begin(), prefixes.end());
+        worlds.sort(Qt::CaseInsensitive);
+    }
+    else
+    {
+        const IdCollection<WorldspaceRecord>& ws = mData->getWorldspaceCollection();
+        for (int i = 0; i < ws.size(); ++i)
+            if (!ws.getRecord(i).isDeleted() && !ws.getRecord(i).get().editorId.isEmpty())
+                worlds.append(ws.getRecord(i).get().editorId);
+    }
+    if (worlds.isEmpty())
+    {
+        QMessageBox::information(this, tr("Paint Road Path"),
+            tr("No worldspace with exterior cells is available.\n\n"
+               "Create one with World > New Worldspace... first."));
+        return;
+    }
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Paint Road Path"));
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* form = new QFormLayout();
+    auto* worldCombo = new QComboBox(&dialog);
+    worldCombo->addItems(worlds);
+    form->addRow(tr("Worldspace:"), worldCombo);
+    auto* pointsEdit = new QLineEdit(&dialog);
+    pointsEdit->setPlaceholderText(tr("x,y; x,y; x,y"));
+    form->addRow(tr("Control Points:"), pointsEdit);
+    auto* roadWidthSpin = new QDoubleSpinBox(&dialog);
+    roadWidthSpin->setRange(0.0, 100000.0);
+    roadWidthSpin->setDecimals(2);
+    roadWidthSpin->setValue(192.0);
+    form->addRow(tr("Road Width:"), roadWidthSpin);
+    auto* falloffSpin = new QDoubleSpinBox(&dialog);
+    falloffSpin->setRange(0.0, 100000.0);
+    falloffSpin->setDecimals(2);
+    falloffSpin->setValue(128.0);
+    form->addRow(tr("Falloff Width:"), falloffSpin);
+    auto* flattenCheck = new QCheckBox(tr("Flatten terrain along road"), &dialog);
+    flattenCheck->setChecked(true);
+    form->addRow(tr("Terrain:"), flattenCheck);
+    auto* ltexEdit = new QLineEdit(&dialog);
+    ltexEdit->setPlaceholderText(tr("Optional LTEX Editor ID / FormID / TES3 index"));
+    form->addRow(tr("Road LTEX:"), ltexEdit);
+
+    layout->addLayout(form);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+
+    QVector<QPointF> points;
+    const QRegularExpression pairSep(QStringLiteral("[;\\n]+"));
+    const QRegularExpression coordSep(QStringLiteral("[,\\s]+"));
+    const QStringList pairs = pointsEdit->text().split(pairSep, Qt::SkipEmptyParts);
+    for (const QString& pair : pairs)
+    {
+        const QStringList coords = pair.split(coordSep, Qt::SkipEmptyParts);
+        if (coords.size() < 2)
+            continue;
+        bool okX = false;
+        bool okY = false;
+        const double x = coords[0].toDouble(&okX);
+        const double y = coords[1].toDouble(&okY);
+        if (!okX || !okY || !std::isfinite(x) || !std::isfinite(y))
+        {
+            QMessageBox::warning(this, tr("Paint Road Path"),
+                tr("Each control point must be 'x,y' with finite numbers."));
+            return;
+        }
+        points.append(QPointF(x, y));
+    }
+    if (points.size() < 2)
+    {
+        QMessageBox::warning(this, tr("Paint Road Path"),
+            tr("Enter at least two 'x,y' control points separated by semicolons."));
+        return;
+    }
+    const QString worldId = worldCombo->currentText();
+    RoadPaintResult result;
+    if (!paintRoadPath(*mData, worldId, points,
+                       static_cast<float>(roadWidthSpin->value()),
+                       static_cast<float>(falloffSpin->value()),
+                       flattenCheck->isChecked(), ltexEdit->text().trimmed(),
+                       mData->getUndoStack(), &result))
+    {
+        QMessageBox::warning(this, tr("Paint Road Path"),
+            result.error.isEmpty() ? tr("Failed to paint road path.") : result.error);
+        return;
+    }
+    updateStatus(tr("Painted road path in '%1': %2 cells, %3 texture vertices/tiles")
+                     .arg(worldId).arg(result.editedCellCount).arg(result.paintedTileCount));
+    LOG_INFO(QString("Painted road path in %1: cells=%2 textureTiles=%3")
+                 .arg(worldId).arg(result.editedCellCount).arg(result.paintedTileCount));
 }
 
 void MainWindow::on_actionWorldspaces_triggered()

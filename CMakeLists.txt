@@ -738,6 +738,7 @@ set(MODEL_SOURCES
     src/model/tools/terrainblock.cpp
     src/model/tools/terrainedit.cpp
     src/model/tools/worldspacebuilder.cpp
+    src/model/tools/worldauthoring.cpp
     src/model/tools/iconrenderer.cpp
     src/model/tools/plugincompactor.cpp
     src/model/tools/mastermanagement.cpp
@@ -889,6 +890,7 @@ set(MODEL_HEADERS
     src/model/tools/landscapeeditcommand.hpp
     src/model/tools/terrainedit.hpp
     src/model/tools/worldspacebuilder.hpp
+    src/model/tools/worldauthoring.hpp
     src/model/tools/deleterecordcommandbase.hpp
     src/model/tools/navmeshgenerator.hpp
     src/model/tools/navmeshtoolkit.hpp

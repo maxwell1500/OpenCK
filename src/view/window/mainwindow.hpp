@@ -147,6 +147,9 @@ private slots:
     void on_actionWorldspaces_triggered();
     void on_actionNewWorldspace_triggered();
     void on_actionImportHeightmap_triggered();
+    void on_actionLinkDoors_triggered();
+    void on_actionScatterProps_triggered();
+    void on_actionPaintRoadPath_triggered();
     void on_actionCells_triggered();
     void on_actionLandscapeEditing_triggered();
     void on_actionObjectPalette_triggered();
