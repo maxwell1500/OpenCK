@@ -72,6 +72,8 @@ struct RenderMesh {
         unsigned int firstIndex = 0;
         unsigned int indexCount = 0;
         unsigned int texture = 0; // 0 = vertex colors only
+        bool alphaTest = true;    // NIF cutouts use diffuse alpha; terrain/opaque meshes skip it
+        float alphaCutoff = 0.33f;
     };
     std::vector<Range> ranges;
 };
@@ -96,6 +98,8 @@ struct SkinnedMeshRange {
     uint32_t firstIndex = 0;
     uint32_t indexCount = 0;
     std::string diffuseTexture;
+    bool alphaTest = true;
+    float alphaCutoff = 0.33f;
 };
 
 struct RenderCamera {

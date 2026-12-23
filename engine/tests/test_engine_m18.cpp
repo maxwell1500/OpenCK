@@ -171,7 +171,8 @@ void AppendHalf2(Bytes &out, float u, float v)
 }
 
 Bytes MakeShapePayload(uint32_t nameIndex, int32_t shaderRef, const VertexDesc &vd, uint16_t numTriangles,
-                       uint16_t numVertices, const Bytes &vertexBytes, const Bytes &indexBytes, const Bytes &trailing)
+                       uint16_t numVertices, const Bytes &vertexBytes, const Bytes &indexBytes, const Bytes &trailing,
+                       int32_t skinRef = -1)
 {
     Bytes p;
     p.U32(nameIndex);
@@ -184,7 +185,7 @@ Bytes MakeShapePayload(uint32_t nameIndex, int32_t shaderRef, const VertexDesc &
     p.F32(1.0f);
     p.I32(-1); // collision object
     p.Zeros(16); // bounding sphere
-    p.I32(-1); // skin
+    p.I32(skinRef);
     p.I32(shaderRef);
     p.I32(-1); // alpha property
     p.U64(vd.desc);
@@ -197,9 +198,82 @@ Bytes MakeShapePayload(uint32_t nameIndex, int32_t shaderRef, const VertexDesc &
     return p;
 }
 
+Bytes MakeBhkBoxShape(float hx, float hy, float hz)
+{
+    Bytes b;
+    b.U32(0);      // material
+    b.F32(0.05f);  // radius
+    b.Zeros(8);    // unused_01
+    b.F32(hx);
+    b.F32(hy);
+    b.F32(hz);
+    b.F32(0.0f);   // unused_float
+    return b;
+}
+
+Bytes MakeBhkRigidBodyT2010(uint32_t shapeRef, uint8_t layer)
+{
+    Bytes b;
+    b.U32(shapeRef);
+    b.U32(uint32_t(layer));
+    b.Zeros(4);
+    b.U8(1); // broad_phase_type = entity
+    b.Zeros(3);
+    b.U32(0);
+    b.U32(0);
+    b.U32(0x80000000u);
+    b.U8(1); // response
+    b.U8(0);
+    b.U16(0xffffu);
+    b.Zeros(4);
+    b.U32(uint32_t(layer));
+    b.Zeros(4);
+    b.U32(0);
+    b.U8(1);
+    b.U8(0);
+    b.U16(0xffffu);
+    for (int i = 0; i < 4; ++i)
+        b.F32(0.0f); // translation
+    b.F32(0.0f);
+    b.F32(0.0f);
+    b.F32(0.0f);
+    b.F32(1.0f); // identity rotation
+    for (int i = 0; i < 4; ++i)
+        b.F32(0.0f); // linear velocity
+    for (int i = 0; i < 4; ++i)
+        b.F32(0.0f); // angular velocity
+    for (int i = 0; i < 12; ++i)
+        b.F32((i % 4) == 0 ? 1.0f : 0.0f); // inertia tensor
+    for (int i = 0; i < 4; ++i)
+        b.F32(0.0f); // center
+    b.F32(0.0f);   // mass
+    b.F32(0.1f);   // linear damping
+    b.F32(0.05f);  // angular damping
+    b.F32(1.0f);   // time factor
+    b.F32(1.0f);   // gravity factor
+    b.F32(0.5f);   // friction
+    b.F32(0.0f);   // rolling friction multiplier
+    b.F32(0.4f);   // restitution
+    b.F32(104.4f);
+    b.F32(31.57f);
+    b.F32(0.15f);
+    b.U8(7);       // static motion
+    b.U8(1);
+    b.U8(1);
+    b.U8(1);
+    b.U8(0);
+    b.U8(0);
+    b.U8(3);
+    b.U8(0);
+    b.Zeros(12);
+    b.U32(0);      // num_constraints
+    b.U16(0);      // body_flags
+    return b;
+}
+
 Bytes BuildSyntheticSkyrimNif()
 {
-    const std::string strings[] = {"M18Root", "ShapeOne", "ShapeTwo", "ShapeThree"};
+    const std::string strings[] = {"M18Root", "ShapeOne", "ShapeTwo", "ShapeThree", "ColliderNode", "ShapeLod"};
 
     // Shape 1: full layout with tangents, half-float UVs, packed normals and byte colors.
     const VertexDesc vd1 = MakeVertexDesc(0x3bu, true);
@@ -286,11 +360,82 @@ Bytes BuildSyntheticSkyrimNif()
         node.F32((i % 4) == 0 ? 1.0f : 0.0f);
     node.F32(2.0f); // uniform scale
     node.I32(-1); // collision object
-    node.U32(3);  // children
+    node.U32(5);  // children
     node.I32(1);
     node.I32(2);
     node.I32(3);
+    node.I32(7);
+    node.I32(11);
     node.U32(0); // effects
+
+    // Child collider node: 90-degree rotation about game Z; its collision object must follow it.
+    Bytes colliderNode;
+    colliderNode.U32(4); // name index "ColliderNode"
+    colliderNode.U32(0); // extra data list count
+    colliderNode.I32(-1); // controller
+    colliderNode.U32(0x0008000eu);
+    AppendVec3(colliderNode, 0.0f, 0.0f, 0.0f);
+    const float colliderRot[9] = {0.0f, -1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    for (float v : colliderRot)
+        colliderNode.F32(v);
+    colliderNode.F32(1.0f); // scale
+    colliderNode.I32(10);   // bhkCollisionObject block
+    colliderNode.U32(0); // children
+    colliderNode.U32(0); // effects
+
+    const Bytes boxShape = MakeBhkBoxShape(10.0f, 20.0f, 30.0f);
+    const Bytes rigidBody = MakeBhkRigidBodyT2010(8, 1);
+    Bytes collisionObject;
+    collisionObject.U32(0); // target
+    collisionObject.U16(1); // flags
+    collisionObject.U32(9); // bhkRigidBodyT block
+
+    // Legacy NiTriShapeData + BSLODTriShape (the shape type used by Skyrim flora LOD).
+    Bytes lodData;
+    lodData.I32(0); // group id
+    lodData.U16(3); // vertices
+    lodData.U8(0);  // keep flags
+    lodData.U8(0);  // compress flags
+    lodData.U8(1);  // has vertices
+    AppendVec3(lodData, 0.0f, 0.0f, 0.0f);
+    AppendVec3(lodData, 10.0f, 0.0f, 0.0f);
+    AppendVec3(lodData, 0.0f, 0.0f, 10.0f);
+    lodData.U16(0); // BSData flags (no tangents, no UV set)
+    lodData.U32(0); // material CRC
+    lodData.U8(0);  // has normals (derived from triangles)
+    for (int i = 0; i < 4; ++i)
+        lodData.F32(0.0f); // bounding sphere
+    lodData.U8(0); // has colors
+    lodData.U16(0); // consistency flags
+    lodData.I32(-1); // additional data
+    lodData.U16(1); // triangles
+    lodData.U32(3); // triangle points
+    lodData.U8(1);  // has triangles
+    lodData.U16(0);
+    lodData.U16(1);
+    lodData.U16(2);
+    lodData.U16(0); // match groups
+
+    Bytes lodShape;
+    lodShape.U32(5); // name index "ShapeLod"
+    lodShape.U32(0);
+    lodShape.I32(-1);
+    lodShape.U32(0x0008000eu);
+    AppendVec3(lodShape, 0.0f, 0.0f, 0.0f);
+    for (int i = 0; i < 9; ++i)
+        lodShape.F32((i % 4) == 0 ? 1.0f : 0.0f);
+    lodShape.F32(1.0f); // scale
+    lodShape.I32(-1);   // collision object
+    lodShape.I32(12);   // NiTriShapeData block
+    lodShape.I32(-1);   // skin
+    lodShape.U32(0);    // materials
+    lodShape.I32(-1);   // active material
+    lodShape.U8(0);     // material needs update
+    lodShape.I32(-1);   // shader
+    lodShape.I32(-1);   // alpha property
+    lodShape.U32(0);    // BSLODTriShape Level 0..2 sizes
+    lodShape.U32(0);
+    lodShape.U32(0);
 
     Bytes lighting;
     lighting.U32(0); // shader type
@@ -326,28 +471,30 @@ Bytes BuildSyntheticSkyrimNif()
 
     const char *blockTypes[] = {"BSFadeNode",       "BSTriShape",          "BSSubIndexTriShape",
                                 "BSMeshLODTriShape", "BSLightingShaderProperty", "BSShaderTextureSet",
-                                "BSEffectShaderProperty"};
-    const Bytes payloads[] = {node, shape1, shape2, shape3, lighting, texSet, effect};
-    const uint16_t typeIndices[] = {0, 1, 2, 3, 4, 5, 6};
+                                "BSEffectShaderProperty", "NiNode", "bhkBoxShape", "bhkRigidBodyT",
+                                "bhkCollisionObject", "BSLODTriShape", "NiTriShapeData"};
+    const Bytes payloads[] = {node, shape1, shape2, shape3, lighting, texSet, effect,
+                              colliderNode, boxShape, rigidBody, collisionObject, lodShape, lodData};
+    const uint16_t typeIndices[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
 
     Bytes out;
     out.Str("Gamebryo File Format, Version 20.2.0.7\n");
     out.U32(0x14020007u);
     out.U8(1);
     out.U32(12);
-    out.U32(7);
+    out.U32(13);
     out.U32(100);
     out.ExportString("OpenCK");
     out.ExportString("");
     out.ExportString("");
-    out.U16(7);
+    out.U16(13);
     for (const char *type : blockTypes)
         out.SizedString(type);
     for (uint16_t index : typeIndices)
         out.U16(index);
     for (const Bytes &payload : payloads)
         out.U32(static_cast<uint32_t>(payload.b.size()));
-    out.U32(4);
+    out.U32(6);
     out.U32(16);
     for (const std::string &s : strings)
         out.SizedString(s);
@@ -370,15 +517,15 @@ void TestSyntheticSkyrimNif()
         std::fprintf(stderr, "M18 synthetic NIF error: %s\n", error.c_str());
     CHECK(model.nifVersion == 0x14020007u);
     CHECK(model.bsVersion == 100u);
-    CHECK(model.blockCount == 7);
+    CHECK(model.blockCount == 13);
     CHECK(model.rootName == "M18Root");
-    CHECK(model.shapeCount == 3);
-    CHECK(model.vertexCount == 9);
-    CHECK(model.triangleCount == 3);
-    CHECK(model.vertices.size() == 9);
-    CHECK(model.indices.size() == 9);
-    CHECK(model.shapes.size() == 3);
-    if (model.shapes.size() == 3) {
+    CHECK(model.shapeCount == 4);
+    CHECK(model.vertexCount == 12);
+    CHECK(model.triangleCount == 4);
+    CHECK(model.vertices.size() == 12);
+    CHECK(model.indices.size() == 12);
+    CHECK(model.shapes.size() == 4);
+    if (model.shapes.size() == 4) {
         CHECK(model.shapes[0].name == "ShapeOne");
         CHECK(model.shapes[0].diffuseTexture == "textures\\test\\synthetic.dds");
         CHECK(model.shapes[0].indexCount == 3);
@@ -388,6 +535,11 @@ void TestSyntheticSkyrimNif()
         CHECK(model.shapes[2].name == "ShapeThree");
         CHECK(model.shapes[2].diffuseTexture.empty());
         CHECK(model.shapes[2].indexCount == 3);
+        CHECK(model.shapes[3].name == "ShapeLod");
+        CHECK(model.shapes[3].indexCount == 3);
+        CHECK_NEAR(model.vertices[10].px, 1.2, 1e-4); // root translation 100 cm + scale 2 x 10 cm
+        CHECK_NEAR(model.vertices[10].py, 3.0, 1e-4);
+        CHECK_NEAR(model.vertices[10].pz, -2.0, 1e-4);
     }
     if (model.vertices.size() >= 3) {
         const NifVertex &v0 = model.vertices[0];
@@ -410,6 +562,22 @@ void TestSyntheticSkyrimNif()
         CHECK(nlen > 0.9f && nlen < 1.1f);
     }
 
+    // Collision object owned by a rotated child node inherits the node's world transform
+    // (root scale 2 x 90-degree game-Z rotation) and converts Havok Z-up/units to engine space.
+    const float kHavok = kNifHavokToMeters;
+    CHECK(model.hasCollision);
+    CHECK(model.collision.shape.kind == BhkShapeKind::Box);
+    CHECK_NEAR(model.collision.position.x, 1.0, 1e-4);
+    CHECK_NEAR(model.collision.position.y, 3.0, 1e-4);
+    CHECK_NEAR(model.collision.position.z, -2.0, 1e-4);
+    CHECK_NEAR(model.collision.rotation.x, 0.0, 1e-4);
+    CHECK_NEAR(model.collision.rotation.y, std::sqrt(0.5), 1e-4);
+    CHECK_NEAR(model.collision.rotation.z, 0.0, 1e-4);
+    CHECK_NEAR(model.collision.rotation.w, std::sqrt(0.5), 1e-4);
+    CHECK_NEAR(model.collision.shape.halfExtents.x, 20.0f * kHavok, 1e-3);
+    CHECK_NEAR(model.collision.shape.halfExtents.y, 60.0f * kHavok, 1e-3);
+    CHECK_NEAR(model.collision.shape.halfExtents.z, 40.0f * kHavok, 1e-3);
+
     NifModel bad;
     error.clear();
     CHECK(!NifReader::Parse(nif.b.data(), 20, bad, error));
@@ -431,8 +599,195 @@ void TestSyntheticSkyrimNif()
     CHECK(!NifReader::Parse(wrongVersion.b.data(), wrongVersion.b.size(), bad, error));
     CHECK(error.find("bsVersion") != std::string::npos);
 
-    std::printf("M18 synthetic NIF: bsVersion=100 blocks=7 shapes=3 verts=9 tris=3 "
-                "halfUV/fullPos/color/normal=ok lighting+textureSet=ok effectFallback=ok trailingIgnored=ok\n");
+    std::printf("M18 synthetic NIF: bsVersion=100 blocks=13 shapes=4 verts=12 tris=4 "
+                "halfUV/fullPos/color/normal=ok lighting+textureSet=ok effectFallback=ok trailingIgnored=ok "
+                "nodeOwnedCollisionXform=ok bslodTriShape=ok\n");
+}
+
+Bytes BuildSyntheticSkinnedNif()
+{
+    const std::string strings[] = {"Root", "BoneA", "BoneB", "SkinnedShape"};
+    auto appendIdentity = [](Bytes &b) {
+        for (int i = 0; i < 9; ++i)
+            b.F32((i % 4) == 0 ? 1.0f : 0.0f);
+        b.F32(0.0f);
+        b.F32(0.0f);
+        b.F32(0.0f);
+        b.F32(1.0f);
+    };
+    auto makeBoneNode = [&](uint32_t nameIndex, float x, float y, float z) {
+        Bytes node;
+        node.U32(nameIndex);
+        node.U32(0);
+        node.I32(-1);
+        node.U32(0x0008000eu);
+        AppendVec3(node, x, y, z);
+        for (int i = 0; i < 9; ++i)
+            node.F32((i % 4) == 0 ? 1.0f : 0.0f);
+        node.F32(1.0f);
+        node.I32(-1);
+        node.U32(0); // children
+        node.U32(0); // effects
+        return node;
+    };
+
+    Bytes root = makeBoneNode(0, 0.0f, 0.0f, 0.0f);
+    root.b.clear();
+    root.U32(0);
+    root.U32(0);
+    root.I32(-1);
+    root.U32(0x0008000eu);
+    AppendVec3(root, 0.0f, 0.0f, 0.0f);
+    for (int i = 0; i < 9; ++i)
+        root.F32((i % 4) == 0 ? 1.0f : 0.0f);
+    root.F32(1.0f);
+    root.I32(-1);
+    root.U32(3); // children: BoneA, BoneB, SkinnedShape
+    root.I32(1);
+    root.I32(2);
+    root.I32(3);
+    root.U32(0);
+
+    const Bytes boneA = makeBoneNode(1, 100.0f, 0.0f, 0.0f);
+    const Bytes boneB = makeBoneNode(2, 0.0f, 0.0f, 200.0f);
+
+    const VertexDesc vd = MakeVertexDesc(0x1u, false);
+    const Bytes shape = MakeShapePayload(3, -1, vd, 1, 3, Bytes{}, Bytes{}, Bytes{}, 4);
+
+    Bytes skin;
+    skin.U32(5); // NiSkinData block
+    skin.U32(6); // NiSkinPartition block
+    skin.U32(0); // skeleton root
+    skin.U32(2); // bones
+    skin.I32(1);
+    skin.I32(2);
+    skin.U32(1); // dismember partitions
+    skin.U16(1); // part flag
+    skin.U16(32); // body part 32
+
+    Bytes skinData;
+    appendIdentity(skinData);
+    skinData.U32(2); // num bones
+    skinData.U8(1); // has vertex weights
+    for (int b = 0; b < 2; ++b) {
+        appendIdentity(skinData);
+        skinData.Zeros(16); // bounding sphere
+        skinData.U16(0);    // no skin-data weights needed for bind pose
+    }
+
+    Bytes partition;
+    partition.U32(1);  // partitions
+    partition.U32(48); // vertex bytes = 3 * 16
+    partition.U32(16); // vertex size
+    partition.U64(vd.desc);
+    for (int i = 0; i < 3; ++i) {
+        AppendVec3(partition, 0.0f, 0.0f, 0.0f);
+        partition.F32(0.0f);
+    }
+    partition.U16(3); // partVertices
+    partition.U16(1); // partTriangles
+    partition.U16(2); // partBones
+    partition.U16(0); // partStrips
+    partition.U16(2); // weightsPerVertex
+    partition.U16(0); // part bone list -> skin bone 0
+    partition.U16(1); // part bone list -> skin bone 1
+    partition.U8(1);  // has vertex map
+    partition.U16(0);
+    partition.U16(1);
+    partition.U16(2);
+    partition.U8(1); // has vertex weights (float)
+    // v0 -> boneA, v1 -> boneB, v2 -> 50/50 blend
+    partition.F32(1.0f); partition.F32(0.0f);
+    partition.F32(0.0f); partition.F32(1.0f);
+    partition.F32(0.5f); partition.F32(0.5f);
+    partition.U8(1); // has faces
+    partition.U16(0);
+    partition.U16(1);
+    partition.U16(2);
+    partition.U8(1); // has bone indices (bytes into part bone list)
+    partition.U8(0); partition.U8(0);
+    partition.U8(0); partition.U8(1);
+    partition.U8(0); partition.U8(1);
+    partition.U8(0); // LOD
+    partition.U8(0); // global vertex buffer
+    partition.U64(vd.desc);
+    partition.U16(0);
+    partition.U16(1);
+    partition.U16(2);
+
+    const char *blockTypes[] = {"BSFadeNode", "NiNode", "BSTriShape", "BSDismemberSkinInstance",
+                                "NiSkinData", "NiSkinPartition"};
+    const Bytes payloads[] = {root, boneA, boneB, shape, skin, skinData, partition};
+    const uint16_t typeIndices[] = {0, 1, 1, 2, 3, 4, 5};
+
+    Bytes out;
+    out.Str("Gamebryo File Format, Version 20.2.0.7\n");
+    out.U32(0x14020007u);
+    out.U8(1);
+    out.U32(12);
+    out.U32(7);
+    out.U32(100);
+    out.ExportString("OpenCK");
+    out.ExportString("");
+    out.ExportString("");
+    out.U16(6);
+    for (const char *type : blockTypes)
+        out.SizedString(type);
+    for (uint16_t index : typeIndices)
+        out.U16(index);
+    for (const Bytes &payload : payloads)
+        out.U32(static_cast<uint32_t>(payload.b.size()));
+    out.U32(4);
+    out.U32(16);
+    for (const std::string &s : strings)
+        out.SizedString(s);
+    out.U32(0);
+    for (const Bytes &payload : payloads)
+        out.Append(payload);
+    out.U32(1);
+    out.I32(0);
+    return out;
+}
+
+void TestSyntheticSkyrimSkinning()
+{
+    const Bytes nif = BuildSyntheticSkinnedNif();
+    NifModel model;
+    std::string error;
+    const bool parsed = NifReader::Parse(nif.b.data(), nif.b.size(), model, error);
+    CHECK(parsed);
+    if (!parsed)
+        std::fprintf(stderr, "M18 synthetic skinned NIF error: %s\n", error.c_str());
+    CHECK(model.blockCount == 7);
+    CHECK(model.shapeCount == 1);
+    CHECK(model.vertexCount == 3);
+    CHECK(model.triangleCount == 1);
+    CHECK(model.vertices.size() == 3);
+    CHECK(model.shapes.size() == 1);
+    if (model.vertices.size() == 3) {
+        CHECK_NEAR(model.vertices[0].px, 1.0f, 1e-4);
+        CHECK_NEAR(model.vertices[0].py, 0.0f, 1e-4);
+        CHECK_NEAR(model.vertices[0].pz, 0.0f, 1e-4);
+        CHECK_NEAR(model.vertices[1].px, 0.0f, 1e-4);
+        CHECK_NEAR(model.vertices[1].py, 2.0f, 1e-4);
+        CHECK_NEAR(model.vertices[1].pz, 0.0f, 1e-4);
+        CHECK_NEAR(model.vertices[2].px, 0.5f, 1e-4);
+        CHECK_NEAR(model.vertices[2].py, 1.0f, 1e-4);
+        CHECK_NEAR(model.vertices[2].pz, 0.0f, 1e-4);
+        const float nlen = std::sqrt(model.vertices[0].nx * model.vertices[0].nx +
+                                     model.vertices[0].ny * model.vertices[0].ny +
+                                     model.vertices[0].nz * model.vertices[0].nz);
+        CHECK(nlen > 0.9f && nlen < 1.1f);
+    }
+    if (!model.shapes.empty()) {
+        CHECK(model.shapes[0].dismemberParts.size() == 1);
+        if (model.shapes[0].dismemberParts.size() == 1) {
+            CHECK(model.shapes[0].dismemberParts[0].bodyPart == 32);
+            CHECK(model.shapes[0].dismemberParts[0].firstIndex == 0);
+            CHECK(model.shapes[0].dismemberParts[0].indexCount == 3);
+        }
+    }
+    std::printf("M18 synthetic skinning: lbs=3verts/2bones dismemberParts=1 vertexWeights=ok\n");
 }
 
 Bytes BuildDx10Dds(uint32_t dxgiFormat, const Bytes &payload)
@@ -641,6 +996,7 @@ void TestLiveSkyrimCell()
 int main()
 {
     TestSyntheticSkyrimNif();
+    TestSyntheticSkyrimSkinning();
     TestDdsDx10Formats();
     TestLiveSkyrimCell();
 

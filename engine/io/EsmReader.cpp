@@ -128,9 +128,9 @@ bool IsTes4ObjectType(const std::string &type)
         return true;
     static const char *const extra[] = {
         "ACHI", "ACHR", "ACBS", "ARTO", "ASPC", "ASTP", "AWPM", "CUIS", "ESHP", "EXPB",
-        "FLTS", "HAZD", "IDLM", "KEYM", "LVLN", "LVLQ", "MACT", "MSWP", "PAPF", "RFCT",
+        "FLTS", "HAZD", "IDLM", "KEYM", "LVLN", "LVLQ", "LVLI", "MACT", "MSWP", "PAPF", "RFCT",
         "SCEN", "TACT", "WRLD", "NAVI", "CLMT", "RGDL", "DOBJ", "EQUP", "MSTT", "FURN",
-        "FLOR", "TREE", "SLGM", "SCRL", "PROJ",
+        "FLOR", "TREE", "SLGM", "SCRL", "PROJ", "ARMA", "HDPT", "OTFT", "PACK",
     };
     for (const char *tag : extra) {
         if (type == tag)
@@ -172,6 +172,18 @@ void FinalizeTes4LandTexturePaths(EsmPlugin &plugin)
         const auto it = plugin.textureSetPaths.find(ltex.textureSetFormId);
         if (it != plugin.textureSetPaths.end())
             ltex.texturePath = it->second;
+    }
+}
+
+void FinalizeTes4ReferenceIndex(EsmPlugin &plugin)
+{
+    plugin.refIndex.clear();
+    for (size_t ci = 0; ci < plugin.cells.size(); ++ci) {
+        const std::vector<EsmRef> &refs = plugin.cells[ci].refs;
+        for (size_t ri = 0; ri < refs.size(); ++ri) {
+            if (refs[ri].formId != 0)
+                plugin.refIndex.emplace(refs[ri].formId, std::make_pair(ci, ri));
+        }
     }
 }
 
@@ -1343,6 +1355,34 @@ bool IsKnownTes4Record(const std::string &type)
            IsTes4ObjectType(type);
 }
 
+void ParseTes5AlternateTextures(const uint8_t *body, size_t size, std::vector<EsmSkyrimAltTexture> &out)
+{
+    if (size < 4)
+        return;
+    const uint32_t count = LeU32(body);
+    if (count > 256u)
+        return;
+    size_t pos = 4;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (pos + 4 > size)
+            return;
+        const uint32_t nameLength = LeU32(body + pos);
+        pos += 4;
+        if (nameLength > 1024u || pos + nameLength + 8 > size)
+            return;
+        EsmSkyrimAltTexture entry;
+        entry.shapeName.assign(reinterpret_cast<const char *>(body + pos), nameLength);
+        while (!entry.shapeName.empty() && entry.shapeName.back() == '\0')
+            entry.shapeName.pop_back();
+        pos += nameLength;
+        entry.textureSetFormId = LeU32(body + pos);
+        entry.index = LeU32(body + pos + 4);
+        pos += 8;
+        if (!entry.shapeName.empty() && entry.textureSetFormId != 0)
+            out.push_back(std::move(entry));
+    }
+}
+
 struct ParsedSubrecords {
     std::string editorId;
     std::string fullName;
@@ -1367,6 +1407,68 @@ struct ParsedSubrecords {
     bool hasTx00 = false;
     uint32_t tnam = 0;
     bool hasTnam = false;
+    // TES4/TES5 actor/appearance subrecords.
+    const uint8_t *acbs = nullptr;
+    size_t acbsSize = 0;
+    const uint8_t *bod2 = nullptr;
+    size_t bod2Size = 0;
+    const uint8_t *bodt = nullptr;
+    size_t bodtSize = 0;
+    uint32_t rnam = 0;
+    bool hasRnam = false;
+    uint32_t tplt = 0;
+    bool hasTplt = false;
+    uint32_t doft = 0;
+    bool hasDoft = false;
+    uint32_t ftst = 0;
+    bool hasFtst = false;
+    uint32_t hclf = 0;
+    bool hasHclf = false;
+    uint32_t wnam = 0;
+    bool hasWnam = false;
+    uint32_t hpPnam = 0;
+    bool hasHpPnam = false;
+    uint32_t hpTnam = 0;
+    bool hasHpTnam = false;
+    uint8_t dataByte = 0;
+    bool hasDataByte = false;
+    std::vector<uint32_t> pnamValues;
+    std::vector<std::pair<uint32_t, int32_t>> cnto;
+    std::vector<uint32_t> modlRefs;
+    std::vector<uint32_t> inamRefs;
+    std::vector<std::string> anamStrings;
+    std::vector<std::pair<uint32_t, uint32_t>> headPairs;
+    uint32_t pendingIndx = 0;
+    bool hasPendingIndx = false;
+    std::string mod2Str;
+    std::string mod3Str;
+    uint32_t nam0 = 0;
+    uint32_t nam1 = 0;
+    bool hasNam0 = false;
+    bool hasNam1 = false;
+    std::vector<EsmSkyrimAltTexture> maleAltTextures;
+    std::vector<EsmSkyrimAltTexture> femaleAltTextures;
+    uint32_t lvld = 0;
+    uint32_t lvlf = 0;
+    bool hasLvld = false;
+    bool hasLvlf = false;
+    std::vector<EsmLevelItem> lvItems;
+    // TES4/TES5 PACK / XESP fields.
+    const uint8_t *pkdt = nullptr;
+    size_t pkdtSize = 0;
+    const uint8_t *psdt = nullptr;
+    size_t psdtSize = 0;
+    bool hasPkcu = false;
+    uint32_t pkcTemplate = 0;
+    int32_t pkcVersion = 0;
+    std::vector<EsmSkyrimPackageLocation> pldtLocations;
+    uint32_t ptdaRef = 0;
+    std::vector<uint32_t> pkidRefs;
+    bool hasCtda = false;
+    std::vector<EsmSkyrimCondition> packConditions;
+    bool hasXesp = false;
+    uint32_t xespParent = 0;
+    uint32_t xespFlags = 0;
 };
 
 bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::string &recordType, bool localized,
@@ -1436,6 +1538,152 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
         } else if (std::memcmp(type, "XSCL", 4) == 0) {
             out.xscl = body;
             out.xsclSize = size;
+        }
+        if (recordType == "NPC_") {
+            if (std::memcmp(type, "ACBS", 4) == 0) {
+                out.acbs = body;
+                out.acbsSize = size;
+            } else if (std::memcmp(type, "RNAM", 4) == 0 && size >= 4) {
+                out.rnam = LeU32(body);
+                out.hasRnam = true;
+            } else if (std::memcmp(type, "TPLT", 4) == 0 && size >= 4) {
+                out.tplt = LeU32(body);
+                out.hasTplt = true;
+            } else if (std::memcmp(type, "DOFT", 4) == 0 && size >= 4) {
+                out.doft = LeU32(body);
+                out.hasDoft = true;
+            } else if (std::memcmp(type, "FTST", 4) == 0 && size >= 4) {
+                out.ftst = LeU32(body);
+                out.hasFtst = true;
+            } else if (std::memcmp(type, "HCLF", 4) == 0 && size >= 4) {
+                out.hclf = LeU32(body);
+                out.hasHclf = true;
+            } else if (std::memcmp(type, "PNAM", 4) == 0) {
+                for (size_t off = 0; off + 4 <= size; off += 4)
+                    out.pnamValues.push_back(LeU32(body + off));
+            } else if (std::memcmp(type, "CNTO", 4) == 0) {
+                for (size_t off = 0; off + 8 <= size; off += 8)
+                    out.cnto.push_back({LeU32(body + off), LeI32(body + off + 4)});
+            } else if (std::memcmp(type, "PKID", 4) == 0 && size >= 4) {
+                out.pkidRefs.push_back(LeU32(body));
+            }
+        } else if (recordType == "RACE") {
+            if (std::memcmp(type, "ANAM", 4) == 0) {
+                out.anamStrings.push_back(ZString(body, size));
+            } else if (std::memcmp(type, "WNAM", 4) == 0 && size >= 4) {
+                out.wnam = LeU32(body);
+                out.hasWnam = true;
+            } else if (std::memcmp(type, "INDX", 4) == 0 && size >= 4) {
+                out.pendingIndx = LeU32(body);
+                out.hasPendingIndx = true;
+            } else if (std::memcmp(type, "HEAD", 4) == 0 && size >= 4) {
+                if (out.hasPendingIndx)
+                    out.headPairs.push_back({out.pendingIndx, LeU32(body)});
+            }
+        } else if (recordType == "ARMO") {
+            if (std::memcmp(type, "BOD2", 4) == 0) {
+                out.bod2 = body;
+                out.bod2Size = size;
+            } else if (std::memcmp(type, "MODL", 4) == 0) {
+                for (size_t off = 0; off + 4 <= size; off += 4)
+                    out.modlRefs.push_back(LeU32(body + off));
+            }
+        } else if (recordType == "ARMA") {
+            if (std::memcmp(type, "BODT", 4) == 0) {
+                out.bodt = body;
+                out.bodtSize = size;
+            } else if (std::memcmp(type, "RNAM", 4) == 0 && size >= 4) {
+                out.rnam = LeU32(body);
+                out.hasRnam = true;
+            } else if (std::memcmp(type, "MODL", 4) == 0) {
+                for (size_t off = 0; off + 4 <= size; off += 4)
+                    out.modlRefs.push_back(LeU32(body + off));
+            } else if (std::memcmp(type, "MOD2", 4) == 0) {
+                out.mod2Str = ZString(body, size);
+            } else if (std::memcmp(type, "MOD3", 4) == 0) {
+                out.mod3Str = ZString(body, size);
+            } else if (std::memcmp(type, "NAM0", 4) == 0 && size >= 4) {
+                out.nam0 = LeU32(body);
+                out.hasNam0 = true;
+            } else if (std::memcmp(type, "NAM1", 4) == 0 && size >= 4) {
+                out.nam1 = LeU32(body);
+                out.hasNam1 = true;
+            } else if (std::memcmp(type, "MO2S", 4) == 0) {
+                ParseTes5AlternateTextures(body, size, out.maleAltTextures);
+            } else if (std::memcmp(type, "MO3S", 4) == 0) {
+                ParseTes5AlternateTextures(body, size, out.femaleAltTextures);
+            }
+        } else if (recordType == "HDPT") {
+            if (std::memcmp(type, "PNAM", 4) == 0 && size >= 4) {
+                out.hpPnam = LeU32(body);
+                out.hasHpPnam = true;
+            } else if (std::memcmp(type, "DATA", 4) == 0 && size >= 1) {
+                out.dataByte = body[0];
+                out.hasDataByte = true;
+            } else if (std::memcmp(type, "TNAM", 4) == 0 && size >= 4) {
+                out.hpTnam = LeU32(body);
+                out.hasHpTnam = true;
+            }
+        } else if (recordType == "OTFT") {
+            if (std::memcmp(type, "INAM", 4) == 0 || std::memcmp(type, "DATA", 4) == 0) {
+                for (size_t off = 0; off + 4 <= size; off += 4)
+                    out.inamRefs.push_back(LeU32(body + off));
+            }
+        } else if (recordType == "LVLI" || recordType == "LVLN") {
+            if (std::memcmp(type, "LVLD", 4) == 0 && size >= 1) {
+                out.lvld = body[0];
+                out.hasLvld = true;
+            } else if (std::memcmp(type, "LVLF", 4) == 0 && size >= 1) {
+                out.lvlf = body[0];
+                out.hasLvlf = true;
+            } else if (std::memcmp(type, "LVLO", 4) == 0 && size == 12) {
+                EsmLevelItem item;
+                item.level = static_cast<int32_t>(LeU32(body));
+                item.formId = LeU32(body + 4);
+                item.count = static_cast<int32_t>(LeU32(body + 8));
+                out.lvItems.push_back(std::move(item));
+            }
+        } else if (recordType == "PACK") {
+            if (std::memcmp(type, "PKDT", 4) == 0 && size >= 12) {
+                out.pkdt = body;
+                out.pkdtSize = size;
+            } else if (std::memcmp(type, "PSDT", 4) == 0 && size >= 12) {
+                if (out.psdt == nullptr) {
+                    out.psdt = body;
+                    out.psdtSize = size;
+                }
+            } else if (std::memcmp(type, "PKCU", 4) == 0 && size >= 8) {
+                out.hasPkcu = true;
+                out.pkcTemplate = LeU32(body + 4);
+                out.pkcVersion = size >= 12 ? static_cast<int32_t>(LeU32(body + 8)) : 0;
+            } else if (std::memcmp(type, "PLDT", 4) == 0 && size >= 12) {
+                EsmSkyrimPackageLocation loc;
+                loc.type = static_cast<int32_t>(LeU32(body));
+                loc.formId = LeU32(body + 4);
+                loc.radius = static_cast<int32_t>(LeU32(body + 8));
+                out.pldtLocations.push_back(loc);
+            } else if (std::memcmp(type, "PTDA", 4) == 0 && size >= 12 && out.ptdaRef == 0) {
+                const int32_t targetType = static_cast<int32_t>(LeU32(body));
+                const uint32_t target = LeU32(body + 4);
+                if (targetType == 0 && target != 0)
+                    out.ptdaRef = target;
+            } else if (std::memcmp(type, "CTDA", 4) == 0) {
+                out.hasCtda = true;
+                if (size >= 20) {
+                    EsmSkyrimCondition cond;
+                    cond.operatorFlags = body[0];
+                    cond.comparisonValue = LeF32(body + 4);
+                    cond.function = LeU16(body + 8);
+                    cond.param1 = LeU32(body + 12);
+                    cond.param2 = LeU32(body + 16);
+                    out.packConditions.push_back(cond);
+                }
+            }
+        }
+        if (std::memcmp(type, "XESP", 4) == 0 && size >= 8) {
+            out.hasXesp = true;
+            out.xespParent = LeU32(body);
+            out.xespFlags = LeU32(body + 4);
         }
         pos += size;
     }
@@ -1564,7 +1812,13 @@ struct Parser {
             EsmCell &cell = out.cells[cellIt->second];
             EsmRef ref;
             ref.formId = formId;
+            ref.cellFormId = cell.formId;
             ref.editorId = sub.editorId;
+            ref.initiallyDisabled = (flags & 0x800u) != 0;
+            if (sub.hasXesp) {
+                ref.enableParentFormId = sub.xespParent;
+                ref.enableParentFlags = sub.xespFlags;
+            }
             if (!sub.hasName)
                 return Fail(error, type + " missing NAME base reference");
             ref.baseFormId = sub.name;
@@ -1595,6 +1849,98 @@ struct Parser {
         obj.editorId = sub.editorId;
         obj.fullName = sub.fullName;
         obj.modelPath = sub.modelPath;
+        if (type == "NPC_") {
+            EsmSkyrimNpc &npc = obj.skyrimNpc;
+            npc.raceFormId = sub.hasRnam ? sub.rnam : 0;
+            npc.templateFormId = sub.hasTplt ? sub.tplt : 0;
+            npc.outfitFormId = sub.hasDoft ? sub.doft : 0;
+            npc.faceTextureFormId = sub.hasFtst ? sub.ftst : 0;
+            npc.hairColorFormId = sub.hasHclf ? sub.hclf : 0;
+            npc.headParts = std::move(sub.pnamValues);
+            npc.items = std::move(sub.cnto);
+            npc.packageFormIds = std::move(sub.pkidRefs);
+            if (sub.acbs != nullptr && sub.acbsSize >= 20) {
+                npc.acbsFlags = LeU16(sub.acbs);
+                npc.templateFlags = LeU16(sub.acbs + 18);
+                npc.female = (npc.acbsFlags & 1u) != 0;
+                obj.female = npc.female;
+            }
+            npc.present = sub.acbs != nullptr || sub.hasRnam;
+        } else if (type == "RACE") {
+            EsmSkyrimRace &race = obj.skyrimRace;
+            if (!sub.anamStrings.empty()) {
+                race.maleSkeleton = sub.anamStrings[0];
+                race.femaleSkeleton = sub.anamStrings.size() > 1 ? sub.anamStrings[1] : sub.anamStrings[0];
+            }
+            race.skinArmorFormId = sub.hasWnam ? sub.wnam : 0;
+            uint32_t previousIndex = 0;
+            bool female = false;
+            for (const auto &part : sub.headPairs) {
+                if (!female && !race.maleHeadParts.empty() && part.first <= previousIndex)
+                    female = true;
+                previousIndex = part.first;
+                (female ? race.femaleHeadParts : race.maleHeadParts).push_back(part.second);
+            }
+            race.present = !sub.anamStrings.empty() || !sub.headPairs.empty() || sub.hasWnam;
+        } else if (type == "ARMO") {
+            EsmSkyrimArmor &armor = obj.skyrimArmor;
+            if (sub.bod2 != nullptr && sub.bod2Size >= 8) {
+                armor.slotMask = LeU32(sub.bod2);
+                armor.armorType = LeU32(sub.bod2 + 4);
+            }
+            armor.armatures = std::move(sub.modlRefs);
+            armor.present = sub.bod2 != nullptr || !armor.armatures.empty();
+        } else if (type == "ARMA") {
+            EsmSkyrimArmature &arma = obj.skyrimArmature;
+            arma.raceFormId = sub.hasRnam ? sub.rnam : 0;
+            arma.slotMask = (sub.bodt != nullptr && sub.bodtSize >= 4) ? LeU32(sub.bodt) : 0;
+            arma.raceFormIds = std::move(sub.modlRefs);
+            arma.maleModel = std::move(sub.mod2Str);
+            arma.femaleModel = std::move(sub.mod3Str);
+            arma.maleBaseTexture = sub.hasNam0 ? sub.nam0 : 0;
+            arma.femaleBaseTexture = sub.hasNam1 ? sub.nam1 : 0;
+            arma.maleAltTextures = std::move(sub.maleAltTextures);
+            arma.femaleAltTextures = std::move(sub.femaleAltTextures);
+            arma.present = !arma.raceFormIds.empty() || !arma.maleModel.empty() || !arma.femaleModel.empty();
+        } else if (type == "HDPT") {
+            obj.skyrimHeadPart.partType = sub.hasHpPnam ? sub.hpPnam : 0;
+            obj.skyrimHeadPart.extraFormId = sub.hasHpTnam ? sub.hpTnam : (sub.hasTnam ? sub.tnam : 0);
+            obj.skyrimHeadPart.dataType = sub.dataByte;
+            obj.skyrimHeadPart.present = sub.hasHpPnam || sub.hasDataByte;
+        } else if (type == "OTFT") {
+            obj.skyrimItems = std::move(sub.inamRefs);
+        } else if (type == "LVLI" || type == "LVLN") {
+            obj.leveledList.present = true;
+            obj.leveledList.flags = sub.hasLvlf ? static_cast<int32_t>(sub.lvlf) : 0;
+            obj.leveledList.chanceNone = sub.hasLvld ? static_cast<int32_t>(sub.lvld) : 0;
+            obj.leveledList.items = std::move(sub.lvItems);
+        } else if (type == "PACK") {
+            EsmSkyrimPackage &pkg = obj.skyrimPackage;
+            pkg.present = true;
+            if (sub.pkdt != nullptr && sub.pkdtSize >= 12) {
+                pkg.flags = LeU32(sub.pkdt);
+                pkg.kind = sub.pkdt[4];
+                pkg.preferredSpeed = sub.pkdt[6];
+                pkg.interruptFlags = LeU16(sub.pkdt + 8);
+            }
+            if (sub.hasPkcu) {
+                pkg.templateFormId = sub.pkcTemplate;
+                pkg.templateVersion = sub.pkcVersion;
+            }
+            if (sub.psdt != nullptr && sub.psdtSize >= 12) {
+                pkg.hasSchedule = true;
+                pkg.scheduleMonth = static_cast<int8_t>(sub.psdt[0]);
+                pkg.scheduleDayOfWeek = static_cast<int8_t>(sub.psdt[1]);
+                pkg.scheduleDate = sub.psdt[2];
+                pkg.scheduleHour = static_cast<int8_t>(sub.psdt[3]);
+                pkg.scheduleMinute = static_cast<int8_t>(sub.psdt[4]);
+                pkg.scheduleDurationMinutes = static_cast<int32_t>(LeU32(sub.psdt + 8));
+            }
+            pkg.locations = std::move(sub.pldtLocations);
+            pkg.targetRefFormId = sub.ptdaRef;
+            pkg.hasConditions = sub.hasCtda;
+            pkg.conditions = std::move(sub.packConditions);
+        }
         const size_t index = out.objects.size();
         out.objectIndex[formId] = index;
         if (!obj.editorId.empty())
@@ -1806,6 +2152,43 @@ const EsmObject *EsmPlugin::FindObjectByEditorId(const std::string &editorId) co
     if (it == objectEditorIndex.end() || it->second >= objects.size())
         return nullptr;
     return &objects[it->second];
+}
+
+const EsmCell *EsmPlugin::FindCellByFormId(uint32_t formId) const
+{
+    const auto it = cellIndex.find(formId);
+    if (it == cellIndex.end() || it->second >= cells.size())
+        return nullptr;
+    return &cells[it->second];
+}
+
+const EsmRef *EsmPlugin::FindRef(uint32_t formId, const EsmCell **outCell) const
+{
+    const auto it = refIndex.find(formId);
+    if (it == refIndex.end() || it->second.first >= cells.size())
+        return nullptr;
+    const EsmCell &cell = cells[it->second.first];
+    if (it->second.second >= cell.refs.size())
+        return nullptr;
+    if (outCell != nullptr)
+        *outCell = &cell;
+    return &cell.refs[it->second.second];
+}
+
+bool EsmPlugin::IsRefInitiallyEnabled(const EsmRef &ref) const
+{
+    auto resolve = [&](auto &self, const EsmRef &current, int depth) -> bool {
+        if (current.enableParentFormId == 0 || depth >= 16)
+            return !current.initiallyDisabled;
+        const EsmRef *parent = FindRef(current.enableParentFormId);
+        if (parent == nullptr)
+            return !current.initiallyDisabled;
+        bool enabled = self(self, *parent, depth + 1);
+        if ((current.enableParentFlags & 1u) != 0)
+            enabled = !enabled;
+        return enabled;
+    };
+    return resolve(resolve, ref, 0);
 }
 
 const EsmBodyPart *EsmPlugin::FindBodyPart(const std::string &editorId) const
@@ -2573,6 +2956,7 @@ bool EsmReader::Parse(const uint8_t *data, size_t size, EsmPlugin &out, std::str
     if (out.cells.empty())
         return Fail(error, "ESM contains no CELL records");
     FinalizeTes4LandTexturePaths(out);
+    FinalizeTes4ReferenceIndex(out);
     return true;
 }
 
@@ -2621,6 +3005,7 @@ bool EsmReader::LoadFile(const std::string &path, EsmPlugin &out, std::string &e
             return false;
         }
         FinalizeTes4LandTexturePaths(out);
+        FinalizeTes4ReferenceIndex(out);
     }
     out.sourcePath = path;
     return true;

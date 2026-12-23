@@ -99,7 +99,7 @@ bool NpcAgent::Initialize(const NavMesh &navMesh, const NpcAgentConfig &config, 
     mPosition = config.patrolPoints.empty() ? config.startPosition : config.patrolPoints[0];
     if (!navMesh.IsPointWalkable(mPosition, 0.5f)) {
         Vec3 snapped;
-        if (!navMesh.FindNearestPoint(mPosition, snapped, 0.5f)) {
+        if (!navMesh.FindNearestPoint(mPosition, snapped, 2.0f)) {
             if (error != nullptr)
                 *error = "NpcAgent start position is not on the navmesh";
             return false;
@@ -364,10 +364,14 @@ void NpcAgent::Update(float deltaSeconds, Vec3 targetPosition, bool targetAlive,
             RequestPath(mGoal);
         }
         const bool arrived = FollowPath(deltaSeconds, mConfig.patrolSpeed * runScale);
-        if (arrived && !mConfig.patrolPoints.empty()) {
+        if (arrived && mConfig.patrolPoints.size() > 1) {
             mPatrolIndex = (mPatrolIndex + 1) % mConfig.patrolPoints.size();
             mGoal = mConfig.patrolPoints[mPatrolIndex];
             RequestPath(mGoal);
+        } else if (arrived) {
+            mPath.clear();
+            mNeedsPath = false;
+            mGoal = mPosition;
         }
         break;
     }

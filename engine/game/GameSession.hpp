@@ -117,6 +117,7 @@ struct NpcSnapshot {
     float attackDamage = 0.0f;
     float armorRating = 0.0f;
     bool alive = false;
+    bool disabled = false;
     bool summoned = false;
     bool aiPackageDone = false;
     int alarm = 0;

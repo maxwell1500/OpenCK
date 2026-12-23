@@ -282,6 +282,8 @@ uniform float uFogStart;
 uniform float uFogEnd;
 uniform sampler2D uDiffuse;
 uniform int uHasDiffuse;
+uniform int uAlphaTest;
+uniform float uAlphaCutoff;
 uniform sampler2D uShadowMap;
 uniform int uShadowEnabled;
 uniform float uShadowTexel;
@@ -300,7 +302,7 @@ void main() {
     vec4 base = vColor;
     if (uHasDiffuse != 0) {
         vec4 texel = texture(uDiffuse, vUV);
-        if (texel.a < 0.33) discard;
+        if (uAlphaTest != 0 && texel.a < uAlphaCutoff) discard;
         base.rgb *= texel.rgb;
         base.a *= texel.a;
     }
@@ -551,7 +553,8 @@ struct GlRenderer::Impl {
     size_t lightCacheSize = 0;
 
     int uLitModel = -1, uLitViewProj = -1, uLitCameraPos = -1, uLitSunDir = -1, uLitSunColor = -1, uLitAmbient = -1;
-    int uLitFogColor = -1, uLitFogStart = -1, uLitFogEnd = -1, uLitDiffuse = -1, uLitHasDiffuse = -1;
+    int uLitFogColor = -1, uLitFogStart = -1, uLitFogEnd = -1, uLitDiffuse = -1, uLitHasDiffuse = -1, uLitAlphaTest = -1,
+        uLitAlphaCutoff = -1;
     int uLitBones = -1, uLitSkinned = -1;
     int uLitLightViewProj = -1, uLitShadowMap = -1, uLitShadowEnabled = -1, uLitShadowTexel = -1, uLitShadowSplits = -1;
     int uShadowModel = -1, uShadowLightViewProj = -1, uShadowBones = -1, uShadowSkinned = -1;
@@ -652,12 +655,28 @@ struct GlRenderer::Impl {
             return name;
         };
         std::vector<std::string> candidates;
-        candidates.push_back(rel);
-        candidates.push_back("textures/" + rel);
-        if (withDds(rel) != rel) {
-            candidates.push_back(withDds(rel));
-            candidates.push_back("textures/" + withDds(rel));
-        }
+        auto addBase = [&](const std::string &base) {
+            if (base.empty())
+                return;
+            candidates.push_back(base);
+            if (base.rfind("textures/", 0) != 0)
+                candidates.push_back("textures/" + base);
+            const std::string dds = withDds(base);
+            if (dds != base) {
+                candidates.push_back(dds);
+                if (dds.rfind("textures/", 0) != 0)
+                    candidates.push_back("textures/" + dds);
+            }
+        };
+        std::vector<std::string> bases{rel};
+        std::string lowerRel = rel;
+        for (char &ch : lowerRel)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        const size_t textureMarker = lowerRel.find("/textures/");
+        if (textureMarker != std::string::npos)
+            bases.push_back(rel.substr(textureMarker + 1));
+        for (const std::string &base : bases)
+            addBase(base);
         RgbaImage image;
         std::string error;
         bool loaded = false;
@@ -840,6 +859,8 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitFogEnd = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uFogEnd");
     mImpl->uLitDiffuse = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uDiffuse");
     mImpl->uLitHasDiffuse = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasDiffuse");
+    mImpl->uLitAlphaTest = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaTest");
+    mImpl->uLitAlphaCutoff = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaCutoff");
     mImpl->uLitBones = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBonePalette[0]");
     mImpl->uLitSkinned = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSkinned");
     mImpl->uLitLightViewProj = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLightViewProj[0]");
@@ -1042,6 +1063,8 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
         if (range.firstIndex >= model.indices.size())
             continue;
         range.texture = mImpl->ResolveTexture(shape.diffuseTexture, dataDir, bsaArchives);
+        range.alphaTest = shape.name.rfind("terrain_", 0) == 0 ? false : shape.alphaTest;
+        range.alphaCutoff = shape.alphaThreshold;
         out.ranges.push_back(range);
     }
     if (out.ranges.empty()) {
@@ -1151,6 +1174,8 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
         range.indexCount = std::min<unsigned int>(
             srcRange.indexCount, static_cast<unsigned int>(indices.size() - srcRange.firstIndex));
         range.texture = mImpl->ResolveTexture(srcRange.diffuseTexture, dataDir, bsaArchives);
+        range.alphaTest = srcRange.alphaTest;
+        range.alphaCutoff = srcRange.alphaCutoff;
         out.ranges.push_back(range);
     }
     if (out.ranges.empty()) {
@@ -1375,6 +1400,8 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     mImpl->gl.glUniform1f(mImpl->uLitFogStart, env.fogStart);
     mImpl->gl.glUniform1f(mImpl->uLitFogEnd, env.fogEnd);
     mImpl->gl.glUniform1i(mImpl->uLitDiffuse, 0);
+    mImpl->gl.glUniform1i(mImpl->uLitAlphaTest, 1);
+    mImpl->gl.glUniform1f(mImpl->uLitAlphaCutoff, 0.33f);
     mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
     mImpl->gl.glActiveTexture(GL_TEXTURE0);
 
@@ -1463,6 +1490,8 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
 
     auto drawMeshRanges = [&](const RenderMesh &mesh) {
         for (const RenderMesh::Range &range : mesh.ranges) {
+            mImpl->gl.glUniform1i(mImpl->uLitAlphaTest, range.alphaTest ? 1 : 0);
+            mImpl->gl.glUniform1f(mImpl->uLitAlphaCutoff, range.alphaCutoff);
             if (range.texture != 0) {
                 glBindTexture(GL_TEXTURE_2D, range.texture);
                 mImpl->gl.glUniform1i(mImpl->uLitHasDiffuse, 1);

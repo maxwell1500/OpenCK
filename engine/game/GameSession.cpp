@@ -922,6 +922,11 @@ struct ScriptResistProfile {
     float paralysis = 0.0f;
 };
 
+struct SkyrimNpcPackage {
+    std::string editorId;
+    EsmSkyrimPackage data;
+};
+
 struct NpcEntry {
     std::string refEditorId;
     std::string baseEditorId;
@@ -997,6 +1002,12 @@ struct NpcEntry {
     std::vector<RpgActiveEffect> activeEffects;
     std::vector<EsmAiPackage> packages;
     int packageIndex = -1;
+    std::vector<SkyrimNpcPackage> skyrimPackages;
+    int skyrimPackageIndex = -1;
+    int skyrimScheduleStamp = std::numeric_limits<int>::min();
+    bool skyrimPackageApplied = false;
+    bool projected = false; // interior ref temporarily staged into the loaded exterior window
+    Vec3 editorPosition{};
 };
 
 // Runtime state that survives cell reloads and saves for a reference id.
@@ -1432,6 +1443,10 @@ struct GameSession::Impl {
     void UpdateBoundItems(float deltaSeconds);
     void AdvanceVampirismDays(float days);
     void UpdateNpcPackageSchedule(NpcEntry &npc);
+    void UpdateSkyrimNpcPackageSchedule(NpcEntry &npc);
+    bool LoadSkyrimNpcPackages(const EsmObject &base, std::vector<SkyrimNpcPackage> &out) const;
+    bool IsEsmCellLoaded(uint32_t cellFormId) const;
+    void ProjectInteriorSkyrimNpcs();
     void UpdateRestock();
     void UpdateVampireAndHazards(float deltaSeconds);
     const EsmObject *FindMagicEffect(int effectIndex) const;
@@ -2398,6 +2413,23 @@ bool GameSession::Impl::BuildNavMesh(std::string *error)
         return Fail(error, "no world loaded for navmesh bake");
     std::vector<Vec3> vertices;
     std::vector<uint32_t> indices;
+    bool hasCollisionBackedSource = false;
+    if (world->esm.format == EsmPlugin::Tes4Tes5) {
+        for (const GameInstance &inst : world->cell.instances) {
+            if (!world->cell.exterior && !world->IsInActiveCell(inst))
+                continue;
+            if (inst.collected || inst.dynamic || inst.visualOnly || inst.baseType == "NPC_" ||
+                inst.baseType == "CREA" || inst.modelIndex >= world->models.size())
+                continue;
+            const GameModel &model = world->models[inst.modelIndex];
+            if (model.nif.vertices.empty() || model.nif.indices.empty())
+                continue;
+            if (inst.isTerrain || model.nif.hasCollision) {
+                hasCollisionBackedSource = true;
+                break;
+            }
+        }
+    }
     for (const GameInstance &inst : world->cell.instances) {
         if (!world->cell.exterior && !world->IsInActiveCell(inst))
             continue;
@@ -2408,6 +2440,11 @@ bool GameSession::Impl::BuildNavMesh(std::string *error)
             continue;
         const GameModel &model = world->models[inst.modelIndex];
         if (model.nif.vertices.empty() || model.nif.indices.empty())
+            continue;
+        // Retail Skyrim walkable source geometry comes from terrain and collision-backed statics;
+        // visual markers/effects and doors (which open for actors) must not block or distort the navmesh.
+        // Synthetic/collisionless cells keep the legacy visual-geometry fallback.
+        if (hasCollisionBackedSource && !inst.isTerrain && (!model.nif.hasCollision || inst.baseType == "DOOR"))
             continue;
         const float scale = std::isfinite(inst.scale) && inst.scale > 0.0f ? inst.scale : 1.0f;
         const uint32_t base = static_cast<uint32_t>(vertices.size());
@@ -2507,6 +2544,7 @@ bool GameSession::Impl::InitNpcs(std::string *error)
             entry.instanceIndex = instanceIndex;
             entry.initialInventory = ResolveInitialInventory(world->esm, *base, std::max(1, stats.level), rngState);
             entry.config.startPosition = GameToEnginePoint(ref.position);
+            entry.editorPosition = entry.config.startPosition;
             entry.config.visionRange = 15.0f;
             entry.config.loseTargetRange = 25.0f;
             entry.config.eyeHeight = isCreature ? 1.0f : 1.5f;
@@ -2562,7 +2600,11 @@ bool GameSession::Impl::InitNpcs(std::string *error)
                     }
                 }
             }
-            if (world->cell.exterior && navMesh.IsBaked()) {
+            if (base->type == "NPC_" && world->esm.format == EsmPlugin::Tes4Tes5 &&
+                base->skyrimNpc.present) {
+                LoadSkyrimNpcPackages(*base, entry.skyrimPackages);
+            }
+            if (world->cell.exterior && navMesh.IsBaked() && entry.skyrimPackages.empty()) {
                 // Safe local patrol around the spawn point, sized by the AI_W wander package.
                 std::vector<Vec3> patrol;
                 auto addPatrolPoint = [&](Vec3 candidate) {
@@ -2693,6 +2735,11 @@ bool GameSession::Impl::InitNpcs(std::string *error)
                 } else if (entry.hasAgent && entry.aiPackage == "Travel" && entry.hasPackageGoal) {
                     entry.agent.SetTravelGoal(entry.packageGoal);
                 }
+            }
+            if (!entry.skyrimPackages.empty() && entry.hasAgent && entry.alive) {
+                entry.skyrimScheduleStamp = std::numeric_limits<int>::min();
+                entry.skyrimPackageApplied = false;
+                UpdateSkyrimNpcPackageSchedule(entry);
             }
 
             GameInstance &inst = world->cell.instances[instanceIndex];
@@ -2848,6 +2895,7 @@ bool GameSession::Impl::InitNpcs(std::string *error)
                 persistentNpcs.erase(stale);
         }
     }
+    ProjectInteriorSkyrimNpcs();
     SyncNpcSnapshots();
     return true;
 }
@@ -3060,6 +3108,7 @@ void GameSession::Impl::SyncNpcSnapshots()
         snap.attackDamage = entry.attackDamage;
         snap.armorRating = entry.armorRating;
         snap.alive = entry.alive;
+        snap.disabled = entry.disabled;
         snap.summoned = entry.summoned;
         snap.aiPackageDone = entry.aiPackageDone;
         snap.alarm = entry.alarm;
@@ -5041,7 +5090,7 @@ PersistentNpcState &GameSession::Impl::PersistentNpc(const std::string &refEdito
 void GameSession::Impl::CaptureNpcRuntimeState()
 {
     for (const NpcEntry &npc : npcs) {
-        if (npc.refEditorId.empty())
+        if (npc.refEditorId.empty() || npc.projected)
             continue;
         PersistentNpcState &state = persistentNpcs[LowerAscii(npc.refEditorId)];
         state.refEditorId = npc.refEditorId;
@@ -5057,7 +5106,7 @@ void GameSession::Impl::CaptureNpcRuntimeState()
         state.alive = npc.alive;
         state.hostile = npc.hostile;
         state.talkedToPlayer = npc.talkedToPlayer;
-        state.disabled = npc.disabled;
+        state.disabled = (npc.skyrimPackageIndex == -2 && !npc.projected) ? false : npc.disabled;
         state.movedAway = npc.movedAway;
         state.aiPackage = npc.aiPackage;
         state.followRef = npc.followRef;
@@ -5322,6 +5371,18 @@ void GameSession::Impl::ReapplyDisabledRefs()
     disabledRefs.clear();
     for (const std::string &ref : disabled)
         SetRefEnabledInternal(ref, false);
+    // Schedule-driven absence (exterior staging or interior actors out on a package) is not a script disable.
+    for (NpcEntry &npc : npcs) {
+        if (!npc.alive || npc.movedAway || npc.skyrimPackageIndex != -2)
+            continue;
+        npc.disabled = true;
+        if (npc.instanceIndex < world->cell.instances.size()) {
+            GameInstance &inst = world->cell.instances[npc.instanceIndex];
+            inst.disabled = true;
+            if (inst.body.IsValid())
+                world->physics.SetBodyEnabled(inst.body, false);
+        }
+    }
 }
 
 void GameSession::Impl::QueueVoiceSound(const std::string &soundPath)
@@ -7612,6 +7673,803 @@ void GameSession::Impl::UpdateBoundItems(float deltaSeconds)
             ++it;
         }
     }
+}
+
+enum class SkyrimPackageActivity { Sandbox, Patrol, Travel, Stay };
+
+static SkyrimPackageActivity ClassifySkyrimPackage(const std::string &templateNameLower)
+{
+    if (templateNameLower.find("patrol") != std::string::npos ||
+        templateNameLower.find("guard") != std::string::npos)
+        return SkyrimPackageActivity::Patrol;
+    if (templateNameLower.find("sandbox") != std::string::npos)
+        return SkyrimPackageActivity::Sandbox;
+    if (templateNameLower.find("travel") != std::string::npos ||
+        templateNameLower.find("follow") != std::string::npos ||
+        templateNameLower.find("escort") != std::string::npos ||
+        templateNameLower.find("carryanddrop") != std::string::npos ||
+        templateNameLower.find("useweapon") != std::string::npos ||
+        templateNameLower.find("activate") != std::string::npos)
+        return SkyrimPackageActivity::Travel;
+    return SkyrimPackageActivity::Stay;
+}
+
+static bool SkyrimPackageScheduleActive(const EsmSkyrimPackage &outer, const EsmSkyrimPackage *tmpl, float gameHour,
+                                        int gameDay)
+{
+    const EsmSkyrimPackage &s = outer.hasSchedule ? outer : (tmpl != nullptr && tmpl->hasSchedule ? *tmpl : outer);
+    if (!s.hasSchedule)
+        return true;
+    if (s.scheduleMonth >= 1) {
+        const int month = ((gameDay / 30) % 12) + 1;
+        if (month != s.scheduleMonth)
+            return false;
+    }
+    if (s.scheduleDayOfWeek >= 0) {
+        const int dow = ((gameDay % 7) + 7) % 7;
+        const int group = s.scheduleDayOfWeek;
+        bool match = false;
+        if (group <= 6)
+            match = dow == group;
+        else if (group == 7)
+            match = dow >= 1 && dow <= 5; // weekdays (Mon-Fri)
+        else if (group == 8)
+            match = dow == 0 || dow == 6; // weekends
+        else if (group == 9)
+            match = dow == 1 || dow == 3 || dow == 5; // Mon/Wed/Fri
+        else if (group == 10)
+            match = dow == 2 || dow == 4; // Tue/Thu
+        else
+            match = true;
+        if (!match)
+            return false;
+    }
+    if (s.scheduleDate >= 1) {
+        const int date = (gameDay % 30) + 1;
+        if (date != s.scheduleDate)
+            return false;
+    }
+    if (s.scheduleHour < 0)
+        return true;
+    const int start = int(s.scheduleHour) * 60 + (s.scheduleMinute >= 0 ? int(s.scheduleMinute) : 0);
+    int duration = s.scheduleDurationMinutes;
+    if (duration <= 0)
+        duration = 60;
+    if (duration >= 1440)
+        return true;
+    int current = int(std::floor(std::fmod(gameHour * 60.0f, 1440.0f)));
+    if (current < 0)
+        current += 1440;
+    int delta = current - start;
+    if (delta < 0)
+        delta += 1440;
+    return delta < duration;
+}
+
+// Only side-effect-free conditions we can actually answer are evaluated; anything else skips the package.
+static bool SkyrimPackageConditionsPass(const EsmSkyrimPackage &pkg)
+{
+    if (!pkg.hasConditions)
+        return true;
+    if (pkg.conditions.empty())
+        return false;
+    for (const EsmSkyrimCondition &cond : pkg.conditions) {
+        if ((cond.operatorFlags & 0x1fu) != 0)
+            return false;
+        double actual = 0.0;
+        if (cond.function == 248) {
+            // IsScenePlaying(scene): no scene system exists yet, so every scene is not playing.
+            actual = 0.0;
+        } else {
+            return false;
+        }
+        const double expected = cond.comparisonValue;
+        bool ok = false;
+        switch ((cond.operatorFlags >> 5) & 7u) {
+        case 0: ok = actual == expected; break;
+        case 1: ok = actual != expected; break;
+        case 2: ok = actual > expected; break;
+        case 3: ok = actual >= expected; break;
+        case 4: ok = actual < expected; break;
+        case 5: ok = actual <= expected; break;
+        default: ok = false; break;
+        }
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
+bool GameSession::Impl::IsEsmCellLoaded(uint32_t cellFormId) const
+{
+    if (world == nullptr || cellFormId == 0)
+        return false;
+    for (const StreamedCell &cell : world->streamedCells) {
+        if (cell.formId == cellFormId)
+            return true;
+    }
+    return false;
+}
+
+bool GameSession::Impl::LoadSkyrimNpcPackages(const EsmObject &base, std::vector<SkyrimNpcPackage> &out) const
+{
+    out.clear();
+    if (world == nullptr)
+        return false;
+    const EsmPlugin &esm = world->esm;
+    const EsmObject *source = &base;
+    for (int depth = 0; depth < 8 && source != nullptr; ++depth) {
+        if (!source->skyrimNpc.present || (source->skyrimNpc.templateFlags & 0x20u) == 0 ||
+            source->skyrimNpc.templateFormId == 0)
+            break;
+        const EsmObject *candidate = esm.FindObject(source->skyrimNpc.templateFormId);
+        const EsmObject *next = nullptr;
+        for (int pickDepth = 0; pickDepth < 8 && candidate != nullptr; ++pickDepth) {
+            if (candidate->type == "NPC_") {
+                next = candidate;
+                break;
+            }
+            if ((candidate->type == "LVLN" || candidate->type == "LVLI") && candidate->leveledList.present) {
+                const EsmObject *picked = nullptr;
+                for (const EsmLevelItem &item : candidate->leveledList.items) {
+                    const EsmObject *entry = esm.FindObject(item.formId);
+                    if (entry != nullptr && entry->type == "NPC_") {
+                        picked = entry;
+                        break;
+                    }
+                }
+                if (picked == nullptr) {
+                    for (const EsmLevelItem &item : candidate->leveledList.items) {
+                        const EsmObject *entry = esm.FindObject(item.formId);
+                        if (entry != nullptr) {
+                            picked = entry;
+                            break;
+                        }
+                    }
+                }
+                candidate = picked;
+                continue;
+            }
+            break;
+        }
+        if (next == nullptr || next == source)
+            break;
+        source = next;
+    }
+    if (source == nullptr || !source->skyrimNpc.present)
+        return false;
+    for (uint32_t formId : source->skyrimNpc.packageFormIds) {
+        const EsmObject *obj = esm.FindObject(formId);
+        if (obj == nullptr || obj->type != "PACK" || !obj->skyrimPackage.present)
+            continue;
+        out.push_back(SkyrimNpcPackage{obj->editorId, obj->skyrimPackage});
+    }
+    return !out.empty();
+}
+
+void GameSession::Impl::UpdateSkyrimNpcPackageSchedule(NpcEntry &npc)
+{
+    if (npc.skyrimPackages.empty() || world == nullptr || !npc.hasAgent)
+        return;
+    const int stamp = gameDay * 1440 + int(std::floor(std::fmod(gameHour * 60.0f, 1440.0f)));
+    if (npc.skyrimPackageApplied && npc.skyrimScheduleStamp == stamp)
+        return;
+    npc.skyrimScheduleStamp = stamp;
+
+    struct ResolvedLocation {
+        Vec3 anchor{};
+        float radius = 0.0f;
+        bool valid = false;
+    };
+    auto anchorOnNavMesh = [&](Vec3 candidate, Vec3 &snapped) {
+        if (!navMesh.IsBaked())
+            return false;
+        if (!navMesh.FindNearestPoint(candidate, snapped, 2.0f))
+            return false;
+        return std::fabs(snapped.y - candidate.y) <= 1.75f;
+    };
+    auto refInLoadedCell = [&](const EsmCell &cell, const EsmRef &ref) {
+        if (!world->cell.exterior)
+            return IsEsmCellLoaded(cell.formId);
+        if (cell.IsInterior() || cell.worldspaceFormId != world->exteriorWorldspaceFormId)
+            return false;
+        const float units = CellUnitsForEsm(world->esm);
+        if (!(units > 0.0f))
+            return false;
+        const int gx = static_cast<int>(std::floor(ref.position.x / units));
+        const int gy = static_cast<int>(std::floor(ref.position.y / units));
+        for (const StreamedCell &loaded : world->streamedCells) {
+            if (loaded.exterior && loaded.gridX == gx && loaded.gridY == gy)
+                return true;
+        }
+        return false;
+    };
+    auto resolveLocation = [&](const SkyrimNpcPackage &runtimePackage, const EsmSkyrimPackage *tmpl,
+                               ResolvedLocation &out) {
+        out = ResolvedLocation{};
+        const EsmSkyrimPackage &pkg = runtimePackage.data;
+        const EsmSkyrimPackage &locSource =
+            !pkg.locations.empty() ? pkg : (tmpl != nullptr && !tmpl->locations.empty() ? *tmpl : pkg);
+        bool hasExplicitLocations = false;
+        for (const EsmSkyrimPackageLocation &loc : locSource.locations) {
+            if (loc.type == 0 || loc.type == 1)
+                hasExplicitLocations = true;
+        }
+        bool sawExplicit = false;
+        bool targetRefUnavailable = false;
+        bool haveFallback = false;
+        ResolvedLocation fallback;
+        auto setFallback = [&](Vec3 anchor, int32_t radius) {
+            if (haveFallback)
+                return;
+            Vec3 snapped;
+            if (!anchorOnNavMesh(anchor, snapped))
+                return;
+            fallback.anchor = snapped;
+            fallback.radius = static_cast<float>(std::max(0, radius)) * 0.01f;
+            fallback.valid = true;
+            haveFallback = true;
+        };
+        for (const EsmSkyrimPackageLocation &loc : locSource.locations) {
+            if (npc.projected && loc.type != 0) {
+                // Interior actors staged outside only follow concrete exterior reference markers.
+                sawExplicit = true;
+                continue;
+            }
+            if (loc.type == 0) {
+                sawExplicit = true;
+                const EsmCell *refCell = nullptr;
+                const EsmRef *ref = world->esm.FindRef(loc.formId, &refCell);
+                if (ref == nullptr || refCell == nullptr)
+                    continue;
+                bool haveCandidate = false;
+                Vec3 candidate{};
+                const EsmObject *targetBase = world->esm.FindObject(ref->baseFormId);
+                if (targetBase != nullptr && targetBase->type == "NPC_") {
+                    const auto targetIt = npcByRef.find(ref->editorId);
+                    if (targetIt != npcByRef.end() && targetIt->second < npcs.size()) {
+                        const NpcEntry &targetNpc = npcs[targetIt->second];
+                        if (targetNpc.alive && !targetNpc.disabled && targetNpc.hasAgent) {
+                            candidate = targetNpc.agent.Position();
+                            haveCandidate = true;
+                        }
+                    }
+                }
+                if (!haveCandidate) {
+                    if (!refInLoadedCell(*refCell, *ref))
+                        continue;
+                    candidate = GameToEnginePoint(ref->position);
+                    haveCandidate = true;
+                }
+                Vec3 snapped;
+                if (!anchorOnNavMesh(candidate, snapped))
+                    continue;
+                out.anchor = snapped;
+                out.radius = static_cast<float>(std::max(0, loc.radius)) * 0.01f;
+                out.valid = true;
+                return true;
+            }
+            if (loc.type == 1) {
+                sawExplicit = true;
+                if (loc.formId != 0 && !IsEsmCellLoaded(loc.formId))
+                    continue;
+                Vec3 snapped;
+                if (!anchorOnNavMesh(npc.editorPosition, snapped))
+                    continue;
+                out.anchor = snapped;
+                out.radius = static_cast<float>(std::max(0, loc.radius)) * 0.01f;
+                out.valid = true;
+                return true;
+            }
+            if (loc.type == 6) {
+                if (!haveFallback && pkg.targetRefFormId != 0) {
+                    const EsmCell *refCell = nullptr;
+                    const EsmRef *ref = world->esm.FindRef(pkg.targetRefFormId, &refCell);
+                    if (ref != nullptr && refCell != nullptr && refInLoadedCell(*refCell, *ref)) {
+                        const Vec3 candidate = GameToEnginePoint(ref->position);
+                        Vec3 snapped;
+                        if (anchorOnNavMesh(candidate, snapped)) {
+                            out.anchor = snapped;
+                            out.radius = static_cast<float>(std::max(0, loc.radius)) * 0.01f;
+                            out.valid = true;
+                            return true;
+                        }
+                    }
+                }
+                if (!hasExplicitLocations)
+                    setFallback(npc.editorPosition, loc.radius);
+                continue;
+            }
+            if (loc.type == 2 || loc.type == 3 || loc.type == 12 || loc.type < 0) {
+                if (hasExplicitLocations)
+                    continue;
+                Vec3 candidate = npc.editorPosition;
+                if (loc.type == 2 || loc.type == 12)
+                    candidate = npc.hasAgent ? npc.agent.Position() : npc.editorPosition;
+                setFallback(candidate, loc.radius);
+            }
+        }
+        if (!sawExplicit && pkg.targetRefFormId != 0) {
+            const EsmCell *refCell = nullptr;
+            const EsmRef *ref = world->esm.FindRef(pkg.targetRefFormId, &refCell);
+            if (ref != nullptr && refCell != nullptr && refInLoadedCell(*refCell, *ref)) {
+                const Vec3 candidate = GameToEnginePoint(ref->position);
+                Vec3 snapped;
+                if (anchorOnNavMesh(candidate, snapped)) {
+                    out.anchor = snapped;
+                    out.radius = haveFallback ? fallback.radius : 0.0f;
+                    out.valid = true;
+                    return true;
+                }
+            }
+            targetRefUnavailable = true;
+        }
+        if (haveFallback) {
+            out = fallback;
+            return true;
+        }
+        if (sawExplicit || targetRefUnavailable)
+            return false;
+        if (npc.projected)
+            return false;
+        Vec3 snapped;
+        if (!anchorOnNavMesh(npc.editorPosition, snapped))
+            return false;
+        out.anchor = snapped;
+        out.radius = 0.0f;
+        out.valid = true;
+        return true;
+    };
+
+    auto buildPatrolPoints = [&](SkyrimPackageActivity activity, Vec3 anchor, float radius) {
+        std::vector<Vec3> points;
+        if (activity == SkyrimPackageActivity::Travel || activity == SkyrimPackageActivity::Stay) {
+            points.push_back(anchor);
+            return points;
+        }
+        float routeRadius = radius;
+        if (routeRadius <= 0.05f)
+            routeRadius = activity == SkyrimPackageActivity::Patrol ? 3.5f : 2.5f;
+        routeRadius = std::clamp(routeRadius, 1.25f, 10.0f);
+        uint32_t rng = 2166136261u;
+        for (unsigned char c : npc.refEditorId) {
+            rng ^= c;
+            rng *= 16777619u;
+        }
+        rng |= 1u;
+        auto nextRandom = [&]() {
+            rng = rng * 1664525u + 1013904223u;
+            return rng;
+        };
+        points.push_back(anchor);
+        for (int attempt = 0; attempt < 24 && points.size() < 4; ++attempt) {
+            const float angle = 6.2831853f * static_cast<float>((nextRandom() >> 8) % 360u) / 360.0f;
+            const float dist = routeRadius * (0.45f + 0.55f * static_cast<float>((nextRandom() >> 8) % 1000u) / 999.0f);
+            const Vec3 candidate{anchor.x + std::cos(angle) * dist, anchor.y, anchor.z + std::sin(angle) * dist};
+            Vec3 snapped;
+            if (!navMesh.FindNearestPoint(candidate, snapped, 0.8f) || !navMesh.IsPointWalkable(snapped, 0.5f))
+                continue;
+            if (std::fabs(snapped.y - anchor.y) > 1.2f)
+                continue;
+            bool duplicate = false;
+            for (const Vec3 &existing : points) {
+                const float dx = existing.x - snapped.x;
+                const float dz = existing.z - snapped.z;
+                if (dx * dx + dz * dz < 0.64f) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate)
+                continue;
+            std::vector<Vec3> testPath;
+            std::string pathError;
+            if (!navMesh.FindPath(anchor, snapped, testPath, &pathError) || testPath.empty())
+                continue;
+            points.push_back(snapped);
+        }
+        return points;
+    };
+    auto applyPackage = [&](int index, const std::string &displayName, SkyrimPackageActivity activity, Vec3 anchor,
+                            float radius) {
+        const bool wasHiddenBySchedule = npc.disabled && npc.skyrimPackageIndex == -2;
+        npc.skyrimPackageIndex = index;
+        npc.aiPackage = displayName;
+        npc.aiPackageDone = false;
+        npc.followRef.clear();
+        npc.activateRef.clear();
+        npc.hasFollowTarget = false;
+        npc.packageGoal = anchor;
+        npc.hasPackageGoal = true;
+        std::vector<Vec3> points = buildPatrolPoints(activity, anchor, radius);
+        GameInstance *inst = npc.instanceIndex < world->cell.instances.size()
+                                 ? &world->cell.instances[npc.instanceIndex]
+                                 : nullptr;
+        if (wasHiddenBySchedule) {
+            npc.agent.SetPosition(anchor);
+            if (inst != nullptr) {
+                inst->position = anchor;
+                inst->rotation = Quat{};
+                if (inst->body.IsValid()) {
+                    world->physics.SetBodyPosition(inst->body, anchor);
+                    world->physics.SetBodyRotation(inst->body, Quat{});
+                }
+            }
+        }
+        if (!points.empty())
+            npc.agent.SetPatrolPoints(std::move(points));
+        if (wasHiddenBySchedule && inst != nullptr) {
+            npc.disabled = false;
+            inst->disabled = false;
+            if (inst->body.IsValid())
+                world->physics.SetBodyEnabled(inst->body, true);
+        }
+        npc.skyrimPackageApplied = true;
+    };
+    auto hideForSchedule = [&]() {
+        if (npc.skyrimPackageApplied && npc.skyrimPackageIndex == -2)
+            return;
+        npc.skyrimPackageIndex = -2;
+        npc.aiPackage = "None";
+        npc.aiPackageDone = false;
+        npc.followRef.clear();
+        npc.activateRef.clear();
+        npc.hasFollowTarget = false;
+        npc.hasPackageGoal = false;
+        npc.disabled = true;
+        if (npc.instanceIndex < world->cell.instances.size()) {
+            GameInstance &inst = world->cell.instances[npc.instanceIndex];
+            inst.disabled = true;
+            if (inst.body.IsValid())
+                world->physics.SetBodyEnabled(inst.body, false);
+        }
+        npc.skyrimPackageApplied = true;
+    };
+
+    for (size_t i = 0; i < npc.skyrimPackages.size(); ++i) {
+        const SkyrimNpcPackage &runtimePackage = npc.skyrimPackages[i];
+        const EsmObject *templateObj = nullptr;
+        if (runtimePackage.data.templateFormId != 0) {
+            templateObj = world->esm.FindObject(runtimePackage.data.templateFormId);
+            if (templateObj != nullptr && (templateObj->type != "PACK" || !templateObj->skyrimPackage.present))
+                templateObj = nullptr;
+        }
+        const EsmSkyrimPackage *tmpl = templateObj != nullptr ? &templateObj->skyrimPackage : nullptr;
+        // Template conditions are part of the reusable procedure template; only the runtime package gates it.
+        if (!SkyrimPackageConditionsPass(runtimePackage.data))
+            continue;
+        if (!SkyrimPackageScheduleActive(runtimePackage.data, tmpl, gameHour, gameDay))
+            continue;
+        ResolvedLocation location;
+        const bool resolved = resolveLocation(runtimePackage, tmpl, location);
+        if (npc.projected || !npc.exteriorNpc) {
+            // The top active package decides where this actor is; if its target is another
+            // cell, the actor is simply not present in the currently loaded cell.
+            if (!resolved) {
+                if (npc.skyrimPackageApplied && npc.skyrimPackageIndex == -2)
+                    return;
+                hideForSchedule();
+                return;
+            }
+        }
+        if (npc.projected) {
+            if (npc.skyrimPackageApplied && npc.skyrimPackageIndex == static_cast<int>(i))
+                return;
+            const std::string displayName = templateObj != nullptr ? templateObj->editorId : runtimePackage.editorId;
+            const SkyrimPackageActivity activity = ClassifySkyrimPackage(LowerAscii(displayName));
+            applyPackage(static_cast<int>(i), displayName, activity, location.anchor, location.radius);
+            return;
+        }
+        if (!resolved)
+            continue;
+        const std::string displayName = templateObj != nullptr ? templateObj->editorId : runtimePackage.editorId;
+        const std::string behaviorName = LowerAscii(displayName);
+        const SkyrimPackageActivity activity = ClassifySkyrimPackage(behaviorName);
+        if (npc.skyrimPackageApplied && npc.skyrimPackageIndex == static_cast<int>(i))
+            return;
+        applyPackage(static_cast<int>(i), displayName, activity, location.anchor, location.radius);
+        return;
+    }
+
+    if (npc.projected) {
+        hideForSchedule();
+        return;
+    }
+
+    // No scheduled package is active right now; hold at the editor location.
+    if (!npc.skyrimPackageApplied || npc.skyrimPackageIndex >= 0 || npc.skyrimPackageIndex == -2) {
+        Vec3 snapped;
+        Vec3 stay = npc.editorPosition;
+        if (!anchorOnNavMesh(stay, snapped))
+            snapped = npc.agent.Position();
+        applyPackage(-1, "None", SkyrimPackageActivity::Stay, snapped, 0.0f);
+    }
+}
+
+void GameSession::Impl::ProjectInteriorSkyrimNpcs()
+{
+    if (world == nullptr || !world->cell.exterior || world->esm.format != EsmPlugin::Tes4Tes5 || !navMesh.IsBaked())
+        return;
+    const EsmPlugin &esm = world->esm;
+    const float cellUnits = CellUnitsForEsm(esm);
+    if (!(cellUnits > 0.0f))
+        return;
+    auto refInWindow = [&](const EsmCell &cell, const EsmRef &ref) {
+        if (cell.IsInterior() || cell.worldspaceFormId != world->exteriorWorldspaceFormId)
+            return false;
+        const int gx = static_cast<int>(std::floor(ref.position.x / cellUnits));
+        const int gy = static_cast<int>(std::floor(ref.position.y / cellUnits));
+        for (const StreamedCell &loaded : world->streamedCells) {
+            if (loaded.exterior && loaded.gridX == gx && loaded.gridY == gy)
+                return true;
+        }
+        return false;
+    };
+    auto anchorOnNavMesh = [&](Vec3 candidate, Vec3 &snapped) {
+        if (!navMesh.FindNearestPoint(candidate, snapped, 2.0f))
+            return false;
+        return std::fabs(snapped.y - candidate.y) <= 1.75f;
+    };
+
+    size_t added = 0;
+    for (const EsmCell &cell : esm.cells) {
+        if (!cell.IsInterior())
+            continue;
+        for (const EsmRef &ref : cell.refs) {
+            if (ref.formId == 0 || ref.editorId.empty())
+                continue;
+            if (npcByRef.count(ref.editorId) != 0)
+                continue;
+            if (const auto saved = persistentNpcs.find(LowerAscii(ref.editorId)); saved != persistentNpcs.end()) {
+                if (!saved->second.alive || saved->second.disabled || saved->second.movedAway)
+                    continue;
+            }
+            if (!esm.IsRefInitiallyEnabled(ref))
+                continue;
+            const EsmObject *base = esm.FindObject(ref.baseFormId);
+            if (base == nullptr || base->type != "NPC_" || !base->skyrimNpc.present)
+                continue;
+            std::vector<SkyrimNpcPackage> packages;
+            if (!LoadSkyrimNpcPackages(*base, packages))
+                continue;
+
+            bool exteriorCandidate = false;
+            Vec3 candidateAnchor{};
+            for (const SkyrimNpcPackage &runtimePackage : packages) {
+                const EsmObject *templateObj = nullptr;
+                if (runtimePackage.data.templateFormId != 0) {
+                    templateObj = esm.FindObject(runtimePackage.data.templateFormId);
+                    if (templateObj != nullptr &&
+                        (templateObj->type != "PACK" || !templateObj->skyrimPackage.present))
+                        templateObj = nullptr;
+                }
+                const EsmSkyrimPackage *tmpl = templateObj != nullptr ? &templateObj->skyrimPackage : nullptr;
+                const EsmSkyrimPackage &pkg = runtimePackage.data;
+                const EsmSkyrimPackage &locSource =
+                    !pkg.locations.empty() ? pkg : (tmpl != nullptr && !tmpl->locations.empty() ? *tmpl : pkg);
+                for (const EsmSkyrimPackageLocation &loc : locSource.locations) {
+                    if (loc.type != 0)
+                        continue;
+                    const EsmCell *refCell = nullptr;
+                    const EsmRef *targetRef = esm.FindRef(loc.formId, &refCell);
+                    if (targetRef == nullptr || refCell == nullptr || !refInWindow(*refCell, *targetRef))
+                        continue;
+                    Vec3 snapped;
+                    if (!anchorOnNavMesh(GameToEnginePoint(targetRef->position), snapped))
+                        continue;
+                    exteriorCandidate = true;
+                    candidateAnchor = snapped;
+                    break;
+                }
+                if (exteriorCandidate)
+                    break;
+            }
+
+            bool decided = false;
+            bool targetOk = false;
+            Vec3 anchor{};
+            float radius = 0.0f;
+            for (const SkyrimNpcPackage &runtimePackage : packages) {
+                const EsmObject *templateObj = nullptr;
+                if (runtimePackage.data.templateFormId != 0) {
+                    templateObj = esm.FindObject(runtimePackage.data.templateFormId);
+                    if (templateObj != nullptr &&
+                        (templateObj->type != "PACK" || !templateObj->skyrimPackage.present))
+                        templateObj = nullptr;
+                }
+                const EsmSkyrimPackage *tmpl = templateObj != nullptr ? &templateObj->skyrimPackage : nullptr;
+                if (!SkyrimPackageConditionsPass(runtimePackage.data))
+                    continue;
+                if (!SkyrimPackageScheduleActive(runtimePackage.data, tmpl, gameHour, gameDay))
+                    continue;
+                decided = true;
+                const EsmSkyrimPackage &pkg = runtimePackage.data;
+                const EsmSkyrimPackage &locSource =
+                    !pkg.locations.empty() ? pkg : (tmpl != nullptr && !tmpl->locations.empty() ? *tmpl : pkg);
+                for (const EsmSkyrimPackageLocation &loc : locSource.locations) {
+                    if (loc.type != 0)
+                        break;
+                    const EsmCell *refCell = nullptr;
+                    const EsmRef *targetRef = esm.FindRef(loc.formId, &refCell);
+                    if (targetRef == nullptr || refCell == nullptr)
+                        continue;
+                    bool haveCandidate = false;
+                    Vec3 candidate{};
+                    const EsmObject *targetBase = esm.FindObject(targetRef->baseFormId);
+                    if (targetBase != nullptr && targetBase->type == "NPC_") {
+                        const auto targetIt = npcByRef.find(targetRef->editorId);
+                        if (targetIt != npcByRef.end() && targetIt->second < npcs.size()) {
+                            const NpcEntry &targetNpc = npcs[targetIt->second];
+                            if (targetNpc.alive && !targetNpc.disabled && targetNpc.hasAgent) {
+                                candidate = targetNpc.agent.Position();
+                                haveCandidate = true;
+                            }
+                        }
+                    }
+                    if (!haveCandidate) {
+                        if (!refInWindow(*refCell, *targetRef))
+                            continue;
+                        candidate = GameToEnginePoint(targetRef->position);
+                        haveCandidate = true;
+                    }
+                    Vec3 snapped;
+                    if (!anchorOnNavMesh(candidate, snapped))
+                        continue;
+                    anchor = snapped;
+                    radius = static_cast<float>(std::max(0, loc.radius)) * 0.01f;
+                    targetOk = true;
+                    break;
+                }
+                if (!targetOk && locSource.locations.empty() && pkg.targetRefFormId != 0) {
+                    const EsmCell *refCell = nullptr;
+                    const EsmRef *targetRef = esm.FindRef(pkg.targetRefFormId, &refCell);
+                    if (targetRef != nullptr && refCell != nullptr && refInWindow(*refCell, *targetRef)) {
+                        Vec3 snapped;
+                        if (anchorOnNavMesh(GameToEnginePoint(targetRef->position), snapped)) {
+                            anchor = snapped;
+                            targetOk = true;
+                        }
+                    }
+                }
+                break;
+            }
+            if (!exteriorCandidate && !(decided && targetOk))
+                continue;
+            if (!(decided && targetOk)) {
+                // Staged hidden until a later schedule slot sends this actor to a loaded exterior marker.
+                anchor = candidateAnchor;
+                radius = 0.0f;
+            }
+
+            NpcEntry entry;
+            entry.refEditorId = ref.editorId;
+            entry.baseEditorId = base->editorId;
+            entry.name = base->fullName.empty() ? base->editorId : base->fullName;
+            entry.initialInventory = ResolveInitialInventory(esm, *base, std::max(1, stats.level), rngState);
+            entry.config.startPosition = anchor;
+            entry.editorPosition = anchor;
+            entry.config.visionRange = 15.0f;
+            entry.config.loseTargetRange = 25.0f;
+            entry.config.eyeHeight = 1.5f;
+            entry.config.targetHeight = 1.2f;
+            entry.exteriorNpc = true;
+            entry.level = std::max(1, base->npcLevel);
+            entry.maxHealth = 100.0f;
+            entry.health = 100.0f;
+            entry.maxMagicka = 0.0f;
+            entry.maxFatigue = 100.0f;
+            entry.fatigue = 100.0f;
+            entry.attackDamage = 4.0f + 1.5f * static_cast<float>(std::clamp(base->npcLevel, 1, 30));
+            entry.alive = true;
+            entry.hostile = false;
+            entry.resist = BuildResistProfile(*base);
+            entry.skyrimPackages = std::move(packages);
+            entry.projected = true;
+            entry.skyrimPackageIndex = -1;
+            entry.skyrimPackageApplied = false;
+            entry.skyrimScheduleStamp = std::numeric_limits<int>::min();
+            std::string agentError;
+            entry.hasAgent = entry.agent.Initialize(navMesh, entry.config, &agentError);
+            if (!entry.hasAgent)
+                continue;
+            anchor = entry.agent.Position();
+
+            const size_t kNoIndex = std::numeric_limits<size_t>::max();
+            size_t instanceIndex = kNoIndex;
+            size_t charIndex = kNoIndex;
+            size_t modelIndex = kNoIndex;
+            for (size_t i = 0; i < world->cell.instances.size(); ++i) {
+                GameInstance &inst = world->cell.instances[i];
+                if (!inst.assembledCharacter || !inst.cellExterior ||
+                    inst.cellGridX != world->cell.gridX || inst.cellGridY != world->cell.gridY ||
+                    inst.refEditorId != ref.editorId || inst.baseEditorId != base->editorId)
+                    continue;
+                instanceIndex = i;
+                modelIndex = inst.characterModelIndex;
+                if (inst.characterIndex >= 0 &&
+                    static_cast<size_t>(inst.characterIndex) < world->characterInstances.size())
+                    charIndex = static_cast<size_t>(inst.characterIndex);
+                break;
+            }
+            if (instanceIndex == kNoIndex) {
+                std::string buildError;
+                const long long modelIndexLL = EnsureCharacterModel(*world, *base, &buildError);
+                if (modelIndexLL < 0 || static_cast<size_t>(modelIndexLL) >= world->characterModels.size())
+                    continue;
+                modelIndex = static_cast<size_t>(modelIndexLL);
+                auto animator = CreateCharacterAnimator(*world, world->characterModels[modelIndex]);
+                if (!animator)
+                    continue;
+                CharacterInstance ci;
+                ci.modelIndex = modelIndex;
+                ci.refEditorId = ref.editorId;
+                ci.baseEditorId = base->editorId;
+                ci.cellExterior = true;
+                ci.cellGridX = world->cell.gridX;
+                ci.cellGridY = world->cell.gridY;
+                ci.dead = false;
+                ci.anim = std::move(animator);
+                charIndex = world->characterInstances.size();
+                world->characterInstances.push_back(std::move(ci));
+
+                const float scale = std::isfinite(ref.scale) && ref.scale > 0.0f ? ref.scale : 1.0f;
+                GameInstance inst;
+                inst.assembledCharacter = true;
+                inst.characterModelIndex = modelIndex;
+                inst.characterIndex = static_cast<int32_t>(charIndex);
+                inst.baseEditorId = base->editorId;
+                inst.baseType = base->type;
+                inst.refEditorId = ref.editorId;
+                inst.position = anchor;
+                inst.rotation = Quat{};
+                inst.cellExterior = true;
+                inst.cellGridX = world->cell.gridX;
+                inst.cellGridY = world->cell.gridY;
+                inst.scale = scale;
+                BodySettings settings;
+                settings.position = {anchor.x, anchor.y + 0.85f * scale, anchor.z};
+                settings.rotation = Quat{};
+                inst.body = world->physics.AddBox({0.28f * scale, 0.85f * scale, 0.28f * scale}, settings);
+                instanceIndex = world->cell.instances.size();
+                world->cell.instances.push_back(std::move(inst));
+            } else if (charIndex == kNoIndex) {
+                continue;
+            } else {
+                GameInstance &inst = world->cell.instances[instanceIndex];
+                inst.position = anchor;
+                inst.rotation = Quat{};
+                inst.disabled = false;
+                if (inst.body.IsValid()) {
+                    world->physics.SetBodyPosition(inst.body, anchor);
+                    world->physics.SetBodyRotation(inst.body, Quat{});
+                    world->physics.SetBodyEnabled(inst.body, true);
+                }
+                CharacterInstance &ci = world->characterInstances[charIndex];
+                ci.dead = false;
+                ci.cellExterior = true;
+                ci.cellGridX = world->cell.gridX;
+                ci.cellGridY = world->cell.gridY;
+            }
+            GameInstance &inst = world->cell.instances[instanceIndex];
+            CharacterInstance &ci = world->characterInstances[charIndex];
+            ci.dead = false;
+            entry.instanceIndex = instanceIndex;
+            entry.characterIndex = charIndex;
+            entry.lastCharacterPos = inst.position;
+            entry.hasLastCharacterPos = true;
+            const size_t newIndex = npcs.size();
+            const BodyId body = inst.body;
+            npcByRef[entry.refEditorId] = newIndex;
+            npcs.push_back(std::move(entry));
+            if (body.IsValid())
+                bodyToNpc[body.value] = newIndex;
+            UpdateSkyrimNpcPackageSchedule(npcs.back());
+            ++added;
+        }
+    }
+    // Newly staged actors can satisfy another interior actor's NPC-target package.
+    if (added > 0)
+        ProjectInteriorSkyrimNpcs();
 }
 
 void GameSession::Impl::UpdateNpcPackageSchedule(NpcEntry &npc)
@@ -10561,9 +11419,15 @@ void GameSession::Update(float deltaSeconds)
                 continue;
             }
         }
-        if (!npc.alive || npc.disabled || npc.movedAway)
+        if (!npc.alive || npc.movedAway || (npc.disabled && !npc.projected && npc.skyrimPackageIndex != -2) ||
+            (npc.disabled && npc.skyrimPackages.empty()))
             continue;
-        mImpl->UpdateNpcPackageSchedule(npc);
+        if (!npc.skyrimPackages.empty())
+            mImpl->UpdateSkyrimNpcPackageSchedule(npc);
+        else
+            mImpl->UpdateNpcPackageSchedule(npc);
+        if (npc.disabled)
+            continue;
         if (npc.knockoutTimer > 0.0f) {
             npc.knockoutTimer = std::max(0.0f, npc.knockoutTimer - deltaSeconds);
             npc.fatigue = std::min(npc.maxFatigue, npc.fatigue + 8.0f * deltaSeconds);
@@ -10693,7 +11557,18 @@ void GameSession::Update(float deltaSeconds)
             mImpl->SyncNpcSnapshots();
         }
         if (inst != nullptr) {
-            inst->position = npc.agent.Position();
+            const Vec3 nextPos = npc.agent.Position();
+            if (!npc.skyrimPackages.empty()) {
+                const float mdx = nextPos.x - inst->position.x;
+                const float mdz = nextPos.z - inst->position.z;
+                if (mdx * mdx + mdz * mdz > 1.0e-6f) {
+                    const float yaw = std::atan2(-mdx, -mdz);
+                    inst->rotation = Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, yaw);
+                    if (inst->body.IsValid())
+                        mImpl->world->physics.SetBodyRotation(inst->body, inst->rotation);
+                }
+            }
+            inst->position = nextPos;
             npc.staticPosition = inst->position;
             if (inst->body.IsValid())
                 mImpl->world->physics.SetBodyPosition(inst->body, inst->position);

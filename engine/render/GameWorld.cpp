@@ -700,10 +700,16 @@ void AppendInitialInventoryItem(const EsmPlugin &esm, const std::string &itemId,
     out.emplace_back(itemId, count);
 }
 
+bool RefInitiallyEnabled(const EsmPlugin &esm, const EsmRef &ref, int)
+{
+    return esm.IsRefInitiallyEnabled(ref);
+}
+
 bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, int32_t gridY, bool exterior,
                        std::unordered_map<std::string, size_t> &modelCache, StreamedCell &info, std::string &error)
 {
     info = StreamedCell{};
+    info.formId = esmCell != nullptr ? esmCell->formId : 0;
     info.gridX = gridX;
     info.gridY = gridY;
     info.exterior = exterior;
@@ -793,6 +799,10 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
 
     for (const EsmRef &ref : esmCell->refs) {
         ++info.esmRefCount;
+        if (!RefInitiallyEnabled(world.esm, ref, 0)) {
+            ++info.skippedRefCount;
+            continue;
+        }
         const EsmObject *base = world.esm.FindObject(ref.baseFormId);
         if (base != nullptr && base->type == "LEVC") {
             const std::string resolved = ResolveLeveledObject(world.esm, *base, world.playerLevel,

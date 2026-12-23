@@ -91,6 +91,7 @@ struct GameCell {
 };
 
 struct StreamedCell {
+    uint32_t formId = 0; // ESM CELL form id (0 for synthetic terrain-only cells)
     int32_t gridX = 0;
     int32_t gridY = 0;
     std::string editorId;

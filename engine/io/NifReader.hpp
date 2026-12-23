@@ -58,6 +58,12 @@ struct NifBone {
     float scale = 1.0f;
 };
 
+struct NifShapePart {
+    uint16_t bodyPart = 0;  // BSDismemberBodyPartType (0 = unspecified)
+    uint32_t firstIndex = 0; // relative to NifModel::indices
+    uint32_t indexCount = 0;
+};
+
 struct NifShape {
     std::string name;
     std::string diffuseTexture;
@@ -68,6 +74,9 @@ struct NifShape {
     int32_t skinIndex = -1; // index into NifModel::shapeSkins, -1 = static
     int32_t morphIndex = -1; // index into NifModel::morphSets, -1 = none
     std::vector<std::string> nodePath; // ancestor NiNode names for NetImmerse 4 shapes
+    bool alphaTest = true; // NiAlphaProperty alpha-test flag (legacy shapes keep cutout default)
+    float alphaThreshold = 0.33f; // normalized NiAlphaProperty threshold
+    std::vector<NifShapePart> dismemberParts; // SSE skinned partition ranges
 };
 
 struct NifSkinBone {
@@ -78,8 +87,9 @@ struct NifSkinBone {
 };
 
 struct NifShapeSkin {
+    std::vector<std::string> boneNames; // SSE skin bone names (local boneIndices slots)
     std::vector<NifSkinBone> bones;
-    std::vector<std::array<uint32_t, 4>> boneIndices; // per shape vertex, indices into bones
+    std::vector<std::array<uint32_t, 4>> boneIndices; // per shape vertex, indices into bones/boneNames
     std::vector<std::array<float, 4>> boneWeights;
 };
 
@@ -143,6 +153,8 @@ class NifReader {
 public:
     static bool LoadFile(const std::string& path, NifModel& out, std::string& error);
     static bool Parse(const uint8_t* data, size_t size, NifModel& out, std::string& error);
+    // Parses only the Skyrim SE NiNode hierarchy (skeleton.nif) into engine-space local bones.
+    static bool ParseSseSkeleton(const uint8_t* data, size_t size, std::vector<NifBone>& out, std::string& error);
     static bool LoadKfFile(const std::string& path, NifSequence& out, std::string& error);
     static bool ParseKf(const uint8_t* data, size_t size, NifSequence& out, std::string& error);
 };

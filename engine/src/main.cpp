@@ -347,6 +347,8 @@ namespace {
                 range.firstIndex = shape.firstIndex;
                 range.indexCount = shape.indexCount;
                 range.diffuseTexture = shape.diffuseTexture;
+                range.alphaTest = shape.alphaTest;
+                range.alphaCutoff = shape.alphaThreshold;
                 ranges.push_back(std::move(range));
             }
             return ranges;
@@ -1696,7 +1698,7 @@ namespace {
                     const openck::NpcSnapshot *nearest = nullptr;
                     float bestSq = 144.0f;
                     for (const openck::NpcSnapshot &npc : session.Npcs()) {
-                        if (!npc.alive)
+                        if (!npc.alive || npc.disabled)
                             continue;
                         const float dx = npc.position.x - st.position.x;
                         const float dz = npc.position.z - st.position.z;

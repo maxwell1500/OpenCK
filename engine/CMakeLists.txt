@@ -190,6 +190,7 @@ add_library(openck_world STATIC
     io/NifReader.cpp
     io/EsmReader.cpp
     io/BsaReader.cpp
+    io/HkxReader.cpp
     io/GameManifest.cpp
     script/MwScript.cpp
     render/ImageLoader.cpp

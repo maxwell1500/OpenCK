@@ -253,6 +253,101 @@ struct EsmGameSettingData {
 struct EsmLevelItem {
     std::string editorId;
     int32_t level = 0;
+    uint32_t formId = 0; // TES4/TES5 LVLO form id (editorId stays empty)
+    int32_t count = 1;
+};
+
+// TES4/TES5 (Skyrim) NPC_ / RACE / ARMO / ARMA / HDPT appearance data.
+struct EsmSkyrimRace {
+    bool present = false;
+    std::string maleSkeleton;   // first ANAM
+    std::string femaleSkeleton; // second ANAM
+    uint32_t skinArmorFormId = 0; // WNAM -> SkinNaked ARMO
+    std::vector<uint32_t> maleHeadParts;   // default HEAD list (INDX group 1)
+    std::vector<uint32_t> femaleHeadParts; // default HEAD list (INDX group 2)
+};
+
+struct EsmSkyrimNpc {
+    bool present = false;
+    uint32_t raceFormId = 0;       // RNAM
+    uint32_t templateFormId = 0;   // TPLT
+    uint32_t outfitFormId = 0;     // DOFT
+    uint32_t faceTextureFormId = 0; // FTST -> TXST
+    uint32_t hairColorFormId = 0;  // HCLF -> CLFM
+    uint16_t acbsFlags = 0;        // ACBS flags (bit 0 = female)
+    uint16_t templateFlags = 0;    // ACBS offset 18 (bit 0 = use template traits)
+    bool female = false;
+    std::vector<uint32_t> headParts; // PNAM HDPT form ids
+    std::vector<std::pair<uint32_t, int32_t>> items; // CNTO item form id + count
+    std::vector<uint32_t> packageFormIds; // PKID package form ids
+};
+
+struct EsmSkyrimArmor {
+    bool present = false;
+    uint32_t slotMask = 0;  // BOD2 slot bitmask
+    uint32_t armorType = 0; // BOD2 armor type
+    std::vector<uint32_t> armatures; // MODL ARMA form ids
+};
+
+struct EsmSkyrimAltTexture {
+    std::string shapeName;   // 3D object name inside the model
+    uint32_t textureSetFormId = 0; // TXST
+    uint32_t index = 0;      // 3D index
+};
+
+struct EsmSkyrimArmature {
+    bool present = false;
+    uint32_t raceFormId = 0; // RNAM
+    uint32_t slotMask = 0;   // BODT slot bitmask
+    std::vector<uint32_t> raceFormIds; // MODL additional races
+    std::string maleModel;   // MOD2
+    std::string femaleModel; // MOD3
+    uint32_t maleBaseTexture = 0;   // NAM0 -> TXST
+    uint32_t femaleBaseTexture = 0; // NAM1 -> TXST
+    std::vector<EsmSkyrimAltTexture> maleAltTextures;   // MO2S
+    std::vector<EsmSkyrimAltTexture> femaleAltTextures; // MO3S
+};
+
+struct EsmSkyrimHeadPart {
+    bool present = false;
+    uint32_t partType = 0;  // PNAM (0 mouth, 1 head, 2 eyes, 3 hair, 4 beard, 5 marks, 6 brows)
+    uint32_t extraFormId = 0; // TNAM
+    uint8_t dataType = 0;   // DATA
+};
+
+struct EsmSkyrimPackageLocation {
+    int32_t type = -1; // PLDT type: 0 ref, 1 cell, 2 package start, 3 editor loc, 6 keyword, 8/9 alias, 12 self
+    uint32_t formId = 0;
+    int32_t radius = 0;
+};
+
+struct EsmSkyrimCondition {
+    uint8_t operatorFlags = 0; // top 3 bits: 0 ==, 1 !=, 2 >, 3 >=, 4 <, 5 <=
+    float comparisonValue = 0.0f;
+    uint16_t function = 0; // CTDA function index (Skyrim = Creation Kit id - 4096)
+    uint32_t param1 = 0;
+    uint32_t param2 = 0;
+};
+
+struct EsmSkyrimPackage {
+    bool present = false;
+    uint32_t flags = 0;          // PKDT general flags
+    uint8_t kind = 0;            // PKDT type (18 package, 19 template)
+    uint8_t preferredSpeed = 0;  // 0 walk, 1 jog, 2 run, 3 fast walk
+    uint16_t interruptFlags = 0; // PKDT interrupt flags
+    uint32_t templateFormId = 0; // PKCU template PACK
+    int32_t templateVersion = 0;
+    bool hasSchedule = false;
+    int8_t scheduleMonth = -1;
+    int8_t scheduleDayOfWeek = -1;
+    uint8_t scheduleDate = 0;
+    int8_t scheduleHour = -1;
+    int8_t scheduleMinute = -1;
+    int32_t scheduleDurationMinutes = 0;
+    std::vector<EsmSkyrimPackageLocation> locations; // PLDT entries
+    uint32_t targetRefFormId = 0; // first concrete PTDA reference target
+    bool hasConditions = false;   // CTDA conditions present (only a subset is evaluated)
+    std::vector<EsmSkyrimCondition> conditions; // runtime CTDA conditions
 };
 
 struct EsmLeveledListData {
@@ -383,6 +478,14 @@ struct EsmObject {
     EsmGameSettingData gameSetting;
     EsmPathgridData pathgrid;
     MwScriptRecord mwScript;
+    // TES4/TES5 (Skyrim) actor appearance records.
+    EsmSkyrimRace skyrimRace;
+    EsmSkyrimNpc skyrimNpc;
+    EsmSkyrimArmor skyrimArmor;
+    EsmSkyrimArmature skyrimArmature;
+    EsmSkyrimHeadPart skyrimHeadPart;
+    EsmSkyrimPackage skyrimPackage;
+    std::vector<uint32_t> skyrimItems; // OTFT INAM form ids
 };
 
 struct EsmBodyPart {
@@ -412,6 +515,10 @@ struct EsmRef {
     std::string xtelCellEditorId; // TES3 DNAM destination cell editor id
     Vec3 xtelPosition{};
     Vec3 xtelRotation{};
+    uint32_t cellFormId = 0;        // owning cell form id (TES4/TES5)
+    uint32_t enableParentFormId = 0; // TES4/TES5 XESP parent reference
+    uint32_t enableParentFlags = 0;  // XESP flags (bit 0 = opposite parent state)
+    bool initiallyDisabled = false;  // TES4/TES5 record flag 0x800
 };
 
 struct EsmCell {
@@ -515,6 +622,7 @@ struct EsmPlugin {
     std::vector<EsmLandRef> lands;
     std::unordered_map<uint64_t, size_t> landIndex;
     std::unordered_map<uint64_t, size_t> tes4LandIndex;
+    std::unordered_map<uint32_t, std::pair<size_t, size_t>> refIndex; // formId -> (cell, ref)
     std::vector<EsmLandData> inlineLands; // populated only by in-memory Parse()
     std::vector<EsmLandTexture> landTextures;
     std::unordered_map<int32_t, size_t> landTextureIndex;
@@ -530,6 +638,9 @@ struct EsmPlugin {
 
     const EsmObject *FindObject(uint32_t formId) const;
     const EsmObject *FindObjectByEditorId(const std::string &editorId) const;
+    const EsmCell *FindCellByFormId(uint32_t formId) const;
+    const EsmRef *FindRef(uint32_t formId, const EsmCell **outCell = nullptr) const;
+    bool IsRefInitiallyEnabled(const EsmRef &ref) const;
     const EsmBodyPart *FindBodyPart(const std::string &editorId) const;
     const EsmDialogue *FindDialogue(const std::string &editorId) const;
     const EsmCell *FindCell(const std::string &editorId) const;

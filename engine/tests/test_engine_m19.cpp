@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -397,6 +398,158 @@ Bytes BuildSyntheticTes4Plugin()
     worldChildren.Append(MakeGrup(LabelId(kWorldspaceFormId), 1, extBlock));
     out.Append(MakeGrup(LabelTag("WRLD"), 0, worldChildren));
     return out;
+}
+
+Bytes BuildSyntheticAiPlugin()
+{
+    Bytes out;
+    out.Append(MakeRecord("TES4", 0, 0, MakeTes4HeaderPayload()));
+
+    Bytes statPayload;
+    statPayload.Append(MakeSubStr("EDID", "TestMarkerBase"));
+    out.Append(MakeGrup(LabelTag("STAT"), 0, MakeRecord("STAT", 0x5001, 0, statPayload)));
+
+    Bytes packPayload;
+    packPayload.Append(MakeSubStr("EDID", "TestPack"));
+    Bytes pkdt;
+    pkdt.U32(0);
+    pkdt.U8(18);
+    pkdt.U8(0);
+    pkdt.U8(1);
+    pkdt.U8(0);
+    pkdt.U16(3);
+    pkdt.Zeros(2);
+    packPayload.Append(MakeSub("PKDT", pkdt));
+    Bytes pkcu;
+    pkcu.U32(0);
+    pkcu.U32(0);
+    pkcu.U32(1);
+    packPayload.Append(MakeSub("PKCU", pkcu));
+    Bytes psdt;
+    psdt.U8(0xff);
+    psdt.U8(0xff);
+    psdt.U8(0);
+    psdt.U8(9);
+    psdt.U8(30);
+    psdt.Zeros(3);
+    psdt.U32(120);
+    packPayload.Append(MakeSub("PSDT", psdt));
+    Bytes pldt;
+    pldt.U32(0);
+    pldt.U32(0x6001);
+    pldt.U32(256);
+    packPayload.Append(MakeSub("PLDT", pldt));
+    Bytes ptda;
+    ptda.U32(0);
+    ptda.U32(0x6001);
+    ptda.U32(0);
+    packPayload.Append(MakeSub("PTDA", ptda));
+    Bytes ctda;
+    ctda.U8(0);
+    ctda.U8(0);
+    ctda.U16(0);
+    ctda.F32(0.0f);
+    ctda.U16(248);
+    ctda.U16(0);
+    ctda.U32(0x7001);
+    ctda.U32(0);
+    ctda.U32(0);
+    ctda.U32(0);
+    ctda.I32(-1);
+    packPayload.Append(MakeSub("CTDA", ctda));
+    out.Append(MakeGrup(LabelTag("PACK"), 0, MakeRecord("PACK", 0x4001, 0, packPayload)));
+
+    auto makeRef = [&](const std::string &edid, float x, bool xesp, uint32_t parent, uint32_t xflags) {
+        Bytes p;
+        p.Append(MakeSubStr("EDID", edid));
+        p.Append(MakeSubU32("NAME", 0x5001));
+        Bytes data;
+        data.F32(x);
+        data.F32(0.0f);
+        data.F32(0.0f);
+        data.Zeros(12);
+        p.Append(MakeSub("DATA", data));
+        if (xesp) {
+            Bytes x;
+            x.U32(parent);
+            x.U32(xflags);
+            p.Append(MakeSub("XESP", x));
+        }
+        return p;
+    };
+
+    Bytes cellPayload;
+    cellPayload.Append(MakeSubStr("EDID", "TestAI"));
+    cellPayload.Append(MakeSubStr("FULL", "Test AI"));
+    cellPayload.Append(MakeSubU8("DATA", 1));
+    Bytes refs;
+    refs.Append(MakeRecord("REFR", 0x6001, 0, makeRef("MarkerRef", 10.0f, false, 0, 0)));
+    refs.Append(MakeRecord("REFR", 0x6002, 0x800, makeRef("DisabledParent", 20.0f, false, 0, 0)));
+    refs.Append(MakeRecord("REFR", 0x6003, 0, makeRef("ChildDisabled", 30.0f, true, 0x6002, 0)));
+    refs.Append(MakeRecord("REFR", 0x6004, 0, makeRef("ChildOpposite", 40.0f, true, 0x6002, 1)));
+    refs.Append(MakeRecord("REFR", 0x6005, 0, makeRef("ChildEnabledParent", 50.0f, true, 0x6001, 0)));
+    Bytes cellChildren;
+    cellChildren.Append(MakeGrup(LabelId(0x2001), 9, refs));
+    Bytes subblockChildren;
+    subblockChildren.Append(MakeRecord("CELL", 0x2001, 0, cellPayload));
+    subblockChildren.Append(MakeGrup(LabelId(0x2001), 6, cellChildren));
+    const Bytes interiorSubblock = MakeGrup(LabelId(0), 3, subblockChildren);
+    const Bytes interiorBlock = MakeGrup(LabelId(0), 2, interiorSubblock);
+    out.Append(MakeGrup(LabelTag("CELL"), 0, interiorBlock));
+    return out;
+}
+
+void TestSyntheticPackAndXesp()
+{
+    const Bytes plugin = BuildSyntheticAiPlugin();
+    EsmPlugin esm;
+    std::string error;
+    const bool parsed = EsmReader::Parse(plugin.b.data(), plugin.b.size(), esm, error);
+    CHECK(parsed);
+    if (!parsed) {
+        std::fprintf(stderr, "M19 synthetic AI ESM error: %s\n", error.c_str());
+        return;
+    }
+    const EsmObject *pack = esm.FindObjectByEditorId("TestPack");
+    CHECK(pack != nullptr);
+    if (pack != nullptr) {
+        const EsmSkyrimPackage &p = pack->skyrimPackage;
+        CHECK(p.present);
+        CHECK(p.hasSchedule);
+        CHECK(p.scheduleMonth == -1 && p.scheduleDayOfWeek == -1);
+        CHECK(p.scheduleHour == 9 && p.scheduleMinute == 30);
+        CHECK(p.scheduleDurationMinutes == 120);
+        CHECK(p.locations.size() == 1u);
+        if (!p.locations.empty()) {
+            CHECK(p.locations[0].type == 0 && p.locations[0].formId == 0x6001 && p.locations[0].radius == 256);
+        }
+        CHECK(p.targetRefFormId == 0x6001);
+        CHECK(p.hasConditions);
+        CHECK(p.conditions.size() == 1u);
+        if (!p.conditions.empty()) {
+            CHECK(p.conditions[0].operatorFlags == 0);
+            CHECK(p.conditions[0].function == 248);
+            CHECK_NEAR(p.conditions[0].comparisonValue, 0.0f, 1e-6f);
+            CHECK(p.conditions[0].param1 == 0x7001);
+        }
+    }
+    const EsmCell *cell = nullptr;
+    const EsmRef *marker = esm.FindRef(0x6001, &cell);
+    const EsmRef *disabledParent = esm.FindRef(0x6002);
+    const EsmRef *childDisabled = esm.FindRef(0x6003);
+    const EsmRef *childOpposite = esm.FindRef(0x6004);
+    const EsmRef *childEnabled = esm.FindRef(0x6005);
+    CHECK(cell != nullptr && cell->editorId == "TestAI");
+    CHECK(marker != nullptr && disabledParent != nullptr && childDisabled != nullptr && childOpposite != nullptr &&
+          childEnabled != nullptr);
+    if (marker != nullptr && disabledParent != nullptr && childDisabled != nullptr && childOpposite != nullptr &&
+        childEnabled != nullptr) {
+        CHECK(esm.IsRefInitiallyEnabled(*marker));
+        CHECK(!esm.IsRefInitiallyEnabled(*disabledParent));
+        CHECK(!esm.IsRefInitiallyEnabled(*childDisabled));
+        CHECK(esm.IsRefInitiallyEnabled(*childOpposite));
+        CHECK(esm.IsRefInitiallyEnabled(*childEnabled));
+    }
 }
 
 void ExpectLandRejected(const Bytes &payload, const char *label)
@@ -930,6 +1083,51 @@ void TestLiveSkyrimRiverwood()
     CHECK(!world.models.empty());
     CHECK(world.modelErrors.empty());
     CHECK(world.resolvedRefCount + world.skippedRefCount == world.esmRefCount);
+    CHECK(world.assembledNpcs > 0);
+    CHECK(world.placeholderNpcs == 0);
+    CHECK(!world.characterModels.empty());
+    auto lowerAscii = [](std::string s) {
+        for (char &c : s)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    bool checkedGuard = false;
+    for (const CharacterModel &cm : world.characterModels) {
+        CHECK(cm.skeletonKind.rfind("skyrim:", 0) == 0);
+        CHECK(!cm.mesh.vertices.empty());
+        CHECK(!cm.mesh.indices.empty());
+        CHECK(!cm.mesh.shapes.empty());
+        float maxY = 0.0f;
+        bool finiteVertices = true;
+        for (const NifVertex &v : cm.mesh.vertices) {
+            finiteVertices = finiteVertices && std::isfinite(v.px) && std::isfinite(v.py) && std::isfinite(v.pz);
+            maxY = std::max(maxY, v.py);
+        }
+        CHECK(finiteVertices);
+        CHECK(maxY > 0.2f && maxY < 4.0f);
+        if (cm.baseEditorId != "GuardRiverwoodImperial02")
+            continue;
+        checkedGuard = true;
+        bool whiterunCuirass = false, whiterunHelmet = false, whiterunSymbol = false, faceTint = false;
+        for (const NifShape &shape : cm.mesh.shapes) {
+            CHECK(shape.indexCount > 0 && shape.indexCount % 3u == 0);
+            CHECK(!shape.diffuseTexture.empty());
+            const std::string tex = lowerAscii(shape.diffuseTexture);
+            if (tex.find("stormcloakscuirasswhiterun.dds") != std::string::npos)
+                whiterunCuirass = true;
+            if (tex.find("stormcloakshelmwhiterun.dds") != std::string::npos)
+                whiterunHelmet = true;
+            if (tex.find("whiterunsymbol.dds") != std::string::npos)
+                whiterunSymbol = true;
+            if (tex.find("facetint") != std::string::npos && tex.find("000274ac.dds") != std::string::npos)
+                faceTint = true;
+        }
+        CHECK(whiterunCuirass);
+        CHECK(whiterunHelmet);
+        CHECK(whiterunSymbol);
+        CHECK(faceTint);
+    }
+    CHECK(checkedGuard);
 
     int texturedTerrainShapes = 0;
     int terrainShapesWithShaders = 0;
@@ -1004,6 +1202,259 @@ void TestLiveSkyrimRiverwood()
                 world.cell.gridX, world.cell.gridY, world.streamedCells.size(), ws);
 }
 
+void TestLiveSkyrimAi()
+{
+    const std::filesystem::path esmPath = FindSkyrimEsm();
+    if (esmPath.empty()) {
+        std::printf("Skyrim M19 AI smoke: skipped (no local Skyrim.esm found)\n");
+        return;
+    }
+    auto findByRef = [](const std::vector<NpcSnapshot> &list, const char *ref) -> const NpcSnapshot * {
+        for (const NpcSnapshot &npc : list) {
+            if (npc.refEditorId == ref)
+                return &npc;
+        }
+        return nullptr;
+    };
+    auto distSq = [](const Vec3 &a, const Vec3 &b) {
+        const float dx = a.x - b.x;
+        const float dy = a.y - b.y;
+        const float dz = a.z - b.z;
+        return dx * dx + dy * dy + dz * dz;
+    };
+
+    {
+        GameSession session;
+        std::string error;
+        const bool ok = session.Initialize(esmPath.u8string(), &error, "Riverwood");
+        CHECK(ok);
+        if (!ok) {
+            std::fprintf(stderr, "Skyrim M19 AI Riverwood error: %s\n", error.c_str());
+            return;
+        }
+        CHECK(session.IsNavMeshBaked());
+        for (const char *animKind :
+             {"skyrim:actors/character/character assets/skeleton.nif",
+              "skyrim:actors/character/character assets female/skeleton_female.nif"}) {
+            const CharacterAnimSet *animSet = session.World().FindCharacterAnimSet(animKind);
+            CHECK(animSet != nullptr);
+            if (animSet != nullptr) {
+                CHECK(animSet->hasIdle && animSet->hasWalk && animSet->hasAttack && animSet->hasDead);
+                auto countPoseChanges = [&](const anim::AnimationClip &clip, float t0, float t1) {
+                    std::vector<anim::Transform> a, b;
+                    if (!clip.Sample(animSet->skeleton, t0, a) || !clip.Sample(animSet->skeleton, t1, b))
+                        return 0;
+                    int changed = 0;
+                    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+                        const Quat qa = a[i].rotation, qb = b[i].rotation;
+                        const float dot = std::fabs(qa.x * qb.x + qa.y * qb.y + qa.z * qb.z + qa.w * qb.w);
+                        const float dt = std::fabs(a[i].translation.x - b[i].translation.x) +
+                                         std::fabs(a[i].translation.y - b[i].translation.y) +
+                                         std::fabs(a[i].translation.z - b[i].translation.z);
+                        if (1.0f - dot > 1.0e-6f || dt > 1.0e-4f)
+                            ++changed;
+                    }
+                    return changed;
+                };
+                CHECK(countPoseChanges(animSet->idle, 0.0f, animSet->idle.duration * 0.5f) >= 3);
+                CHECK(countPoseChanges(animSet->walk, 0.0f, animSet->walk.duration * 0.5f) >= 10);
+            }
+        }
+        session.SetGameHour(9.0f);
+        for (int i = 0; i < 3; ++i)
+            session.Update(1.0f / 60.0f);
+
+        bool allSkyrimSkinned = true;
+        bool checkedGuardSkin = false;
+        for (const CharacterModel &cm : session.World().characterModels) {
+            if (cm.skeletonKind.rfind("skyrim:", 0) != 0)
+                continue;
+            if (cm.mesh.vertices.empty() || cm.mesh.vertexSkin.size() != cm.mesh.vertices.size())
+                allSkyrimSkinned = false;
+            const CharacterAnimSet *modelSet = session.World().FindCharacterAnimSet(cm.skeletonKind);
+            if (modelSet == nullptr)
+                allSkyrimSkinned = false;
+            for (const NifVertexSkin &vs : cm.mesh.vertexSkin) {
+                const float weightSum = vs.weight[0] + vs.weight[1] + vs.weight[2] + vs.weight[3];
+                if (!(weightSum > 0.99f && weightSum < 1.01f))
+                    allSkyrimSkinned = false;
+                for (int k = 0; k < 4; ++k) {
+                    if (vs.weight[static_cast<size_t>(k)] > 0.0f &&
+                        (modelSet == nullptr || vs.bone[static_cast<size_t>(k)] >= modelSet->skeleton.bones.size()))
+                        allSkyrimSkinned = false;
+                }
+            }
+            if (cm.baseEditorId != "GuardRiverwoodImperial01")
+                continue;
+            const CharacterAnimSet *guardSet = session.World().FindCharacterAnimSet(cm.skeletonKind);
+            if (guardSet == nullptr || !guardSet->hasWalk)
+                continue;
+            checkedGuardSkin = true;
+            std::vector<anim::Transform> poseA, poseB;
+            std::vector<anim::Mat4> worldA, worldB, paletteA, paletteB;
+            CHECK(guardSet->walk.Sample(guardSet->skeleton, 0.0f, poseA));
+            CHECK(guardSet->walk.Sample(guardSet->skeleton, guardSet->walk.duration * 0.3f, poseB));
+            CHECK(guardSet->skeleton.EvaluatePalette(poseA, worldA, paletteA));
+            CHECK(guardSet->skeleton.EvaluatePalette(poseB, worldB, paletteB));
+            int movedVertices = 0;
+            for (size_t vi = 0; vi < cm.mesh.vertices.size(); ++vi) {
+                const NifVertex &v = cm.mesh.vertices[vi];
+                const NifVertexSkin &skin = cm.mesh.vertexSkin[vi];
+                Vec3 a{}, b{};
+                for (int k = 0; k < 4; ++k) {
+                    const float w = skin.weight[static_cast<size_t>(k)];
+                    if (!(w > 0.0f) || skin.bone[static_cast<size_t>(k)] >= paletteA.size())
+                        continue;
+                    const Vec3 qa = paletteA[skin.bone[static_cast<size_t>(k)]].TransformPoint({v.px, v.py, v.pz});
+                    const Vec3 qb = paletteB[skin.bone[static_cast<size_t>(k)]].TransformPoint({v.px, v.py, v.pz});
+                    a.x += qa.x * w; a.y += qa.y * w; a.z += qa.z * w;
+                    b.x += qb.x * w; b.y += qb.y * w; b.z += qb.z * w;
+                }
+                const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+                if (dx * dx + dy * dy + dz * dz > 0.0001f)
+                    ++movedVertices;
+            }
+            CHECK(movedVertices > 500);
+        }
+        CHECK(allSkyrimSkinned);
+        CHECK(checkedGuardSkin);
+
+        int imperialGuards = 0;
+        bool sonsGuard = false;
+        for (const NpcSnapshot &npc : session.Npcs()) {
+            if (npc.baseEditorId.rfind("GuardRiverwoodImperial", 0) == 0)
+                ++imperialGuards;
+            if (npc.baseEditorId.rfind("GuardRiverwoodSons", 0) == 0)
+                sonsGuard = true;
+        }
+        CHECK(imperialGuards == 3);
+        CHECK(!sonsGuard);
+
+        const char *guardRefs[] = {"GuardRiverwoodImperialRef1", "GuardRiverwoodImperialRef2",
+                                   "GuardRiverwoodImperialRef3"};
+        for (const char *ref : guardRefs) {
+            const NpcSnapshot *guard = findByRef(session.Npcs(), ref);
+            CHECK(guard != nullptr);
+            if (guard != nullptr) {
+                CHECK(!guard->disabled);
+                CHECK(guard->aiPackage == "CWPatrolAndGuardContestedHold");
+            }
+        }
+
+        struct ExpectedVillager {
+            const char *ref;
+            const char *package;
+        };
+        const ExpectedVillager villagers[] = {
+            {"EmbryRef", "Sandbox"},          {"HodREF", "SandboxWorking"},
+            {"FrodnarREF", "Sandbox"},        {"AlvorREF", "SandboxWorking"},
+            {"DortheREF", "Sandbox"},         {"SigridREF", "Travel"},
+            {"FaendalREF", "SandboxWorkingMultiLocation"}, {"HildeRef", "Sandbox"},
+        };
+        for (const ExpectedVillager &expected : villagers) {
+            const NpcSnapshot *npc = findByRef(session.Npcs(), expected.ref);
+            CHECK(npc != nullptr);
+            if (npc != nullptr) {
+                CHECK(!npc->disabled);
+                CHECK(npc->aiPackage == expected.package);
+            }
+        }
+
+        struct BeforePos {
+            const char *ref;
+            Vec3 pos{};
+            bool have = false;
+        };
+        BeforePos moved[] = {{"GuardRiverwoodImperialRef1"}, {"EmbryRef"}, {"HodREF"},
+                             {"FrodnarREF"},                  {"DortheREF"}, {"FaendalREF"}};
+        for (BeforePos &entry : moved) {
+            if (const NpcSnapshot *npc = findByRef(session.Npcs(), entry.ref)) {
+                entry.pos = npc->position;
+                entry.have = true;
+            }
+        }
+        for (int i = 0; i < 600; ++i)
+            session.Update(1.0f / 60.0f);
+        for (BeforePos &entry : moved) {
+            const NpcSnapshot *npc = findByRef(session.Npcs(), entry.ref);
+            CHECK(entry.have && npc != nullptr);
+            if (entry.have && npc != nullptr)
+                CHECK(distSq(entry.pos, npc->position) > 0.0625f);
+        }
+        int walkingAnimated = 0, idleAnimated = 0;
+        for (const CharacterInstance &ci : session.World().characterInstances) {
+            if (!ci.anim || ci.modelIndex >= session.World().characterModels.size())
+                continue;
+            const std::string &kind = session.World().characterModels[ci.modelIndex].skeletonKind;
+            if (kind.find("skyrim:actors/character/") == std::string::npos)
+                continue;
+            if (ci.anim->CurrentState() == anim::AnimStateMachine::Walk)
+                ++walkingAnimated;
+            else if (ci.anim->CurrentState() == anim::AnimStateMachine::Idle)
+                ++idleAnimated;
+        }
+        CHECK(walkingAnimated >= 5);
+        CHECK(idleAnimated >= 1);
+
+        // Gerdur is on a home break at 09:00 and returns to the sawmill at 09:30.
+        const NpcSnapshot *gerdur = findByRef(session.Npcs(), "GerdurREF");
+        CHECK(gerdur != nullptr && gerdur->disabled);
+        session.SetGameHour(9.6f);
+        for (int i = 0; i < 5; ++i)
+            session.Update(1.0f / 60.0f);
+        gerdur = findByRef(session.Npcs(), "GerdurREF");
+        CHECK(gerdur != nullptr && !gerdur->disabled && gerdur->aiPackage == "SandboxWorkingMultiLocation");
+
+        session.SetGameHour(22.5f);
+        for (int i = 0; i < 5; ++i)
+            session.Update(1.0f / 60.0f);
+        for (const ExpectedVillager &expected : villagers) {
+            const NpcSnapshot *npc = findByRef(session.Npcs(), expected.ref);
+            CHECK(npc != nullptr);
+            if (npc != nullptr)
+                CHECK(npc->disabled);
+        }
+        const NpcSnapshot *nightGuard = findByRef(session.Npcs(), "GuardRiverwoodImperialRef1");
+        CHECK(nightGuard != nullptr && !nightGuard->disabled);
+    }
+
+    {
+        GameSession inn;
+        std::string error;
+        const bool ok = inn.Initialize(esmPath.u8string(), &error, "RiverwoodSleepingGiantInn");
+        CHECK(ok);
+        if (!ok) {
+            std::fprintf(stderr, "Skyrim M19 AI inn error: %s\n", error.c_str());
+            return;
+        }
+        CHECK(inn.IsNavMeshBaked());
+        inn.SetGameHour(9.0f);
+        for (int i = 0; i < 3; ++i)
+            inn.Update(1.0f / 60.0f);
+        const NpcSnapshot *embry = findByRef(inn.Npcs(), "EmbryRef");
+        const NpcSnapshot *delphine = findByRef(inn.Npcs(), "DelphineREF");
+        const NpcSnapshot *orgnar = findByRef(inn.Npcs(), "OrgnarREF");
+        CHECK(embry != nullptr && embry->disabled);
+        CHECK(delphine != nullptr && !delphine->disabled && delphine->aiPackage == "SandboxAndKeepEyeOn");
+        CHECK(orgnar != nullptr && !orgnar->disabled && orgnar->aiPackage == "SandboxWorking");
+        const Vec3 delphineStart = delphine != nullptr ? delphine->position : Vec3{};
+        const Vec3 orgnarStart = orgnar != nullptr ? orgnar->position : Vec3{};
+        for (int i = 0; i < 600; ++i)
+            inn.Update(1.0f / 60.0f);
+        delphine = findByRef(inn.Npcs(), "DelphineREF");
+        orgnar = findByRef(inn.Npcs(), "OrgnarREF");
+        CHECK(delphine != nullptr && distSq(delphineStart, delphine->position) > 0.0625f);
+        CHECK(orgnar != nullptr && distSq(orgnarStart, orgnar->position) > 0.0625f);
+        inn.SetGameHour(22.5f);
+        for (int i = 0; i < 5; ++i)
+            inn.Update(1.0f / 60.0f);
+        embry = findByRef(inn.Npcs(), "EmbryRef");
+        CHECK(embry != nullptr && !embry->disabled && embry->aiPackage == "Sandbox");
+        std::printf("Skyrim M19 AI smoke: Riverwood guards=3 villagers=8 projected ped_home_night=1 "
+                    "inn_embry_hidden_day=1 inn_embry_sleep_night=1\n");
+    }
+}
+
 } // namespace
 
 int main()
@@ -1014,9 +1465,11 @@ int main()
     std::filesystem::create_directories(tempDir, ec);
 
     TestTes4LandParsingAndLaziness(tempDir);
+    TestSyntheticPackAndXesp();
     PhysicsWorld::InitializeJolt();
     TestTes4TerrainAndStreaming(tempDir);
     TestLiveSkyrimRiverwood();
+    TestLiveSkyrimAi();
     PhysicsWorld::ShutdownJolt();
 
     std::filesystem::remove_all(tempDir, ec);

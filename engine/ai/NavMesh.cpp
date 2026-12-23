@@ -94,7 +94,7 @@ bool NavMesh::Bake(const std::vector<Vec3> &vertices, const std::vector<uint32_t
         SetError(error, "navmesh bake needs vertices and a non-empty multiple of 3 indices");
         return false;
     }
-    if (vertices.size() > 500000 || indices.size() > 1500000) {
+    if (vertices.size() > 2000000 || indices.size() > 6000000) {
         SetError(error, "navmesh source geometry is too large");
         return false;
     }
@@ -180,8 +180,24 @@ bool NavMesh::Bake(const std::vector<Vec3> &vertices, const std::vector<uint32_t
     }
 
     std::vector<unsigned char> triAreas(indices.size() / 3u, 0);
-    rcMarkWalkableTriangles(&ctx, cfg.walkableSlopeAngle, verts3.data(), static_cast<int>(vertices.size()),
-                            tris3.data(), static_cast<int>(triAreas.size()), triAreas.data());
+    // NIF meshes are authored without face culling, so floor triangles may be wound either way.
+    // Mark both orientations by absolute normal Y instead of rcMarkWalkableTriangles' one-sided test.
+    const float minUpCosine = std::cos(cfg.walkableSlopeAngle * 3.14159265f / 180.0f);
+    for (size_t t = 0; t < triAreas.size(); ++t) {
+        const int i0 = tris3[t * 3u], i1 = tris3[t * 3u + 1u], i2 = tris3[t * 3u + 2u];
+        const float ax = verts3[size_t(i1) * 3u] - verts3[size_t(i0) * 3u];
+        const float ay = verts3[size_t(i1) * 3u + 1u] - verts3[size_t(i0) * 3u + 1u];
+        const float az = verts3[size_t(i1) * 3u + 2u] - verts3[size_t(i0) * 3u + 2u];
+        const float bx = verts3[size_t(i2) * 3u] - verts3[size_t(i0) * 3u];
+        const float by = verts3[size_t(i2) * 3u + 1u] - verts3[size_t(i0) * 3u + 1u];
+        const float bz = verts3[size_t(i2) * 3u + 2u] - verts3[size_t(i0) * 3u + 2u];
+        const float nx = ay * bz - az * by;
+        const float ny = az * bx - ax * bz;
+        const float nz = ax * by - ay * bx;
+        const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (len > 1.0e-8f && std::fabs(ny) / len >= minUpCosine)
+            triAreas[t] = RC_WALKABLE_AREA;
+    }
     if (!rcRasterizeTriangles(&ctx, verts3.data(), static_cast<int>(vertices.size()), tris3.data(), triAreas.data(),
                               static_cast<int>(triAreas.size()), *res.hf, cfg.walkableClimb)) {
         SetError(error, "Recast failed to rasterize triangles");

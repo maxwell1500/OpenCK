@@ -1,13 +1,17 @@
 #include "render/CharacterAssembly.hpp"
+#include "io/HkxReader.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
+#include <map>
 #include <set>
 #include <string>
 #include <unordered_set>
@@ -119,6 +123,24 @@ bool LoadPartModelIndex(GameWorld &world, const std::string &modelPath, size_t &
     world.partModels.push_back(std::move(nif));
     world.partModelCache[key] = outIndex;
     return true;
+}
+
+bool WorldFileExists(const GameWorld &world, const std::string &relPath)
+{
+    const std::string rel = NormalizeRel(relPath);
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(std::filesystem::u8path(world.manifest.dataDirPath + "/" + rel), ec))
+        return true;
+    std::vector<std::string> candidates{rel};
+    if (rel.rfind("textures/", 0) != 0 && rel.rfind("meshes/", 0) != 0)
+        candidates.push_back("textures/" + rel);
+    for (const BsaReader &archive : world.bsaArchives) {
+        for (const std::string &candidate : candidates) {
+            if (archive.Contains(candidate))
+                return true;
+        }
+    }
+    return false;
 }
 
 int32_t FindBoneIndexCI(const anim::Skeleton &skeleton, const std::string &name)
@@ -804,6 +826,706 @@ bool MergePartModel(GameWorld &world, const CharacterAnimSet &animSet, const std
     return true;
 }
 
+// ---- Skyrim SE (TES4/TES5) NPC assembly ---------------------------------------
+
+uint32_t HashFnv1a(const std::string &s)
+{
+    uint32_t hash = 2166136261u;
+    for (unsigned char c : s) {
+        hash ^= c;
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+uint32_t NextListRng(uint32_t &state)
+{
+    state = state * 1664525u + 1013904223u;
+    return state;
+}
+
+// Picks one entry from a TES5 LVLI/LVLN list (the entry itself may be a nested list).
+const EsmObject *PickSkyrimListEntry(const EsmPlugin &esm, const EsmObject &list, int level, uint32_t &rng)
+{
+    if (!list.leveledList.present || list.leveledList.items.empty())
+        return nullptr;
+    const int pcLevel = std::max(1, level);
+    const bool allLevels = (list.leveledList.flags & 0x1) != 0;
+    std::vector<const EsmLevelItem *> candidates;
+    if (allLevels) {
+        for (const EsmLevelItem &item : list.leveledList.items) {
+            if (item.level <= pcLevel)
+                candidates.push_back(&item);
+        }
+        if (candidates.empty()) {
+            for (const EsmLevelItem &item : list.leveledList.items)
+                candidates.push_back(&item);
+        }
+    } else {
+        int highest = -1;
+        for (const EsmLevelItem &item : list.leveledList.items) {
+            if (item.level <= pcLevel)
+                highest = std::max(highest, item.level);
+        }
+        for (const EsmLevelItem &item : list.leveledList.items) {
+            if (highest < 0 || (item.level <= pcLevel && item.level == highest))
+                candidates.push_back(&item);
+        }
+    }
+    if (candidates.empty())
+        return nullptr;
+    const EsmLevelItem *pick = candidates[NextListRng(rng) % candidates.size()];
+    return esm.FindObject(pick->formId);
+}
+
+// Expands an outfit item list: LVLI 0x4 ("Use All") yields every entry, otherwise one is picked.
+void ExpandSkyrimList(const EsmPlugin &esm, const EsmObject &obj, int level, uint32_t &rng, int depth,
+                      std::vector<const EsmObject *> &out)
+{
+    if (depth > 8)
+        return;
+    if (obj.type != "LVLI" && obj.type != "LVLN") {
+        out.push_back(&obj);
+        return;
+    }
+    if (!obj.leveledList.present)
+        return;
+    if ((obj.leveledList.flags & 0x4) == 0) {
+        const EsmObject *pick = PickSkyrimListEntry(esm, obj, level, rng);
+        if (pick == nullptr)
+            return;
+        ExpandSkyrimList(esm, *pick, level, rng, depth + 1, out);
+        return;
+    }
+    for (const EsmLevelItem &item : obj.leveledList.items) {
+        const EsmObject *entry = esm.FindObject(item.formId);
+        if (entry == nullptr)
+            continue;
+        if (entry->type == "LVLI" || entry->type == "LVLN")
+            ExpandSkyrimList(esm, *entry, level, rng, depth + 1, out);
+        else
+            out.push_back(entry);
+    }
+}
+
+// Resolves an NPC_ template that may be an LVLN chain down to a concrete actor base.
+const EsmObject *ResolveSkyrimTemplateActor(const EsmPlugin &esm, uint32_t formId, int level, uint32_t &rng)
+{
+    const EsmObject *obj = esm.FindObject(formId);
+    for (int depth = 0; depth < 8 && obj != nullptr; ++depth) {
+        if (obj->type != "LVLI" && obj->type != "LVLN")
+            return obj;
+        obj = PickSkyrimListEntry(esm, *obj, level, rng);
+    }
+    return nullptr;
+}
+
+bool SkyrimArmatureAppliesToRace(const EsmSkyrimArmature &arma, uint32_t raceFormId)
+{
+    constexpr uint32_t kDefaultRace = 0x00000019u;
+    if (arma.raceFormId == raceFormId)
+        return true;
+    for (uint32_t allowed : arma.raceFormIds) {
+        if (allowed == raceFormId)
+            return true;
+    }
+    return arma.raceFormId == kDefaultRace && arma.raceFormIds.empty();
+}
+
+std::string SkyrimArmatureModel(const EsmSkyrimArmature &arma, bool female)
+{
+    if (female && !arma.femaleModel.empty())
+        return arma.femaleModel;
+    if (!arma.maleModel.empty())
+        return arma.maleModel;
+    return arma.femaleModel;
+}
+
+void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape &shape,
+                       const anim::Skeleton &skeleton, const std::unordered_set<uint16_t> &hiddenBodyParts,
+                       const std::string &textureOverride)
+{
+    if (shape.indexCount == 0 || shape.indexCount % 3u != 0 || shape.vertexCount == 0)
+        return;
+    if (shape.firstVertex + shape.vertexCount > part.vertices.size())
+        return;
+    if (shape.firstIndex + shape.indexCount > part.indices.size())
+        return;
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;
+    if (shape.dismemberParts.empty()) {
+        ranges.push_back({0, shape.indexCount});
+    } else {
+        for (const NifShapePart &dismember : shape.dismemberParts) {
+            if (hiddenBodyParts.count(dismember.bodyPart) != 0)
+                continue;
+            if (dismember.firstIndex < shape.firstIndex)
+                continue;
+            const uint32_t offset = dismember.firstIndex - shape.firstIndex;
+            if (offset + dismember.indexCount > shape.indexCount)
+                continue;
+            if (dismember.indexCount > 0)
+                ranges.push_back({offset, dismember.indexCount});
+        }
+    }
+    if (ranges.empty())
+        return;
+    const uint32_t baseVertex = static_cast<uint32_t>(cm.mesh.vertices.size());
+    const NifShapeSkin *shapeSkin = nullptr;
+    if (shape.skinIndex >= 0 && static_cast<size_t>(shape.skinIndex) < part.shapeSkins.size())
+        shapeSkin = &part.shapeSkins[static_cast<size_t>(shape.skinIndex)];
+    int32_t rootBone = FindBoneIndexCI(skeleton, "NPC Root [Root]");
+    if (rootBone < 0)
+        rootBone = 0;
+    for (uint32_t vi = 0; vi < shape.vertexCount; ++vi) {
+        cm.mesh.vertices.push_back(part.vertices[shape.firstVertex + vi]);
+        NifVertexSkin vs;
+        vs.bone = {0, 0, 0, 0};
+        vs.weight = {0.0f, 0.0f, 0.0f, 0.0f};
+        float totalWeight = 0.0f;
+        if (shapeSkin != nullptr && vi < shapeSkin->boneIndices.size() && vi < shapeSkin->boneWeights.size()) {
+            for (int k = 0; k < 4; ++k) {
+                const float w = shapeSkin->boneWeights[vi][static_cast<size_t>(k)];
+                if (!(w > 0.0f) || !std::isfinite(w))
+                    continue;
+                const uint32_t localBone = shapeSkin->boneIndices[vi][static_cast<size_t>(k)];
+                std::string boneName;
+                if (localBone < shapeSkin->boneNames.size()) {
+                    boneName = shapeSkin->boneNames[localBone];
+                } else if (localBone < shapeSkin->bones.size()) {
+                    const uint32_t sb = shapeSkin->bones[localBone].skeletonBone;
+                    if (sb < part.skeleton.size())
+                        boneName = part.skeleton[sb].name;
+                }
+                if (boneName.empty())
+                    continue;
+                const int32_t boneIndex = FindBoneIndexCI(skeleton, boneName);
+                if (boneIndex < 0)
+                    continue;
+                int slot = -1;
+                for (int q = 0; q < 4; ++q) {
+                    if (vs.weight[static_cast<size_t>(q)] > 0.0f &&
+                        vs.bone[static_cast<size_t>(q)] == static_cast<uint32_t>(boneIndex)) {
+                        slot = q;
+                        break;
+                    }
+                }
+                if (slot < 0) {
+                    for (int q = 0; q < 4; ++q) {
+                        if (vs.weight[static_cast<size_t>(q)] <= 0.0f) {
+                            slot = q;
+                            break;
+                        }
+                    }
+                }
+                if (slot >= 0) {
+                    vs.bone[static_cast<size_t>(slot)] = static_cast<uint32_t>(boneIndex);
+                    vs.weight[static_cast<size_t>(slot)] += w;
+                    totalWeight += w;
+                }
+            }
+        }
+        if (totalWeight > 1.0e-8f) {
+            for (float &w : vs.weight)
+                w /= totalWeight;
+        } else {
+            vs.bone = {static_cast<uint32_t>(rootBone), 0, 0, 0};
+            vs.weight = {1.0f, 0.0f, 0.0f, 0.0f};
+        }
+        cm.mesh.vertexSkin.push_back(vs);
+    }
+    NifShape outShape;
+    outShape.name = shape.name;
+    outShape.diffuseTexture = textureOverride.empty() ? shape.diffuseTexture : textureOverride;
+    outShape.alphaTest = shape.alphaTest;
+    outShape.alphaThreshold = shape.alphaThreshold;
+    outShape.firstVertex = baseVertex;
+    outShape.vertexCount = shape.vertexCount;
+    outShape.firstIndex = static_cast<uint32_t>(cm.mesh.indices.size());
+    for (const auto &range : ranges) {
+        for (uint32_t k = 0; k < range.second; ++k) {
+            const uint32_t index = part.indices[shape.firstIndex + range.first + k];
+            if (index < shape.firstVertex || index - shape.firstVertex >= shape.vertexCount)
+                continue;
+            cm.mesh.indices.push_back(baseVertex + (index - shape.firstVertex));
+        }
+    }
+    outShape.indexCount = static_cast<uint32_t>(cm.mesh.indices.size()) - outShape.firstIndex;
+    if (outShape.indexCount == 0) {
+        cm.mesh.vertices.resize(baseVertex);
+        cm.mesh.vertexSkin.resize(baseVertex);
+        cm.mesh.indices.resize(outShape.firstIndex);
+        return;
+    }
+    cm.mesh.shapes.push_back(std::move(outShape));
+}
+
+void CollectSkyrimDismemberParts(const NifModel &part, std::unordered_set<uint16_t> &out)
+{
+    for (const NifShape &shape : part.shapes) {
+        for (const NifShapePart &dismember : shape.dismemberParts) {
+            if (dismember.bodyPart != 0)
+                out.insert(dismember.bodyPart);
+        }
+    }
+}
+
+long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase, std::string *error)
+{
+    const EsmPlugin &esm = world.esm;
+    uint32_t rng = HashFnv1a(LowerAscii(npcBase.editorId)) | 1u;
+    // Resolve template traits (ACBS template flags bit 0), through LVLN actor templates when needed.
+    const EsmObject *traits = &npcBase;
+    for (int depth = 0; depth < 8; ++depth) {
+        if (!traits->skyrimNpc.present || (traits->skyrimNpc.templateFlags & 0x1u) == 0 ||
+            traits->skyrimNpc.templateFormId == 0)
+            break;
+        const EsmObject *next = ResolveSkyrimTemplateActor(esm, traits->skyrimNpc.templateFormId,
+                                                           world.playerLevel, rng);
+        if (next == nullptr || next->type != "NPC_")
+            break;
+        traits = next;
+    }
+    if (traits == nullptr || !traits->skyrimNpc.present) {
+        if (error != nullptr)
+            *error = "missing Skyrim NPC appearance data";
+        return -1;
+    }
+    const EsmSkyrimNpc &npc = traits->skyrimNpc;
+    const bool female = npc.female;
+    const EsmObject *raceObj = esm.FindObject(npc.raceFormId);
+    if (raceObj == nullptr || raceObj->type != "RACE" || !raceObj->skyrimRace.present) {
+        if (error != nullptr)
+            *error = "missing Skyrim race for NPC '" + npcBase.editorId + "'";
+        return -1;
+    }
+    const uint32_t raceFormId = raceObj->formId;
+    const EsmSkyrimRace &race = raceObj->skyrimRace;
+    const std::string skeletonPath =
+        female && !race.femaleSkeleton.empty() ? race.femaleSkeleton : race.maleSkeleton;
+    if (skeletonPath.empty()) {
+        if (error != nullptr)
+            *error = "race '" + raceObj->editorId + "' has no skeleton";
+        return -1;
+    }
+    const std::string skeletonKind = "skyrim:" + LowerAscii(NormalizeRel(skeletonPath));
+    const CharacterAnimSet *animSet = EnsureCharacterAnimSet(world, skeletonKind);
+    if (animSet == nullptr || animSet->skeleton.bones.empty()) {
+        if (error != nullptr)
+            *error = "cannot load Skyrim skeleton '" + skeletonPath + "'";
+        return -1;
+    }
+
+    // Collect equipped armor addons: default outfit first, else worn inventory armor as a fallback.
+    std::vector<const EsmObject *> armos;
+    if (npc.outfitFormId != 0) {
+        const EsmObject *outfit = esm.FindObject(npc.outfitFormId);
+        if (outfit != nullptr && outfit->type == "OTFT") {
+            for (uint32_t itemFormId : outfit->skyrimItems) {
+                const EsmObject *item = esm.FindObject(itemFormId);
+                if (item != nullptr)
+                    ExpandSkyrimList(esm, *item, world.playerLevel, rng, 0, armos);
+            }
+        }
+    }
+    if (armos.empty()) {
+        for (const auto &entry : npc.items) {
+            if (entry.second <= 0)
+                continue;
+            const EsmObject *item = esm.FindObject(entry.first);
+            if (item != nullptr)
+                ExpandSkyrimList(esm, *item, world.playerLevel, rng, 0, armos);
+        }
+    }
+
+    struct SkyrimPart {
+        size_t partIndex = 0;
+        std::string modelPath;
+        std::string textureOverride;
+        std::string baseTexture;
+        std::vector<EsmSkyrimAltTexture> altTextures;
+    };
+    std::vector<SkyrimPart> armorParts;
+    std::unordered_set<uint32_t> usedArmatures;
+    std::vector<std::string> usedModelPaths;
+    std::string failure;
+
+    auto collectArmor = [&](const std::vector<const EsmObject *> &armorObjects, std::vector<SkyrimPart> &out) {
+        for (const EsmObject *armorObj : armorObjects) {
+            if (armorObj == nullptr || armorObj->type != "ARMO" || !armorObj->skyrimArmor.present)
+                continue;
+            for (uint32_t armaFormId : armorObj->skyrimArmor.armatures) {
+                const EsmObject *armaObj = esm.FindObject(armaFormId);
+                if (armaObj == nullptr || armaObj->type != "ARMA" || !armaObj->skyrimArmature.present)
+                    continue;
+                if (!SkyrimArmatureAppliesToRace(armaObj->skyrimArmature, raceFormId))
+                    continue;
+                const std::string modelPath = SkyrimArmatureModel(armaObj->skyrimArmature, female);
+                if (modelPath.empty())
+                    continue;
+                if (!usedArmatures.insert(armaFormId).second)
+                    continue;
+                size_t partIndex = 0;
+                if (!LoadPartModelIndex(world, modelPath, partIndex, failure)) {
+                    out.clear();
+                    return false;
+                }
+                SkyrimPart part;
+                part.partIndex = partIndex;
+                part.modelPath = modelPath;
+                const EsmSkyrimArmature &armature = armaObj->skyrimArmature;
+                part.altTextures = female ? armature.femaleAltTextures : armature.maleAltTextures;
+                const uint32_t baseTexId = female ? armature.femaleBaseTexture : armature.maleBaseTexture;
+                if (baseTexId != 0) {
+                    const auto texIt = esm.textureSetPaths.find(baseTexId);
+                    if (texIt != esm.textureSetPaths.end())
+                        part.baseTexture = texIt->second;
+                }
+                out.push_back(std::move(part));
+                usedModelPaths.push_back(modelPath);
+            }
+        }
+        return true;
+    };
+
+    auto armorShapeTexture = [&](const SkyrimPart &part, const NifShape &shape) {
+        if (!part.textureOverride.empty())
+            return part.textureOverride;
+        const std::string wanted = LowerAscii(shape.name);
+        for (const EsmSkyrimAltTexture &alt : part.altTextures) {
+            if (LowerAscii(alt.shapeName) != wanted)
+                continue;
+            const auto texIt = esm.textureSetPaths.find(alt.textureSetFormId);
+            if (texIt != esm.textureSetPaths.end() && !texIt->second.empty())
+                return texIt->second;
+        }
+        return part.baseTexture;
+    };
+
+    // Race skin (SkinNaked ARMO) supplies the base body, hands and feet.
+    std::vector<const EsmObject *> skinArmos;
+    const EsmObject *skinArmor = esm.FindObject(race.skinArmorFormId);
+    if (skinArmor != nullptr && skinArmor->type == "ARMO")
+        skinArmos.push_back(skinArmor);
+    std::vector<SkyrimPart> baseSkinParts;
+    if (!collectArmor(skinArmos, baseSkinParts)) {
+        if (error != nullptr)
+            *error = failure;
+        return -1;
+    }
+    if (!collectArmor(armos, armorParts)) {
+        if (error != nullptr)
+            *error = failure;
+        return -1;
+    }
+    if (baseSkinParts.empty() && armorParts.empty()) {
+        if (error != nullptr)
+            *error = "no Skyrim body or armor models for NPC '" + npcBase.editorId + "'";
+        return -1;
+    }
+
+    // Head parts: race defaults overridden by NPC PNAM list, keyed by HDPT part type.
+    std::map<uint32_t, uint32_t> headPartForms;
+    const std::vector<uint32_t> &defaultHeadParts = female ? race.femaleHeadParts : race.maleHeadParts;
+    for (uint32_t formId : defaultHeadParts) {
+        const EsmObject *hp = esm.FindObject(formId);
+        if (hp != nullptr && hp->type == "HDPT" && hp->skyrimHeadPart.present)
+            headPartForms[hp->skyrimHeadPart.partType] = formId;
+    }
+    for (uint32_t formId : npc.headParts) {
+        const EsmObject *hp = esm.FindObject(formId);
+        if (hp != nullptr && hp->type == "HDPT" && hp->skyrimHeadPart.present)
+            headPartForms[hp->skyrimHeadPart.partType] = formId;
+    }
+    std::string faceTexture;
+    const auto faceIt = esm.textureSetPaths.find(npc.faceTextureFormId);
+    if (faceIt != esm.textureSetPaths.end())
+        faceTexture = faceIt->second;
+
+    CharacterModel cm;
+    cm.key = "__character__:" + LowerAscii(npcBase.editorId);
+    cm.baseEditorId = npcBase.editorId;
+    cm.skeletonKind = skeletonKind;
+    cm.mesh.rootName = "SKYRIM_" + npcBase.editorId;
+
+    // Merge armor first so its dismember body parts hide the matching base body/head partitions.
+    std::unordered_set<uint16_t> claimedBodyParts;
+    for (const SkyrimPart &armorPart : armorParts) {
+        if (armorPart.partIndex >= world.partModels.size())
+            continue;
+        const NifModel &part = world.partModels[armorPart.partIndex];
+        std::unordered_set<uint16_t> hidden;
+        for (const NifShape &shape : part.shapes) {
+            for (const NifShapePart &dismember : shape.dismemberParts) {
+                if (dismember.bodyPart != 0 && claimedBodyParts.count(dismember.bodyPart) != 0)
+                    hidden.insert(dismember.bodyPart);
+            }
+        }
+        for (const NifShape &shape : part.shapes)
+            AppendSkyrimShape(cm, part, shape, animSet->skeleton, hidden, armorShapeTexture(armorPart, shape));
+        CollectSkyrimDismemberParts(part, claimedBodyParts);
+    }
+    for (const SkyrimPart &basePart : baseSkinParts) {
+        if (basePart.partIndex >= world.partModels.size())
+            continue;
+        const NifModel &part = world.partModels[basePart.partIndex];
+        for (const NifShape &shape : part.shapes)
+            AppendSkyrimShape(cm, part, shape, animSet->skeleton, claimedBodyParts, armorShapeTexture(basePart, shape));
+    }
+    bool faceGenLoaded = false;
+    {
+        char faceFile[32];
+        std::snprintf(faceFile, sizeof(faceFile), "%08x", traits->formId);
+        const std::string faceRel = "meshes/actors/character/facegendata/facegeom/skyrim.esm/" +
+                                    std::string(faceFile) + ".nif";
+        size_t facePartIndex = 0;
+        std::string faceFailure;
+        if (LoadPartModelIndex(world, faceRel, facePartIndex, faceFailure) &&
+            facePartIndex < world.partModels.size()) {
+            const NifModel &facePart = world.partModels[facePartIndex];
+            if (!facePart.shapes.empty()) {
+                const size_t shapesBefore = cm.mesh.shapes.size();
+                auto isHeadShape = [](const NifShape &shape) {
+                    const std::string name = LowerAscii(shape.name);
+                    const std::string tex = LowerAscii(shape.diffuseTexture);
+                    const bool namedHead = name.find("head") != std::string::npos || tex.find("head") != std::string::npos;
+                    const bool otherPart = name.find("brow") != std::string::npos || name.find("beard") != std::string::npos ||
+                                           name.find("hair") != std::string::npos || name.find("eye") != std::string::npos ||
+                                           name.find("mouth") != std::string::npos || tex.find("brow") != std::string::npos ||
+                                           tex.find("beard") != std::string::npos || tex.find("hair") != std::string::npos ||
+                                           tex.find("eye") != std::string::npos || tex.find("mouth") != std::string::npos;
+                    return namedHead && !otherPart;
+                };
+                int headShape = -1;
+                size_t largestShape = 0;
+                for (size_t i = 0; i < facePart.shapes.size(); ++i) {
+                    const uint32_t verts = facePart.shapes[i].vertexCount;
+                    if (verts > facePart.shapes[largestShape].vertexCount)
+                        largestShape = i;
+                    if (isHeadShape(facePart.shapes[i]) &&
+                        (headShape < 0 || verts > facePart.shapes[static_cast<size_t>(headShape)].vertexCount))
+                        headShape = static_cast<int>(i);
+                }
+                if (headShape < 0)
+                    headShape = static_cast<int>(largestShape);
+                const std::string tintRel =
+                    "textures/actors/character/facegendata/facetint/skyrim.esm/" + std::string(faceFile) + ".dds";
+                const bool hasTint = WorldFileExists(world, tintRel);
+                for (size_t i = 0; i < facePart.shapes.size(); ++i) {
+                    const std::string overrideTexture =
+                        (static_cast<int>(i) == headShape && hasTint) ? tintRel : std::string();
+                    AppendSkyrimShape(cm, facePart, facePart.shapes[i], animSet->skeleton, claimedBodyParts,
+                                       overrideTexture);
+                }
+                usedModelPaths.push_back(faceRel);
+                faceGenLoaded = cm.mesh.shapes.size() > shapesBefore;
+            }
+        }
+    }
+    for (const auto &entry : headPartForms) {
+        if (faceGenLoaded)
+            break;
+        const EsmObject *hp = esm.FindObject(entry.second);
+        if (hp == nullptr || hp->modelPath.empty())
+            continue;
+        size_t partIndex = 0;
+        if (!LoadPartModelIndex(world, hp->modelPath, partIndex, failure)) {
+            if (error != nullptr)
+                *error = failure;
+            return -1;
+        }
+        if (partIndex >= world.partModels.size())
+            continue;
+        std::string textureOverride;
+        if (entry.first == 1) { // head mesh: NPC face tint texture set
+            textureOverride = faceTexture;
+            if (textureOverride.empty() && hp->skyrimHeadPart.extraFormId != 0) {
+                const auto extraIt = esm.textureSetPaths.find(hp->skyrimHeadPart.extraFormId);
+                if (extraIt != esm.textureSetPaths.end())
+                    textureOverride = extraIt->second;
+            }
+        }
+        const NifModel &part = world.partModels[partIndex];
+        for (const NifShape &shape : part.shapes)
+            AppendSkyrimShape(cm, part, shape, animSet->skeleton, claimedBodyParts, textureOverride);
+        usedModelPaths.push_back(hp->modelPath);
+    }
+    if (cm.mesh.vertices.empty() || cm.mesh.indices.empty() || cm.mesh.shapes.empty()) {
+        if (error != nullptr)
+            *error = "Skyrim character assembly produced no geometry for '" + npcBase.editorId + "'";
+        return -1;
+    }
+    cm.mesh.vertexCount = static_cast<uint32_t>(cm.mesh.vertices.size());
+    cm.mesh.triangleCount = static_cast<uint32_t>(cm.mesh.indices.size() / 3u);
+    cm.mesh.shapeCount = static_cast<uint32_t>(cm.mesh.shapes.size());
+    cm.mesh.nifVersion = 0x14020007u;
+    cm.mesh.bsVersion = 100u;
+    // Keep the part-model cache entries used by this character alive across streaming prunes.
+    std::set<std::string> usedPartKeys;
+    for (const std::string &path : usedModelPaths) {
+        const std::string key = LowerAscii(NormalizeRel(path));
+        if (world.partModelCache.count(key) != 0)
+            usedPartKeys.insert(key);
+    }
+    cm.partModels.assign(usedPartKeys.begin(), usedPartKeys.end());
+    const size_t index = world.characterModels.size();
+    world.characterModels.push_back(std::move(cm));
+    world.characterModelCache[LowerAscii(npcBase.editorId)] = index;
+    return static_cast<long long>(index);
+}
+
+bool LoadSkyrimHkxSkeleton(const GameWorld &world, const std::string &nifRel, HkxSkeleton &out)
+{
+    std::string rel = NormalizeRel(nifRel);
+    const size_t slash = rel.find_last_of('/');
+    const size_t dot = rel.find_last_of('.');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
+        rel.erase(dot);
+    rel += ".hkx";
+    std::vector<uint8_t> bytes;
+    std::string error;
+    if (!LoadBytesFromWorld(world, rel, bytes, error))
+        return false;
+    return HkxReader::ParseSkeleton(bytes.data(), bytes.size(), out, &error);
+}
+
+bool BuildSkyrimClipFromHkx(const GameWorld &world, const std::string &relPath, const anim::Skeleton &skeleton,
+                             const HkxSkeleton &hkxSkeleton, const std::string &name, bool loop,
+                             anim::AnimationClip &out)
+{
+    std::vector<uint8_t> bytes;
+    std::string error;
+    if (!LoadBytesFromWorld(world, relPath, bytes, error))
+        return false;
+    HkxAnimation hkx;
+    if (!HkxReader::ParseAnimation(bytes.data(), bytes.size(), hkx, &error))
+        return false;
+    if (!(hkx.duration > 0.0f) || hkx.numFrames < 2 || hkx.numTracks <= 0 ||
+        static_cast<size_t>(hkx.numTracks) > hkx.tracks.size())
+        return false;
+    anim::AnimationClip clip;
+    clip.name = name;
+    clip.loop = loop;
+    clip.duration = hkx.duration;
+    const int32_t frames = hkx.numFrames;
+    const float frameStep = hkx.duration / static_cast<float>(frames - 1);
+    clip.tracks.reserve(static_cast<size_t>(hkx.numTracks));
+    for (int32_t trackIdx = 0; trackIdx < hkx.numTracks; ++trackIdx) {
+        int32_t hkxBone = trackIdx;
+        if (!hkx.trackToBone.empty()) {
+            if (trackIdx >= static_cast<int32_t>(hkx.trackToBone.size()))
+                continue;
+            hkxBone = hkx.trackToBone[static_cast<size_t>(trackIdx)];
+        }
+        if (hkxBone < 0 || static_cast<size_t>(hkxBone) >= hkxSkeleton.bones.size())
+            continue;
+        const int32_t boneIndex = FindBoneIndexCI(skeleton, hkxSkeleton.bones[static_cast<size_t>(hkxBone)]);
+        if (boneIndex < 0)
+            continue;
+        const HkxAnimationTrack &src = hkx.tracks[static_cast<size_t>(trackIdx)];
+        if (src.translations.size() != size_t(frames) * 3u || src.rotations.size() != size_t(frames) * 4u ||
+            src.scales.size() != size_t(frames) * 3u)
+            continue;
+        anim::BoneTrack dst;
+        dst.boneIndex = boneIndex;
+        dst.translation.reserve(static_cast<size_t>(frames));
+        dst.rotation.reserve(static_cast<size_t>(frames));
+        bool scaleAnimated = false;
+        for (int32_t f = 0; f < frames && !scaleAnimated; ++f) {
+            const float *s = &src.scales[static_cast<size_t>(f) * 3u];
+            if (std::fabs(s[0] - 1.0f) > 1.0e-4f || std::fabs(s[1] - 1.0f) > 1.0e-4f ||
+                std::fabs(s[2] - 1.0f) > 1.0e-4f)
+                scaleAnimated = true;
+        }
+        if (scaleAnimated) {
+            dst.scale.reserve(static_cast<size_t>(frames));
+            for (int32_t f = 0; f < frames; ++f) {
+                const float t = f == frames - 1 ? hkx.duration : static_cast<float>(f) * frameStep;
+                const float *s = &src.scales[static_cast<size_t>(f) * 3u];
+                anim::ScaleKey key;
+                key.time = t;
+                key.value = {s[0], s[2], s[1]};
+                dst.scale.push_back(key);
+            }
+        }
+        Quat previous{0.0f, 0.0f, 0.0f, 1.0f};
+        for (int32_t f = 0; f < frames; ++f) {
+            const float t = f == frames - 1 ? hkx.duration : static_cast<float>(f) * frameStep;
+            const float *tr = &src.translations[static_cast<size_t>(f) * 3u];
+            anim::TranslationKey tk;
+            tk.time = t;
+            tk.value = {tr[0] * kNifGameUnitToMeters, tr[2] * kNifGameUnitToMeters,
+                        -tr[1] * kNifGameUnitToMeters};
+            dst.translation.push_back(tk);
+            const float *rq = &src.rotations[static_cast<size_t>(f) * 4u];
+            Quat q = anim::NormalizeQuat(Quat{rq[0], rq[2], -rq[1], rq[3]});
+            if (f > 0 && q.x * previous.x + q.y * previous.y + q.z * previous.z + q.w * previous.w < 0.0f)
+                q = {-q.x, -q.y, -q.z, -q.w};
+            previous = q;
+            anim::RotationKey rk;
+            rk.time = t;
+            rk.value = q;
+            dst.rotation.push_back(rk);
+        }
+        if (!dst.translation.empty() || !dst.rotation.empty() || !dst.scale.empty())
+            clip.tracks.push_back(std::move(dst));
+    }
+    if (clip.tracks.empty())
+        return false;
+    out = std::move(clip);
+    return true;
+}
+
+void FillSkyrimClips(GameWorld &world, const std::string &skeletonRel, CharacterAnimSet &set)
+{
+    HkxSkeleton hkxSkeleton;
+    if (!LoadSkyrimHkxSkeleton(world, skeletonRel, hkxSkeleton))
+        return;
+    const std::string lowerRel = LowerAscii(NormalizeRel(skeletonRel));
+    bool humanoid = false;
+    std::string animBase;
+    if (lowerRel.rfind("actors/character/character assets", 0) == 0) {
+        humanoid = true;
+        const bool female = lowerRel.find("skeleton_female") != std::string::npos;
+        animBase = std::string("actors/character/animations/") + (female ? "female/" : "male/");
+    } else {
+        size_t pos = lowerRel.find("/character assets");
+        if (pos == std::string::npos)
+            pos = lowerRel.find("/characterassets");
+        if (pos != std::string::npos)
+            animBase = lowerRel.substr(0, pos) + "/animations/";
+    }
+    auto tryLoad = [&](std::initializer_list<std::string> candidates, const char *clipName, bool loop,
+                       anim::AnimationClip &clip, bool &hasClip) {
+        for (const std::string &candidate : candidates) {
+            if (candidate.empty())
+                continue;
+            if (BuildSkyrimClipFromHkx(world, candidate, set.skeleton, hkxSkeleton, clipName, loop, clip)) {
+                hasClip = true;
+                return;
+            }
+        }
+    };
+    if (humanoid) {
+        tryLoad({animBase + "mt_idle.hkx", "actors/character/animations/idle.hkx"},
+                anim::AnimStateMachine::Idle, true, set.idle, set.hasIdle);
+        tryLoad({animBase + "mt_walkforward.hkx", "actors/character/animations/walkforward.hkx"},
+                anim::AnimStateMachine::Walk, true, set.walk, set.hasWalk);
+        tryLoad({"actors/character/animations/1hm_attackright.hkx"}, anim::AnimStateMachine::Attack, false,
+                set.attack, set.hasAttack);
+        tryLoad({"actors/character/animations/deathanimationa.hkx"}, anim::AnimStateMachine::Dead, false,
+                set.dead, set.hasDead);
+    } else if (!animBase.empty()) {
+        tryLoad({animBase + "mt_idle.hkx", animBase + "idle.hkx"}, anim::AnimStateMachine::Idle, true, set.idle,
+                set.hasIdle);
+        tryLoad({animBase + "walkforward.hkx", animBase + "mt_walkforward.hkx"}, anim::AnimStateMachine::Walk,
+                true, set.walk, set.hasWalk);
+        tryLoad({animBase + "attack1.hkx", animBase + "mt_attack1.hkx"}, anim::AnimStateMachine::Attack, false,
+                set.attack, set.hasAttack);
+        tryLoad({animBase + "death.hkx", animBase + "deathpose.hkx"}, anim::AnimStateMachine::Dead, false, set.dead,
+                set.hasDead);
+    }
+}
+
 } // namespace
 
 // ---- Public API ---------------------------------------------------------------
@@ -814,6 +1536,22 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
     const auto existing = world.characterAnimSets.find(kind);
     if (existing != world.characterAnimSets.end())
         return &existing->second;
+
+    if (kind.rfind("skyrim:", 0) == 0) {
+        CharacterAnimSet set;
+        set.kind = kind;
+        std::vector<uint8_t> bytes;
+        std::string err;
+        if (LoadBytesFromWorld(world, kind.substr(7), bytes, err)) {
+            NifModel skelNif;
+            if (NifReader::ParseSseSkeleton(bytes.data(), bytes.size(), skelNif.skeleton, err))
+                BuildSkeletonFromNif(skelNif, set.skeleton, &err);
+        }
+        if (!set.skeleton.bones.empty())
+            FillSkyrimClips(world, kind.substr(7), set);
+        const auto inserted = world.characterAnimSets.emplace(kind, std::move(set));
+        return &inserted.first->second;
+    }
 
     if (kind == "male" || kind == "female") {
         anim::Skeleton skeleton;
@@ -1020,6 +1758,8 @@ long long EnsureCharacterModel(GameWorld &world, const EsmObject &npcBase, std::
     const auto cacheIt = world.characterModelCache.find(cacheKey);
     if (cacheIt != world.characterModelCache.end() && cacheIt->second < world.characterModels.size())
         return static_cast<long long>(cacheIt->second);
+    if (world.esm.format == EsmPlugin::Tes4Tes5)
+        return EnsureSkyrimCharacterModel(world, npcBase, error);
 
     const bool female = npcBase.female;
     const std::string skeletonKind = IsBeastRace(npcBase.raceEditorId) ? "beast" : (female ? "female" : "male");

@@ -356,10 +356,14 @@ bool IsNifNodeType(const std::string &type)
 
 bool IsNifSseShapeType(const std::string &type)
 {
-    return type == "BSTriShape" || type == "BSSubIndexTriShape" || type == "BSMeshLODTriShape";
+    return type == "BSTriShape" || type == "BSSubIndexTriShape" || type == "BSMeshLODTriShape" ||
+           type == "BSDynamicTriShape";
 }
 
-bool IsNifShapeType(const std::string &type) { return type == "NiTriShape" || IsNifSseShapeType(type); }
+bool IsNifShapeType(const std::string &type)
+{
+    return type == "NiTriShape" || type == "BSLODTriShape" || IsNifSseShapeType(type);
+}
 
 struct NodeHeader {
     std::string name;
@@ -368,6 +372,8 @@ struct NodeHeader {
     float rotation[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     float scale = 1.0f;
     int32_t collisionObject = -1;
+    bool alphaTest = true;
+    float alphaThreshold = 0.33f;
 };
 
 bool ReadObjectPrefix(Cursor &c, const Header &h, NodeHeader &out, std::string &error)
@@ -425,6 +431,13 @@ struct ParsedShapeData {
     std::vector<float> colors;    // 4 * vertexCount
     std::vector<float> uvs;       // 2 * vertexCount
     std::vector<uint32_t> indices;
+    bool preSkinned = false;   // positions/normals are already in model game space
+    bool hasBindXform = false; // skinned bind-pose transform replaces the shape node transform
+    Xform bindXform;
+    std::vector<NifShapePart> parts; // dismember partition ranges, firstIndex relative to indices
+    std::vector<std::string> skinBoneNames; // SSE skin bones (parallel to skinBones slot indices)
+    std::vector<std::array<uint16_t, 4>> skinBones;
+    std::vector<std::array<float, 4>> skinWeights;
 };
 
 bool ParseTriShapeData(const Block &block, ParsedShapeData &out, std::string &error)
@@ -684,6 +697,23 @@ Quat EngineQuatFromGame(Quat q)
     return {r.x / len, r.y / len, r.z / len, r.w / len};
 }
 
+Quat MultiplyQuat(Quat a, Quat b)
+{
+    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+            a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+
+Vec3 RotateByQuat(Quat q, Vec3 v)
+{
+    const Vec3 u{q.x, q.y, q.z};
+    const Vec3 uv{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
+    const Vec3 uuv{u.y * uv.z - u.z * uv.y, u.z * uv.x - u.x * uv.z, u.x * uv.y - u.y * uv.x};
+    return {v.x + 2.0f * (q.w * uv.x + uuv.x), v.y + 2.0f * (q.w * uv.y + uuv.y),
+            v.z + 2.0f * (q.w * uv.z + uuv.z)};
+}
+
 Quat GameQuatFromMatrix(const float m[9])
 {
     const float r00 = m[0], r01 = m[1], r02 = m[2];
@@ -755,18 +785,47 @@ void ConvertBhkToEngine(BhkBodyDesc &body)
     }
 }
 
+// bhkCollisionObject hangs off a NiAVObject and inherits that node's world transform.
+void ApplyCollisionOwnerXform(const Xform &node, BhkBodyDesc &body)
+{
+    const float sx = std::sqrt(node.m[0][0] * node.m[0][0] + node.m[1][0] * node.m[1][0] +
+                               node.m[2][0] * node.m[2][0]);
+    if (!std::isfinite(sx) || sx <= 1.0e-8f)
+        return;
+    float rot[9];
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            rot[r * 3 + c] = node.m[r][c] / sx;
+    const Quat nodeRotation = EngineQuatFromGame(GameQuatFromMatrix(rot));
+    const Vec3 nodePosition = GameToEnginePoint(node.t[0], node.t[1], node.t[2]);
+    const Vec3 local = RotateByQuat(nodeRotation, {body.position.x * sx, body.position.y * sx, body.position.z * sx});
+    body.position = {nodePosition.x + local.x, nodePosition.y + local.y, nodePosition.z + local.z};
+    body.rotation = MultiplyQuat(nodeRotation, body.rotation);
+    if (sx == 1.0f)
+        return;
+    BhkShapeDesc &s = body.shape;
+    s.radius *= sx;
+    s.halfExtents = {s.halfExtents.x * sx, s.halfExtents.y * sx, s.halfExtents.z * sx};
+    s.pointA = {s.pointA.x * sx, s.pointA.y * sx, s.pointA.z * sx};
+    s.pointB = {s.pointB.x * sx, s.pointB.y * sx, s.pointB.z * sx};
+    for (Vec3 &p : s.points)
+        p = {p.x * sx, p.y * sx, p.z * sx};
+}
+
 struct BuildContext {
     const Header &h;
     NifModel &model;
     std::vector<uint8_t> state;
     int32_t collisionRef = -1;
+    Xform collisionXform;
     Xform identity;
 };
 
 bool AppendParsedShape(BuildContext &ctx, const NodeHeader &shape, const ParsedShapeData &data,
                        const std::string &diffuse, const Xform &parent, std::string &error)
 {
-    const Xform world = MulXform(parent, LocalXform(shape));
+    const Xform world =
+        data.preSkinned ? Xform{} : (data.hasBindXform ? data.bindXform : MulXform(parent, LocalXform(shape)));
     float normalM[3][3];
     if (!NormalMatrix(world, normalM)) {
         for (int r = 0; r < 3; ++r)
@@ -844,10 +903,34 @@ bool AppendParsedShape(BuildContext &ctx, const NodeHeader &shape, const ParsedS
     NifShape outShape;
     outShape.name = shape.name;
     outShape.diffuseTexture = diffuse;
+    outShape.alphaTest = shape.alphaTest;
+    outShape.alphaThreshold = shape.alphaThreshold;
+    outShape.firstVertex = baseVertex;
+    outShape.vertexCount = data.vertexCount;
     outShape.firstIndex = static_cast<uint32_t>(ctx.model.indices.size());
+    for (const NifShapePart &part : data.parts) {
+        NifShapePart shifted;
+        shifted.bodyPart = part.bodyPart;
+        shifted.firstIndex = outShape.firstIndex + part.firstIndex;
+        shifted.indexCount = part.indexCount;
+        outShape.dismemberParts.push_back(shifted);
+    }
     for (uint32_t idx : data.indices)
         ctx.model.indices.push_back(baseVertex + idx);
     outShape.indexCount = static_cast<uint32_t>(data.indices.size());
+    if (!data.skinBoneNames.empty() && data.skinBones.size() == data.vertexCount &&
+        data.skinWeights.size() == data.vertexCount) {
+        NifShapeSkin skin;
+        skin.boneNames = data.skinBoneNames;
+        skin.boneIndices.resize(data.skinBones.size());
+        for (size_t i = 0; i < data.skinBones.size(); ++i) {
+            for (size_t k = 0; k < 4; ++k)
+                skin.boneIndices[i][k] = data.skinBones[i][k];
+        }
+        skin.boneWeights = data.skinWeights;
+        outShape.skinIndex = static_cast<int32_t>(ctx.model.shapeSkins.size());
+        ctx.model.shapeSkins.push_back(std::move(skin));
+    }
     ctx.model.shapes.push_back(std::move(outShape));
     ctx.model.shapeCount += 1;
     ctx.model.vertexCount += data.vertexCount;
@@ -856,20 +939,25 @@ bool AppendParsedShape(BuildContext &ctx, const NodeHeader &shape, const ParsedS
 }
 
 bool ParseSseVertexData(const uint8_t *buffer, size_t bufferSize, uint64_t desc, uint32_t stride,
-                        uint32_t numVertices, ParsedShapeData &data, const char *what, std::string &error)
+                        uint32_t numVertices, ParsedShapeData &data, const char *what, std::string &error,
+                        const std::vector<float> *dynamicPositions = nullptr)
 {
     if (stride < 16u)
         return Fail(error, std::string(what) + " vertex stride is too small");
     const uint32_t attrs = uint32_t((desc >> 44) & 0xFFFu);
-    if ((attrs & 0x1u) == 0)
+    const bool hasVertex = (attrs & 0x1u) != 0;
+    if (dynamicPositions == nullptr && !hasVertex)
         return Fail(error, std::string(what) + " has no position attribute");
+    if (dynamicPositions != nullptr && dynamicPositions->size() < size_t(numVertices) * 4u)
+        return Fail(error, std::string(what) + " dynamic position count mismatch");
     const uint64_t vertexBytes = uint64_t(numVertices) * stride;
     if (vertexBytes > bufferSize)
         return Fail(error, "truncated " + std::string(what) + " vertex data");
     const uint32_t uvOff = uint32_t((desc >> 8) & 0xFu) * 4u;
     const uint32_t normOff = uint32_t((desc >> 16) & 0xFu) * 4u;
     const uint32_t colorOff = uint32_t((desc >> 24) & 0xFu) * 4u;
-    const bool hasUv = (attrs & 0x2u) != 0 && uvOff > 0 && uvOff + 4u <= stride;
+    const bool hasUv = (attrs & 0x2u) != 0 && ((dynamicPositions != nullptr) ? (uvOff + 4u <= stride)
+                                                                             : (uvOff > 0 && uvOff + 4u <= stride));
     const bool hasNormal = (attrs & 0x8u) != 0 && normOff > 0 && normOff + 4u <= stride;
     const bool hasColor = (attrs & 0x20u) != 0 && colorOff > 0 && colorOff + 4u <= stride;
 
@@ -882,9 +970,15 @@ bool ParseSseVertexData(const uint8_t *buffer, size_t bufferSize, uint64_t desc,
         const uint8_t *v = buffer + size_t(i) * stride;
         // bsVersion 100 stores full-precision float positions; UVs are half floats.
         float px = 0.0f, py = 0.0f, pz = 0.0f;
-        std::memcpy(&px, v, 4);
-        std::memcpy(&py, v + 4, 4);
-        std::memcpy(&pz, v + 8, 4);
+        if (dynamicPositions != nullptr) {
+            px = (*dynamicPositions)[size_t(i) * 4u];
+            py = (*dynamicPositions)[size_t(i) * 4u + 1u];
+            pz = (*dynamicPositions)[size_t(i) * 4u + 2u];
+        } else {
+            std::memcpy(&px, v, 4);
+            std::memcpy(&py, v + 4, 4);
+            std::memcpy(&pz, v + 8, 4);
+        }
         if (!Finite(px) || !Finite(py) || !Finite(pz))
             return Fail(error, std::string(what) + " has a non-finite vertex position");
         data.positions[size_t(i) * 3u] = px;
@@ -919,12 +1013,162 @@ bool ParseSseVertexData(const uint8_t *buffer, size_t bufferSize, uint64_t desc,
     return true;
 }
 
-bool ParseSseSkinPartition(BuildContext &ctx, int32_t skinRef, ParsedShapeData &out, std::string &error)
+bool ReadNiTransform(Cursor &c, Xform &out)
+{
+    Xform x;
+    for (int r = 0; r < 3; ++r) {
+        for (int col = 0; col < 3; ++col)
+            x.m[r][col] = c.F32();
+    }
+    x.t[0] = c.F32();
+    x.t[1] = c.F32();
+    x.t[2] = c.F32();
+    const float scale = c.F32();
+    if (!c.ok || !std::isfinite(scale) || scale <= 0.0f)
+        return false;
+    for (int r = 0; r < 3; ++r) {
+        if (!std::isfinite(x.t[r]))
+            return false;
+        for (int col = 0; col < 3; ++col) {
+            x.m[r][col] *= scale;
+            if (!std::isfinite(x.m[r][col]))
+                return false;
+        }
+    }
+    out = x;
+    return true;
+}
+
+bool SearchSseNodeWorld(const Header &h, uint32_t blockIndex, const Xform &parent, uint32_t target, int depth,
+                        std::vector<uint8_t> &visited, Xform &outWorld)
+{
+    if (depth > 64 || blockIndex >= h.blocks.size() || visited[blockIndex] != 0)
+        return false;
+    const Block &block = h.blocks[blockIndex];
+    if (!IsNifNodeType(block.type))
+        return false;
+    visited[blockIndex] = 1;
+    Cursor c(block.data, block.size);
+    NodeHeader node;
+    std::string ignored;
+    if (!ReadObjectPrefix(c, h, node, ignored))
+        return false;
+    const Xform world = MulXform(parent, LocalXform(node));
+    if (blockIndex == target) {
+        outWorld = world;
+        return true;
+    }
+    const uint32_t numChildren = c.U32();
+    if (!c.ok || numChildren > 100000u || !c.Has(size_t(numChildren) * 4u))
+        return false;
+    for (uint32_t i = 0; i < numChildren; ++i) {
+        const int32_t child = c.I32();
+        if (child < 0)
+            continue;
+        if (SearchSseNodeWorld(h, static_cast<uint32_t>(child), world, target, depth + 1, visited, outWorld))
+            return true;
+    }
+    return false;
+}
+
+struct SseSkinBoneXform {
+    Xform xform;
+    float normalM[3][3] = {};
+    bool valid = false;
+};
+
+// Resolves each skin bone's bind-pose matrix (shapeWorld * skinRoot * boneWorld * boneData).
+bool CollectSseSkinBoneXforms(const BuildContext &ctx, const Block &skin, const Xform &shapeWorld,
+                              std::vector<SseSkinBoneXform> &outBones,
+                              std::vector<std::string> *outNames = nullptr)
+{
+    outBones.clear();
+    if (outNames != nullptr)
+        outNames->clear();
+    Cursor sc(skin.data, skin.size);
+    const int32_t skinDataRef = sc.I32();
+    sc.I32(); // partition
+    sc.I32(); // skeleton root
+    const uint32_t numBones = sc.U32();
+    if (!sc.ok || numBones == 0 || numBones > 100000u || !sc.Has(size_t(numBones) * 4u))
+        return false;
+    std::vector<int32_t> boneNodes(numBones);
+    for (int32_t &node : boneNodes)
+        node = sc.I32();
+    if (!sc.ok || skinDataRef < 0 || static_cast<size_t>(skinDataRef) >= ctx.h.blocks.size())
+        return false;
+    const Block &skinData = ctx.h.blocks[static_cast<size_t>(skinDataRef)];
+    if (skinData.type != "NiSkinData")
+        return false;
+    Cursor dc(skinData.data, skinData.size);
+    Xform skinRoot;
+    if (!ReadNiTransform(dc, skinRoot))
+        return false;
+    const uint32_t dataBones = dc.U32();
+    const uint8_t hasWeights = dc.U8();
+    if (!dc.ok || dataBones == 0)
+        return false;
+    outBones.resize(numBones);
+    if (outNames != nullptr) {
+        outNames->assign(numBones, std::string());
+        for (uint32_t b = 0; b < numBones; ++b) {
+            const int32_t nodeIdx = boneNodes[b];
+            if (nodeIdx < 0 || static_cast<size_t>(nodeIdx) >= ctx.h.blocks.size())
+                continue;
+            const Block &nodeBlock = ctx.h.blocks[static_cast<size_t>(nodeIdx)];
+            if (!IsNifNodeType(nodeBlock.type))
+                continue;
+            Cursor nc(nodeBlock.data, nodeBlock.size);
+            NodeHeader nh;
+            std::string ignored;
+            if (ReadObjectPrefix(nc, ctx.h, nh, ignored))
+                (*outNames)[b] = nh.name;
+        }
+    }
+    bool anyValid = false;
+    for (uint32_t b = 0; b < numBones && b < dataBones; ++b) {
+        Xform boneData;
+        if (!ReadNiTransform(dc, boneData) || !dc.Skip(16))
+            break;
+        const uint16_t weightCount = dc.U16();
+        if (!dc.ok)
+            break;
+        if (hasWeights != 0 && !dc.Skip(size_t(weightCount) * (hasWeights == 15 ? 4u : 6u)))
+            break;
+        if (boneNodes[b] < 0 || static_cast<size_t>(boneNodes[b]) >= ctx.h.blocks.size())
+            continue;
+        Xform boneWorld;
+        bool found = false;
+        std::vector<uint8_t> visited(ctx.h.blocks.size(), 0);
+        for (uint32_t root : ctx.h.rootIndices) {
+            if (SearchSseNodeWorld(ctx.h, root, Xform{}, static_cast<uint32_t>(boneNodes[b]), 0, visited,
+                                   boneWorld)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            continue;
+        SseSkinBoneXform &bone = outBones[b];
+        bone.xform = MulXform(MulXform(MulXform(shapeWorld, skinRoot), boneWorld), boneData);
+        bone.valid = true;
+        if (!NormalMatrix(bone.xform, bone.normalM)) {
+            for (int r = 0; r < 3; ++r)
+                for (int col = 0; col < 3; ++col)
+                    bone.normalM[r][col] = bone.xform.m[r][col];
+        }
+        anyValid = true;
+    }
+    return anyValid;
+}
+
+bool ParseSseSkinPartition(BuildContext &ctx, int32_t skinRef, ParsedShapeData &out, std::string &error,
+                           const Xform &shapeWorld, const std::vector<float> *dynamicPositions = nullptr)
 {
     if (skinRef < 0 || static_cast<size_t>(skinRef) >= ctx.h.blocks.size())
         return Fail(error, "skinned shape skin reference out of range");
     const Block &skin = ctx.h.blocks[static_cast<size_t>(skinRef)];
-    if (skin.type != "NiSkinInstance")
+    if (skin.type != "NiSkinInstance" && skin.type != "BSDismemberSkinInstance")
         return Fail(error, "skinned shape references " + skin.type + " instead of NiSkinInstance");
     Cursor sc(skin.data, skin.size);
     sc.I32(); // skin data
@@ -933,11 +1177,35 @@ bool ParseSseSkinPartition(BuildContext &ctx, int32_t skinRef, ParsedShapeData &
     const uint32_t numBones = sc.U32();
     if (!sc.ok || numBones > 100000u || !sc.Skip(size_t(numBones) * 4u))
         return Fail(error, "truncated NiSkinInstance");
+    std::vector<uint16_t> dismemberParts;
+    if (skin.type == "BSDismemberSkinInstance") {
+        const uint32_t dismemberCount = sc.U32();
+        if (!sc.ok || dismemberCount > 1024u || !sc.Has(size_t(dismemberCount) * 4u))
+            return Fail(error, "truncated BSDismemberSkinInstance partitions");
+        dismemberParts.reserve(dismemberCount);
+        for (uint32_t i = 0; i < dismemberCount; ++i) {
+            sc.U16(); // part flag
+            dismemberParts.push_back(sc.U16());
+        }
+    }
     if (partitionRef < 0 || static_cast<size_t>(partitionRef) >= ctx.h.blocks.size())
         return Fail(error, "NiSkinInstance skin partition reference out of range");
     const Block &partitionBlock = ctx.h.blocks[static_cast<size_t>(partitionRef)];
     if (partitionBlock.type != "NiSkinPartition")
         return Fail(error, "NiSkinInstance references " + partitionBlock.type + " instead of NiSkinPartition");
+
+    std::vector<SseSkinBoneXform> boneXforms;
+    std::vector<std::string> boneNames;
+    const bool gotBoneXforms = CollectSseSkinBoneXforms(ctx, skin, shapeWorld, boneXforms, &boneNames);
+    int32_t fallbackBone = -1;
+    if (gotBoneXforms) {
+        for (size_t i = 0; i < boneXforms.size(); ++i) {
+            if (boneXforms[i].valid) {
+                fallbackBone = static_cast<int32_t>(i);
+                break;
+            }
+        }
+    }
 
     Cursor pc(partitionBlock.data, partitionBlock.size);
     const uint32_t numPartitions = pc.U32();
@@ -955,20 +1223,29 @@ bool ParseSseSkinPartition(BuildContext &ctx, int32_t skinRef, ParsedShapeData &
         return Fail(error, "invalid NiSkinPartition vertex count");
     ParsedShapeData data;
     if (!ParseSseVertexData(partitionBlock.data + pc.pos, dataSize, vertexDesc, vertexSize, vertexCount, data,
-                            "NiSkinPartition", error))
+                            "NiSkinPartition", error, dynamicPositions))
         return false;
     pc.pos += dataSize;
 
+    std::vector<std::array<uint16_t, 4>> vertexBones(vertexCount);
+    std::vector<std::array<float, 4>> vertexWeights(vertexCount);
+    std::vector<uint8_t> vertexInfluences(vertexCount, 0);
+    bool anyInfluences = false;
+
     std::vector<uint32_t> indices;
     for (uint32_t p = 0; p < numPartitions; ++p) {
+        const size_t partStart = indices.size();
         const uint16_t partVertices = pc.U16();
         const uint16_t partTriangles = pc.U16();
         const uint16_t partBones = pc.U16();
         const uint16_t partStrips = pc.U16();
         const uint16_t weightsPerVertex = pc.U16();
         if (!pc.ok || partVertices > kMaxVertices || partTriangles > kMaxTriangles ||
-            !pc.Skip(size_t(partBones) * 2u))
+            !pc.Has(size_t(partBones) * 2u))
             return Fail(error, "truncated SkinPartition header");
+        std::vector<uint16_t> partBoneList(partBones);
+        for (uint16_t &b : partBoneList)
+            b = pc.U16();
         const uint8_t hasVertexMap = pc.U8();
         std::vector<uint16_t> vertexMap;
         if (hasVertexMap) {
@@ -981,11 +1258,15 @@ bool ParseSseSkinPartition(BuildContext &ctx, int32_t skinRef, ParsedShapeData &
         const uint8_t hasVertexWeights = pc.U8();
         if (!pc.ok)
             return Fail(error, "truncated SkinPartition flags");
-        if (hasVertexWeights != 0) {
-            const uint64_t weightBytes = uint64_t(partVertices) * weightsPerVertex *
-                                         (hasVertexWeights == 15 ? 2u : 4u);
-            if (weightBytes > partitionBlock.size || !pc.Skip(size_t(weightBytes)))
+        std::vector<float> partWeights;
+        if (hasVertexWeights != 0 && weightsPerVertex != 0) {
+            const size_t weightCount = size_t(partVertices) * weightsPerVertex;
+            const uint64_t weightBytes = uint64_t(weightCount) * (hasVertexWeights == 15 ? 2u : 4u);
+            if (weightBytes > partitionBlock.size || !pc.Has(size_t(weightBytes)))
                 return Fail(error, "truncated SkinPartition weights");
+            partWeights.resize(weightCount);
+            for (float &w : partWeights)
+                w = hasVertexWeights == 15 ? HalfToFloat(pc.U16()) : pc.F32();
         }
         if (!pc.Skip(size_t(partStrips) * 2u))
             return Fail(error, "truncated SkinPartition strip lengths");
@@ -1005,8 +1286,15 @@ bool ParseSseSkinPartition(BuildContext &ctx, int32_t skinRef, ParsedShapeData &
         const uint8_t hasBoneIndices = pc.U8();
         if (!pc.ok)
             return Fail(error, "truncated SkinPartition bone indices flag");
-        if (hasBoneIndices && !pc.Skip(size_t(partVertices) * weightsPerVertex))
-            return Fail(error, "truncated SkinPartition bone indices");
+        std::vector<uint8_t> partBoneIds;
+        if (hasBoneIndices) {
+            const size_t count = size_t(partVertices) * weightsPerVertex;
+            if (!pc.Has(count))
+                return Fail(error, "truncated SkinPartition bone indices");
+            partBoneIds.resize(count);
+            for (uint8_t &b : partBoneIds)
+                b = pc.U8();
+        }
         pc.U8(); // LOD level
         pc.U8(); // global vertex buffer
         if (ctx.h.bsVersion == kNifBsVersionSkyrimSe) {
@@ -1033,12 +1321,178 @@ bool ParseSseSkinPartition(BuildContext &ctx, int32_t skinRef, ParsedShapeData &
             indices.push_back(mapped[1]);
             indices.push_back(mapped[2]);
         }
+        if (p < dismemberParts.size()) {
+            NifShapePart part;
+            part.bodyPart = dismemberParts[p];
+            part.firstIndex = static_cast<uint32_t>(partStart);
+            part.indexCount = static_cast<uint32_t>(indices.size() - partStart);
+            data.parts.push_back(part);
+        }
+        if (!partBoneIds.empty() && !partWeights.empty() && weightsPerVertex != 0 &&
+            gotBoneXforms && fallbackBone >= 0) {
+            for (uint32_t vi = 0; vi < partVertices; ++vi) {
+                const uint32_t gi = hasVertexMap ? (vi < vertexMap.size() ? vertexMap[vi] : vertexCount) : vi;
+                if (gi >= vertexCount)
+                    continue;
+                std::array<uint16_t, 4> bones{};
+                std::array<float, 4> weights{};
+                uint8_t count = 0;
+                float total = 0.0f;
+                for (uint32_t k = 0; k < weightsPerVertex && count < 4; ++k) {
+                    const size_t wi = size_t(vi) * weightsPerVertex + k;
+                    const float w = partWeights[wi];
+                    if (!(w > 0.0f) || !std::isfinite(w))
+                        continue;
+                    const uint8_t localBone = partBoneIds[wi];
+                    if (localBone >= partBoneList.size())
+                        continue;
+                    const uint16_t skinBone = partBoneList[localBone];
+                    if (skinBone >= boneXforms.size() || !boneXforms[skinBone].valid)
+                        continue;
+                    bones[count] = skinBone;
+                    weights[count] = w;
+                    total += w;
+                    ++count;
+                }
+                if (count != 0 && total > 0.0f && std::isfinite(total)) {
+                    for (uint8_t k = 0; k < count; ++k)
+                        weights[k] /= total;
+                    vertexBones[gi] = bones;
+                    vertexWeights[gi] = weights;
+                    vertexInfluences[gi] = count;
+                    anyInfluences = true;
+                }
+            }
+        }
     }
     if (indices.empty())
         return Fail(error, "NiSkinPartition has no triangles");
     data.indices = std::move(indices);
     data.triangleCount = static_cast<uint32_t>(data.indices.size() / 3u);
+
+    if (gotBoneXforms && fallbackBone >= 0) {
+        // Preserve per-vertex influences for runtime GPU skinning; vertices stay in bind-pose model space.
+        for (uint32_t vi = 0; vi < vertexCount; ++vi) {
+            if (vertexInfluences[vi] == 0) {
+                vertexBones[vi] = {static_cast<uint16_t>(fallbackBone), 0, 0, 0};
+                vertexWeights[vi] = {1.0f, 0.0f, 0.0f, 0.0f};
+                vertexInfluences[vi] = 1;
+                anyInfluences = true;
+            }
+        }
+        if (anyInfluences && boneNames.size() == boneXforms.size()) {
+            data.skinBoneNames = boneNames;
+            data.skinBones = vertexBones;
+            data.skinWeights = vertexWeights;
+        }
+        if (anyInfluences) {
+            bool hasRawNormals = false;
+            for (float v : data.normals) {
+                if (v != 0.0f) {
+                    hasRawNormals = true;
+                    break;
+                }
+            }
+            const std::vector<float> rawPositions = data.positions;
+            const std::vector<float> rawNormals = data.normals;
+            data.positions.assign(rawPositions.size(), 0.0f);
+            data.normals.assign(rawNormals.size(), 0.0f);
+            const SseSkinBoneXform &fallback = boneXforms[static_cast<size_t>(fallbackBone)];
+            for (uint32_t vi = 0; vi < vertexCount; ++vi) {
+                const size_t o = size_t(vi) * 3u;
+                const float px = rawPositions[o], py = rawPositions[o + 1u], pz = rawPositions[o + 2u];
+                const float nx = rawNormals[o], ny = rawNormals[o + 1u], nz = rawNormals[o + 2u];
+                float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+                float onx = 0.0f, ony = 0.0f, onz = 0.0f;
+                const uint8_t count = vertexInfluences[vi];
+                if (count == 0) {
+                    TransformPoint(fallback.xform, px, py, pz, ox, oy, oz);
+                    if (hasRawNormals) {
+                        onx = fallback.normalM[0][0] * nx + fallback.normalM[0][1] * ny + fallback.normalM[0][2] * nz;
+                        ony = fallback.normalM[1][0] * nx + fallback.normalM[1][1] * ny + fallback.normalM[1][2] * nz;
+                        onz = fallback.normalM[2][0] * nx + fallback.normalM[2][1] * ny + fallback.normalM[2][2] * nz;
+                    }
+                } else {
+                    for (uint8_t k = 0; k < count; ++k) {
+                        const SseSkinBoneXform &bone = boneXforms[vertexBones[vi][k]];
+                        const float w = vertexWeights[vi][k];
+                        float tx = 0.0f, ty = 0.0f, tz = 0.0f;
+                        TransformPoint(bone.xform, px, py, pz, tx, ty, tz);
+                        ox += w * tx;
+                        oy += w * ty;
+                        oz += w * tz;
+                        if (hasRawNormals) {
+                            onx += w * (bone.normalM[0][0] * nx + bone.normalM[0][1] * ny + bone.normalM[0][2] * nz);
+                            ony += w * (bone.normalM[1][0] * nx + bone.normalM[1][1] * ny + bone.normalM[1][2] * nz);
+                            onz += w * (bone.normalM[2][0] * nx + bone.normalM[2][1] * ny + bone.normalM[2][2] * nz);
+                        }
+                    }
+                }
+                if (!Finite(ox) || !Finite(oy) || !Finite(oz))
+                    return Fail(error, "SkinPartition produced a non-finite skinned vertex");
+                data.positions[o] = ox;
+                data.positions[o + 1u] = oy;
+                data.positions[o + 2u] = oz;
+                if (hasRawNormals) {
+                    data.normals[o] = onx;
+                    data.normals[o + 1u] = ony;
+                    data.normals[o + 2u] = onz;
+                }
+            }
+            data.preSkinned = true;
+        } else {
+            data.hasBindXform = true;
+            data.bindXform = boneXforms[static_cast<size_t>(fallbackBone)].xform;
+        }
+    }
     out = std::move(data);
+    return true;
+}
+
+bool ParseAlphaProperty(const Header &h, int32_t alphaRef, bool &hasAlpha, uint16_t &flags, uint8_t &threshold,
+                        std::string &error)
+{
+    hasAlpha = false;
+    flags = 0;
+    threshold = 0;
+    if (alphaRef < 0 || static_cast<size_t>(alphaRef) >= h.blocks.size())
+        return true;
+    const Block &block = h.blocks[static_cast<size_t>(alphaRef)];
+    if (block.type != "NiAlphaProperty") {
+        if (h.bsVersion >= kNifBsVersionSkyrimSe) {
+            error.clear();
+            return true;
+        }
+        return Fail(error, "shape references " + block.type + " instead of NiAlphaProperty");
+    }
+    Cursor c(block.data, block.size);
+    c.I32(); // name
+    const uint32_t extraCount = c.U32();
+    if (!c.ok || extraCount > 100000u) {
+        if (h.bsVersion >= kNifBsVersionSkyrimSe) {
+            error.clear();
+            return true;
+        }
+        return Fail(error, "invalid NiAlphaProperty extra data count");
+    }
+    if (!c.Skip(size_t(extraCount) * 4u)) {
+        if (h.bsVersion >= kNifBsVersionSkyrimSe) {
+            error.clear();
+            return true;
+        }
+        return Fail(error, "truncated NiAlphaProperty extra data");
+    }
+    c.I32(); // controller
+    flags = c.U16();
+    threshold = c.U8();
+    if (!c.ok) {
+        if (h.bsVersion >= kNifBsVersionSkyrimSe) {
+            error.clear();
+            return true;
+        }
+        return Fail(error, "truncated NiAlphaProperty");
+    }
+    hasAlpha = true;
     return true;
 }
 
@@ -1054,7 +1508,6 @@ bool ParseSseTriShape(BuildContext &ctx, uint32_t blockIndex, const Xform &paren
     const int32_t skinRef = c.I32();
     const int32_t shaderRef = c.I32();
     const int32_t alphaRef = c.I32();
-    (void)alphaRef;
     const uint64_t desc = c.U64();
     const uint16_t numTriangles = c.U16();
     const uint16_t numVertices = c.U16();
@@ -1063,10 +1516,45 @@ bool ParseSseTriShape(BuildContext &ctx, uint32_t blockIndex, const Xform &paren
         return Fail(error, "truncated " + block.type + " header");
     if (numVertices > kMaxVertices || numTriangles > kMaxTriangles)
         return Fail(error, block.type + " vertex/triangle count out of range");
+    {
+        bool hasAlpha = false;
+        uint16_t alphaFlags = 0;
+        uint8_t alphaThreshold = 0;
+        if (!ParseAlphaProperty(ctx.h, alphaRef, hasAlpha, alphaFlags, alphaThreshold, error))
+            return false;
+        shape.alphaTest = hasAlpha && (alphaFlags & 0x0200u) != 0 && ((alphaFlags >> 10) & 0x7u) != 0;
+        shape.alphaThreshold = float(alphaThreshold) / 255.0f;
+    }
 
     ParsedShapeData data;
-    if (numVertices == 0 && numTriangles == 0 && dataSize == 0) {
-        if (!ParseSseSkinPartition(ctx, skinRef, data, error))
+    if (dataSize == 0 && skinRef >= 0) {
+        // BSDynamicTriShape / skinned shape with no inline buffer: geometry lives in NiSkinPartition.
+        std::vector<float> dynamicPositions;
+        if (block.type == "BSDynamicTriShape") {
+            // bsVersion 100 BSTriShape tail: particle_data_size, then BSDynamicTriShape dynamic_data_size + Vector4 vertices.
+            const uint32_t particleSize = c.U32();
+            if (!c.ok)
+                return Fail(error, "truncated " + block.type + " particle data size");
+            if (particleSize != 0)
+                return Fail(error, block.type + " particle data is unsupported");
+            const uint32_t dynamicSize = c.U32();
+            if (!c.ok || dynamicSize % 16u != 0 || !c.Has(dynamicSize))
+                return Fail(error, "invalid " + block.type + " dynamic vertex buffer");
+            const uint32_t dynamicCount = dynamicSize / 16u;
+            if (dynamicCount < numVertices)
+                return Fail(error, block.type + " dynamic vertex count mismatch");
+            dynamicPositions.resize(size_t(dynamicCount) * 4u);
+            for (float &v : dynamicPositions)
+                v = c.F32();
+            if (!c.ok)
+                return Fail(error, "truncated " + block.type + " dynamic vertices");
+            for (size_t i = 0; i < size_t(dynamicCount) * 4u; ++i) {
+                if (!std::isfinite(dynamicPositions[i]))
+                    return Fail(error, block.type + " has a non-finite dynamic vertex");
+            }
+        }
+        if (!ParseSseSkinPartition(ctx, skinRef, data, error, MulXform(parent, LocalXform(shape)),
+                                   dynamicPositions.empty() ? nullptr : &dynamicPositions))
             return Fail(error, block.type + " '" + shape.name + "': " + error);
     } else {
         const uint32_t stride = uint32_t(desc & 0xFu) * 4u;
@@ -1094,8 +1582,10 @@ bool ParseSseTriShape(BuildContext &ctx, uint32_t blockIndex, const Xform &paren
     std::string diffuse;
     if (!ParseShaderTexturePath(ctx.h, shaderRef, diffuse, error))
         return Fail(error, block.type + " '" + shape.name + "': " + error);
-    if (shape.collisionObject >= 0 && ctx.collisionRef < 0)
+    if (shape.collisionObject >= 0 && ctx.collisionRef < 0) {
         ctx.collisionRef = shape.collisionObject;
+        ctx.collisionXform = MulXform(parent, LocalXform(shape));
+    }
     if (!AppendParsedShape(ctx, shape, data, diffuse, parent, error))
         return false;
     ctx.state[blockIndex] = 2;
@@ -1136,9 +1626,11 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
             return Fail(error, "truncated NiNode effects");
         if (ctx.model.rootName.empty())
             ctx.model.rootName = node.name;
-        if (node.collisionObject >= 0 && ctx.collisionRef < 0)
-            ctx.collisionRef = node.collisionObject;
         const Xform world = MulXform(parent, LocalXform(node));
+        if (node.collisionObject >= 0 && ctx.collisionRef < 0) {
+            ctx.collisionRef = node.collisionObject;
+            ctx.collisionXform = world;
+        }
         for (int32_t child : children) {
             if (child < 0)
                 continue;
@@ -1155,7 +1647,7 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
         return true;
     }
 
-    if (block.type == "NiTriShape") {
+    if (block.type == "NiTriShape" || block.type == "BSLODTriShape") {
         ctx.state[blockIndex] = 1;
         Cursor c(block.data, block.size);
         NodeHeader shape;
@@ -1173,11 +1665,22 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
         c.I32(); // active material
         c.U8();  // material needs update
         const int32_t shaderRef = c.I32();
-        c.I32(); // alpha property
+        const int32_t alphaRef = c.I32();
         if (!c.ok)
             return Fail(error, "truncated NiTriShape");
-        if (shape.collisionObject >= 0 && ctx.collisionRef < 0)
+        if (shape.collisionObject >= 0 && ctx.collisionRef < 0) {
             ctx.collisionRef = shape.collisionObject;
+            ctx.collisionXform = MulXform(parent, LocalXform(shape));
+        }
+        {
+            bool hasAlpha = false;
+            uint16_t alphaFlags = 0;
+            uint8_t alphaThreshold = 0;
+            if (!ParseAlphaProperty(ctx.h, alphaRef, hasAlpha, alphaFlags, alphaThreshold, error))
+                return false;
+            shape.alphaTest = hasAlpha && (alphaFlags & 0x0200u) != 0 && ((alphaFlags >> 10) & 0x7u) != 0;
+            shape.alphaThreshold = float(alphaThreshold) / 255.0f;
+        }
         if (dataRef < 0 || static_cast<size_t>(dataRef) >= ctx.h.blocks.size())
             return Fail(error, "NiTriShape data reference out of range");
         const Block &dataBlock = ctx.h.blocks[static_cast<size_t>(dataRef)];
@@ -2959,6 +3462,7 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
             if (TranslateBhkCollisionObject(views.data(), views.size(), static_cast<uint32_t>(ctx.collisionRef),
                                             h.bsVersion, body, bhkError)) {
                 ConvertBhkToEngine(body);
+                ApplyCollisionOwnerXform(ctx.collisionXform, body);
                 out.collision = std::move(body);
                 out.hasCollision = true;
             } else if (h.bsVersion < kNifBsVersionSkyrimSe) {
@@ -2988,6 +3492,63 @@ bool NifReader::LoadFile(const std::string &path, NifModel &out, std::string &er
         error = path + ": " + error;
         return false;
     }
+    return true;
+}
+
+bool NifReader::ParseSseSkeleton(const uint8_t *data, size_t size, std::vector<NifBone> &out, std::string &error)
+{
+    out.clear();
+    error.clear();
+    if (data == nullptr || size < 16)
+        return Fail(error, "empty or truncated skeleton NIF");
+    Header h;
+    if (!ParseHeader(data, size, h, error))
+        return false;
+    struct Pending {
+        uint32_t block = 0;
+        int32_t parent = -1;
+    };
+    std::vector<Pending> stack;
+    for (auto it = h.rootIndices.rbegin(); it != h.rootIndices.rend(); ++it)
+        stack.push_back({*it, -1});
+    std::vector<uint8_t> visited(h.blocks.size(), 0);
+    while (!stack.empty()) {
+        const Pending cur = stack.back();
+        stack.pop_back();
+        if (cur.block >= h.blocks.size() || visited[cur.block])
+            continue;
+        visited[cur.block] = 1;
+        const Block &block = h.blocks[cur.block];
+        if (!IsNifNodeType(block.type))
+            continue;
+        Cursor c(block.data, block.size);
+        NodeHeader node;
+        if (!ReadObjectPrefix(c, h, node, error))
+            return false;
+        const uint32_t numChildren = c.U32();
+        if (!c.ok || numChildren > 100000u || !c.Has(size_t(numChildren) * 4u))
+            return Fail(error, "invalid skeleton NiNode child list");
+        std::vector<int32_t> children;
+        children.reserve(numChildren);
+        for (uint32_t i = 0; i < numChildren; ++i)
+            children.push_back(c.I32());
+        if (out.size() >= 128u)
+            return Fail(error, "skeleton exceeds 128 bones");
+        NifBone bone;
+        bone.name = node.name;
+        bone.parentIndex = cur.parent;
+        bone.translation = GameToEnginePoint(node.translation[0], node.translation[1], node.translation[2]);
+        bone.rotation = EngineQuatFromGame(GameQuatFromMatrix(node.rotation));
+        bone.scale = node.scale;
+        const int32_t boneIndex = static_cast<int32_t>(out.size());
+        out.push_back(std::move(bone));
+        for (auto it = children.rbegin(); it != children.rend(); ++it) {
+            if (*it >= 0)
+                stack.push_back({static_cast<uint32_t>(*it), boneIndex});
+        }
+    }
+    if (out.empty())
+        return Fail(error, "skeleton NIF contains no NiNode bones");
     return true;
 }
 
