@@ -759,6 +759,15 @@ if(WIN32)
 endif()
 openck_add_test(test_creator_e2e)
 
+# M31: reusable TES3 -> TES5 migration engine, report, split LAND/XTEL, headless engine check
+add_executable(test_tes3to5migrator test_tes3to5migrator.cpp)
+target_link_libraries(test_tes3to5migrator PRIVATE openck_model test_stubs Qt6::Test)
+target_include_directories(test_tes3to5migrator PRIVATE ${TEST_INCLUDE_DIRS})
+if(WIN32)
+    target_compile_definitions(test_tes3to5migrator PRIVATE NOMINMAX)
+endif()
+openck_add_test(test_tes3to5migrator)
+
 # Papyrus LSP client transport (Content-Length framing + JSON-RPC)
 add_executable(test_papyruslanguageserver test_papyruslanguageserver.cpp)
 target_link_libraries(test_papyruslanguageserver PRIVATE openck_model test_stubs Qt6::Test)

@@ -737,6 +737,7 @@ set(MODEL_SOURCES
     src/model/tools/spellchecker.cpp
     src/model/tools/terrainblock.cpp
     src/model/tools/terrainedit.cpp
+    src/model/tools/tes3to5migrator.cpp
     src/model/tools/worldspacebuilder.cpp
     src/model/tools/worldauthoring.cpp
     src/model/tools/iconrenderer.cpp
@@ -889,6 +890,7 @@ set(MODEL_HEADERS
     src/model/tools/editrecordcommand.hpp
     src/model/tools/landscapeeditcommand.hpp
     src/model/tools/terrainedit.hpp
+    src/model/tools/tes3to5migrator.hpp
     src/model/tools/worldspacebuilder.hpp
     src/model/tools/worldauthoring.hpp
     src/model/tools/deleterecordcommandbase.hpp
