@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <unordered_map>
@@ -575,7 +576,7 @@ struct GlRenderer::Impl {
     uint64_t textureClock = 0;
     uint64_t textureBytesTotal = 0;
     uint64_t evictedTextureCount = 0;
-    uint64_t textureBudgetBytes = 512ull * 1024ull * 1024ull;
+    uint64_t textureBudgetBytes = kDefaultTextureCacheBudgetBytes;
     std::string glVersion;
     std::string glRendererName;
     bool initialized = false;
@@ -775,6 +776,8 @@ struct GlRenderer::Impl {
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(image.width), GLsizei(image.height), 0, GL_RGBA,
                      GL_UNSIGNED_BYTE, image.pixels.data());
+        // The upload copied the RGBA8 pixels into the GL texture; release the CPU decode buffer now.
+        std::vector<uint8_t>().swap(image.pixels);
         gl.glGenerateMipmap(GL_TEXTURE_2D);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -792,7 +795,19 @@ struct GlRenderer::Impl {
     }
 };
 
-GlRenderer::GlRenderer() : mImpl(std::make_unique<Impl>()) {}
+GlRenderer::GlRenderer() : mImpl(std::make_unique<Impl>())
+{
+#ifdef _WIN32
+    char *budgetMb = nullptr;
+    size_t budgetLength = 0;
+    if (_dupenv_s(&budgetMb, &budgetLength, "OPENCK_TEXTURE_CACHE_MB") == 0 && budgetMb != nullptr) {
+        mImpl->textureBudgetBytes = ParseTextureCacheBudgetBytes(budgetMb);
+        std::free(budgetMb);
+    }
+#else
+    mImpl->textureBudgetBytes = ParseTextureCacheBudgetBytes(std::getenv("OPENCK_TEXTURE_CACHE_MB"));
+#endif
+}
 GlRenderer::~GlRenderer() { Shutdown(); }
 
 bool GlRenderer::Initialize(std::string &error)

@@ -840,12 +840,23 @@ void TestDdsDx10Formats()
 
     Bytes bc7Payload;
     bc7Payload.Zeros(16);
+    bc7Payload.b[0] = 0x40; // BC7 mode 6, endpoint/index bits zero
     const Bytes bc7Dds = BuildDx10Dds(98u, bc7Payload);
     error.clear();
-    CHECK(!DecodeDds(bc7Dds.b.data(), bc7Dds.b.size(), image, error));
+    CHECK(DecodeDds(bc7Dds.b.data(), bc7Dds.b.size(), image, error));
+    CHECK(image.width == 4 && image.height == 4 && image.pixels.size() == 64);
+    if (image.pixels.size() == 64) {
+        CHECK(image.pixels[0] == 0 && image.pixels[1] == 0 && image.pixels[2] == 0 && image.pixels[3] == 0);
+    }
+
+    Bytes badBc7Payload;
+    badBc7Payload.Zeros(16); // all mode bits zero: malformed BC7 block
+    const Bytes badBc7Dds = BuildDx10Dds(99u, badBc7Payload);
+    error.clear();
+    CHECK(!DecodeDds(badBc7Dds.b.data(), badBc7Dds.b.size(), image, error));
     CHECK(error.find("BC7") != std::string::npos);
 
-    std::printf("M18 DDS: BC5 decode=(0,255,0,255) BC7=cleanly rejected\n");
+    std::printf("M18 DDS: BC5 decode=(0,255,0,255) BC7 mode6=decoded malformed=rejected\n");
 }
 
 std::string EnvString(const char *name)

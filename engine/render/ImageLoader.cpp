@@ -1,5 +1,18 @@
 #include "render/ImageLoader.hpp"
 
+// BC7 block decoding uses the MIT/Unlicense single-header bcdec v0.985
+// (Copyright (c) 2022 Sergii Kudlai, https://github.com/iOrange/bcdec).
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4244 4505)
+#endif
+#define BCDEC_STATIC
+#define BCDEC_IMPLEMENTATION
+#include "render/bcdec.h"
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
@@ -85,14 +98,15 @@ void DecodeBc4Block(const uint8_t *block, uint8_t out[16])
         out[i] = palette[(bits >> (3 * i)) & 7u];
 }
 
-enum class DdsBlockFormat { Dxt1, Dxt3, Dxt5, Bc4, Bc5 };
+enum class DdsBlockFormat { Dxt1, Dxt3, Dxt5, Bc4, Bc5, Bc7 };
 
 bool DecodeDdsBlocks(const uint8_t *data, size_t size, size_t dataOffset, DdsBlockFormat format, uint32_t width,
                      uint32_t height, RgbaImage &out, std::string &error)
 {
     if (dataOffset > size)
         return Fail(error, "truncated DDS pixel data");
-    const size_t blockBytes = (format == DdsBlockFormat::Dxt1 || format == DdsBlockFormat::Bc4) ? 8u : 16u;
+    const size_t blockBytes =
+        (format == DdsBlockFormat::Dxt1 || format == DdsBlockFormat::Bc4) ? 8u : 16u;
     const uint64_t blocksX = (uint64_t(width) + 3u) / 4u;
     const uint64_t blocksY = (uint64_t(height) + 3u) / 4u;
     const uint64_t payload = blocksX * blocksY * blockBytes;
@@ -144,6 +158,16 @@ bool DecodeDdsBlocks(const uint8_t *data, size_t size, size_t dataOffset, DdsBlo
                     pixels[i][0] = pixels[i][1] = pixels[i][2] = red[i];
                     pixels[i][3] = 255;
                 }
+            } else if (format == DdsBlockFormat::Bc7) {
+                // BC7 mode bits are unary (0..6 zeroes then a one); byte 0 == 0 is
+                // an invalid mode and signals a malformed/truncated block.
+                if (block[0] == 0)
+                    return Fail(error, "malformed BC7 block: invalid mode bits");
+                uint8_t decoded[64];
+                bcdec_bc7(block, decoded, 16);
+                for (int i = 0; i < 16; ++i)
+                    for (int c = 0; c < 4; ++c)
+                        pixels[i][c] = decoded[i * 4 + c];
             } else {
                 uint8_t red[16];
                 uint8_t green[16];
@@ -295,7 +319,7 @@ bool DecodeDds(const uint8_t *data, size_t size, RgbaImage &out, std::string &er
                 return Fail(error, "signed BC4/BC5 DDS textures are unsupported");
             case 98u: // BC7_UNORM
             case 99u: // BC7_UNORM_SRGB
-                return Fail(error, "BC7 DDS textures are undecoded; texture skipped");
+                return DecodeDdsBlocks(data, size, 148, DdsBlockFormat::Bc7, width, height, out, error);
             default:
                 return Fail(error, "unsupported DDS DX10 DXGI format " + std::to_string(dxgiFormat));
             }

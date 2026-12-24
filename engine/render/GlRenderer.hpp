@@ -147,6 +147,34 @@ inline std::vector<std::string> PlanTextureCachePrune(const std::vector<std::str
     return evicted;
 }
 
+inline constexpr uint64_t kDefaultTextureCacheBudgetBytes = 512ull * 1024ull * 1024ull;
+
+// OPENCK_TEXTURE_CACHE_MB accepts a positive whole number of MiB (1..65536);
+// empty or malformed values keep the default budget.
+inline uint64_t ParseTextureCacheBudgetBytes(const char *text)
+{
+    if (text == nullptr)
+        return kDefaultTextureCacheBudgetBytes;
+    while (*text == ' ' || *text == '\t')
+        ++text;
+    if (*text == '\0')
+        return kDefaultTextureCacheBudgetBytes;
+    uint64_t mb = 0;
+    int digits = 0;
+    while (*text >= '0' && *text <= '9') {
+        mb = mb * 10u + uint64_t(*text - '0');
+        if (mb > 65536u)
+            return kDefaultTextureCacheBudgetBytes;
+        ++digits;
+        ++text;
+    }
+    while (*text == ' ' || *text == '\t')
+        ++text;
+    if (digits == 0 || *text != '\0' || mb == 0u)
+        return kDefaultTextureCacheBudgetBytes;
+    return mb * 1024ull * 1024ull;
+}
+
 inline std::vector<std::string> PlanTextureBudgetEviction(const std::vector<TextureCacheCandidate> &lruOldestFirst,
                                                           uint64_t budgetBytes, uint64_t *bytesAfter = nullptr)
 {
