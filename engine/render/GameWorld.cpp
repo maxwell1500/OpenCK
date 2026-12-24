@@ -90,12 +90,22 @@ bool IsDynamicPickupType(const std::string &type)
 
 bool IsHiddenMarkerBase(const EsmObject &base)
 {
-    if (base.type != "STAT" && base.type != "DOOR")
-        return false;
     std::string id = base.editorId;
+    std::string model = base.modelPath;
     for (char &ch : id)
         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    return id == "prisonmarker" || id == "divinemarker" || id == "templemarker" || id == "northmarker";
+    for (char &ch : model)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (id == "prisonmarker" || id == "divinemarker" || id == "templemarker" || id == "northmarker")
+        return true;
+    // Editor-only marker bases/models (XMarker, COC/map/critter/civil-war markers,
+    // wall-lean/placement markers) have no diffuse texture and render as debug boxes.
+    if (model.find("marker") != std::string::npos)
+        return true;
+    const std::string &type = base.type;
+    if (type == "STAT" || type == "DOOR" || type == "FURN" || type == "ACTI" || type == "MSTT")
+        return id.find("marker") != std::string::npos;
+    return false;
 }
 
 void ScaleBhkBody(BhkBodyDesc &body, float scale)
@@ -644,8 +654,43 @@ NifModel BuildLodTerrainModelImpl(const EsmLandData &land, const EsmPlugin &esm)
             model.indices.push_back(v01);
         }
     }
+    std::string lodTexture;
+    if (land.tes4) {
+        std::map<uint32_t, int> counts;
+        uint32_t bestId = 0;
+        int bestCount = 0;
+        for (const EsmLandLayer &layer : land.layers) {
+            if (!layer.base)
+                continue;
+            const int count = ++counts[layer.textureFormId];
+            if (count > bestCount) {
+                bestCount = count;
+                bestId = layer.textureFormId;
+            }
+        }
+        const EsmLandTexture *ltex = esm.FindLandTextureByFormId(bestId);
+        if (ltex != nullptr)
+            lodTexture = ltex->texturePath;
+    } else if (!land.textures.empty()) {
+        std::map<uint16_t, int> counts;
+        uint16_t bestTex = 0;
+        int bestCount = 0;
+        for (uint16_t tex : land.textures) {
+            const int count = ++counts[tex];
+            if (count > bestCount) {
+                bestCount = count;
+                bestTex = tex;
+            }
+        }
+        if (bestTex == 0) {
+            lodTexture = "textures/_land_default.dds";
+        } else if (const EsmLandTexture *ltex = esm.FindLandTexture(static_cast<int32_t>(bestTex) - 1)) {
+            lodTexture = ltex->texturePath;
+        }
+    }
     NifShape shape;
     shape.name = "terrain_lod_" + std::to_string(land.gridX) + "_" + std::to_string(land.gridY);
+    shape.diffuseTexture = lodTexture;
     shape.alphaTest = false;
     shape.firstIndex = 0;
     shape.indexCount = static_cast<uint32_t>(model.indices.size());
@@ -1395,6 +1440,58 @@ bool HasSpawnClearance(const PhysicsWorld &physics, Vec3 feet)
     return true;
 }
 
+bool FindPathgridSpawnPosition(GameWorld &world, Vec3 &out)
+{
+    if (!world.cell.exterior)
+        return false;
+    const EsmPathgridData *pathgrid = world.esm.FindPathgrid(world.cell.editorId, world.cell.gridX, world.cell.gridY);
+    if (pathgrid == nullptr) {
+        for (const EsmObject &obj : world.esm.objects) {
+            if (obj.type == "PGRD" && obj.pathgrid.present && obj.pathgrid.gridX == world.cell.gridX &&
+                obj.pathgrid.gridY == world.cell.gridY) {
+                pathgrid = &obj.pathgrid;
+                break;
+            }
+        }
+    }
+    if (pathgrid == nullptr || pathgrid->points.empty())
+        return false;
+    const float cellUnits = CellUnitsForEsm(world.esm);
+    const float cellCenterX = (static_cast<float>(world.cell.gridX) * cellUnits + cellUnits * 0.5f) * kNifGameUnitToMeters;
+    const float cellCenterZ = -(static_cast<float>(world.cell.gridY) * cellUnits + cellUnits * 0.5f) * kNifGameUnitToMeters;
+    std::vector<const EsmPathgridPoint *> points;
+    points.reserve(pathgrid->points.size());
+    for (const EsmPathgridPoint &point : pathgrid->points)
+        points.push_back(&point);
+    std::sort(points.begin(), points.end(), [&](const EsmPathgridPoint *a, const EsmPathgridPoint *b) {
+        if (a->connectionCount != b->connectionCount)
+            return a->connectionCount > b->connectionCount;
+        const float ax = (static_cast<float>(world.cell.gridX) * cellUnits + a->x) * kNifGameUnitToMeters;
+        const float az = -(static_cast<float>(world.cell.gridY) * cellUnits + a->y) * kNifGameUnitToMeters;
+        const float bx = (static_cast<float>(world.cell.gridX) * cellUnits + b->x) * kNifGameUnitToMeters;
+        const float bz = -(static_cast<float>(world.cell.gridY) * cellUnits + b->y) * kNifGameUnitToMeters;
+        const float adx = ax - cellCenterX, adz = az - cellCenterZ;
+        const float bdx = bx - cellCenterX, bdz = bz - cellCenterZ;
+        return adx * adx + adz * adz < bdx * bdx + bdz * bdz;
+    });
+    for (const EsmPathgridPoint *point : points) {
+        const Vec3 expected = GameToEnginePoint(
+            {static_cast<float>(world.cell.gridX) * cellUnits + point->x,
+             static_cast<float>(world.cell.gridY) * cellUnits + point->y, static_cast<float>(point->z)});
+        const RayHit hit = world.physics.CastRay({expected.x, expected.y + 2.0f, expected.z}, {0.0f, -5.0f, 0.0f});
+        if (!hit.hit || hit.normal.y < 0.6f)
+            continue;
+        if (std::fabs(hit.point.y - expected.y) > 1.5f)
+            continue;
+        const Vec3 feet{hit.point.x, hit.point.y + 0.05f, hit.point.z};
+        if (!HasSpawnClearance(world.physics, feet))
+            continue;
+        out = feet;
+        return true;
+    }
+    return false;
+}
+
 void FindSpawnPosition(GameWorld &world, Vec3 &out)
 {
     out = {0.0f, 0.0f, 0.0f};
@@ -1840,15 +1937,25 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     RecomputeCounters(world);
 
     // Spawn the player on terrain at the cell center when available, otherwise above nearby collision.
+    // TES3 exteriors with a PGRD pathgrid: if the raw cell center is a high hillside peak far above
+    // the walkable town/road level, spawn on the best connected pathgrid node instead.
     Vec3 spawnPosition{};
     if (world.cell.exterior) {
         const StreamedCell *active = world.ActiveStreamedCell();
+        Vec3 pathgridSpawn{};
+        const bool havePathgridSpawn = FindPathgridSpawnPosition(world, pathgridSpawn);
         if (active != nullptr && active->hasTerrain) {
             const float cellUnits = CellUnitsForEsm(world.esm);
             const float centerOffset = cellUnits * 0.5f;
             const float cx = (static_cast<float>(world.cell.gridX) * cellUnits + centerOffset) * kNifGameUnitToMeters;
             const float cy = (static_cast<float>(world.cell.gridY) * cellUnits + centerOffset) * kNifGameUnitToMeters;
-            spawnPosition = {cx, active->centerTerrainHeight + 0.05f, -cy};
+            const Vec3 centerSpawn{cx, active->centerTerrainHeight + 0.05f, -cy};
+            if (havePathgridSpawn && centerSpawn.y > pathgridSpawn.y + 4.0f)
+                spawnPosition = pathgridSpawn;
+            else
+                spawnPosition = centerSpawn;
+        } else if (havePathgridSpawn) {
+            spawnPosition = pathgridSpawn;
         } else {
             FindSpawnPosition(world, spawnPosition);
         }

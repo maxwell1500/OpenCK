@@ -253,6 +253,20 @@ bool writeFileBytes(const QString& path, const QByteArray& bytes)
     return file.write(bytes) == bytes.size();
 }
 
+int metricValue(const QString& text, const QString& key)
+{
+    const int pos = text.indexOf(key);
+    if (pos < 0)
+        return -1;
+    const int start = pos + key.size();
+    int end = start;
+    while (end < text.size() && text.at(end).isDigit())
+        ++end;
+    if (end == start)
+        return -1;
+    return text.mid(start, end - start).toInt();
+}
+
 } // namespace
 
 class TestM34UiQa : public QObject
@@ -590,19 +604,32 @@ void TestM34UiQa::testMigratedTes3Screenshot()
         QVERIFY2(WorldspaceBuilder::createWorldspace(data, worldOptions, &worldResult),
                  qPrintable(worldResult.error));
 
-        Tes3Record ltex;
-        ltex.blank();
-        ltex.code = NAME('LTEX');
-        ltex.formId = data.nextTes3FormId();
-        ltex.editorId = QStringLiteral("M34_Migrated_RoadTex");
-        ltex.nameIndex = 0;
-        ltex.nameRaw = zbytes(ltex.editorId);
-        ltex.loadOrder = {NAME('NAME'), NAME('INTV')};
-        QByteArray intv(4, '\0');
-        const quint32 indexOne = 1;
-        std::memcpy(intv.data(), &indexOne, 4);
-        ltex.rawSubRecords.append(RawSubRecord{NAME('INTV'), intv});
-        data.tes3CollectionFor(NAME('LTEX'))->add(ltex);
+        struct LtexFixture
+        {
+            const char* editorId;
+            quint32 index;
+            const char* texturePath;
+        };
+        const LtexFixture ltexFixtures[] = {
+            {"M34_Migrated_GroundTex", 0, "textures\\m34\\ground.dds"},
+            {"M34_Migrated_RoadTex", 1, "textures\\m34\\road.dds"},
+        };
+        for (const LtexFixture& fixture : ltexFixtures) {
+            Tes3Record ltex;
+            ltex.blank();
+            ltex.code = NAME('LTEX');
+            ltex.formId = data.nextTes3FormId();
+            ltex.editorId = QString::fromLatin1(fixture.editorId);
+            ltex.nameIndex = 0;
+            ltex.nameRaw = zbytes(ltex.editorId);
+            ltex.loadOrder = {NAME('NAME'), NAME('INTV'), NAME('DATA')};
+            QByteArray intv(4, '\0');
+            std::memcpy(intv.data(), &fixture.index, 4);
+            ltex.rawSubRecords.append(RawSubRecord{NAME('INTV'), intv});
+            ltex.rawSubRecords.append(RawSubRecord{NAME('DATA'), zbytes(QString::fromLatin1(fixture.texturePath))});
+            data.tes3CollectionFor(NAME('LTEX'))->add(ltex);
+        }
+        const QString roadLtexId = QStringLiteral("M34_Migrated_RoadTex");
 
         Tes3Record stat;
         stat.blank();
@@ -618,7 +645,7 @@ void TestM34UiQa::testMigratedTes3Screenshot()
         const QVector<QPointF> road = {QPointF(4300.0, 4550.0), QPointF(5150.0, 5850.0),
                                        QPointF(6500.0, 6500.0), QPointF(7850.0, 5550.0)};
         RoadPaintResult roadResult;
-        QVERIFY2(paintRoadPath(data, worldId, road, 320.0f, 220.0f, true, ltex.editorId, nullptr, &roadResult),
+        QVERIFY2(paintRoadPath(data, worldId, road, 320.0f, 220.0f, true, roadLtexId, nullptr, &roadResult),
                  qPrintable(roadResult.error));
         QVERIFY(roadResult.paintedTileCount > 0);
 
@@ -657,9 +684,13 @@ void TestM34UiQa::testMigratedTes3Screenshot()
     QByteArray upgraded;
     QVERIFY2(readFileBytes(upgradedNif, upgraded), qPrintable(upgradedNif));
     QVERIFY2(upgraded.startsWith("Gamebryo File Format, Version 20.2.0.7"), "upgraded NIF header mismatch");
-    // Supply the referenced diffuse texture so the upgraded markers render visibly.
+    // Supply the referenced diffuse textures so terrain, road and upgraded markers render visibly.
     QVERIFY(writeFileBytes(outDir + QStringLiteral("/Data/textures/m34/statue.dds"),
                            buildSolidDds(64, 64, 70, 140, 230)));
+    QVERIFY(writeFileBytes(outDir + QStringLiteral("/Data/textures/m34/ground.dds"),
+                           buildSolidDds(64, 64, 92, 126, 72)));
+    QVERIFY(writeFileBytes(outDir + QStringLiteral("/Data/textures/m34/road.dds"),
+                           buildSolidDds(64, 64, 142, 122, 98)));
 
     const QString cellId = worldId + QStringLiteral("_Cell_1_1");
     const QString engineExe = QCoreApplication::applicationDirPath() + QStringLiteral("/openck_engine.exe");
@@ -687,6 +718,7 @@ void TestM34UiQa::testMigratedTes3Screenshot()
     QVERIFY2(text.contains(QStringLiteral("terrain_cells=")), qPrintable(text));
     QVERIFY2(text.contains(QStringLiteral("grounded=1")), qPrintable(text));
     QVERIFY2(text.contains(QStringLiteral("model_errors: unique=0")), qPrintable(text));
+    QVERIFY2(metricValue(text, QStringLiteral("textured_terrain_shapes=")) > 0, qPrintable(text));
     QVERIFY2(text.contains(QStringLiteral("openck_engine 3.0.0 screenshot:")), qPrintable(text));
 
     // Companion headless load reports process-level fatal/leak counts.

@@ -34,6 +34,7 @@
 #include "../../../libs/files/esm/refrecord.hpp"
 #include "../../../libs/files/esm/statrecord.hpp"
 #include "../../../libs/files/esm/tes4.hpp"
+#include "../../../libs/files/esm/texturesetrecord.hpp"
 #include "../../../libs/files/esm/weaprecord.hpp"
 #include "../../../libs/files/esm/worldspacerecord.hpp"
 #include "../../../libs/files/nif/nifblockfile.hpp"
@@ -1128,6 +1129,24 @@ struct PendingRef
     bool hasXtel = false;
 };
 
+QString normalizeLtexTexturePath(const QString& texturePath)
+{
+    QString rel = texturePath.trimmed();
+    rel.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    while (rel.startsWith(QLatin1Char('/')))
+        rel.remove(0, 1);
+    if (rel.isEmpty() || rel.contains(QLatin1Char(':')))
+        return QString();
+    rel = QDir::cleanPath(rel);
+    if (rel.isEmpty() || rel == QStringLiteral(".") || rel == QStringLiteral("..")
+        || rel.startsWith(QStringLiteral("../")) || rel.contains(QStringLiteral("/../"))) {
+        return QString();
+    }
+    if (!rel.contains(QLatin1Char('/')))
+        rel = QStringLiteral("textures/") + rel;
+    return rel;
+}
+
 QString normalizeModelRelPath(const QString& modelPath)
 {
     QString rel = modelPath.trimmed();
@@ -2036,13 +2055,31 @@ bool migrateTes3ToTes5(const QString& inputPath, const QString& outputPath,
             out.editorId = id;
             out.formId = fid;
             out.flags = 0;
-            out.iconPath = consumeString(NAME('DATA'));
+            const QString sourceTexture = consumeString(NAME('DATA'));
+            out.iconPath = sourceTexture;
             consumed.insert(NAME('INTV'));
             const QByteArray* intv = firstSub(rec, NAME('INTV'));
             if (intv && intv->size() >= 4)
                 ltexIndexToFormId.insert(static_cast<qint32>(getU32(*intv, 0)), fid);
             else
                 noteSkipped(local, rec, QStringLiteral("LTEX"), QStringLiteral("missing INTV LTEX index"));
+            const QString texturePath = normalizeLtexTexturePath(sourceTexture);
+            if (!texturePath.isEmpty()) {
+                TextureSetRecord txst;
+                txst.blank();
+                txst.editorId = id + QStringLiteral("_TXST");
+                int suffix = 2;
+                while (usedEditorIds.contains(txst.editorId.toLower()))
+                    txst.editorId = id + QStringLiteral("_TXST") + QString::number(suffix++);
+                usedEditorIds.insert(txst.editorId.toLower());
+                txst.formId = allocator.allocate(QStringLiteral("txst:") + txst.editorId.toLower());
+                txst.flags = 0;
+                appendRawZ(txst.rawSubRecords, NAME('TX00'), texturePath);
+                data.getTxstCollection().add(txst);
+                QByteArray tnam(4, '\0');
+                putU32(tnam, 0, txst.formId);
+                appendRaw(out.rawSubRecords, NAME('TNAM'), tnam);
+            }
             if (!data.addLtex(out)) {
                 local.warnings.append(QStringLiteral("LTEX '%1' could not be added to output collection").arg(id));
                 ++local.skipped;
@@ -3436,7 +3473,9 @@ bool migrateTes3ToTes5(const QString& inputPath, const QString& outputPath,
                         }
                     }
                 }
-                const quint32 ltexFormId = haveIndex ? ltexIndexToFormId.value(chosenIndex, 0) : 0;
+                // TES3 VTEX tiles are 1-based LTEX INTV indices (0 = default ground).
+                const int ltexIndex = chosenIndex > 0 ? static_cast<int>(chosenIndex) - 1 : 0;
+                const quint32 ltexFormId = haveIndex ? ltexIndexToFormId.value(ltexIndex, 0) : 0;
                 if (ltexFormId == 0) {
                     if (!warnedMissingLtex) {
                         local.warnings.append(QStringLiteral("LAND '%1': VTEX->BTXT quadrant texture index %2 has no migrated LTEX; BTXT quadrant %3 skipped")

@@ -424,6 +424,7 @@ bool AllLodTilesWellFormed(const GameWorld &world, int32_t centerX, int32_t cent
         ok = ok && tile.mesh.triangleCount == 128u;
         ok = ok && !tile.mesh.hasCollision;
         ok = ok && tile.mesh.shapes.size() == 1u;
+        ok = ok && !tile.mesh.shapes[0].diffuseTexture.empty();
         for (const NifVertex &v : tile.mesh.vertices)
             ok = ok && std::isfinite(v.px) && std::isfinite(v.py) && std::isfinite(v.pz);
     }

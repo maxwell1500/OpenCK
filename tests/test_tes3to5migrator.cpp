@@ -342,7 +342,7 @@ QByteArray buildTes3Vtex(int gx, int gy)
         for (int tx = 0; tx < 16; ++tx) {
             const int absTileX = gx * 16 + tx;
             const int absTileY = gy * 16 + ty;
-            const quint16 index = static_cast<quint16>((absTileX / 2 + absTileY / 3) % 2);
+            const quint16 index = static_cast<quint16>(((absTileX / 4 + absTileY / 4) % 2) + 1);
             wrU16(out, (ty * 16 + tx) * 2, index);
         }
     return out;
@@ -1098,6 +1098,20 @@ bool runEngineHeadless(const QString& pluginPath, QString& output, int& exitCode
     return true;
 }
 
+int outputMetricInt(const QString& output, const QString& key)
+{
+    const int pos = output.indexOf(key);
+    if (pos < 0)
+        return -1;
+    const int start = pos + key.size();
+    int end = start;
+    while (end < output.size() && output.at(end).isDigit())
+        ++end;
+    if (end == start)
+        return -1;
+    return output.mid(start, end - start).toInt();
+}
+
 bool nearly(float a, float b, float eps = 1.0e-3f)
 {
     return std::fabs(a - b) <= eps;
@@ -1230,6 +1244,7 @@ void TestTes3To5Migrator::testMigrationAcceptance()
 
     // Record counts by type.
     QCOMPARE(countOutRecs(out, QStringLiteral("LTEX")), 2);
+    QCOMPARE(countOutRecs(out, QStringLiteral("TXST")), 2);
     QCOMPARE(countOutRecs(out, QStringLiteral("STAT")), 1);
     QCOMPARE(countOutRecs(out, QStringLiteral("DOOR")), 1);
     QCOMPARE(countOutRecs(out, QStringLiteral("CONT")), 1);
@@ -1255,6 +1270,41 @@ void TestTes3To5Migrator::testMigrationAcceptance()
              QStringLiteral("M31_Dirt"));
     QCOMPARE(recEditorId(*findOutRec(out, QStringLiteral("LTEX"), QStringLiteral("M31_Stone"))),
              QStringLiteral("M31_Stone"));
+
+    // LTEX TNAM -> TXST TX00 diffuse texture links for terrain rendering.
+    {
+        const struct LtexLinkCheck
+        {
+            const char *ltexId;
+            const char *texturePath;
+        } checks[] = {
+            {"M31_Dirt", "textures/m31/dirt.dds"},
+            {"M31_Stone", "textures/m31/stone.dds"},
+        };
+        for (const LtexLinkCheck& check : checks) {
+            const OutRec* ltex = findOutRec(out, QStringLiteral("LTEX"), QString::fromLatin1(check.ltexId));
+            QVERIFY(ltex != nullptr);
+            const OutSub* tnam = findSub(*ltex, QStringLiteral("TNAM"));
+            QVERIFY(tnam != nullptr && tnam->data.size() == 4);
+            const quint32 txstFormId = rdU32(tnam->data, 0);
+            QVERIFY(txstFormId != 0);
+            const OutRec* txst = nullptr;
+            for (const OutRec& rec : out.records) {
+                if (rec.type == QStringLiteral("TXST") && rec.formId == txstFormId) {
+                    txst = &rec;
+                    break;
+                }
+            }
+            QVERIFY(txst != nullptr);
+            QCOMPARE(recEditorId(*txst), QString::fromLatin1(check.ltexId) + QStringLiteral("_TXST"));
+            const OutSub* tx00 = findSub(*txst, QStringLiteral("TX00"));
+            QVERIFY(tx00 != nullptr);
+            QByteArray path = tx00->data;
+            while (path.endsWith('\0'))
+                path.chop(1);
+            QCOMPARE(QString::fromLatin1(path), QString::fromLatin1(check.texturePath));
+        }
+    }
 
     // WEAP WPDT -> DATA/DNAM
     {
@@ -1416,6 +1466,8 @@ void TestTes3To5Migrator::testMigrationAcceptance()
     QHash<quint64, LandCheck> landByGrid;
     const quint32 dirtFid = report.idMap.value(QStringLiteral("m31_dirt"));
     const quint32 stoneFid = report.idMap.value(QStringLiteral("m31_stone"));
+    bool sawDirtBtxt = false;
+    bool sawStoneBtxt = false;
     for (const OutRec& rec : out.records) {
         if (rec.type != QStringLiteral("LAND"))
             continue;
@@ -1435,6 +1487,10 @@ void TestTes3To5Migrator::testMigrationAcceptance()
         for (int bq = 0; bq < 4; ++bq) {
             QCOMPARE(quads[bq], bq);
             QVERIFY(ids[bq] == dirtFid || ids[bq] == stoneFid);
+            if (ids[bq] == dirtFid)
+                sawDirtBtxt = true;
+            if (ids[bq] == stoneFid)
+                sawStoneBtxt = true;
         }
         const int srcGx = tgx / 2;
         const int srcGy = tgy / 2;
@@ -1461,6 +1517,7 @@ void TestTes3To5Migrator::testMigrationAcceptance()
                           check);
     }
     QCOMPARE(landByGrid.size(), 16);
+    QVERIFY(sawDirtBtxt && sawStoneBtxt);
     auto landGrid = [&](int gx, int gy) -> const LandCheck& {
         return landByGrid[(static_cast<quint64>(static_cast<quint32>(gx)) << 32) | static_cast<quint32>(gy)];
     };
@@ -1736,6 +1793,8 @@ void TestTes3To5Migrator::testMigrationAcceptance()
     QVERIFY(engineOutput.contains(QStringLiteral("grounded=1")));
     QVERIFY(engineOutput.contains(QStringLiteral("fatal_errors=0")));
     QVERIFY(engineOutput.contains(QStringLiteral("leaked=0")));
+    QVERIFY2(outputMetricInt(engineOutput, QStringLiteral("textured_terrain_shapes=")) > 0,
+             qPrintable(engineOutput));
 
     // Leave test_m31_out.esp and test_m31_report.json in %TEMP% for the
     // acceptance openck_engine.exe --headless-load inspection command.
@@ -1941,6 +2000,8 @@ void TestTes3To5Migrator::testMeshUpgradeAndEngineLoad()
     QVERIFY(engineOutput.contains(QStringLiteral("fatal_errors=0")));
     QVERIFY(engineOutput.contains(QStringLiteral("leaked=0")));
     QVERIFY(engineOutput.contains(QStringLiteral("model_errors: unique=0")));
+    QVERIFY2(outputMetricInt(engineOutput, QStringLiteral("textured_terrain_shapes=")) > 0,
+             qPrintable(engineOutput));
     QVERIFY(!engineOutput.contains(QStringLiteral("missing NIF")));
 
     // Retail game directories are refused as a NIF sourceDataDir.
