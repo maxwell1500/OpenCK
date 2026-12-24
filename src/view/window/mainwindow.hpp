@@ -226,6 +226,8 @@ private:
     QString resolveCurrentPluginPath() const;
     bool writeTestPlaySnapshot(Data* data, const QString& destPath) const;
     bool canStartPlayInEditor() const;
+    PieController* ensurePieController();
+    void playMigratedOutput(const QString& pluginPath, const QString& dataDir);
     void updatePieActionState();
     void appendPieConsoleLine(const QString& line);
     quint32 mLoadedCellFormId = 0;

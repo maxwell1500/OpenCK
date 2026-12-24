@@ -10,6 +10,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <functional>
+
 struct Tes3To5Options
 {
     bool master = false;            // also set FileFlag::Master on the output .esp
@@ -17,6 +19,11 @@ struct Tes3To5Options
     QString worldspaceEditorId;     // empty: derive from exterior cell ids
     QString worldspaceName;         // empty: worldspaceEditorId
     float waterHeight = 0.0f;       // fallback when the source has no WHGT
+    // M33: optional creator loose Data directory scanned for referenced
+    // NetImmerse 4.0.0.2 MODL meshes; retail game directories are refused.
+    QString sourceDataDir;
+    // M33: optional UI progress callback (model layer stays widget-free).
+    std::function<void(const QString&)> progress;
 };
 
 struct MigrationReport
@@ -39,6 +46,8 @@ struct MigrationReport
     int conditionsUnmapped = 0;
     int scriptsConverted = 0;
     int scriptTodoLines = 0;
+    int meshesConverted = 0;
+    int meshesSkipped = 0;
     int approximated = 0;
     int skipped = 0;
     QMap<QString, quint32> idMap; // lowercase editorId/derived key -> target FormID

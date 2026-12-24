@@ -97,6 +97,7 @@
 #include "bashedpatchdialog.hpp"
 #include "modmanagerdialog.hpp"
 #include "migrationdialog.hpp"
+#include "tes3to5migratedialog.hpp"
 #include "recorddiffdialog.hpp"
 #include "pluginmergedialog.hpp"
 #include "validationreportdialog.hpp"
@@ -1819,6 +1820,25 @@ void MainWindow::setupEditMenu()
     });
     ui->menuTools->addAction(migrationAction);
 
+    QAction* tes3To5Action = new QAction(tr("Migrate TES3 to TES5..."), this);
+    connect(tes3To5Action, &QAction::triggered, this, [this]() {
+        Tes3To5MigrateDialog dialog(this);
+        connect(&dialog, &Tes3To5MigrateDialog::openOutputRequested, this,
+                [this](const QString& pluginPath, const QString& dataDir) {
+            const QFileInfo pluginInfo(pluginPath);
+            const QString programDir = QFileInfo(dataDir).dir().absolutePath();
+            emit openStarterPluginRequested(QStringList{ pluginInfo.fileName() },
+                                            pluginInfo.absoluteFilePath(), false,
+                                            Game_Skyrim, dataDir, programDir);
+        });
+        connect(&dialog, &Tes3To5MigrateDialog::playOutputRequested, this,
+                [this](const QString& pluginPath, const QString& dataDir) {
+            playMigratedOutput(pluginPath, dataDir);
+        });
+        dialog.exec();
+    });
+    ui->menuTools->addAction(tes3To5Action);
+
     // Phase 10: record diff and three-way merge for version-controlled mods.
     QAction* diffAction = new QAction(tr("Record Diff..."), this);
     connect(diffAction, &QAction::triggered, this, [this]() {
@@ -3479,6 +3499,28 @@ void MainWindow::on_actionTestPlay_triggered()
     const float yawRadians = nifViewportWidget ? nifViewportWidget->freeCameraYawRadians() : 0.0f;
     const float pitchRadians = nifViewportWidget ? nifViewportWidget->freeCameraPitchRadians() : 0.0f;
 
+    ensurePieController();
+
+    mHasPieExitPose = false;
+    mLastPieExitPose = PieExitPose{};
+    QString error;
+    updateStatus(tr("Starting Play-in-Editor..."));
+    if (!mPieController->startFromDocument(gameManifestPath, mDocument, mData, resolveCurrentPluginPath(),
+                                           dataDir, startCell, editorPos, yawRadians, pitchRadians, false,
+                                           &error))
+    {
+        LOG_WARNING(QStringLiteral("PIE launch failed: %1").arg(error));
+        appendPieConsoleLine(QStringLiteral("PIE launch failed: ") + error);
+        updateStatus(tr("Play-in-Editor failed: %1").arg(error));
+        QMessageBox::warning(this, tr("Play-in-Editor Failed"), error);
+        updatePieActionState();
+        return;
+    }
+    updatePieActionState();
+}
+
+PieController* MainWindow::ensurePieController()
+{
     if (!mPieController)
     {
         mPieController = new PieController(this);
@@ -3517,20 +3559,31 @@ void MainWindow::on_actionTestPlay_triggered()
             updatePieActionState();
         });
     }
+    return mPieController;
+}
 
-    mHasPieExitPose = false;
-    mLastPieExitPose = PieExitPose{};
+void MainWindow::playMigratedOutput(const QString& pluginPath, const QString& dataDir)
+{
+    if (pluginPath.trimmed().isEmpty() || !QFileInfo::exists(pluginPath)) {
+        QMessageBox::warning(this, tr("Play in Engine"),
+                             tr("The migrated plugin '%1' does not exist.").arg(pluginPath));
+        return;
+    }
+    PieController* pie = ensurePieController();
+    PieLaunchRequest request;
+    request.gamePath = QFileInfo(pluginPath).absoluteFilePath();
+    request.dataDir = dataDir;
+    request.headlessLoad = false;
+    request.playInEditor = true;
+    request.hasSpawn = false;
+    request.includeAim = false;
     QString error;
-    updateStatus(tr("Starting Play-in-Editor..."));
-    if (!mPieController->startFromDocument(gameManifestPath, mDocument, mData, resolveCurrentPluginPath(),
-                                           dataDir, startCell, editorPos, yawRadians, pitchRadians, false,
-                                           &error))
-    {
-        LOG_WARNING(QStringLiteral("PIE launch failed: %1").arg(error));
-        appendPieConsoleLine(QStringLiteral("PIE launch failed: ") + error);
-        updateStatus(tr("Play-in-Editor failed: %1").arg(error));
-        QMessageBox::warning(this, tr("Play-in-Editor Failed"), error);
-        updatePieActionState();
+    updateStatus(tr("Starting migrated plugin in openck_engine..."));
+    if (!pie->start(request, &error)) {
+        LOG_WARNING(QStringLiteral("Engine play launch failed: %1").arg(error));
+        appendPieConsoleLine(QStringLiteral("Engine launch failed: ") + error);
+        updateStatus(tr("Play in Engine failed: %1").arg(error));
+        QMessageBox::warning(this, tr("Play in Engine Failed"), error);
         return;
     }
     updatePieActionState();

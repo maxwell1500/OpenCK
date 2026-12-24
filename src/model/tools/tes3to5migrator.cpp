@@ -36,6 +36,8 @@
 #include "../../../libs/files/esm/tes4.hpp"
 #include "../../../libs/files/esm/weaprecord.hpp"
 #include "../../../libs/files/esm/worldspacerecord.hpp"
+#include "../../../libs/files/nif/nifblockfile.hpp"
+#include "../../../libs/files/nif/nifparser.hpp"
 
 #include <QDir>
 #include <QFile>
@@ -1126,6 +1128,247 @@ struct PendingRef
     bool hasXtel = false;
 };
 
+QString normalizeModelRelPath(const QString& modelPath)
+{
+    QString rel = modelPath.trimmed();
+    rel.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    while (rel.startsWith(QLatin1Char('/')))
+        rel.remove(0, 1);
+    if (rel.contains(QLatin1Char(':')))
+        return QString();
+    rel = QDir::cleanPath(rel);
+    if (rel.isEmpty() || rel == QStringLiteral(".") || rel == QStringLiteral("..")
+        || rel.startsWith(QStringLiteral("../")) || rel.contains(QStringLiteral("/../"))) {
+        return QString();
+    }
+    if (!rel.startsWith(QStringLiteral("meshes/"), Qt::CaseInsensitive))
+        rel = QStringLiteral("meshes/") + rel;
+    return rel;
+}
+
+bool pathContainsRetailGameDir(const QString& path)
+{
+    const QString clean = QDir::cleanPath(QDir::fromNativeSeparators(path)).toLower();
+    const QStringList parts = clean.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    static const QStringList tokens = {
+        QStringLiteral("morrowind"), QStringLiteral("oblivion"), QStringLiteral("skyrim"),
+        QStringLiteral("fallout 3"), QStringLiteral("fallout new vegas"), QStringLiteral("fallout 4"),
+        QStringLiteral("fallout3"), QStringLiteral("falloutnv"), QStringLiteral("fallout4"),
+        QStringLiteral("starfield"), QStringLiteral("steamapps"), QStringLiteral("xboxgames"),
+        QStringLiteral("bethesda.net launcher"), QStringLiteral("gog games"), QStringLiteral("gog galaxy"),
+    };
+    for (const QString& part : parts) {
+        for (const QString& token : tokens) {
+            if (part == token || part.contains(token))
+                return true;
+        }
+    }
+    return false;
+}
+
+bool isRetailGameDirectory(const QString& dirPath)
+{
+    if (pathContainsRetailGameDir(dirPath))
+        return true;
+    const QDir dir(dirPath);
+    if (!dir.exists())
+        return false;
+    const QStringList files = dir.entryList(QDir::Files | QDir::NoDotAndDotDot);
+    for (const QString& file : files) {
+        if (GameOwnershipGuard::isReservedRetailMasterName(file))
+            return true;
+    }
+    return false;
+}
+
+bool isSkinnedOrAnimatedBlockType(const QString& type)
+{
+    return type.contains(QStringLiteral("Skin"), Qt::CaseInsensitive)
+        || type.contains(QStringLiteral("Morph"), Qt::CaseInsensitive)
+        || type.contains(QStringLiteral("Keyframe"), Qt::CaseInsensitive)
+        || type.contains(QStringLiteral("Controller"), Qt::CaseInsensitive)
+        || type.contains(QStringLiteral("Sequence"), Qt::CaseInsensitive)
+        || type.contains(QStringLiteral("Particle"), Qt::CaseInsensitive)
+        || type.contains(QStringLiteral("VisData"), Qt::CaseInsensitive)
+        || type.contains(QStringLiteral("TextKey"), Qt::CaseInsensitive)
+        || type.contains(QStringLiteral("UVData"), Qt::CaseInsensitive)
+        || type.contains(QStringLiteral("Billboard"), Qt::CaseInsensitive)
+        || type.contains(QStringLiteral("LOD"), Qt::CaseInsensitive);
+}
+
+void collectNifShapes(const Nif::Node* node, QVector<Nif::TriShape>& shapes, bool& skinned, bool& animated)
+{
+    if (node == nullptr)
+        return;
+    if (node->hasAnimation || !node->animations.isEmpty())
+        animated = true;
+    for (const Nif::TriShape& shape : node->shapes) {
+        if (shape.isSkinned())
+            skinned = true;
+        shapes.append(shape);
+    }
+    for (const Nif::Node* child : node->children)
+        collectNifShapes(child, shapes, skinned, animated);
+}
+
+void upgradeReferencedMeshes(const QStringList& modelPaths, const QString& sourceDataDir,
+                             const QString& outDir, MigrationReport& report)
+{
+    if (modelPaths.isEmpty())
+        return;
+    const QString sourceTrimmed = sourceDataDir.trimmed();
+    if (sourceTrimmed.isEmpty())
+        return;
+    const QFileInfo sourceInfo(sourceTrimmed);
+    if (!sourceInfo.exists() || !sourceInfo.isDir()) {
+        report.warnings.append(QStringLiteral("NIF upgrade: sourceDataDir '%1' does not exist or is not a directory; %2 referenced mesh(es) skipped")
+                                   .arg(sourceTrimmed).arg(modelPaths.size()));
+        report.meshesSkipped += modelPaths.size();
+        return;
+    }
+    const QString sourceRoot = QDir::cleanPath(QDir::fromNativeSeparators(sourceInfo.absoluteFilePath()));
+    if (isRetailGameDirectory(sourceRoot)) {
+        report.warnings.append(QStringLiteral("NIF upgrade refused: sourceDataDir '%1' is inside a retail game directory; retail meshes are never read or converted")
+                                   .arg(sourceRoot));
+        report.meshesSkipped += modelPaths.size();
+        return;
+    }
+    const QString canonicalRaw = QFileInfo(sourceRoot).canonicalFilePath();
+    const QString canonicalRoot = QDir::cleanPath(QDir::fromNativeSeparators(
+        canonicalRaw.isEmpty() ? sourceRoot : canonicalRaw));
+    const QString canonicalRootPrefix = canonicalRoot.endsWith(QLatin1Char('/'))
+        ? canonicalRoot : canonicalRoot + QLatin1Char('/');
+
+    for (const QString& modelPath : modelPaths) {
+        const QString rel = normalizeModelRelPath(modelPath);
+        if (rel.isEmpty()) {
+            report.warnings.append(QStringLiteral("NIF upgrade: model path '%1' is not a safe relative .nif path; skipped").arg(modelPath));
+            ++report.meshesSkipped;
+            continue;
+        }
+        const QString stripped = rel.mid(QStringLiteral("meshes/").size());
+        QStringList candidates;
+        candidates << QDir(sourceRoot).filePath(rel);
+        if (!stripped.isEmpty())
+            candidates << QDir(sourceRoot).filePath(stripped);
+        candidates.removeDuplicates();
+        QString sourcePath;
+        for (const QString& candidate : candidates) {
+            if (QFileInfo::exists(candidate) && QFileInfo(candidate).isFile()) {
+                sourcePath = candidate;
+                break;
+            }
+        }
+        if (sourcePath.isEmpty()) {
+            report.warnings.append(QStringLiteral("NIF upgrade: referenced mesh '%1' not found under sourceDataDir; skipped").arg(modelPath));
+            ++report.meshesSkipped;
+            continue;
+        }
+        const QFileInfo sourceFileInfo(sourcePath);
+        const QString canonicalSourceRaw = sourceFileInfo.canonicalFilePath();
+        const QString canonicalSource = QDir::cleanPath(QDir::fromNativeSeparators(
+            canonicalSourceRaw.isEmpty() ? sourceFileInfo.absoluteFilePath() : canonicalSourceRaw));
+        if (!canonicalSource.startsWith(canonicalRootPrefix, Qt::CaseInsensitive)) {
+            report.warnings.append(QStringLiteral("NIF upgrade refused: '%1' resolves outside sourceDataDir; skipped").arg(modelPath));
+            ++report.meshesSkipped;
+            continue;
+        }
+        if (pathContainsRetailGameDir(canonicalSource)) {
+            report.warnings.append(QStringLiteral("NIF upgrade refused: '%1' resolves inside a retail game directory; skipped").arg(modelPath));
+            ++report.meshesSkipped;
+            continue;
+        }
+        QFile sourceHandle(sourcePath);
+        if (!sourceHandle.open(QIODevice::ReadOnly)) {
+            report.warnings.append(QStringLiteral("NIF upgrade: cannot read '%1'; skipped").arg(sourcePath));
+            ++report.meshesSkipped;
+            continue;
+        }
+        const QByteArray header = sourceHandle.read(64);
+        sourceHandle.close();
+        if (!header.startsWith("NetImmerse File Format, Version 4.0.0.2")) {
+            report.warnings.append(QStringLiteral("NIF upgrade: '%1' is not a NetImmerse 4.0.0.2 mesh; skipped").arg(modelPath));
+            ++report.meshesSkipped;
+            continue;
+        }
+
+        NifBlockFile blockFile;
+        if (!blockFile.load(sourcePath)) {
+            report.warnings.append(QStringLiteral("NIF upgrade: '%1' unsupported NetImmerse container (%2); skipped")
+                                       .arg(modelPath, blockFile.lastError()));
+            ++report.meshesSkipped;
+            continue;
+        }
+        if (!blockFile.isNetImmerse() || !blockFile.hasIndividualBlocks() || blockFile.count() <= 0) {
+            const QString reason = blockFile.lastWalkError().isEmpty()
+                ? QStringLiteral("no block split") : blockFile.lastWalkError();
+            report.warnings.append(QStringLiteral("NIF upgrade: '%1' unsupported NetImmerse block layout (%2); skipped")
+                                       .arg(modelPath, reason));
+            ++report.meshesSkipped;
+            continue;
+        }
+        QStringList skipReasons;
+        for (int i = 0; i < blockFile.count(); ++i) {
+            const QString blockType = blockFile.block(i).type;
+            if (isSkinnedOrAnimatedBlockType(blockType))
+                skipReasons.append(blockType);
+        }
+        if (!skipReasons.isEmpty()) {
+            report.warnings.append(QStringLiteral("NIF upgrade: '%1' skinned/animated mesh skipped (blocks: %2)")
+                                       .arg(modelPath, skipReasons.join(QStringLiteral(", "))));
+            ++report.meshesSkipped;
+            continue;
+        }
+
+        Nif::NifParser parser;
+        if (!parser.load(sourcePath)) {
+            const QString reason = parser.lastError().isEmpty()
+                ? QStringLiteral("parse failed") : parser.lastError();
+            report.warnings.append(QStringLiteral("NIF upgrade: '%1' unsupported NetImmerse geometry (%2); skipped")
+                                       .arg(modelPath, reason));
+            ++report.meshesSkipped;
+            continue;
+        }
+        QVector<Nif::TriShape> shapes;
+        bool skinned = false;
+        bool animated = false;
+        collectNifShapes(parser.getRoot(), shapes, skinned, animated);
+        if (skinned || animated) {
+            report.warnings.append(QStringLiteral("NIF upgrade: '%1' skinned/animated mesh skipped").arg(modelPath));
+            ++report.meshesSkipped;
+            continue;
+        }
+        if (shapes.isEmpty()) {
+            report.warnings.append(QStringLiteral("NIF upgrade: '%1' has no static NiTriShape geometry; skipped").arg(modelPath));
+            ++report.meshesSkipped;
+            continue;
+        }
+        bool geometryOk = true;
+        for (const Nif::TriShape& shape : shapes) {
+            if (shape.vertices.isEmpty() || shape.indices.isEmpty() || (shape.indices.size() % 3) != 0) {
+                geometryOk = false;
+                break;
+            }
+        }
+        if (!geometryOk) {
+            report.warnings.append(QStringLiteral("NIF upgrade: '%1' has incomplete triangle geometry; skipped").arg(modelPath));
+            ++report.meshesSkipped;
+            continue;
+        }
+        const QString outPath = QDir(outDir).filePath(QStringLiteral("Data/") + rel);
+        const QString rootName = parser.getRoot() != nullptr && !parser.getRoot()->name.isEmpty()
+            ? parser.getRoot()->name : QFileInfo(modelPath).completeBaseName();
+        QString saveError;
+        if (!NifBlockFile::saveGamebryoStaticMesh(outPath, shapes, rootName, &saveError)) {
+            report.warnings.append(QStringLiteral("NIF upgrade: failed to write Gamebryo 20.2.0.7 mesh '%1': %2")
+                                       .arg(outPath, saveError));
+            ++report.meshesSkipped;
+            continue;
+        }
+        ++report.meshesConverted;
+    }
+}
+
 } // namespace
 
 QJsonObject MigrationReport::toJson() const
@@ -1150,6 +1393,8 @@ QJsonObject MigrationReport::toJson() const
     obj.insert(QStringLiteral("conditionsUnmapped"), conditionsUnmapped);
     obj.insert(QStringLiteral("scriptsConverted"), scriptsConverted);
     obj.insert(QStringLiteral("scriptTodoLines"), scriptTodoLines);
+    obj.insert(QStringLiteral("meshesConverted"), meshesConverted);
+    obj.insert(QStringLiteral("meshesSkipped"), meshesSkipped);
     obj.insert(QStringLiteral("approximated"), approximated);
     obj.insert(QStringLiteral("skipped"), skipped);
 
@@ -1217,9 +1462,19 @@ bool migrateTes3ToTes5(const QString& inputPath, const QString& outputPath,
             if (!local.writeJson(reportPath, &reportError) && ok)
                 local.error = reportError;
         }
+        if (options.progress) {
+            if (ok)
+                options.progress(QStringLiteral("Migration complete"));
+            else
+                options.progress(QStringLiteral("Migration failed: ") + error);
+        }
         if (report)
             *report = local;
         return ok;
+    };
+    auto progress = [&](const QString& message) {
+        if (options.progress)
+            options.progress(message);
     };
 
     const QFileInfo inInfo(inputPath);
@@ -1231,8 +1486,10 @@ bool migrateTes3ToTes5(const QString& inputPath, const QString& outputPath,
 
     QVector<InputRecord> records;
     QString readError;
+    progress(QStringLiteral("Reading TES3 plugin '%1'...").arg(QFileInfo(inputPath).fileName()));
     if (!readTes3Records(inputPath, records, local.warnings, &readError))
         return finish(false, readError);
+    progress(QStringLiteral("Read %1 TES3 record(s)").arg(records.size()));
 
     QVector<SourceCell> cells;
     QHash<QString, int> cellByEditorId;
@@ -2480,6 +2737,29 @@ bool migrateTes3ToTes5(const QString& inputPath, const QString& outputPath,
         }
     }
 
+    // M33: upgrade NetImmerse 4.0.0.2 meshes referenced by converted base
+    // records into Gamebryo 20.2.0.7 static meshes under <output>/Data/meshes.
+    if (!options.sourceDataDir.trimmed().isEmpty()) {
+        QStringList modelPaths;
+        QSet<QString> seenModels;
+        for (const InputRecord* recPtr : baseOrder) {
+            const QString model = subString(*recPtr, NAME('MODL')).trimmed();
+            if (model.isEmpty())
+                continue;
+            const QString key = normalizeModelRelPath(model).toLower();
+            if (key.isEmpty() || seenModels.contains(key))
+                continue;
+            seenModels.insert(key);
+            modelPaths.append(model);
+        }
+        if (!modelPaths.isEmpty()) {
+            progress(QStringLiteral("Upgrading %1 referenced NIF mesh(es)...").arg(modelPaths.size()));
+            upgradeReferencedMeshes(modelPaths, options.sourceDataDir, outDir, local);
+            progress(QStringLiteral("NIF upgrade: %1 converted, %2 skipped")
+                         .arg(local.meshesConverted).arg(local.meshesSkipped));
+        }
+    }
+
     const QString scriptDir = QDir(outDir).filePath(QStringLiteral("Scripts/Source"));
     QSet<QString> usedScriptFiles;
     auto uniqueScriptName = [&](const QString& base) {
@@ -3221,6 +3501,7 @@ bool migrateTes3ToTes5(const QString& inputPath, const QString& outputPath,
     }
 
     // Save the staged TES5 plugin. Document::save uses QSaveFile internally.
+    progress(QStringLiteral("Writing TES5 plugin '%1'...").arg(QFileInfo(outputPath).fileName()));
     document.save(outputPath);
     const QFileInfo savedInfo(outputPath);
     if (!savedInfo.exists() || savedInfo.size() == 0)

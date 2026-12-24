@@ -1168,6 +1168,7 @@ src/view/window/scriptmanagerdialog.cpp
     src/view/window/bashedpatchdialog.cpp
     src/view/window/modmanagerdialog.cpp
     src/view/window/migrationdialog.cpp
+    src/view/window/tes3to5migratedialog.cpp
     src/view/window/recorddiffdialog.cpp
     src/view/window/livesyncdialog.cpp
     src/view/window/assethistorydialog.cpp
@@ -1312,6 +1313,7 @@ set(VIEW_HEADERS
     src/view/window/cellreferenceeditor.hpp
     src/view/window/modmanagerdialog.hpp
     src/view/window/migrationdialog.hpp
+    src/view/window/tes3to5migratedialog.hpp
     src/view/window/recorddiffdialog.hpp
     src/view/window/livesyncdialog.hpp
     src/view/window/assethistorydialog.hpp

@@ -274,6 +274,7 @@ void TestMainWindow::testCanonicalMenuBar()
             toolsEntries << action->text();
     }
     QVERIFY(toolsEntries.contains(QStringLiteral("Run All Tests...")));
+    QVERIFY(toolsEntries.contains(QStringLiteral("Migrate TES3 to TES5...")));
 
     // Window panels live under Window, not View.
     QMenu* view = f.window.findChild<QMenu*>(QStringLiteral("menuView"));

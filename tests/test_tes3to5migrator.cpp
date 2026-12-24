@@ -26,6 +26,7 @@
 
 #include "libs/files/esm/esmwriter.hpp"
 #include "libs/files/esm/records.hpp"
+#include "libs/files/nif/nifparser.hpp"
 #include "logger.hpp"
 
 namespace {
@@ -87,6 +88,151 @@ void appendU32(QByteArray& b, quint32 v)
     b.append(static_cast<char>((v >> 8) & 0xffu));
     b.append(static_cast<char>((v >> 16) & 0xffu));
     b.append(static_cast<char>((v >> 24) & 0xffu));
+}
+
+void appendU16(QByteArray& b, quint16 v)
+{
+    b.append(static_cast<char>(v & 0xffu));
+    b.append(static_cast<char>((v >> 8) & 0xffu));
+}
+
+void appendI32(QByteArray& b, qint32 v) { appendU32(b, static_cast<quint32>(v)); }
+
+void appendF32(QByteArray& b, float v)
+{
+    quint32 bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    appendU32(b, bits);
+}
+
+void appendSizedString(QByteArray& b, const QString& s)
+{
+    const QByteArray raw = s.toLatin1();
+    appendU32(b, static_cast<quint32>(raw.size()));
+    b.append(raw);
+}
+
+// Synthetic NetImmerse 4.0.0.2 static quad (4 vertices, 2 triangles) with
+// normals, UVs, and a NiTexturingProperty -> NiSourceTexture path. Block 0 is
+// the NiNode root because NifParser expects the root at block 0. When skinned
+// is true a valid NiSkinInstance block is included so the migrator's block scan
+// has to skip the mesh instead of upgrading it.
+QByteArray buildNetImmerse4Nif(const QString& texturePath, bool skinned)
+{
+    QByteArray out;
+    out.append("NetImmerse File Format, Version 4.0.0.2\n");
+    appendU32(out, 0x04000002u);
+    appendU32(out, skinned ? 6u : 5u);
+
+    auto appendObjectNet = [](QByteArray& b, const QString& name) {
+        appendSizedString(b, name);
+        appendI32(b, -1); // extra data
+        appendI32(b, -1); // controller
+    };
+    auto appendAvObject = [](QByteArray& b, quint32 propCount, qint32 propRef) {
+        appendU16(b, 0); // flags
+        appendF32(b, 0.0f); appendF32(b, 0.0f); appendF32(b, 0.0f); // translation
+        const float identity[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        for (float v : identity)
+            appendF32(b, v);
+        appendF32(b, 1.0f); // scale
+        appendF32(b, 0.0f); appendF32(b, 0.0f); appendF32(b, 0.0f); // velocity
+        appendU32(b, propCount);
+        if (propCount > 0)
+            appendI32(b, propRef);
+        appendU32(b, 0); // no bounded volume
+    };
+
+    // 0: NiNode root with child shape 1.
+    {
+        QByteArray n;
+        appendObjectNet(n, QStringLiteral("M33_StaticRoot"));
+        appendAvObject(n, 0, -1);
+        appendU32(n, 1);
+        appendI32(n, 1);
+        appendU32(n, 0);
+        appendSizedString(out, "NiNode");
+        out.append(n);
+    }
+    // 1: NiTriShape referencing data 2, skin 5 (or none), property 3.
+    {
+        QByteArray s;
+        appendObjectNet(s, QStringLiteral("M33_StaticShape"));
+        appendAvObject(s, 1, 3);
+        appendI32(s, 2);
+        appendI32(s, skinned ? 5 : -1);
+        appendSizedString(out, "NiTriShape");
+        out.append(s);
+    }
+    // 2: NiTriShapeData
+    {
+        QByteArray d;
+        appendU16(d, 4); // vertices
+        appendI32(d, 1);
+        const float verts[12] = {-50, -50, 0, 50, -50, 0, 50, 50, 0, -50, 50, 0};
+        for (float v : verts)
+            appendF32(d, v);
+        appendI32(d, 1); // normals
+        const float normals[12] = {0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1};
+        for (float v : normals)
+            appendF32(d, v);
+        appendF32(d, 0.0f); appendF32(d, 0.0f); appendF32(d, 0.0f); appendF32(d, 10.0f);
+        appendI32(d, 0); // vertex colors
+        appendU16(d, 1); // data flags: one UV set
+        appendI32(d, 1); // has UV
+        const float uvs[8] = {0, 0, 1, 0, 1, 1, 0, 1};
+        for (float v : uvs)
+            appendF32(d, v);
+        appendU16(d, 2); // triangles
+        appendU32(d, 6); // triangle points
+        const quint16 indices[6] = {0, 1, 2, 0, 2, 3};
+        for (quint16 i : indices)
+            appendU16(d, i);
+        appendU16(d, 0); // match groups
+        appendSizedString(out, "NiTriShapeData");
+        out.append(d);
+    }
+    // 3: NiTexturingProperty with base texture slot pointing at block 4.
+    {
+        QByteArray t;
+        appendObjectNet(t, QString());
+        appendU16(t, 0); // flags
+        appendU32(t, 0); // apply mode
+        appendU32(t, 1); // texture count
+        appendU32(t, 1); // base slot present
+        appendI32(t, 4); // source texture
+        appendU32(t, 0); // clamp
+        appendU32(t, 0); // filter
+        appendU32(t, 0); // uv set
+        appendU16(t, 0); appendU16(t, 0); // PS2 fields
+        appendU16(t, 0); // pre-10.1 trailing short
+        appendSizedString(out, "NiTexturingProperty");
+        out.append(t);
+    }
+    // 4: NiSourceTexture
+    {
+        QByteArray t;
+        appendObjectNet(t, QString());
+        t.append(static_cast<char>(1)); // external texture
+        appendSizedString(t, texturePath);
+        for (int i = 0; i < 12; ++i)
+            t.append('\0'); // format prefs
+        t.append(static_cast<char>(1)); // is static
+        appendSizedString(out, "NiSourceTexture");
+        out.append(t);
+    }
+    if (skinned) {
+        // 5: NiSkinInstance (data ref, skeleton root, bone refs).
+        QByteArray skin;
+        appendI32(skin, -1);
+        appendI32(skin, -1);
+        appendU32(skin, 0);
+        appendSizedString(out, "NiSkinInstance");
+        out.append(skin);
+    }
+    appendU32(out, 1); // root count
+    appendI32(out, 0); // root block
+    return out;
 }
 
 QByteArray zBytes(const QString& s)
@@ -920,7 +1066,8 @@ bool decodeTes5Land(const OutRec& land, float heights[33][33], QByteArray& norma
     return true;
 }
 
-bool runEngineHeadless(const QString& pluginPath, QString& output, int& exitCode)
+bool runEngineHeadless(const QString& pluginPath, QString& output, int& exitCode,
+                       const QString& dataDir = QString())
 {
     const QString exe = QCoreApplication::applicationDirPath() + QStringLiteral("/openck_engine.exe");
     if (!QFileInfo::exists(exe)) {
@@ -928,9 +1075,12 @@ bool runEngineHeadless(const QString& pluginPath, QString& output, int& exitCode
         exitCode = -1;
         return false;
     }
+    QStringList args{QStringLiteral("--headless-load"), pluginPath};
+    if (!dataDir.trimmed().isEmpty())
+        args << QStringLiteral("--data-dir") << dataDir;
     QProcess process;
     process.setProcessChannelMode(QProcess::MergedChannels);
-    process.start(exe, {QStringLiteral("--headless-load"), pluginPath});
+    process.start(exe, args);
     if (!process.waitForStarted(30000)) {
         output = QStringLiteral("failed to start openck_engine: %1").arg(process.errorString());
         exitCode = -1;
@@ -963,6 +1113,7 @@ private slots:
     void initTestCase();
     void testMigrationAcceptance();
     void testMasterFlagAndRetailGuard();
+    void testMeshUpgradeAndEngineLoad();
 };
 
 void TestTes3To5Migrator::initTestCase()
@@ -1656,6 +1807,169 @@ void TestTes3To5Migrator::testMasterFlagAndRetailGuard()
     QFile::remove(depIn);
     QFile::remove(depOut);
     QFile::remove(srcPath);
+}
+
+void TestTes3To5Migrator::testMeshUpgradeAndEngineLoad()
+{
+    QTemporaryDir outDir;
+    QVERIFY(outDir.isValid());
+    QTemporaryDir sourceDataDir;
+    QVERIFY(sourceDataDir.isValid());
+
+    const QString srcPath = QDir(outDir.path()).filePath(QStringLiteral("test_m33_src.esp"));
+    const QString outPath = QDir(outDir.path()).filePath(QStringLiteral("test_m33_out.esp"));
+    const QString reportPath = QDir(outDir.path()).filePath(QStringLiteral("migration_report.json"));
+    QString error;
+    QVERIFY2(writeSyntheticTes3Plugin(srcPath, &error), qPrintable(error));
+
+    const QStringList staticModels = {
+        QStringLiteral("statue"), QStringLiteral("door"), QStringLiteral("chest"),
+        QStringLiteral("sword"), QStringLiteral("shield"), QStringLiteral("robe"),
+        QStringLiteral("potion"), QStringLiteral("herb"), QStringLiteral("mug"),
+        QStringLiteral("tome"), QStringLiteral("lamp"), QStringLiteral("guard"),
+    };
+    const QByteArray staticNif = buildNetImmerse4Nif(QStringLiteral("textures\\m33\\static.dds"), false);
+    for (const QString& name : staticModels) {
+        const QString nifPath = QDir(sourceDataDir.path()).filePath(
+            QStringLiteral("meshes/m31/%1.nif").arg(name));
+        QVERIFY(QDir().mkpath(QFileInfo(nifPath).absolutePath()));
+        QFile file(nifPath);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(staticNif), staticNif.size());
+        file.close();
+    }
+    {
+        const QString nifPath = QDir(sourceDataDir.path()).filePath(
+            QStringLiteral("meshes/m31/bug.nif"));
+        QVERIFY(QDir().mkpath(QFileInfo(nifPath).absolutePath()));
+        QFile file(nifPath);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        const QByteArray skinnedNif = buildNetImmerse4Nif(QStringLiteral("textures\\m33\\skinned.dds"), true);
+        QCOMPARE(file.write(skinnedNif), skinnedNif.size());
+        file.close();
+    }
+
+    Tes3To5Options options;
+    options.sourceDataDir = sourceDataDir.path();
+    QStringList progressLines;
+    options.progress = [&progressLines](const QString& line) { progressLines.append(line); };
+    MigrationReport report;
+    QVERIFY2(migrateTes3ToTes5(srcPath, outPath, reportPath, options, &report),
+             qPrintable(report.error));
+    QVERIFY(report.ok);
+    if (report.meshesConverted != staticModels.size())
+        qWarning().noquote() << "M33 mesh warnings:\n" << report.warnings.join(QLatin1Char('\n'));
+    QCOMPARE(report.meshesConverted, staticModels.size());
+    QCOMPARE(report.meshesSkipped, 1);
+    QVERIFY(!progressLines.isEmpty());
+    const QString warnings = report.warnings.join(QLatin1Char('\n'));
+    QVERIFY(warnings.contains(QStringLiteral("NIF upgrade: 'meshes\\m31\\bug.nif' skinned/animated mesh skipped")));
+    QVERIFY(warnings.contains(QStringLiteral("NiSkinInstance")));
+
+    // Static STAT mesh upgraded to Gamebryo 20.2.0.7 with geometry and texture.
+    const QString upgradedStatue = QDir(outDir.path()).filePath(
+        QStringLiteral("Data/meshes/m31/statue.nif"));
+    QVERIFY2(QFileInfo::exists(upgradedStatue), qPrintable(upgradedStatue));
+    {
+        QFile file(upgradedStatue);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QByteArray bytes = file.readAll();
+        QVERIFY(bytes.startsWith("Gamebryo File Format, Version 20.2.0.7"));
+        QVERIFY(bytes.contains("textures/m33/static.dds"));
+    }
+    {
+        Nif::NifParser parser;
+        QVERIFY2(parser.load(upgradedStatue), qPrintable(parser.lastError()));
+        QVERIFY(parser.getRoot() != nullptr);
+        QVector<Nif::TriShape> shapes;
+        std::function<void(const Nif::Node*)> collect = [&](const Nif::Node* node) {
+            if (!node)
+                return;
+            for (const Nif::TriShape& shape : node->shapes)
+                shapes.append(shape);
+            for (const Nif::Node* child : node->children)
+                collect(child);
+        };
+        collect(parser.getRoot());
+        QVERIFY(!shapes.isEmpty());
+        const Nif::TriShape& shape = shapes.first();
+        QCOMPARE(shape.vertices.size(), 4);
+        QCOMPARE(shape.indices.size(), 6);
+        QCOMPARE(shape.normals.size(), 4);
+        QCOMPARE(shape.uvs.size(), 4);
+        QCOMPARE(shape.uvs.at(0).u, 0.0f);
+        QCOMPARE(shape.uvs.at(2).v, 1.0f);
+    }
+    QVERIFY(!QFileInfo::exists(QDir(outDir.path()).filePath(
+        QStringLiteral("Data/meshes/m31/bug.nif"))));
+
+    // Report JSON carries mesh counts and the skinned warning.
+    {
+        QFile rf(reportPath);
+        QVERIFY(rf.open(QIODevice::ReadOnly));
+        QJsonParseError parseError;
+        const QJsonDocument doc = QJsonDocument::fromJson(rf.readAll(), &parseError);
+        QVERIFY2(parseError.error == QJsonParseError::NoError, qPrintable(parseError.errorString()));
+        const QJsonObject obj = doc.object();
+        QCOMPARE(obj.value(QStringLiteral("meshesConverted")).toInt(), staticModels.size());
+        QCOMPARE(obj.value(QStringLiteral("meshesSkipped")).toInt(), 1);
+        const QJsonArray warningArray = obj.value(QStringLiteral("warnings")).toArray();
+        bool sawSkinnedWarning = false;
+        for (const QJsonValue& value : warningArray) {
+            if (value.toString().contains(QStringLiteral("skinned/animated mesh skipped")))
+                sawSkinnedWarning = true;
+        }
+        QVERIFY(sawSkinnedWarning);
+    }
+
+    // Engine headless load resolves the upgraded NIFs through --data-dir.
+    QString engineOutput;
+    int engineExit = -1;
+    const QString outputDataDir = QDir(outDir.path()).filePath(QStringLiteral("Data"));
+    QVERIFY2(runEngineHeadless(outPath, engineOutput, engineExit, outputDataDir),
+             qPrintable(engineOutput));
+    if (engineExit != 0 || !engineOutput.contains(QStringLiteral("terrain_cells=9")) ||
+        !engineOutput.contains(QStringLiteral("grounded=1")) ||
+        !engineOutput.contains(QStringLiteral("fatal_errors=0")) ||
+        !engineOutput.contains(QStringLiteral("leaked=0")) ||
+        !engineOutput.contains(QStringLiteral("model_errors: unique=0"))) {
+        qWarning().noquote() << "openck_engine M33 output:\n" << engineOutput;
+    }
+    QCOMPARE(engineExit, 0);
+    QVERIFY(engineOutput.contains(QStringLiteral("terrain_cells=9")));
+    QVERIFY(engineOutput.contains(QStringLiteral("grounded=1")));
+    QVERIFY(engineOutput.contains(QStringLiteral("fatal_errors=0")));
+    QVERIFY(engineOutput.contains(QStringLiteral("leaked=0")));
+    QVERIFY(engineOutput.contains(QStringLiteral("model_errors: unique=0")));
+    QVERIFY(!engineOutput.contains(QStringLiteral("missing NIF")));
+
+    // Retail game directories are refused as a NIF sourceDataDir.
+    {
+        QTemporaryDir retailRoot;
+        QVERIFY(retailRoot.isValid());
+        const QString retailData = QDir(retailRoot.path()).filePath(QStringLiteral("Morrowind/Data Files"));
+        const QString retailNif = QDir(retailData).filePath(QStringLiteral("meshes/m31/statue.nif"));
+        QVERIFY(QDir().mkpath(QFileInfo(retailNif).absolutePath()));
+        QFile file(retailNif);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(staticNif), staticNif.size());
+        file.close();
+
+        QTemporaryDir retailOut;
+        QVERIFY(retailOut.isValid());
+        const QString retailOutPlugin = QDir(retailOut.path()).filePath(QStringLiteral("test_m33_retail.esp"));
+        Tes3To5Options retailOptions;
+        retailOptions.sourceDataDir = retailData;
+        MigrationReport retailReport;
+        QVERIFY2(migrateTes3ToTes5(srcPath, retailOutPlugin, QString(), retailOptions, &retailReport),
+                 qPrintable(retailReport.error));
+        QCOMPARE(retailReport.meshesConverted, 0);
+        QCOMPARE(retailReport.meshesSkipped, staticModels.size() + 1);
+        const QString retailWarnings = retailReport.warnings.join(QLatin1Char('\n'));
+        QVERIFY(retailWarnings.contains(QStringLiteral("retail game directory")));
+        QVERIFY(!QFileInfo::exists(QDir(retailOut.path()).filePath(
+            QStringLiteral("Data/meshes/m31/statue.nif"))));
+    }
 }
 
 QTEST_MAIN(TestTes3To5Migrator)
