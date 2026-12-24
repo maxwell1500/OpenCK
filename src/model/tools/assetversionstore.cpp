@@ -270,6 +270,16 @@ QString AssetVersionStore::vaultDirFor(const QString& liveNifPath, const QString
     if (rootDir.isEmpty())
         rootDir = QDir(fi.absolutePath()).filePath(QStringLiteral(".openck_history"));
 
+    const QFileInfo rootInfo(rootDir);
+    const QString probeDir = rootInfo.exists() ? rootDir : rootInfo.absolutePath();
+    if (!FilePaths::isDirectoryWritable(probeDir))
+    {
+        const QByteArray key = QCryptographicHash::hash(
+            QDir::cleanPath(rootDir).toLower().toUtf8(), QCryptographicHash::Sha256).toHex().left(12);
+        rootDir = QDir(FilePaths::userAppDataDir())
+            .filePath(QStringLiteral("asset_history/%1").arg(QString::fromLatin1(key)));
+    }
+
     return QDir(rootDir).filePath(folderName);
 }
 
@@ -436,12 +446,18 @@ bool AssetVersionStore::revertToRevision(const QString& liveNifPath,
     // itself can always be rolled back.
     if (QFileInfo::exists(liveNifPath))
     {
-        captureSnapshot(liveNifPath,
-                        QStringLiteral("Pre-Revert Backup"),
-                        QStringLiteral("Automatic backup before reverting to %1").arg(revisionId),
-                        QString(),
-                        false,
-                        historyRoot);
+        const QString backupId = captureSnapshot(
+            liveNifPath,
+            QStringLiteral("Pre-Revert Backup"),
+            QStringLiteral("Automatic backup before reverting to %1").arg(revisionId),
+            QString(),
+            false,
+            historyRoot);
+        if (backupId.isEmpty())
+        {
+            if (error) *error = QStringLiteral("could not create pre-revert backup");
+            return false;
+        }
     }
 
     QString writeErr;
@@ -455,12 +471,18 @@ bool AssetVersionStore::revertToRevision(const QString& liveNifPath,
     if (!target->blendBlobPath.isEmpty() && QFileInfo::exists(target->blendBlobPath))
     {
         QByteArray blendBytes;
-        if (readFileBytes(target->blendBlobPath, blendBytes) && !blendBytes.isEmpty())
+        if (!readFileBytes(target->blendBlobPath, blendBytes) || blendBytes.isEmpty())
         {
-            const QFileInfo liveFi(liveNifPath);
-            const QString targetBlend = liveFi.absolutePath() + QLatin1Char('/')
-                + liveFi.completeBaseName() + QStringLiteral(".blend");
-            writeFileBytesAtomic(targetBlend, blendBytes);
+            if (error) *error = QStringLiteral("could not read paired .blend snapshot");
+            return false;
+        }
+        const QFileInfo liveFi(liveNifPath);
+        const QString targetBlend = liveFi.absolutePath() + QLatin1Char('/')
+            + liveFi.completeBaseName() + QStringLiteral(".blend");
+        if (!writeFileBytesAtomic(targetBlend, blendBytes, &writeErr))
+        {
+            if (error) *error = QStringLiteral("failed to restore paired .blend: %1").arg(writeErr);
+            return false;
         }
     }
 

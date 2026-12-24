@@ -5,6 +5,7 @@
 #include <QFileInfo>
 #include <QDir>
 #include <QDataStream>
+#include <QTemporaryFile>
 
 #include <algorithm>
 #include <limits>
@@ -454,12 +455,12 @@ QString readNullTerminated(QDataStream& ds, bool& ok, qint64* encodedLength = nu
     return QString::fromUtf8(raw);
 }
 
-bool writeU8(QFile& file, quint8 value)
+bool writeU8(QIODevice& file, quint8 value)
 {
     return file.write(reinterpret_cast<const char*>(&value), 1) == 1;
 }
 
-bool writeU32(QFile& file, quint32 value)
+bool writeU32(QIODevice& file, quint32 value)
 {
     const char bytes[4] = {
         static_cast<char>(value & 0xFFu),
@@ -470,7 +471,7 @@ bool writeU32(QFile& file, quint32 value)
     return file.write(bytes, sizeof(bytes)) == sizeof(bytes);
 }
 
-bool writeU64(QFile& file, quint64 value)
+bool writeU64(QIODevice& file, quint64 value)
 {
     const char bytes[8] = {
         static_cast<char>(value & 0xFFu),
@@ -810,18 +811,17 @@ bool BsaArchive::open(const QString& path)
         Folder folder;
         readU64(ds);
         folder.fileCount = readU32(ds);
-        quint32 storedOffset = 0;
+        quint64 storedOffset = 0;
         if (isSse) {
             readU32(ds);
-            storedOffset = readU32(ds);
-            readU32(ds);
+            storedOffset = readU64(ds);
         } else {
             storedOffset = readU32(ds);
         }
         if (storedOffset < fileNamesLength) {
             return fail();
         }
-        folder.blockOffset = static_cast<quint64>(storedOffset) - fileNamesLength;
+        folder.blockOffset = storedOffset - fileNamesLength;
         if (folder.blockOffset < folderBlocksStart || folder.blockOffset >= mFileSize) {
             return fail();
         }
@@ -937,7 +937,23 @@ bool BsaArchive::readData(quint32 index, QByteArray& out) const
         return false;
     }
     const BsaFileEntry& entry = mEntries[index];
-    return entry.compressed ? readCompressed(index, out) : readUncompressed(index, out);
+    if (entry.compressed)
+        return readCompressed(index, out);
+    if (!readUncompressed(index, out))
+        return false;
+    if (mVersion == 0x69 && (mFlags & FLAG_EMBED_NAMES)) {
+        if (out.isEmpty()) {
+            LOG_ERROR(QString("BsaArchive: embedded filename truncated for %1").arg(entry.fullPath));
+            return false;
+        }
+        const quint8 nameLength = static_cast<quint8>(out.at(0));
+        if (1 + static_cast<int>(nameLength) > out.size()) {
+            LOG_ERROR(QString("BsaArchive: embedded filename truncated for %1").arg(entry.fullPath));
+            return false;
+        }
+        out.remove(0, 1 + static_cast<int>(nameLength));
+    }
+    return true;
 }
 
 bool BsaArchive::readBtdxCompressed(quint32 index, QByteArray& out) const
@@ -1035,8 +1051,15 @@ bool BsaArchive::readCompressed(quint32 index, QByteArray& out) const
     // entries start with the 4-byte uncompressed size and zlib magic.
     if (mVersion == 0x69 && (mFlags & FLAG_EMBED_NAMES)) {
         const quint8 nameLength = static_cast<quint8>(packed[0]);
-        if (nameLength > 0 && 1 + nameLength + 4 < static_cast<int>(packedSize))
-            head = 1 + nameLength;
+        if (nameLength == 0 || 1 + nameLength + 4 > static_cast<int>(packedSize)) {
+            LOG_ERROR(QString("BsaArchive: embedded filename truncated for %1").arg(entry.fullPath));
+            return false;
+        }
+        head = 1 + nameLength;
+    }
+    if (head + 4 > static_cast<int>(packedSize)) {
+        LOG_ERROR(QString("BsaArchive: compressed entry lacks a size prefix: %1").arg(entry.fullPath));
+        return false;
     }
 
     // Then the uncompressed size (LE).
@@ -1072,12 +1095,12 @@ bool BsaArchive::readCompressed(quint32 index, QByteArray& out) const
         }
         written = static_cast<int>(destLen);
     }
-    if (written < 0 || written > decompressed.size())
+    if (written != static_cast<int>(uncompressedSize))
     {
-        LOG_ERROR(QString("BsaArchive: LZ4 decompression failed for %1").arg(entry.fullPath));
+        LOG_ERROR(QString("BsaArchive: decompression wrote %1 of %2 bytes for %3")
+            .arg(written).arg(uncompressedSize).arg(entry.fullPath));
         return false;
     }
-    decompressed.resize(written);
     out = decompressed;
     return true;
 }
@@ -1225,7 +1248,7 @@ bool BsaArchive::create(const QStringList& filePaths, const QString& outputPath,
     }
     const bool isSse = version == 0x69;
 
-    QFile outFile(outputPath);
+    QSaveFile outFile(outputPath);
     if (!outFile.open(QIODevice::WriteOnly)) {
         LOG_ERROR(QString("BSA create: cannot open output file: %1").arg(outputPath));
         return false;
@@ -1235,10 +1258,17 @@ bool BsaArchive::create(const QStringList& filePaths, const QString& outputPath,
     const QString baseDir = sourceRoot.isEmpty()
         ? outInfo.absolutePath() : QFileInfo(sourceRoot).absoluteFilePath();
 
+    QTemporaryFile spool(QDir(outInfo.absolutePath()).filePath(QStringLiteral("openck_bsa_spool_XXXXXX")));
+    if (!spool.open()) {
+        LOG_ERROR(QString("BSA create: cannot create payload spool in %1").arg(outInfo.absolutePath()));
+        outFile.cancelWriting();
+        return false;
+    }
+
     struct InputFile {
         QString fullPath; // lowercased, backslash separators
-        QByteArray data;
-        QByteArray diskData;
+        qint64 diskSize = 0;
+        quint64 spoolOffset = 0;
         QByteArray encodedName;
         quint64 nameHash = 0;
         quint32 dataOffset = 0;
@@ -1260,36 +1290,47 @@ bool BsaArchive::create(const QStringList& filePaths, const QString& outputPath,
             LOG_WARNING(QString("BSA create: skipping unreadable file: %1").arg(filePath));
             continue;
         }
-        InputFile input;
-        input.fullPath = relPath.toLower().replace('/', '\\');
-        input.data = inFile.readAll();
+        const QByteArray data = inFile.readAll();
         inFile.close();
-        if (compress && !input.data.isEmpty()) {
+
+        QByteArray diskData;
+        bool compressed = false;
+        if (compress && !data.isEmpty()) {
             QByteArray packed;
             if (isSse) {
-                const QByteArray frame = lz4CompressFrame(input.data);
-                appendLe32(packed, static_cast<quint32>(input.data.size()));
+                const QByteArray frame = lz4CompressFrame(data);
+                appendLe32(packed, static_cast<quint32>(data.size()));
                 packed.append(frame);
             } else {
-                const QByteArray compressed = zlibCompress(input.data);
-                if (compressed.isEmpty()) continue;
-                appendLe32(packed, static_cast<quint32>(input.data.size()));
-                packed.append(compressed);
+                const QByteArray compressedBytes = zlibCompress(data);
+                if (compressedBytes.isEmpty()) continue;
+                appendLe32(packed, static_cast<quint32>(data.size()));
+                packed.append(compressedBytes);
             }
-            if (packed.size() < input.data.size()) {
-                input.diskData = packed;
-                input.compressed = true;
+            if (packed.size() < data.size()) {
+                diskData = packed;
+                compressed = true;
             }
         }
-        if (input.diskData.isEmpty())
-            input.diskData = input.data;
+        if (diskData.isEmpty())
+            diskData = data;
+
+        InputFile input;
+        input.fullPath = relPath.toLower().replace('/', '\\');
+        input.diskSize = diskData.size();
+        input.compressed = compressed;
+        input.spoolOffset = static_cast<quint64>(spool.size());
+        if (!diskData.isEmpty() && spool.write(diskData) != diskData.size()) {
+            LOG_ERROR(QString("BSA create: failed to spool file %1").arg(filePath));
+            outFile.cancelWriting();
+            return false;
+        }
         // A zero-length payload is legal in a BSA (Oblivion ships one, e.g.
         // menus\menu_labels.txt in Oblivion - Misc.bsa): keep the entry and
         // store an empty record instead of dropping the file.
 
         // Split into folder + stem + extension for the hash.
         const int slash = input.fullPath.lastIndexOf('\\');
-        QString folder = slash >= 0 ? input.fullPath.left(slash) : QString();
         QString fileName = slash >= 0 ? input.fullPath.mid(slash + 1) : input.fullPath;
         const int dot = fileName.lastIndexOf('.');
         const QString stem = dot > 0 ? fileName.left(dot) : fileName;
@@ -1303,7 +1344,7 @@ bool BsaArchive::create(const QStringList& filePaths, const QString& outputPath,
 
     if (inputs.isEmpty()) {
         LOG_ERROR("BSA create: no valid files to archive");
-        outFile.close();
+        outFile.cancelWriting();
         return false;
     }
 
@@ -1316,14 +1357,15 @@ bool BsaArchive::create(const QStringList& filePaths, const QString& outputPath,
         QVector<InputFile> files;
     };
     QVector<FolderGroup> folders;
+    QHash<QString, int> folderIndex;
     for (const InputFile& input : inputs) {
         const int slash = input.fullPath.lastIndexOf('\\');
         const QString folderName = slash >= 0 ? input.fullPath.left(slash) : QString();
-        bool found = false;
-        for (FolderGroup& g : folders) {
-            if (g.name == folderName) { g.files.append(input); found = true; break; }
-        }
-        if (!found) {
+        const auto found = folderIndex.constFind(folderName);
+        if (found != folderIndex.constEnd()) {
+            folders[*found].files.append(input);
+        } else {
+            folderIndex.insert(folderName, folders.size());
             FolderGroup g;
             g.name = folderName;
             g.files.append(input);
@@ -1347,8 +1389,7 @@ bool BsaArchive::create(const QStringList& filePaths, const QString& outputPath,
     for (const FolderGroup& g : folders) {
         if (g.encodedName.size() > 254) {
             LOG_ERROR("BSA create: folder name exceeds 255-byte length prefix");
-            outFile.close();
-            outFile.remove();
+            outFile.cancelWriting();
             return false;
         }
     }
@@ -1366,8 +1407,7 @@ bool BsaArchive::create(const QStringList& filePaths, const QString& outputPath,
         || folderNamesLength64 > std::numeric_limits<quint32>::max()
         || fileNamesLength64 > std::numeric_limits<quint32>::max()) {
         LOG_ERROR("BSA create: archive tables exceed 32-bit limits");
-        outFile.close();
-        outFile.remove();
+        outFile.cancelWriting();
         return false;
     }
 
@@ -1392,29 +1432,26 @@ bool BsaArchive::create(const QStringList& filePaths, const QString& outputPath,
     const quint64 dataStart = blockCursor + fileNamesLength;
     if (dataStart > std::numeric_limits<quint32>::max()) {
         LOG_ERROR("BSA create: data start exceeds 32-bit file offset range");
-        outFile.close();
-        outFile.remove();
+        outFile.cancelWriting();
         return false;
     }
     quint64 payloadCursor = dataStart;
     for (FolderGroup& g : folders) {
         for (InputFile& f : g.files) {
-            if (f.diskData.size() > static_cast<int>(0x3FFFFFFFu)
+            if (f.diskSize > static_cast<qint64>(0x3FFFFFFFu)
                 || payloadCursor > std::numeric_limits<quint32>::max()
-                || static_cast<quint64>(f.diskData.size()) > std::numeric_limits<quint32>::max() - payloadCursor) {
+                || static_cast<quint64>(f.diskSize) > std::numeric_limits<quint32>::max() - payloadCursor) {
                 LOG_ERROR("BSA create: payload exceeds 32-bit file offset range");
-                outFile.close();
-                outFile.remove();
+                outFile.cancelWriting();
                 return false;
             }
             f.dataOffset = static_cast<quint32>(payloadCursor);
-            payloadCursor += static_cast<quint64>(f.diskData.size());
+            payloadCursor += static_cast<quint64>(f.diskSize);
         }
     }
 
     const auto writeFailed = [&outFile]() {
-        outFile.close();
-        outFile.remove();
+        outFile.cancelWriting();
         return false;
     };
 
@@ -1455,7 +1492,7 @@ bool BsaArchive::create(const QStringList& filePaths, const QString& outputPath,
             return writeFailed();
         }
         for (const InputFile& f : g.files) {
-            const quint32 size = static_cast<quint32>(f.diskData.size())
+            const quint32 size = static_cast<quint32>(f.diskSize)
                 | (compress && !f.compressed ? FILE_SIZE_COMPRESS : 0);
             if (!writeU64(outFile, f.nameHash)
                 || !writeU32(outFile, size)
@@ -1476,12 +1513,27 @@ bool BsaArchive::create(const QStringList& filePaths, const QString& outputPath,
 
     for (const FolderGroup& g : folders) {
         for (const InputFile& f : g.files) {
-            if (outFile.write(f.diskData.constData(), f.diskData.size()) != f.diskData.size())
+            if (f.diskSize <= 0)
+                continue;
+            if (!spool.seek(static_cast<qint64>(f.spoolOffset)))
                 return writeFailed();
+            qint64 remaining = f.diskSize;
+            char buffer[65536];
+            while (remaining > 0) {
+                const qint64 want = qMin<qint64>(remaining, static_cast<qint64>(sizeof(buffer)));
+                const qint64 got = spool.read(buffer, want);
+                if (got != want || outFile.write(buffer, got) != got)
+                    return writeFailed();
+                remaining -= got;
+            }
         }
     }
 
-    outFile.close();
+    if (!outFile.commit()) {
+        LOG_ERROR(QString("BSA create: commit failed for %1: %2")
+            .arg(outputPath, outFile.errorString()));
+        return false;
+    }
     LOG_INFO(QString("BSA create: wrote %1 files in %2 folders to %3")
                 .arg(fileCount).arg(folderCount).arg(outputPath));
     return true;

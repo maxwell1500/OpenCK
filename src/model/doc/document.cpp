@@ -89,9 +89,9 @@ static quint64 saveKey(uint32_t tag, quint32 formId)
     return (static_cast<quint64>(tag) << 32) | formId;
 }
 
-void Document::save(const QString& savePath)
+bool Document::save(const QString& savePath)
 {
-    (void)saveInternal(savePath, true);
+    return saveInternal(savePath, true);
 }
 
 bool Document::saveSnapshot(const QString& savePath)
@@ -101,6 +101,7 @@ bool Document::saveSnapshot(const QString& savePath)
 
 bool Document::saveInternal(const QString& savePath, bool updateState)
 {
+    m_lastSaveError.clear();
     LOG_INFO(QString("Saving document to: %1").arg(savePath));
     ESMWriter writer;
 
@@ -110,7 +111,9 @@ bool Document::saveInternal(const QString& savePath, bool updateState)
     QSaveFile saveFile{ savePath };
     if (!saveFile.open(QIODevice::WriteOnly))
     {
-        LOG_ERROR(QString("Cannot open for writing: %1").arg(savePath));
+        m_lastSaveError = QStringLiteral("Cannot open '%1' for writing: %2")
+            .arg(savePath, saveFile.errorString());
+        LOG_ERROR(m_lastSaveError);
         return false;
     }
 
@@ -204,7 +207,9 @@ bool Document::saveInternal(const QString& savePath, bool updateState)
         writer.close();
         if (!saveFile.commit())
         {
-            LOG_ERROR(QString("Commit failed for %1").arg(savePath));
+            m_lastSaveError = QStringLiteral("Commit failed for '%1': %2")
+                .arg(savePath, saveFile.errorString());
+            LOG_ERROR(m_lastSaveError);
             return false;
         }
         if (updateState)
@@ -666,8 +671,9 @@ bool Document::saveInternal(const QString& savePath, bool updateState)
     // the whole point of staging instead of writing in place.
     if (!saveFile.commit())
     {
-        LOG_ERROR(QString("Commit failed for %1: %2")
-                      .arg(savePath, saveFile.errorString()));
+        m_lastSaveError = QStringLiteral("Commit failed for '%1': %2")
+            .arg(savePath, saveFile.errorString());
+        LOG_ERROR(m_lastSaveError);
         return false;
     }
     if (updateState)

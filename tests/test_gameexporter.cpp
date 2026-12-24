@@ -50,6 +50,28 @@ bool writeBytes(const QString& path, const QByteArray& bytes)
     return f.write(bytes) == bytes.size();
 }
 
+QByteArray readAllBytes(const QString& path)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly))
+        return {};
+    return f.readAll();
+}
+
+void appendU16(QByteArray& bytes, quint16 value)
+{
+    bytes.append(static_cast<char>(value & 0xFF));
+    bytes.append(static_cast<char>((value >> 8) & 0xFF));
+}
+
+void appendU32(QByteArray& bytes, quint32 value)
+{
+    bytes.append(static_cast<char>(value & 0xFF));
+    bytes.append(static_cast<char>((value >> 8) & 0xFF));
+    bytes.append(static_cast<char>((value >> 16) & 0xFF));
+    bytes.append(static_cast<char>((value >> 24) & 0xFF));
+}
+
 bool writeMinimalPlugin(const QString& path,
                         bool tes3,
                         const QStringList& masters = {})
@@ -135,6 +157,9 @@ private slots:
     void testTemplatesAndRoundTrip();
     void testOwnershipGuardOriginalAndReservedNames();
     void testOwnershipGuardDisguisedMaster();
+    void testOwnershipGuardScansHeaderBeyond64MB();
+    void testExporterPreservesExistingQtFilesAndFails();
+    void testExporterAllowsInPlaceOverwrite();
     void testExporterFantasyRpgAndBlocking();
     void testExporterRejectsUnownedRetailMod();
     void testGameplayRuntimeSimulation();
@@ -509,6 +534,139 @@ void TestGameExporter::testOwnershipGuardDisguisedMaster()
         QVERIFY(!weirdBlocked.allowed);
         QCOMPARE(weirdBlocked.requiredGame, Game_Skyrim);
     }
+}
+
+void TestGameExporter::testOwnershipGuardScansHeaderBeyond64MB()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString path = tmp.filePath(QStringLiteral("LargeHeader.esp"));
+    const quint32 paddingSize = 65u * 1024u * 1024u;
+    QByteArray masterBytes("Skyrim.esm");
+    masterBytes.append('\0');
+    const quint32 bodySize = 6u + 4u + 6u + paddingSize + 6u + static_cast<quint32>(masterBytes.size());
+
+    QFile f(path);
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    QByteArray header;
+    header.append("TES4", 4);
+    appendU32(header, bodySize);
+    appendU32(header, 0);
+    appendU32(header, 0);
+    appendU32(header, 0);
+    appendU32(header, 0);
+    QCOMPARE(f.write(header), static_cast<qint64>(header.size()));
+
+    QByteArray extended;
+    extended.append("XXXX", 4);
+    appendU16(extended, 4);
+    appendU32(extended, paddingSize);
+    QCOMPARE(f.write(extended), static_cast<qint64>(extended.size()));
+    QByteArray dataHeader;
+    dataHeader.append("DATA", 4);
+    appendU16(dataHeader, 0);
+    QCOMPARE(f.write(dataHeader), static_cast<qint64>(dataHeader.size()));
+
+    const QByteArray zeros(1024 * 1024, '\0');
+    quint32 remaining = paddingSize;
+    while (remaining > 0)
+    {
+        const int n = static_cast<int>(qMin<quint32>(remaining, static_cast<quint32>(zeros.size())));
+        QCOMPARE(f.write(zeros.constData(), n), static_cast<qint64>(n));
+        remaining -= static_cast<quint32>(n);
+    }
+
+    QByteArray mast;
+    mast.append("MAST", 4);
+    appendU16(mast, static_cast<quint16>(masterBytes.size()));
+    mast.append(masterBytes);
+    QCOMPARE(f.write(mast), static_cast<qint64>(mast.size()));
+    f.close();
+
+    const auto inspection = GameOwnershipGuard::inspectPluginDependencies(path);
+    QVERIFY2(inspection.readable, qPrintable(inspection.error));
+    QVERIFY(inspection.masterNames.contains(QStringLiteral("Skyrim.esm"), Qt::CaseInsensitive));
+    const auto emptyScanner = []() -> QVector<GameOwnershipGuard::DetectedRetailInstall> {
+        return {};
+    };
+    const auto blocked = GameOwnershipGuard::verifyExecutionAllowed(path, emptyScanner);
+    QVERIFY(!blocked.allowed);
+    QCOMPARE(blocked.requiredGame, Game_Skyrim);
+}
+
+void TestGameExporter::testExporterPreservesExistingQtFilesAndFails()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString sourceDataDir = tmp.filePath(QStringLiteral("src_data"));
+    const QString outputDir = tmp.filePath(QStringLiteral("export_out"));
+    const QString pluginPath = sourceDataDir + QStringLiteral("/SafeMod.esp");
+    QVERIFY(writeMinimalPlugin(pluginPath, false));
+    const QString dummyEngine = tmp.filePath(QStringLiteral("player/openck_engine.exe"));
+    QVERIFY(writeBytes(dummyEngine, QByteArray("MZ").repeated(64)));
+    QVERIFY(writeBytes(outputDir + QStringLiteral("/Qt6Core.dll"), QByteArray("KEEP_QT")));
+    QVERIFY(writeBytes(outputDir + QStringLiteral("/platforms/qwindows.dll"), QByteArray("KEEP_PLATFORM")));
+    QVERIFY(writeBytes(outputDir + QStringLiteral("/keep.txt"), QByteArray("KEEP_TXT")));
+
+    GameExportOptions opts;
+    opts.pluginPath = pluginPath;
+    opts.sourceDataDir = sourceDataDir;
+    opts.outputDir = outputDir;
+    opts.gameTitle = QStringLiteral("Safe Export");
+    opts.gameSlug = QStringLiteral("safe_export");
+    opts.schemaName = QStringLiteral("Skyrim");
+    opts.playerBinaryOverride = dummyEngine;
+    opts.bundleAssets = false;
+    opts.createPortableZip = false;
+    const auto emptyScanner = []() -> QVector<GameOwnershipGuard::DetectedRetailInstall> {
+        return {};
+    };
+    const GameExportResult res = GameExporter::exportGame(opts, emptyScanner);
+    QVERIFY(!res.ok);
+
+    // Existing files in the user's chosen output folder must not be deleted.
+    QCOMPARE(readAllBytes(outputDir + QStringLiteral("/Qt6Core.dll")), QByteArray("KEEP_QT"));
+    QCOMPARE(readAllBytes(outputDir + QStringLiteral("/platforms/qwindows.dll")), QByteArray("KEEP_PLATFORM"));
+    QCOMPARE(readAllBytes(outputDir + QStringLiteral("/keep.txt")), QByteArray("KEEP_TXT"));
+}
+
+void TestGameExporter::testExporterAllowsInPlaceOverwrite()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString outputDir = tmp.filePath(QStringLiteral("inplace"));
+    const QString sourceDataDir = outputDir + QStringLiteral("/Data");
+    const QString pluginPath = sourceDataDir + QStringLiteral("/InPlace.esp");
+    QVERIFY(writeMinimalPlugin(pluginPath, false));
+    const QByteArray originalPlugin = readAllBytes(pluginPath);
+    const QString dummyEngine = tmp.filePath(QStringLiteral("player/openck_engine.exe"));
+    QVERIFY(writeBytes(dummyEngine, QByteArray("MZ").repeated(64)));
+
+    GameExportOptions opts;
+    opts.pluginPath = pluginPath;
+    opts.sourceDataDir = sourceDataDir;
+    opts.outputDir = outputDir;
+    opts.gameTitle = QStringLiteral("In Place");
+    opts.gameSlug = QStringLiteral("in_place");
+    opts.schemaName = QStringLiteral("Skyrim");
+    opts.playerBinaryOverride = dummyEngine;
+    opts.bundleAssets = false;
+    opts.createPortableZip = false;
+    const auto emptyScanner = []() -> QVector<GameOwnershipGuard::DetectedRetailInstall> {
+        return {};
+    };
+
+    const GameExportResult first = GameExporter::exportGame(opts, emptyScanner);
+    QVERIFY2(first.ok, qPrintable(first.error));
+    QVERIFY(QFile::exists(pluginPath));
+    QCOMPARE(readAllBytes(pluginPath), originalPlugin);
+
+    // Re-exporting over the same output folder must overwrite cleanly.
+    const GameExportResult second = GameExporter::exportGame(opts, emptyScanner);
+    QVERIFY2(second.ok, qPrintable(second.error));
+    QVERIFY(QFile::exists(second.exePath));
+    QVERIFY(QFile::exists(pluginPath));
+    QCOMPARE(readAllBytes(pluginPath), originalPlugin);
 }
 
 void TestGameExporter::testExporterFantasyRpgAndBlocking()

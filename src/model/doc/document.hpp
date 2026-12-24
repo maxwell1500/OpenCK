@@ -44,10 +44,11 @@ public:
              const FilePaths& paths = defaultFilePaths());
     ~Document();
 
-    void save(const QString& savePath);
+    bool save(const QString& savePath);
     // Writes the current in-memory state to a staging copy without changing
     // the document's save path, new-file flag or undo clean state.
     bool saveSnapshot(const QString& savePath);
+    QString lastSaveError() const { return m_lastSaveError; }
 
     bool isNewFile() const;
     bool isBase() const;
@@ -80,6 +81,7 @@ private:
     bool newFile;
     bool base;
     quint32 mFileFlags = 0;
+    QString m_lastSaveError;
 
     std::shared_ptr<ReportModel> reports;
 

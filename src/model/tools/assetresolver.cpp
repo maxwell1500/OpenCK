@@ -4,11 +4,59 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QFileInfo>
+#include <QHash>
 #include <QSet>
 #include "../../../libs/files/ba2/bsaarchive.hpp"
 #include "../../../libs/files/ba2/ba2archive.hpp"
+#include "../../../libs/files/filepaths.hpp"
 
 #include <memory>
+
+namespace {
+
+struct ArchiveEntryRef {
+    QString archivePath;
+    quint32 index = 0;
+    bool isBa2 = false;
+};
+
+QHash<QString, ArchiveEntryRef> s_index;
+QString s_cachedDir;
+QStringList s_archiveFiles;
+QSet<QString> s_indexedArchives;
+QHash<QString, std::shared_ptr<BsaArchive>> s_openBsa;
+QHash<QString, std::shared_ptr<Ba2Archive>> s_openBa2;
+
+bool isSafeRelativeAssetPath(const QString& path)
+{
+    if (path.isEmpty() || path.contains(QLatin1Char(':'))
+        || path.startsWith(QLatin1Char('/')) || QDir::isAbsolutePath(path))
+        return false;
+    const QStringList parts = QDir::fromNativeSeparators(path).split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    if (parts.isEmpty())
+        return false;
+    for (const QString& part : parts)
+    {
+        if (part == QLatin1String(".."))
+            return false;
+    }
+    const QString clean = QDir::cleanPath(path);
+    return !clean.isEmpty() && clean != QLatin1String(".") && clean != QLatin1String("..")
+        && !clean.startsWith(QLatin1String("../"));
+}
+
+} // namespace
+
+void AssetResolver::clearResolveCache()
+{
+    s_index.clear();
+    s_cachedDir.clear();
+    s_archiveFiles.clear();
+    s_indexedArchives.clear();
+    s_openBsa.clear();
+    s_openBa2.clear();
+}
+
 AssetResolver::AssetResolver() = default;
 
 AssetResolver::AssetResolver(const QString& dataDir)
@@ -189,6 +237,13 @@ QString AssetResolver::resolveOrExtract(const QString& relativePath, const QStri
     if (dataDir.isEmpty())
         return QString();
 
+    if (!isSafeRelativeAssetPath(norm))
+    {
+        LOG_WARNING(QString("AssetResolver: refusing unsafe asset path '%1'").arg(relativePath));
+        return QString();
+    }
+    norm = QDir::cleanPath(norm);
+
     // 1. Loose file in dataDir
     const QString loose1 = dataDir + QLatin1Char('/') + norm;
     if (QFileInfo::exists(loose1))
@@ -207,22 +262,19 @@ QString AssetResolver::resolveOrExtract(const QString& relativePath, const QStri
     }
 
     // 2. Extracted cache directory
-    const QString cachePath = dataDir + QStringLiteral("/.openck_cache/") + norm;
+    const QString cacheRoot = FilePaths::cacheDirForDataDir(dataDir);
+    const QString cacheRootClean = QDir::cleanPath(QDir(cacheRoot).absolutePath());
+    const QString cachePath = QDir(cacheRoot).filePath(norm);
+    const QString cachePathClean = QDir::cleanPath(QFileInfo(cachePath).absoluteFilePath());
+    if (!cachePathClean.startsWith(cacheRootClean + QLatin1Char('/'), Qt::CaseInsensitive))
+    {
+        LOG_WARNING(QString("AssetResolver: refusing cache path outside root '%1'").arg(relativePath));
+        return QString();
+    }
     if (QFileInfo::exists(cachePath))
         return cachePath;
 
     // 3. On-demand search and extraction from archives (*.ba2, *.bsa)
-    struct ArchiveEntryRef {
-        QString archivePath;
-        quint32 index = 0;
-        bool isBa2 = false;
-    };
-    static QHash<QString, ArchiveEntryRef> s_index;
-    static QString s_cachedDir;
-    static QStringList s_archiveFiles;
-    static QSet<QString> s_indexedArchives;
-    static QHash<QString, std::shared_ptr<BsaArchive>> s_openBsa;
-    static QHash<QString, std::shared_ptr<Ba2Archive>> s_openBa2;
 
     if (s_cachedDir != dataDir) {
         s_index.clear();

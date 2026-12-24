@@ -831,7 +831,14 @@ bool MainWindow::saveActiveDocument()
         }
     }
 
-    mDocument->save(mDocument->getSavePath());
+    if (!mDocument->save(mDocument->getSavePath()))
+    {
+        QMessageBox::critical(this, tr("Save Failed"),
+            mDocument->lastSaveError().isEmpty()
+                ? tr("Could not save %1.").arg(mDocument->getSavePath())
+                : mDocument->lastSaveError());
+        return false;
+    }
     return true;
 }
 
@@ -5378,6 +5385,13 @@ void MainWindow::closeEvent(QCloseEvent* event)
         if (res == QMessageBox::Save)
         {
             emit actionSave_triggered();
+            if (mUndoStack && !mUndoStack->isClean())
+            {
+                // Save failed or the Save As dialog was cancelled: keep the
+                // window open so the edits are not lost.
+                event->ignore();
+                return;
+            }
             stopActivePreview();
             saveUiState();
             event->accept();
@@ -5397,8 +5411,8 @@ void MainWindow::closeEvent(QCloseEvent* event)
 }
 void MainWindow::saveUiState()
 {
-    QString configPath = QCoreApplication::applicationDirPath()
-        + "/QtCreationKitSavedSettings.ini";
+    const QString configPath =
+        FilePaths::userConfigFilePath(QStringLiteral("QtCreationKitSavedSettings.ini"));
     QSettings conf(configPath, QSettings::IniFormat);
     conf.beginGroup("MainWindow");
 
@@ -5417,8 +5431,8 @@ void MainWindow::saveUiState()
 
 void MainWindow::restoreUiState()
 {
-    QString configPath = QCoreApplication::applicationDirPath()
-        + "/QtCreationKitSavedSettings.ini";
+    const QString configPath =
+        FilePaths::userConfigFilePath(QStringLiteral("QtCreationKitSavedSettings.ini"));
     QSettings conf(configPath, QSettings::IniFormat);
     conf.beginGroup("MainWindow");
 

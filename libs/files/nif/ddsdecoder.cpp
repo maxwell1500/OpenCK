@@ -102,15 +102,21 @@ QImage DdsDecoder::decode(const QByteArray& data)
 
 QImage DdsDecoder::decodeBlockCompressed(const QByteArray& data, quint32 width, quint32 height, int format, int dataOffset)
 {
-    const quint8* pixels = reinterpret_cast<const quint8*>(data.constData()) + dataOffset;
     const int blockSize = (format == 0 || format == 3) ? 8 : 16; // BC1/BC4 = 8 bytes
+    const quint32 blocksX = (width + 3) / 4;
+    const quint32 blocksY = (height + 3) / 4;
+    const qint64 needed = qint64(dataOffset) + qint64(blocksX) * qint64(blocksY) * blockSize;
+    if (dataOffset < 0 || needed > data.size())
+        return QImage();
+
+    const quint8* pixels = reinterpret_cast<const quint8*>(data.constData()) + dataOffset;
 
     QImage img(width, height, QImage::Format_ARGB32);
     for (quint32 y = 0; y < height; y += 4)
     {
         for (quint32 x = 0; x < width; x += 4)
         {
-            const qint64 blockIndex = (y / 4) * (width / 4) + (x / 4);
+            const qint64 blockIndex = qint64(y / 4) * blocksX + (x / 4);
             const quint8* block = pixels + blockIndex * blockSize;
             quint32 out[16];
 
@@ -221,7 +227,7 @@ QImage DdsDecoder::decodeBlockCompressed(const QByteArray& data, quint32 width, 
                 }
                 else
                 {
-                    std::memset(out, 0, sizeof(out));
+                    return QImage();
                 }
                 break;
             }
@@ -310,11 +316,17 @@ QImage DdsDecoder::decodeUncompressed(const QByteArray& data, quint32 width, qui
                                       quint32 bitCount, quint32 rMask, quint32 gMask,
                                       quint32 bMask, quint32 aMask)
 {
-    const quint8* pixels = reinterpret_cast<const quint8*>(data.constData()) + 128;
     const bool hasAlpha = (aMask != 0);
-    QImage img(width, height, QImage::Format_ARGB32);
     const int bpp = (bitCount + 7) / 8;
-    if (bpp <= 0) return QImage();
+    if (bpp <= 0 || bpp > 4 || qint64(128) + qint64(width) * qint64(height) * bpp > data.size())
+        return QImage();
+    const quint8* pixels = reinterpret_cast<const quint8*>(data.constData()) + 128;
+    auto component = [](quint32 val, quint32 mask, quint8 fallback) -> quint8 {
+        if (mask == 0)
+            return fallback;
+        return static_cast<quint8>(((val & mask) >> ctz32(mask)) & 0xFF);
+    };
+    QImage img(width, height, QImage::Format_ARGB32);
     for (quint32 y = 0; y < height; ++y)
     {
         for (quint32 x = 0; x < width; ++x)
@@ -323,10 +335,10 @@ QImage DdsDecoder::decodeUncompressed(const QByteArray& data, quint32 width, qui
             quint32 val = 0;
             for (int i = 0; i < bpp; ++i)
                 val |= static_cast<quint32>(p[i]) << (8 * i);
-            const quint8 r = static_cast<quint8>(((val & rMask) >> ctz32(rMask)) & 0xFF);
-            const quint8 g = static_cast<quint8>(((val & gMask) >> ctz32(gMask)) & 0xFF);
-            const quint8 b = static_cast<quint8>(((val & bMask) >> ctz32(bMask)) & 0xFF);
-            const quint8 a = hasAlpha ? static_cast<quint8>(((val & aMask) >> ctz32(aMask)) & 0xFF) : 255;
+            const quint8 r = component(val, rMask, 0);
+            const quint8 g = component(val, gMask, 0);
+            const quint8 b = component(val, bMask, 0);
+            const quint8 a = hasAlpha ? component(val, aMask, 255) : 255;
             img.setPixel(x, y, qRgba(r, g, b, a));
         }
     }

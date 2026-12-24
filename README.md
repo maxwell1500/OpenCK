@@ -59,7 +59,7 @@ release-verified.
 
 ## Build & Test
 
-The registered CTest suite has 168 targets covering record formats,
+The registered CTest suite covers record formats,
 components, archive readers/writers, undo, viewport rendering, and tooling.
 Run it from the build directory:
 

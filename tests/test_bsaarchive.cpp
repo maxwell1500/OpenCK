@@ -40,6 +40,7 @@ private slots:
     void testStarfieldBtdxExtractsNif();
     void testOpenStarfieldDx10ArchiveExtractsValidDds();
     void testExtractFuzRoundTrip();
+    void testFailedCreatePreservesExistingOutput();
 };
 
 void TestBsaArchive::initTestCase()
@@ -285,6 +286,36 @@ void TestBsaArchive::testExtractFuzRoundTrip()
     const QByteArray reread = check.readAll();
     check.close();
     QCOMPARE(reread, raw);
+}
+
+void TestBsaArchive::testFailedCreatePreservesExistingOutput()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString missingInput = tmp.filePath(QStringLiteral("missing.nif"));
+    const QString bsaTarget = tmp.filePath(QStringLiteral("existing.bsa"));
+    const QString ba2Target = tmp.filePath(QStringLiteral("existing.ba2"));
+    {
+        QFile bsa(bsaTarget);
+        QVERIFY(bsa.open(QIODevice::WriteOnly));
+        bsa.write("KEEP_BSA");
+    }
+    {
+        QFile ba2(ba2Target);
+        QVERIFY(ba2.open(QIODevice::WriteOnly));
+        ba2.write("KEEP_BA2");
+    }
+
+    BsaArchive bsaWriter;
+    Ba2Archive ba2Writer;
+    QVERIFY(!bsaWriter.create(QStringList{ missingInput }, bsaTarget, false, QString(), 0x67));
+    QVERIFY(!ba2Writer.create(QStringList{ missingInput }, ba2Target, false, QStringLiteral("GNRL")));
+    QFile bsaCheck(bsaTarget);
+    QVERIFY(bsaCheck.open(QIODevice::ReadOnly));
+    QCOMPARE(bsaCheck.readAll(), QByteArray("KEEP_BSA"));
+    QFile ba2Check(ba2Target);
+    QVERIFY(ba2Check.open(QIODevice::ReadOnly));
+    QCOMPARE(ba2Check.readAll(), QByteArray("KEEP_BA2"));
 }
 
 QTEST_MAIN(TestBsaArchive)

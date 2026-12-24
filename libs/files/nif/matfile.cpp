@@ -1,9 +1,11 @@
 #include "matfile.hpp"
 
 #include "../data/zipreader.hpp"
+#include "../filepaths.hpp"
 #include "matdatabase.hpp"
 
 #include <QFile>
+#include <QSaveFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -245,7 +247,8 @@ QString MatFile::findLoose(const QString& materialPath, const QString& dataDir)
     // next to the extracted meshes and textures. The zip holds the full layered
     // graph, so it is tried before the compiled database below, which can only
     // supply a bare texture set.
-    const QString cache = QDir::cleanPath(dataDir + QLatin1String("/.openck_cache/materials/") + rel);
+    const QString cache = QDir(FilePaths::cacheDirForDataDir(dataDir))
+        .filePath(QStringLiteral("materials/") + rel);
     if (QFileInfo::exists(cache))
         return cache;
 
@@ -254,8 +257,8 @@ QString MatFile::findLoose(const QString& materialPath, const QString& dataDir)
         const QByteArray body = zr->readEntry(QString(rel).replace(QLatin1Char('\\'), QLatin1Char('/')));
         if (!body.isEmpty()) {
             QDir().mkpath(QFileInfo(cache).absolutePath());
-            QFile out(cache);
-            if (out.open(QIODevice::WriteOnly) && out.write(body) == body.size())
+            QSaveFile out(cache);
+            if (out.open(QIODevice::WriteOnly) && out.write(body) == body.size() && out.commit())
                 return cache;
             return QString();
         }
@@ -267,9 +270,9 @@ QString MatFile::findLoose(const QString& materialPath, const QString& dataDir)
     const QString doc = materialDocument(rel);
     if (!doc.isEmpty()) {
         QDir().mkpath(QFileInfo(cache).absolutePath());
-        QFile out(cache);
+        QSaveFile out(cache);
         const QByteArray bytes = doc.toUtf8();
-        if (out.open(QIODevice::WriteOnly) && out.write(bytes) == bytes.size())
+        if (out.open(QIODevice::WriteOnly) && out.write(bytes) == bytes.size() && out.commit())
             return cache;
     }
     return QString();

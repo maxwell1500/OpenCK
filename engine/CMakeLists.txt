@@ -166,10 +166,8 @@ target_include_directories(openck_script PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(openck_script PRIVATE NOMINMAX)
 target_link_libraries(openck_script PUBLIC openck_lua openck_game)
 
-# Pure C++17 (zero Qt) retail ownership guard shared by the engine CLI and tests.
-add_library(openck_security STATIC security/OwnershipGuard.cpp)
-target_include_directories(openck_security PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_definitions(openck_security PRIVATE NOMINMAX)
+# Pure C++17 (zero Qt) retail ownership guard library (openck_security) is
+# defined in the top-level CMakeLists so the editor and engine share one core.
 
 add_executable(openck_engine
     src/main.cpp
@@ -208,6 +206,8 @@ target_link_libraries(openck_engine PRIVATE openck_world openck_anim openck_ai o
 if(WIN32)
     target_link_libraries(openck_engine PRIVATE psapi)
 endif()
+
+install(TARGETS openck_engine RUNTIME DESTINATION bin)
 
 add_executable(test_engine_m0 tests/test_engine_m0.cpp)
 target_compile_definitions(test_engine_m0 PRIVATE NOMINMAX)

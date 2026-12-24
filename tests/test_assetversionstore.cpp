@@ -47,6 +47,7 @@ private slots:
     void initTestCase();
     void testSnapshotDeduplicatesAndTracksBlendSidecar();
     void testRevertCreatesPreRevertBackupAndRestoresBytesAndBlend();
+    void testRevertFailsWhenBackupCannotBeWritten();
     void testPrunePreservesPinnedBaseline();
 };
 
@@ -139,6 +140,33 @@ void TestAssetVersionStore::testRevertCreatesPreRevertBackupAndRestoresBytesAndB
     QCOMPARE(revs.size(), 2);
     QCOMPARE(revs.last().source, QStringLiteral("Pre-Revert Backup"));
     QCOMPARE(readAll(revs.last().nifBlobPath), brokenNifBytes);
+}
+
+void TestAssetVersionStore::testRevertFailsWhenBackupCannotBeWritten()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString historyRoot = dir.filePath(QStringLiteral("vault"));
+    const QString mesh = dir.filePath(QStringLiteral("armor.nif"));
+
+    writeMeshWithVerts(mesh, QStringLiteral("v1"), 3);
+    const QString goodRev = AssetVersionStore::captureSnapshot(
+        mesh, QStringLiteral("Good"), QString(), QString(), true, historyRoot);
+    QVERIFY(!goodRev.isEmpty());
+
+    writeMeshWithVerts(mesh, QStringLiteral("v2_broken"), 4);
+    const QByteArray brokenBytes = readAll(mesh);
+
+    // Block the next snapshot blob path with a directory so the pre-revert
+    // backup cannot be written.
+    const QString blocker = QDir(AssetVersionStore::vaultDirFor(mesh, historyRoot))
+        .filePath(QStringLiteral("rev_0002_pre_revert_backup.nif"));
+    QVERIFY(QDir().mkpath(blocker));
+
+    QString err;
+    QVERIFY(!AssetVersionStore::revertToRevision(mesh, goodRev, &err, historyRoot));
+    QVERIFY(!err.isEmpty());
+    QCOMPARE(readAll(mesh), brokenBytes);
 }
 
 void TestAssetVersionStore::testPrunePreservesPinnedBaseline()

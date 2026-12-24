@@ -51,6 +51,7 @@ void testDialAddInfoUndoable();
     void testWeatherLightActiveDocWorkflow();
     void testWaterActiveDocWorkflow();
     void testAIPackageActiveDocWorkflow();
+    void testSaveFailureReportsErrorAndKeepsState();
 };
 
 void TestEditorWriteback::initTestCase()
@@ -797,6 +798,19 @@ void TestEditorWriteback::testAIPackageActiveDocWorkflow()
         QCOMPARE(packCol.getRecord(0).get().targetIds.size(), 1);
         QCOMPARE(packCol.getRecord(0).get().targetIds[0], quint32(0x00000888));
     }
+}
+
+void TestEditorWriteback::testSaveFailureReportsErrorAndKeepsState()
+{
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+    const QString savePath = tempDir.filePath(QStringLiteral("save_probe.esp"));
+    Document doc(QStringList(), savePath, true);
+    QVERIFY(!doc.save(tempDir.path()));
+    QVERIFY(!doc.lastSaveError().isEmpty());
+    QCOMPARE(doc.getSavePath(), savePath);
+    QVERIFY(doc.save(savePath));
+    QVERIFY(QFile::exists(savePath));
 }
 
 QTEST_MAIN(TestEditorWriteback)

@@ -225,6 +225,7 @@ private slots:
     void testGrupSizeConsistent();
     void testDiscoverFormIdSubrecordLayouts();
     void testPerDocumentDataPaths();
+    void testClearWhileLoadingDoesNotCrash();
 
 private:
     static bool writeTestPlugin(const QString& path)
@@ -1878,6 +1879,59 @@ void TestLoaderSinglePass::testPerDocumentDataPaths()
     // Selection helper: marker-less dir keeps programDir empty.
     QVERIFY(FilePaths::programDirFor(Game_None, dirA).isEmpty());
     QCOMPARE(FilePaths::programDirFor(Game_None, dirB), QDir(rootB).absolutePath());
+}
+
+// Closing/opening another plugin while the loader thread is active must not
+// free a Document the loader still references, and stale queued signals for
+// the discarded Document must be dropped.
+void TestLoaderSinglePass::testClearWhileLoadingDoesNotCrash()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString fileName = QStringLiteral("stress_loading.esp");
+    const QString path = tmp.filePath(fileName);
+
+    {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        ESMWriter writer;
+        writer.setAuthor(QStringLiteral("Loader Stress"));
+        writer.save(file);
+        NpcRecord npc;
+        npc.fullName = QStringLiteral("Stress NPC");
+        npc.level = 1;
+        for (int i = 0; i < 12000; ++i) {
+            npc.editorId = QStringLiteral("StressNpc_%1").arg(i);
+            npc.formId = 0x800u + static_cast<quint32>(i);
+            RecHeader recHeader;
+            recHeader.id = npc.formId;
+            writer.startRecord('NPC_', recHeader);
+            npc.save(writer);
+            writer.endRecord();
+        }
+        writer.close();
+        file.close();
+    }
+    QVERIFY(QFileInfo(path).size() > 256 * 1024);
+
+    DocumentMediator mediator;
+    Document* doc = makeDocument(mediator, fileName, tmp.path());
+
+    bool cleared = false;
+    connect(&mediator, &DocumentMediator::nextStage, &mediator,
+            [&](Document*, const QString&, int) {
+                if (!cleared) {
+                    cleared = true;
+                    mediator.clearFiles();
+                }
+            });
+    mediator.insertDocument(doc);
+    QTRY_VERIFY_WITH_TIMEOUT(cleared, 30000);
+    QCOMPARE(mediator.getCurrentDocument(), nullptr);
+
+    // Let any already-queued loader signals reach the main thread.
+    QTest::qWait(100);
+    QCOMPARE(mediator.getCurrentDocument(), nullptr);
 }
 QTEST_GUILESS_MAIN(TestLoaderSinglePass)
 #include "test_loader.moc"

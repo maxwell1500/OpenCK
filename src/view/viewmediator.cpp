@@ -1,5 +1,7 @@
 #include "viewmediator.hpp"
 
+#include "../model/tools/undostack.hpp"
+
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QDialog>
@@ -224,7 +226,35 @@ void ViewMediator::showDataDialog()
 void ViewMediator::dataDialogAccepted(const QStringList& files, const QString& savePath, bool isNew,
                                       GameId gameId, const QString& dataDir, const QString& programDir)
 {
+    if (!confirmDiscardOrSaveCurrent())
+        return;
     emit addDocument(files, savePath, isNew, gameId, dataDir, programDir);
+}
+
+bool ViewMediator::confirmDiscardOrSaveCurrent()
+{
+    Document* current = docMed.getCurrentDocument();
+    if (!current)
+        return true;
+    UndoStack* stack = current->getData().getUndoStack();
+    if (!stack || stack->isClean())
+        return true;
+
+    const QString docName = current->getSavePath().isEmpty()
+        ? tr("the active plugin")
+        : QFileInfo(current->getSavePath()).fileName();
+    const auto choice = QMessageBox::question(
+        w.get(),
+        tr("Unsaved Changes"),
+        tr("Save changes to %1 before continuing?").arg(docName),
+        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
+        QMessageBox::Save);
+    if (choice == QMessageBox::Cancel)
+        return false;
+    if (choice == QMessageBox::Discard)
+        return true;
+    showSaveDialog();
+    return stack->isClean();
 }
 
 void ViewMediator::openStarterPlugin(const QStringList& files, const QString& savePath, bool isNew,
@@ -240,7 +270,7 @@ void ViewMediator::showSaveDialog()
     Document* current = docMed.getCurrentDocument();
     if (current && !current->getSavePath().isEmpty() && !current->isNewFile())
     {
-        emit saveDocument(current->getSavePath());
+        docMed.saveFile(current->getSavePath());
         return;
     }
 
@@ -249,9 +279,10 @@ void ViewMediator::showSaveDialog()
     saveDialog.setModal(true);
     saveDialog.setDirectory(dataPath);
 
-    emit saveDocument(saveDialog.getSaveFileName(
-        nullptr, "Save Plugin File", "", "Bethesda plugin files (*.esp *.esm *.esl);;All files (*)")
-    );
+    const QString path = saveDialog.getSaveFileName(
+        nullptr, "Save Plugin File", "", "Bethesda plugin files (*.esp *.esm *.esl);;All files (*)");
+    if (!path.isEmpty())
+        docMed.saveFile(path);
 }
 
 void ViewMediator::showNewPluginDialog()
@@ -269,6 +300,8 @@ void ViewMediator::showNewPluginDialog()
     NewPluginDialog dialog(fileName, dataPath, w.get());
     if (dialog.exec() != QDialog::Accepted) return;
 
+    if (!confirmDiscardOrSaveCurrent())
+        return;
     docMed.clearFiles();
     docMed.addDocument(QStringList(), fileName, true, dialog.options());
 }
@@ -283,9 +316,10 @@ void ViewMediator::showSaveAsDialog()
     Document* current = docMed.getCurrentDocument();
     QString defaultName = current ? current->getSavePath() : dataPath;
 
-    emit saveDocument(saveDialog.getSaveFileName(
-        nullptr, "Save Plugin As", defaultName, "Bethesda plugin files (*.esp *.esm *.esl);;All files (*)")
-    );
+    const QString path = saveDialog.getSaveFileName(
+        nullptr, "Save Plugin As", defaultName, "Bethesda plugin files (*.esp *.esm *.esl);;All files (*)");
+    if (!path.isEmpty())
+        docMed.saveFile(path);
 }
 
 void ViewMediator::closeCurrentPlugin()
@@ -293,6 +327,8 @@ void ViewMediator::closeCurrentPlugin()
     Document* current = docMed.getCurrentDocument();
     if (current)
     {
+        if (!confirmDiscardOrSaveCurrent())
+            return;
         docMed.removeDocument(current);
         w->setDocument(nullptr);
         w->setData(nullptr);

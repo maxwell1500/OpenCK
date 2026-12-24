@@ -37,7 +37,7 @@ public slots:
                            const NewPluginOptions& options = NewPluginOptions(),
                            const FilePaths& paths = defaultFilePaths());
     void insertDocument(Document* document);
-    void saveFile(const QString& path);
+    bool saveFile(const QString& path);
     void removeDocument(Document* document);
 
 signals:
@@ -53,6 +53,8 @@ private slots:
     void documentNotLoaded(Document* document, const QString& error);
 
 private:
+    bool ownsDocument(Document* document) const;
+
     QVector<std::shared_ptr<Document>> documents;
     QThread loaderThread;
     Loader loader;

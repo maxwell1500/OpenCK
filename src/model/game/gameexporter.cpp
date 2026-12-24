@@ -19,6 +19,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPainter>
+#include <QSaveFile>
 #include <QSet>
 #include <QVector>
 
@@ -73,26 +74,6 @@ bool isProhibitedQtPluginDirName(const QString& dirName)
         QStringLiteral("tls"),
     };
     return kDirs.contains(dirName.trimmed().toLower());
-}
-
-void purgeProhibitedQtArtifacts(const QString& outputDirPath)
-{
-    const QDir root(outputDirPath);
-    for (const QString& dirName : { QStringLiteral("platforms"), QStringLiteral("styles"),
-                                    QStringLiteral("imageformats"), QStringLiteral("tls") }) {
-        const QString candidate = root.filePath(dirName);
-        if (QDir(candidate).exists())
-            QDir(candidate).removeRecursively();
-    }
-    QStringList filesToRemove;
-    QDirIterator it(outputDirPath, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        it.next();
-        if (isProhibitedQtArtifactFile(it.fileName()))
-            filesToRemove.append(it.filePath());
-    }
-    for (const QString& path : filesToRemove)
-        QFile::remove(path);
 }
 
 QString canonicalSchemaName(const QString& requested, GameFormat::Game detected)
@@ -196,25 +177,67 @@ QString sanitizeExplicitSlug(const QString& raw)
 
 bool copyFileOverwrite(const QString& src, const QString& dst, QString* errorOut)
 {
-    if (!QDir().mkpath(QFileInfo(dst).absolutePath()))
+    const QFileInfo srcInfo(src);
+    const QFileInfo dstInfo(dst);
+#ifdef Q_OS_WIN
+    const Qt::CaseSensitivity pathCase = Qt::CaseInsensitive;
+#else
+    const Qt::CaseSensitivity pathCase = Qt::CaseSensitive;
+#endif
+    if (srcInfo.exists() && dstInfo.exists()
+        && srcInfo.canonicalFilePath().compare(dstInfo.canonicalFilePath(), pathCase) == 0)
+        return true;
+    if (srcInfo.exists()
+        && QDir::cleanPath(srcInfo.absoluteFilePath()).compare(
+               QDir::cleanPath(dstInfo.absoluteFilePath()), pathCase) == 0)
+        return true;
+    if (!QDir().mkpath(dstInfo.absolutePath()))
     {
         if (errorOut)
             *errorOut = QStringLiteral("Failed to create directory for '%1'.").arg(dst);
         return false;
     }
-    if (QFile::exists(dst))
+    QFile in(src);
+    if (!in.open(QIODevice::ReadOnly))
     {
-        if (!QFile::remove(dst))
+        if (errorOut)
+            *errorOut = QStringLiteral("Failed to open source file '%1'.").arg(src);
+        return false;
+    }
+    QSaveFile out(dst);
+    if (!out.open(QIODevice::WriteOnly))
+    {
+        if (errorOut)
+            *errorOut = QStringLiteral("Failed to overwrite existing file '%1': %2")
+                            .arg(dst, out.errorString());
+        return false;
+    }
+    char buffer[65536];
+    while (true)
+    {
+        const qint64 got = in.read(buffer, sizeof(buffer));
+        if (got < 0)
         {
+            out.cancelWriting();
             if (errorOut)
-                *errorOut = QStringLiteral("Failed to overwrite existing file '%1'.").arg(dst);
+                *errorOut = QStringLiteral("Failed to read '%1'.").arg(src);
+            return false;
+        }
+        if (got == 0)
+            break;
+        if (out.write(buffer, got) != got)
+        {
+            out.cancelWriting();
+            if (errorOut)
+                *errorOut = QStringLiteral("Failed to copy '%1' to '%2'.").arg(src, dst);
             return false;
         }
     }
-    if (!QFile::copy(src, dst))
+    if (!out.commit())
     {
         if (errorOut)
-            *errorOut = QStringLiteral("Failed to copy '%1' to '%2'.").arg(src, dst);
+            *errorOut = QStringLiteral("Failed to copy '%1' to '%2': %3")
+                            .arg(src, dst, out.errorString());
         return false;
     }
     return true;
@@ -1094,7 +1117,6 @@ GameExportResult GameExporter::exportGame(const GameExportOptions& options,
         result.error = QStringLiteral("Failed to create export directories under '%1'.").arg(outputDirPath);
         return result;
     }
-    purgeProhibitedQtArtifacts(outputDirPath);
     result.outputDir = outputDirPath;
 
     // Copy executable -> <outputDir>/<GameSlug>.exe and only clean non-Qt runtime DLLs.
@@ -1417,7 +1439,7 @@ GameExportResult GameExporter::exportGame(const GameExportOptions& options,
             {
                 result.ok = false;
                 result.error = QStringLiteral(
-                    "Post-export verification failed: prohibited Qt/software GL runtime '%1' found in exported game folder.")
+                    "Post-export verification failed: prohibited Qt/software GL runtime '%1' found in exported game folder. Choose an empty output folder.")
                                    .arg(verifyQt.filePath());
                 return result;
             }
@@ -1430,7 +1452,7 @@ GameExportResult GameExporter::exportGame(const GameExportOptions& options,
             {
                 result.ok = false;
                 result.error = QStringLiteral(
-                    "Post-export verification failed: prohibited Qt plugin directory '%1' found in exported game folder.")
+                    "Post-export verification failed: prohibited Qt plugin directory '%1' found in exported game folder. Choose an empty output folder.")
                                    .arg(verifyQtDirs.filePath());
                 return result;
             }

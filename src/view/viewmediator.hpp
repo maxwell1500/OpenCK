@@ -34,6 +34,8 @@ public slots:
     void showGmstDialog();
 
 private:
+    bool confirmDiscardOrSaveCurrent();
+
     std::unique_ptr<MainWindow> w;
     std::unique_ptr<DataDialog> dataDlg;
     std::unique_ptr<GmstDialog> gmstDlg;
@@ -45,7 +47,6 @@ private:
 
 signals:
     void addDocument(const QStringList& files, const QString& path, bool isNew, GameId gameId, const QString& dataDir, const QString& programDir);
-    void saveDocument(const QString& path);
 };
 
 #endif //VIEWMEDIATOR_H

@@ -990,6 +990,19 @@ set(MODEL_HEADERS
     src/model/world/collection_impl.hpp
 )
 
+# Shared zero-Qt retail ownership guard core (used by editor and engine).
+add_library(openck_security STATIC
+    libs/files/security/ownershipguardcore.cpp
+    libs/files/security/ownershipguardcore.hpp
+    engine/security/OwnershipGuard.cpp
+    engine/security/OwnershipGuard.hpp
+)
+target_include_directories(openck_security PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/libs/files/security
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+)
+target_compile_definitions(openck_security PRIVATE NOMINMAX)
+
 add_library(openck_model STATIC
     ${MODEL_SOURCES}
     ${MODEL_HEADERS}
@@ -1006,6 +1019,7 @@ target_include_directories(openck_model PUBLIC
 
 target_link_libraries(openck_model PUBLIC
     openck_files
+    openck_security
     Qt6::Widgets
     Qt6::Network
 )

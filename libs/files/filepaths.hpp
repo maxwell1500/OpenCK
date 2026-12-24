@@ -1,17 +1,20 @@
 #ifndef FILEPATH_H
 #define FILEPATH_H
 
+#include <QCryptographicHash>
 #include <QCoreApplication>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QStandardPaths>
 #include <QString>
 #include <QStringList>
 #include <QSettings>
 #include <QMap>
 #include <QMetaType>
 #include <QPair>
+#include <QTemporaryFile>
 #include <QVector>
 #include <QSet>
 #include <algorithm>
@@ -94,7 +97,7 @@ struct FilePaths
     {
         gameId = game;
         appDir = QCoreApplication::applicationDirPath();
-        configPath = appDir.path() + "/" + iniName;
+        configPath = userConfigFilePath(iniName);
 
         dataDir = getDefaultDataDir(game);
 
@@ -243,7 +246,56 @@ struct FilePaths
     // Returns the centralized config file path (editor.ini)
     static QString configFilePath()
     {
-        return QCoreApplication::applicationDirPath() + "/editor.ini";
+        return userConfigFilePath();
+    }
+
+    static bool isDirectoryWritable(const QString& dirPath)
+    {
+        if (dirPath.isEmpty())
+            return false;
+        if (!QDir(dirPath).exists() && !QDir().mkpath(dirPath))
+            return false;
+        QTemporaryFile probe(QDir(dirPath).filePath(QStringLiteral(".openck_write_test_XXXXXX")));
+        return probe.open();
+    }
+
+    static QString userAppDataDir()
+    {
+        QString base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        if (base.isEmpty())
+            base = QDir::tempPath() + QStringLiteral("/OpenCK");
+        QDir().mkpath(base);
+        return base;
+    }
+
+    // Portable-style config beside the exe when that folder is writable;
+    // otherwise fall back to the per-user AppData location (Program Files).
+    static QString userConfigFilePath(const QString& fileName = QStringLiteral("editor.ini"))
+    {
+        const QString appDirPath = QCoreApplication::applicationDirPath();
+        if (!appDirPath.isEmpty() && isDirectoryWritable(appDirPath))
+            return QDir(appDirPath).filePath(fileName);
+        return QDir(userAppDataDir()).filePath(fileName);
+    }
+
+    static QString cacheDirForDataDir(const QString& dataDir)
+    {
+        if (!dataDir.isEmpty())
+        {
+            const QDir root(dataDir);
+            const QString preferred = root.filePath(QStringLiteral(".openck_cache"));
+            const bool writable = QFileInfo::exists(preferred)
+                ? isDirectoryWritable(preferred)
+                : (root.exists() && isDirectoryWritable(dataDir));
+            if (writable)
+                return preferred;
+        }
+        const QByteArray key = QCryptographicHash::hash(
+            QDir::cleanPath(dataDir).toLower().toUtf8(), QCryptographicHash::Sha256).toHex().left(12);
+        const QString fallback = QDir(userAppDataDir())
+            .filePath(QStringLiteral("cache/%1").arg(QString::fromLatin1(key)));
+        QDir().mkpath(fallback);
+        return fallback;
     }
 
     // Returns the plugins.txt path for a given game
@@ -532,7 +584,6 @@ struct FilePaths
             const QVector<RegKeyQuery> uninstallKeys = {
                 {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", KEY_READ | KEY_WOW64_64KEY},
                 {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", KEY_READ | KEY_WOW64_32KEY},
-                {HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", KEY_READ},
             };
 
             for (const auto& uq : uninstallKeys)

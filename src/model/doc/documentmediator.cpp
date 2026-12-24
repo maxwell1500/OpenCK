@@ -1,5 +1,6 @@
 #include "documentmediator.hpp"
 
+#include "../tools/assetresolver.hpp"
 #include "../../view/messageboxhelper.hpp"
 #include "logger.hpp"
 
@@ -28,16 +29,24 @@ DocumentMediator::DocumentMediator()
         &loader, &Loader::loadDocument);
 
     connect(&loader, &Loader::nextStage,
-        this, &DocumentMediator::nextStage);
+        this, [this](Document* document, const QString& name, int records) {
+            if (ownsDocument(document))
+                emit nextStage(document, name, records);
+        });
 
-    connect(&loader, &Loader::nextRecord,
-        this, &DocumentMediator::nextRecord);
+    connect(&loader, &Loader::nextRecord, this, [this](Document* document, int records) {
+        if (ownsDocument(document))
+            emit nextRecord(document, records);
+    });
 
     connect(this, &DocumentMediator::cancelLoading, 
         &loader, &Loader::abortLoading);
 
     connect(&loader, &Loader::loadMessage, 
-        this, &DocumentMediator::loadMessage);
+        this, [this](Document* document, const QString& message) {
+            if (ownsDocument(document))
+                emit loadMessage(document, message);
+        });
     
     LOG_INFO("DocumentMediator initialized");
 }
@@ -54,7 +63,12 @@ DocumentMediator::~DocumentMediator()
 void DocumentMediator::clearFiles()
 {
     LOG_INFO(QString("Clearing %1 document(s)").arg(documents.size()));
+    // Wait for the loader thread to drop its raw Document* pointers before
+    // releasing the shared_ptrs that own them.
+    QMetaObject::invokeMethod(&loader, [this]() { loader.clearDocuments(); },
+                              Qt::BlockingQueuedConnection);
     documents.clear();
+    AssetResolver::clearResolveCache();
 }
 
 void DocumentMediator::addDocument(const QStringList& files, const QString& savePath, bool isNew,
@@ -113,19 +127,30 @@ Document* DocumentMediator::getCurrentDocument()
     return doc;
 }
 
-void DocumentMediator::saveFile(const QString& path)
+bool DocumentMediator::saveFile(const QString& path)
 {
     LOG_INFO(QString("Saving file to: %1").arg(path));
     if (documents.empty())
     {
         LOG_ERROR("Cannot save: no document open");
         msgBoxCritical("No file open, cannot save.");
+        return false;
     }
-    else
+    if (path.trimmed().isEmpty())
     {
-        documents.back().get()->save(path);
-        LOG_INFO("File saved successfully");
+        LOG_INFO("Save cancelled: no path selected");
+        return false;
     }
+    Document* document = documents.back().get();
+    if (!document->save(path))
+    {
+        const QString reason = document->lastSaveError();
+        LOG_ERROR(QString("Save failed for %1: %2").arg(path, reason));
+        msgBoxCritical(QString("Failed to save '%1'.\n%2").arg(path, reason));
+        return false;
+    }
+    LOG_INFO("File saved successfully");
+    return true;
 }
 
 void DocumentMediator::setPaths(const FilePaths& filePaths)
@@ -135,17 +160,29 @@ void DocumentMediator::setPaths(const FilePaths& filePaths)
 
 void DocumentMediator::documentLoaded(Document* document)
 {
+    if (!ownsDocument(document))
+        return;
     emit loadingStopped(document, true, QString(""));
 }
 
 void DocumentMediator::documentNotLoaded(Document* document, const QString& error)
 {
+    if (!ownsDocument(document))
+        return;
     emit loadingStopped(document, false, error);
 
     if (error.isEmpty())
-    {
         removeDocument(document);
+}
+
+bool DocumentMediator::ownsDocument(Document* document) const
+{
+    for (const auto& owned : documents)
+    {
+        if (owned.get() == document)
+            return true;
     }
+    return false;
 }
 
 void DocumentMediator::removeDocument(Document* document)
@@ -160,5 +197,12 @@ void DocumentMediator::removeDocument(Document* document)
         }
     }
 
+    if (index < 0)
+        return;
+
+    QMetaObject::invokeMethod(&loader, [this, document]() { loader.discardDocument(document); },
+                              Qt::BlockingQueuedConnection);
     documents.remove(index);
+    if (documents.isEmpty())
+        AssetResolver::clearResolveCache();
 }

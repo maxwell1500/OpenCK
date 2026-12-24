@@ -49,7 +49,12 @@ public:
         }
         if (!resolved.isEmpty()) {
             m_file.setFileName(resolved);
-            if (m_file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+            if (!m_file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+                const QString fallback = QDir(QDir::tempPath()).filePath(QStringLiteral("openck_fallback.log"));
+                m_file.setFileName(fallback);
+                if (m_file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
+                    m_fileStream.setDevice(&m_file);
+            } else {
                 m_fileStream.setDevice(&m_file);
             }
         }

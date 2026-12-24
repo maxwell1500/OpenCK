@@ -6,6 +6,7 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QSaveFile>
 #include <QSet>
 #include <QTemporaryDir>
 
@@ -25,6 +26,35 @@ QString keyOf(const QString& folder, const QString& file)
     return (QDir::fromNativeSeparators(folder) + "/" + file).toLower();
 }
 
+bool resolveSafeOutputPath(const QString& rootDir, const QString& relative,
+                           QString* outputPath)
+{
+    const QString normalized = QDir::fromNativeSeparators(relative).trimmed();
+    if (normalized.isEmpty() || normalized.startsWith('/') || normalized.startsWith('\\')
+        || normalized.contains(':') || QDir::isAbsolutePath(normalized))
+        return false;
+    const QStringList parts = normalized.split('/', Qt::SkipEmptyParts);
+    if (parts.isEmpty())
+        return false;
+    for (const QString& part : parts)
+    {
+        if (part == QLatin1String(".."))
+            return false;
+    }
+    const QString cleanRelative = QDir::cleanPath(normalized);
+    if (cleanRelative.isEmpty() || cleanRelative == QLatin1String(".")
+        || cleanRelative == QLatin1String("..") || cleanRelative.startsWith(QLatin1String("../")))
+        return false;
+    const QString cleanRoot = QDir::cleanPath(QDir(rootDir).absolutePath());
+    const QString candidate = QDir::cleanPath(cleanRoot + QLatin1Char('/') + cleanRelative);
+    if (candidate != cleanRoot
+        && !candidate.startsWith(cleanRoot + QLatin1Char('/'), Qt::CaseInsensitive))
+        return false;
+    if (outputPath)
+        *outputPath = candidate;
+    return true;
+}
+
 bool stage(const QString& path, const QByteArray& data)
 {
     if (!QDir().mkpath(QFileInfo(path).absolutePath()))
@@ -33,8 +63,9 @@ bool stage(const QString& path, const QByteArray& data)
                         .arg(QFileInfo(path).absolutePath()));
         return false;
     }
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size())
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size()
+        || !file.commit())
     {
         LOG_WARNING(QString("ArchiveConverter: write failed for %1").arg(path));
         return false;
@@ -64,8 +95,16 @@ bool extractBsa(const QString& sourcePath, const QString& destDir,
                             .arg(entry.folderName, entry.fileName));
             return false;
         }
-        const QString path =
-            QDir(destDir).absoluteFilePath(entry.folderName + "/" + entry.fileName);
+        const QString relative = entry.folderName.isEmpty()
+            ? entry.fileName
+            : entry.folderName + QLatin1Char('/') + entry.fileName;
+        QString path;
+        if (!resolveSafeOutputPath(destDir, relative, &path))
+        {
+            LOG_WARNING(QString("ArchiveConverter: refusing unsafe BSA entry path %1")
+                            .arg(relative));
+            return false;
+        }
         if (!stage(path, data))
         {
             return false;
@@ -101,7 +140,13 @@ bool extractBa2(const QString& sourcePath, const QString& destDir,
                             .arg(entry.relativePath));
             return false;
         }
-        const QString path = QDir(destDir).absoluteFilePath(entry.relativePath);
+        QString path;
+        if (!resolveSafeOutputPath(destDir, entry.relativePath, &path))
+        {
+            LOG_WARNING(QString("ArchiveConverter: refusing unsafe BA2 entry path %1")
+                            .arg(entry.relativePath));
+            return false;
+        }
         if (!stage(path, data))
         {
             return false;

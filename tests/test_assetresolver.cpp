@@ -1,5 +1,8 @@
 #include <QTest>
+#include <QDir>
+#include <QFile>
 #include <QFileInfo>
+#include <QTemporaryDir>
 
 #include "model/tools/assetresolver.hpp"
 #include "bsaarchive.hpp"
@@ -22,6 +25,7 @@ private slots:
     void testMorrowind();
     void testEmptyDir();
     void testLazyArchiveResolveAcrossArchives();
+    void testRejectsTraversalPaths();
 };
 
 void TestAssetResolver::initTestCase()
@@ -189,6 +193,22 @@ void TestAssetResolver::testLazyArchiveResolveAcrossArchives()
     {
         QSKIP("No Starfield or Skyrim SE install available");
     }
+}
+
+void TestAssetResolver::testRejectsTraversalPaths()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dataDir = tmp.filePath(QStringLiteral("Data"));
+    QVERIFY(QDir().mkpath(dataDir));
+    {
+        QFile f(tmp.filePath(QStringLiteral("secret.txt")));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("secret");
+    }
+    QVERIFY(AssetResolver::resolveOrExtract(QStringLiteral("../secret.txt"), dataDir).isEmpty());
+    QVERIFY(AssetResolver::resolveOrExtract(QStringLiteral("..\\secret.txt"), dataDir).isEmpty());
+    QVERIFY(AssetResolver::resolveOrExtract(QStringLiteral("meshes/../../secret.txt"), dataDir).isEmpty());
 }
 
 QTEST_MAIN(TestAssetResolver)

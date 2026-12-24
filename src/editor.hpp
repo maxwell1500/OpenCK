@@ -19,7 +19,6 @@ public:
 
 public slots:
     void addDocument(const QStringList& files, const QString& savePath, bool isNew, GameId gameId, const QString& dataDir, const QString& programDir);
-    void saveDocument(const QString& path);
 
 private:
     QString getDataPath(const QString& applicationName);
@@ -30,7 +29,6 @@ private:
 signals:
     void clearFilesSignal();
     void addDocumentSignal(const QStringList& files, const QString& savePath, bool isNew, GameId gameId, const QString& dataDir, const QString& programDir);
-    void saveDocumentSignal(const QString& path);
 };
 
 #endif // EDITOR_H

@@ -2664,7 +2664,9 @@ static OPENCK_NOINLINE bool loadFlatGrupSlice(
     const Strings* strings,
     bool isBase,
     QVector<Data::PluginRecordRef>& outOrder,
-    int& outCount)
+    int& outCount,
+    QVector<Data::OpaqueRecord>& outOpaques,
+    QStringList& outErrors)
 {
     const qint64 span = g.grupEnd - g.bodyStart;
     const int est = qBound(16, static_cast<int>(span / 256), 500000);
@@ -2702,14 +2704,65 @@ static OPENCK_NOINLINE bool loadFlatGrupSlice(
             slice.endCurrentRecord();
             ++outCount;
         }
-        catch (const std::exception&)
+        catch (const std::exception& e)
         {
+            char tag[5] = {};
+            memcpy(tag, &recName, 4);
+            char groupTag[5] = {};
+            memcpy(groupTag, &g.label, 4);
+            outErrors.append(QStringLiteral("Failed to load %1 record in group %2 at offset %3: %4")
+                .arg(QString::fromLatin1(tag, 4), QString::fromLatin1(groupTag, 4))
+                .arg(recPos)
+                .arg(QString::fromUtf8(e.what())));
             slice.seekTo(recPos);
-            slice.skipRecord();
+            if (!isBase)
+            {
+                // Keep the raw record so a later save does not silently drop it.
+                try
+                {
+                    slice.readName();
+                    slice.setCurrentRecordName(recName);
+                    Data::OpaqueRecord op;
+                    op.type = recName;
+                    op.header = slice.readHeader();
+                    while (slice.isRecLeft())
+                    {
+                        const NAME sub = slice.readNSubHeader();
+                        if (sub == 0)
+                            break;
+                        RawSubRecord raw;
+                        raw.name = sub;
+                        slice.readRawSubData(raw.data);
+                        op.subs.push_back(raw);
+                    }
+                    slice.endCurrentRecord();
+                    const quint32 fid = op.header.id;
+                    outOrder.append({ recName, fid });
+                    outOpaques.append(op);
+                    ++outCount;
+                }
+                catch (...)
+                {
+                    slice.seekTo(recPos);
+                    slice.skipRecord();
+                }
+            }
+            else
+            {
+                slice.skipRecord();
+            }
         }
     }
     return true;
 }
+
+struct FlatGrupResult
+{
+    QVector<Data::PluginRecordRef> order;
+    int count = 0;
+    QVector<Data::OpaqueRecord> opaques;
+    QStringList errors;
+};
 
 bool Data::loadAllParallel(Messages& messages, int* recordsLoadedOut)
 {
@@ -2732,11 +2785,11 @@ bool Data::loadAllParallel(Messages& messages, int* recordsLoadedOut)
     // IdCollection<T> (disjoint memory, zero lock contention).
     auto tryLoadFlatGrup = [this, mapped, extra, localised, isBase](
         const TopLevelGrup& g,
-        QVector<Data::PluginRecordRef>& outOrder,
-        int& outCount) -> bool
+        FlatGrupResult& result) -> bool
     {
         auto runFlat = [&](auto& coll) -> bool {
-            return loadFlatGrupSlice(coll, g, mapped, extra, localised, &m_strings, isBase, outOrder, outCount);
+            return loadFlatGrupSlice(coll, g, mapped, extra, localised, &m_strings, isBase,
+                                     result.order, result.count, result.opaques, result.errors);
         };
 
         switch (g.label)
@@ -2863,8 +2916,7 @@ bool Data::loadAllParallel(Messages& messages, int* recordsLoadedOut)
             sequentialIndices.append(i);
     }
 
-    QVector<QVector<Data::PluginRecordRef>> perGrupOrders(grups.size());
-    QVector<int> perGrupCounts(grups.size(), 0);
+    std::vector<FlatGrupResult> flatResults(grups.size());
 
     // Launch worker threads across all flat GRUPs
     std::atomic<int> nextTask{0};
@@ -2883,7 +2935,7 @@ bool Data::loadAllParallel(Messages& messages, int* recordsLoadedOut)
                 if (taskIdx >= parallelIndices.size())
                     break;
                 const int gIdx = parallelIndices[taskIdx];
-                tryLoadFlatGrup(grups[gIdx], perGrupOrders[gIdx], perGrupCounts[gIdx]);
+                tryLoadFlatGrup(grups[gIdx], flatResults[gIdx]);
             }
         });
     }
@@ -2906,15 +2958,15 @@ bool Data::loadAllParallel(Messages& messages, int* recordsLoadedOut)
             reader->setStrings(m_strings);
         while (!continueLoading(messages))
             ++seqCount;
-        // Move newly appended order entries into perGrupOrders[gIdx] so final order matches file order
+        // Move newly appended order entries into flatResults[gIdx] so final order matches file order
         if (!isBase && m_pluginOrder.size() > orderBefore)
         {
-            perGrupOrders[gIdx].reserve(m_pluginOrder.size() - orderBefore);
+            flatResults[gIdx].order.reserve(m_pluginOrder.size() - orderBefore);
             for (int k = orderBefore; k < m_pluginOrder.size(); ++k)
-                perGrupOrders[gIdx].append(m_pluginOrder[k]);
+                flatResults[gIdx].order.append(m_pluginOrder[k]);
             m_pluginOrder.resize(orderBefore);
         }
-        perGrupCounts[gIdx] = seqCount;
+        flatResults[gIdx].count = seqCount;
         seqCount = 0;
     }
 
@@ -2925,9 +2977,13 @@ bool Data::loadAllParallel(Messages& messages, int* recordsLoadedOut)
     int totalRecords = 0;
     for (int i = 0; i < grups.size(); ++i)
     {
-        totalRecords += perGrupCounts[i];
-        if (!isBase && !perGrupOrders[i].isEmpty())
-            m_pluginOrder.append(perGrupOrders[i]);
+        totalRecords += flatResults[i].count;
+        for (const Data::OpaqueRecord& op : flatResults[i].opaques)
+            m_opaqueRecords.append(op);
+        for (const QString& error : flatResults[i].errors)
+            messages.append(CkId(CkId::Type_None), error, QString(), Message::Error);
+        if (!isBase && !flatResults[i].order.isEmpty())
+            m_pluginOrder.append(flatResults[i].order);
     }
     if (!isBase)
         m_childIndexDirty = true;

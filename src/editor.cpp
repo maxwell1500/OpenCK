@@ -14,13 +14,11 @@ Editor::Editor(int argc, char *argv[])
     connect(this, &Editor::clearFilesSignal, docMed.get(), &DocumentMediator::clearFiles);
     connect(this, &Editor::addDocumentSignal, docMed.get(),
         QOverload<const QStringList&, const QString&, bool, GameId, const QString&, const QString&>::of(&DocumentMediator::addDocument));
-    connect(this, &Editor::saveDocumentSignal, docMed.get(), &DocumentMediator::saveFile);
 
     viewMed.reset(new ViewMediator(*docMed.get()));
     QString dataPath{ getDataPath("OpenCK") };
     viewMed->setUpDataDialog(dataPath);
     connect(viewMed.get(), &ViewMediator::addDocument, this, &Editor::addDocument);
-    connect(viewMed.get(), &ViewMediator::saveDocument, this, &Editor::saveDocument);
 }
 
 Editor::~Editor()
@@ -81,9 +79,4 @@ void Editor::addDocument(const QStringList& files, const QString& savePath, bool
 {
     emit clearFilesSignal();
     emit addDocumentSignal(files, savePath, isNew, gameId, dataDir, programDir);
-}
-
-void Editor::saveDocument(const QString& path)
-{
-    emit saveDocumentSignal(path);
 }

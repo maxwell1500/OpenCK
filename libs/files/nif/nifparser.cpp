@@ -1679,6 +1679,7 @@ NifTriShape* parseTriShapeInline(QFile& file, const Header& h, quint32 index,
     if (!file.seek(h.offsets[index])) return nullptr;
     const qint64 start = file.pos();
     const qint64 blockEnd = start + h.blockSize[index];
+    if (blockEnd > file.size()) return nullptr;
 
     QString name;
     quint32 flags = 0;
@@ -1697,23 +1698,24 @@ NifTriShape* parseTriShapeInline(QFile& file, const Header& h, quint32 index,
     // The triangle count widened to u32 in the Fallout 4 generation.
     const quint32 numTriangles = h.bsVersion >= 130 ? r.u32() : r.u16();
     const quint32 numVertices = r.u16();
-    r.u32();                       // Data Size: redundant with the two counts
+    const quint32 dataSize = r.u32();
     if (!r.ok) return nullptr;
-    // Four bytes sit between Data Size and the vertex array on Skyrim SE only.
-    // Without the skip every Skyrim SE block misplaces its whole vertex array.
-    if (h.bsVersion < 130) r.skip(4);
 
     const quint32 stride = static_cast<quint32>(desc & 0xF) * 4;
     const quint32 attrs = static_cast<quint32>((desc >> 44) & 0xFFF);
     const bool posFloat = h.bsVersion < 130 || (attrs & 0x401) == 0x401;
-    if (!r.ok || stride == 0 || numVertices > 200000 || numTriangles > 200000)
+    if (stride == 0 || numVertices > 200000 || numTriangles > 200000)
         return nullptr;
     if (stride < static_cast<quint32>(posFloat ? 12 : 6)) return nullptr;
 
+    const quint64 vertexBytes = quint64(numVertices) * stride;
+    const quint64 indexBytes = quint64(numTriangles) * 6u;
+    if (dataSize < vertexBytes + indexBytes) return nullptr;
     const qint64 vertexStart = file.pos();
-    if (vertexStart + qint64(numVertices) * stride + qint64(numTriangles) * 6 > blockEnd)
+    if (vertexStart < start || vertexStart >= blockEnd ||
+        vertexBytes + indexBytes > quint64(blockEnd - vertexStart))
         return nullptr;
-    const QByteArray verts = r.rawBytes(qint64(numVertices) * stride,
+    const QByteArray verts = r.rawBytes(qint64(vertexBytes),
                                         blockEnd - vertexStart);
     if (!r.ok) return nullptr;
 
@@ -1768,7 +1770,7 @@ NifTriShape* parseTriShapeInline(QFile& file, const Header& h, quint32 index,
         }
     }
 
-    const QByteArray idxBytes = r.rawBytes(qint64(numTriangles) * 6, blockEnd - vertexStart);
+    const QByteArray idxBytes = r.rawBytes(qint64(indexBytes), blockEnd - vertexStart);
     if (!r.ok) { delete data; return nullptr; }
     for (quint32 t = 0; t < numTriangles * 3; ++t) {
         quint16 idx = 0;

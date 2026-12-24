@@ -21,6 +21,12 @@ int main(int argc, char *argv[])
     const QString logDirOverride = QString::fromLocal8Bit(qgetenv("OPENCK_LOG_DIR"));
     if (!logDirOverride.isEmpty())
         logDir = logDirOverride;
+    if (logDir.isEmpty() || !FilePaths::isDirectoryWritable(logDir))
+    {
+        const QString fallback = QDir(FilePaths::userAppDataDir()).filePath(QStringLiteral("logs"));
+        logDir = FilePaths::isDirectoryWritable(fallback) ? fallback : QDir::tempPath();
+    }
+    QDir().mkpath(logDir);
     QString logFile = logDir + "/openck_" + QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss") + ".log";
 
     OpenCK::Logging::Logger::instance().init(logFile);

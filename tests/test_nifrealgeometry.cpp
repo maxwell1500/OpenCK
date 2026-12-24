@@ -107,10 +107,14 @@ void TestNifRealGeometry::skyrimSeThroneLoads()
     QVERIFY(!throneDiffuse.isNull());
 
     // A misdecoded vertex array lands tens of thousands of units away, so the
-    // extents pin down both the stride and the position encoding.
+    // extents pin down both the stride and the position encoding. The largest
+    // WindhelmThrone shape spans 305 x 241 x 366 game units (Z-up); matching
+    // the engine's bytes-116 vertex start is what keeps the mesh off the
+    // tangent/normal columns.
     const QVector3D extent = bmax - bmin;
-    QVERIFY(qAbs(extent.x() - 241.3f) < 1.0f);
-    QVERIFY(qAbs(extent.y() - 365.6f) < 1.0f);
+    QVERIFY(qAbs(extent.x() - 304.9f) < 1.0f);
+    QVERIFY(qAbs(extent.y() - 241.3f) < 1.0f);
+    QVERIFY(qAbs(extent.z() - 365.6f) < 1.0f);
 }
 
 void TestNifRealGeometry::skyrimSeStudioPrefixTexturesResolve()

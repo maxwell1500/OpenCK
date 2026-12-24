@@ -159,3 +159,20 @@ void Loader::abortLoading(Document* document)
         }
     }
 }
+
+void Loader::discardDocument(Document* document)
+{
+    for (auto it = documents.begin(); it != documents.end(); ++it)
+    {
+        if (it->first == document)
+        {
+            documents.erase(it);
+            break;
+        }
+    }
+}
+
+void Loader::clearDocuments()
+{
+    documents.clear();
+}

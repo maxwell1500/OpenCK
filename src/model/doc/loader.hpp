@@ -33,6 +33,11 @@ public slots:
     void loadDocument(Document* document);
     void abortLoading(Document* document);
 
+public:
+    // Called on the loader thread before the mediator releases a Document.
+    void discardDocument(Document* document);
+    void clearDocuments();
+
 signals:
     void documentLoaded(Document* document);
     void documentNotLoaded(Document* document, const QString& error);

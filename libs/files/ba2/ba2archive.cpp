@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QDir>
 #include <QDebug>
+#include <QTemporaryFile>
 
 #include <cstring>
 
@@ -771,7 +772,7 @@ bool Ba2Archive::create(const QStringList& filePaths, const QString& outputPath,
     if (archiveType.toUpper() == "DX10")
         return createDx10(filePaths, outputPath, compress, sourceRoot, version);
 
-    QFile outFile(outputPath);
+    QSaveFile outFile(outputPath);
     if (!outFile.open(QIODevice::WriteOnly)) {
         LOG_ERROR(QString("BA2 create: cannot open output file: %1").arg(outputPath));
         return false;
@@ -784,10 +785,17 @@ bool Ba2Archive::create(const QStringList& filePaths, const QString& outputPath,
     const QString baseDir = sourceRoot.isEmpty()
         ? outInfo.absolutePath() : QFileInfo(sourceRoot).absoluteFilePath();
 
+    QTemporaryFile spool(QDir(outInfo.absolutePath()).filePath(QStringLiteral("openck_ba2_spool_XXXXXX")));
+    if (!spool.open()) {
+        LOG_ERROR(QString("BA2 create: cannot create payload spool in %1").arg(outInfo.absolutePath()));
+        outFile.cancelWriting();
+        return false;
+    }
+
     struct InputFile {
         QString relativePath; // forward-slash, lowercased for CRC
-        QString onDiskPath;
-        QByteArray data;
+        quint32 packedSize = 0;
+        quint32 unpackedSize = 0;
     };
     QVector<InputFile> inputs;
     inputs.reserve(filePaths.size());
@@ -805,21 +813,44 @@ bool Ba2Archive::create(const QStringList& filePaths, const QString& outputPath,
             LOG_WARNING(QString("BA2 create: skipping unreadable file: %1").arg(filePath));
             continue;
         }
-        InputFile input;
-        input.relativePath = relPath;
-        input.onDiskPath = filePath;
-        input.data = inFile.readAll();
+        const QByteArray data = inFile.readAll();
         inFile.close();
-        if (input.data.isEmpty()) {
+        if (data.isEmpty()) {
             LOG_WARNING(QString("BA2 create: skipping empty file: %1").arg(filePath));
             continue;
+        }
+
+        QByteArray chosen = data;
+        quint32 packedSize = 0;
+        if (compress) {
+            QByteArray compressed;
+            compressed.resize(data.size() + data.size() / 100 + 600);
+            uLongf destLen = compressed.size();
+            int ret = compress2(reinterpret_cast<Bytef*>(compressed.data()), &destLen,
+                                reinterpret_cast<const Bytef*>(data.constData()),
+                                data.size(), Z_DEFAULT_COMPRESSION);
+            if (ret == Z_OK && destLen < static_cast<uLongf>(data.size())) {
+                compressed.resize(destLen);
+                chosen = compressed;
+                packedSize = static_cast<quint32>(destLen);
+            }
+        }
+
+        InputFile input;
+        input.relativePath = relPath;
+        input.packedSize = packedSize;
+        input.unpackedSize = static_cast<quint32>(data.size());
+        if (spool.write(chosen) != chosen.size()) {
+            LOG_ERROR(QString("BA2 create: failed to spool file %1").arg(filePath));
+            outFile.cancelWriting();
+            return false;
         }
         inputs.append(input);
     }
 
     if (inputs.isEmpty()) {
         LOG_ERROR("BA2 create: no valid files to archive");
-        outFile.close();
+        outFile.cancelWriting();
         return false;
     }
 
@@ -852,7 +883,6 @@ bool Ba2Archive::create(const QStringList& filePaths, const QString& outputPath,
         quint64 fileOffset = 0;
         quint32 packedSize = 0;
         quint32 unpackedSize = 0;
-        QByteArray fileData;
     };
     QVector<TableEntry> tableEntries;
     tableEntries.reserve(n);
@@ -861,7 +891,8 @@ bool Ba2Archive::create(const QStringList& filePaths, const QString& outputPath,
         const InputFile& input = inputs[i];
         TableEntry entry;
         entry.name = nameBytes[i];
-        entry.unpackedSize = static_cast<quint32>(input.data.size());
+        entry.unpackedSize = input.unpackedSize;
+        entry.packedSize = input.packedSize;
 
         const QByteArray lower = input.relativePath.toLower().toUtf8();
         int slash = lower.lastIndexOf('/');
@@ -870,29 +901,6 @@ bool Ba2Archive::create(const QStringList& filePaths, const QString& outputPath,
         int dot = fileName.lastIndexOf('.');
         entry.baseLower = dot > 0 ? fileName.left(dot) : fileName;
         entry.extLower = dot > 0 ? fileName.mid(dot + 1) : QByteArray();
-
-        if (compress) {
-            QByteArray compressed;
-            compressed.resize(input.data.size() + input.data.size() / 100 + 600);
-            uLongf destLen = compressed.size();
-            int ret = compress2(reinterpret_cast<Bytef*>(compressed.data()), &destLen,
-                                reinterpret_cast<const Bytef*>(input.data.constData()),
-                                input.data.size(), Z_DEFAULT_COMPRESSION);
-            if (ret == Z_OK && destLen < static_cast<uLongf>(input.data.size())) {
-                compressed.resize(destLen);
-                entry.fileData = compressed;
-                entry.packedSize = static_cast<quint32>(destLen);
-                entry.flags = 0; // stored-compressed: packedSize != 0 signals zlib
-            } else {
-                entry.fileData = input.data;
-                entry.packedSize = 0; // stored uncompressed
-                entry.flags = 0;
-            }
-        } else {
-            entry.fileData = input.data;
-            entry.packedSize = 0;
-            entry.flags = 0;
-        }
 
         entry.fileOffset = dataOffset;
         dataOffset += (entry.packedSize != 0) ? entry.packedSize : entry.unpackedSize;
@@ -936,12 +944,34 @@ bool Ba2Archive::create(const QStringList& filePaths, const QString& outputPath,
         out.writeRawData(entry.name.constData(), entry.name.size());
     }
 
-    // File data.
-    for (const auto& entry : tableEntries) {
-        outFile.write(entry.fileData);
+    // File data: spooled payloads were written in the same order as the table.
+    if (!spool.seek(0)) {
+        LOG_ERROR(QString("BA2 create: failed to rewind payload spool for %1").arg(outputPath));
+        outFile.cancelWriting();
+        return false;
+    }
+    char copyBuffer[65536];
+    while (true) {
+        const qint64 got = spool.read(copyBuffer, sizeof(copyBuffer));
+        if (got < 0) {
+            LOG_ERROR(QString("BA2 create: failed reading payload spool for %1").arg(outputPath));
+            outFile.cancelWriting();
+            return false;
+        }
+        if (got == 0)
+            break;
+        if (outFile.write(copyBuffer, got) != got) {
+            LOG_ERROR(QString("BA2 create: failed writing payload data to %1").arg(outputPath));
+            outFile.cancelWriting();
+            return false;
+        }
     }
 
-    outFile.close();
+    if (out.status() != QDataStream::Ok || !outFile.commit()) {
+        LOG_ERROR(QString("BA2 create: commit failed for %1: %2")
+                      .arg(outputPath, outFile.errorString()));
+        return false;
+    }
 
     LOG_INFO(QString("BA2 create: wrote %1 files to %2 (type=%3, compressed=%4)")
                 .arg(n).arg(outputPath).arg(archiveType).arg(compress));
@@ -954,13 +984,20 @@ bool Ba2Archive::createDx10(const QStringList& filePaths, const QString& outputP
     struct InputTexture {
         QString relativePath;
         ParsedDdsTexture info;
-        QByteArray data; // full DDS bytes
+        quint32 packedSize = 0;
+        quint32 unpackedSize = 0;
     };
     QVector<InputTexture> inputs;
 
     QFileInfo outInfo(outputPath);
     const QString baseDir = sourceRoot.isEmpty()
         ? outInfo.absolutePath() : QFileInfo(sourceRoot).absoluteFilePath();
+    QTemporaryFile spool(QDir(outInfo.absolutePath()).filePath(QStringLiteral("openck_ba2_spool_XXXXXX")));
+    if (!spool.open())
+    {
+        LOG_ERROR(QString("BA2 create(DX10): cannot create payload spool in %1").arg(outInfo.absolutePath()));
+        return false;
+    }
 
     for (const QString& filePath : filePaths)
     {
@@ -978,7 +1015,7 @@ bool Ba2Archive::createDx10(const QStringList& filePaths, const QString& outputP
             LOG_WARNING(QString("BA2 create(DX10): skipping unreadable file: %1").arg(filePath));
             continue;
         }
-        QByteArray data = inFile.readAll();
+        const QByteArray data = inFile.readAll();
         inFile.close();
 
         ParsedDdsTexture info;
@@ -987,10 +1024,34 @@ bool Ba2Archive::createDx10(const QStringList& filePaths, const QString& outputP
             LOG_WARNING(QString("BA2 create(DX10): skipping non-DDS file: %1").arg(filePath));
             continue;
         }
+        const QByteArray payload = data.mid(info.dataOffset);
+        QByteArray chosen = payload;
+        quint32 packedSize = 0;
+        if (compress)
+        {
+            QByteArray compressed;
+            compressed.resize(payload.size() + payload.size() / 100 + 600);
+            uLongf destLen = compressed.size();
+            const int ret = compress2(reinterpret_cast<Bytef*>(compressed.data()), &destLen,
+                                      reinterpret_cast<const Bytef*>(payload.constData()),
+                                      payload.size(), Z_DEFAULT_COMPRESSION);
+            if (ret == Z_OK && destLen < static_cast<uLongf>(payload.size()))
+            {
+                compressed.resize(destLen);
+                chosen = compressed;
+                packedSize = static_cast<quint32>(destLen);
+            }
+        }
         InputTexture input;
         input.relativePath = relPath;
         input.info = info;
-        input.data = data;
+        input.packedSize = packedSize;
+        input.unpackedSize = static_cast<quint32>(payload.size());
+        if (spool.write(chosen) != chosen.size())
+        {
+            LOG_ERROR(QString("BA2 create(DX10): failed to spool file %1").arg(filePath));
+            return false;
+        }
         inputs.append(input);
     }
 
@@ -1000,7 +1061,7 @@ bool Ba2Archive::createDx10(const QStringList& filePaths, const QString& outputP
         return false;
     }
 
-    QFile outFile(outputPath);
+    QSaveFile outFile(outputPath);
     if (!outFile.open(QIODevice::WriteOnly))
     {
         LOG_ERROR(QString("BA2 create(DX10): cannot open output file: %1").arg(outputPath));
@@ -1032,7 +1093,6 @@ bool Ba2Archive::createDx10(const QStringList& filePaths, const QString& outputP
         quint64 fileOffset = 0;
         quint32 packedSize = 0;
         quint32 unpackedSize = 0;
-        QByteArray fileData;
     };
     QVector<ChunkEntry> chunks;
     chunks.reserve(n);
@@ -1040,35 +1100,8 @@ bool Ba2Archive::createDx10(const QStringList& filePaths, const QString& outputP
     for (const auto& input : inputs)
     {
         ChunkEntry entry;
-        const QByteArray payload = input.data.mid(input.info.dataOffset);
-        entry.unpackedSize = static_cast<quint32>(payload.size());
-
-        if (compress)
-        {
-            QByteArray compressed;
-            compressed.resize(payload.size() + payload.size() / 100 + 600);
-            uLongf destLen = compressed.size();
-            const int ret = compress2(reinterpret_cast<Bytef*>(compressed.data()), &destLen,
-                                      reinterpret_cast<const Bytef*>(payload.constData()),
-                                      payload.size(), Z_DEFAULT_COMPRESSION);
-            if (ret == Z_OK && destLen < static_cast<uLongf>(payload.size()))
-            {
-                compressed.resize(destLen);
-                entry.fileData = compressed;
-                entry.packedSize = static_cast<quint32>(destLen);
-            }
-            else
-            {
-                entry.fileData = payload;
-                entry.packedSize = 0;
-            }
-        }
-        else
-        {
-            entry.fileData = payload;
-            entry.packedSize = 0;
-        }
-
+        entry.unpackedSize = input.unpackedSize;
+        entry.packedSize = input.packedSize;
         entry.fileOffset = dataOffset;
         dataOffset += (entry.packedSize != 0) ? entry.packedSize : entry.unpackedSize;
         chunks.append(entry);
@@ -1123,11 +1156,39 @@ bool Ba2Archive::createDx10(const QStringList& filePaths, const QString& outputP
         out.writeRawData(nameBytes[i].constData(), nameBytes[i].size());
     }
 
-    // Chunk data.
-    for (const auto& chunk : chunks)
-        outFile.write(chunk.fileData);
+    // Chunk data: spooled payloads were written in the same order as inputs.
+    if (!spool.seek(0))
+    {
+        LOG_ERROR(QString("BA2 create(DX10): failed to rewind payload spool for %1").arg(outputPath));
+        outFile.cancelWriting();
+        return false;
+    }
+    char copyBuffer[65536];
+    while (true)
+    {
+        const qint64 got = spool.read(copyBuffer, sizeof(copyBuffer));
+        if (got < 0)
+        {
+            LOG_ERROR(QString("BA2 create(DX10): failed reading payload spool for %1").arg(outputPath));
+            outFile.cancelWriting();
+            return false;
+        }
+        if (got == 0)
+            break;
+        if (outFile.write(copyBuffer, got) != got)
+        {
+            LOG_ERROR(QString("BA2 create(DX10): failed writing payload data to %1").arg(outputPath));
+            outFile.cancelWriting();
+            return false;
+        }
+    }
 
-    outFile.close();
+    if (out.status() != QDataStream::Ok || !outFile.commit())
+    {
+        LOG_ERROR(QString("BA2 create(DX10): commit failed for %1: %2")
+                      .arg(outputPath, outFile.errorString()));
+        return false;
+    }
     LOG_INFO(QString("BA2 create(DX10): wrote %1 textures to %2 (compressed=%3)")
         .arg(n).arg(outputPath).arg(compress));
     return true;
