@@ -30,6 +30,15 @@ struct MigrationReport
     int refsConverted = 0;
     int doorsLinked = 0;
     int npcsConverted = 0;
+    int aiPackagesConverted = 0;
+    int aiPackagesApproximated = 0;
+    int questsConverted = 0;
+    int dialogsConverted = 0;
+    int infosConverted = 0;
+    int conditionsConverted = 0;
+    int conditionsUnmapped = 0;
+    int scriptsConverted = 0;
+    int scriptTodoLines = 0;
     int approximated = 0;
     int skipped = 0;
     QMap<QString, quint32> idMap; // lowercase editorId/derived key -> target FormID

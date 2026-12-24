@@ -512,6 +512,17 @@ bool writeSyntheticTes3Plugin(const QString& path, QString* error)
         QByteArray npco(36, '\0');
         wrI32(npco, 0, 1);
         npco.replace(4, 32, fixedBytes(QStringLiteral("M31_Sword"), 32));
+        QByteArray aiw(14, '\0');
+        wrU16(aiw, 0, 256);
+        wrU16(aiw, 2, 2);
+        aiw[4] = 0;
+        std::memcpy(aiw.data() + 5, "idle0000", 8);
+        aiw[13] = 1;
+        QByteArray ait(16, '\0');
+        wrF32(ait, 0, 1000.0f);
+        wrF32(ait, 4, 2000.0f);
+        wrF32(ait, 8, 128.0f);
+        ait[12] = 0;
         writeRec(writer, NAME('NPC_'), {
             subZ(NAME('NAME'), QStringLiteral("M31_Guard")),
             sub(NAME('MODL'), zBytes(QStringLiteral("meshes\\m31\\guard.nif"))),
@@ -525,14 +536,114 @@ bool writeSyntheticTes3Plugin(const QString& path, QString* error)
             subZ(NAME('ANAM'), QStringLiteral("M31_Faction")),
             subZ(NAME('BNAM'), QStringLiteral("M31_Head")),
             subZ(NAME('KNAM'), QStringLiteral("M31_Hair")),
+            sub(NAME('AI_W'), aiw),
+            sub(NAME('AI_T'), ait),
+            subZ(NAME('CNDT'), QStringLiteral("M31_World_Cell_0_0")),
         });
     }
 
-    // Unsupported record: skipped and reported.
+    // M32: SCPT with core MWScript constructs plus one unsupported command.
     writeRec(writer, NAME('SCPT'), {
         subZ(NAME('NAME'), QStringLiteral("M31_Script")),
-        subZ(NAME('TEXT'), QStringLiteral("Begin M31_Script\nEnd M31_Script")),
+        subZ(NAME('TEXT'), QStringLiteral(
+            "Begin M31_Script\n"
+            "short doOnce\n"
+            "if ( Journal \"M31_JournalQuest\" >= 10 )\n"
+            "  MessageBox \"Quest stage ten\"\n"
+            "  Player->AddItem \"M31_Sword\" 1\n"
+            "elseif ( doOnce == 1 )\n"
+            "  MessageBox \"Already done\"\n"
+            "else\n"
+            "  MessageBox \"First time\"\n"
+            "endif\n"
+            "set doOnce to 1\n"
+            "set stage to GetJournalIndex \"M31_JournalQuest\"\n"
+            "set count to GetItemCount \"M31_Sword\"\n"
+            "RemoveItem \"M31_Sword\" 1\n"
+            "Journal \"M31_JournalQuest\" 20\n"
+            "Cast \"M31_Spell\" M31_Guard\n"
+            "End M31_Script\n")),
     });
+
+    // M32: journal DIAL (type 4) with stages 10/20 -> QUST.
+    {
+        QByteArray journalData(1, '\0');
+        journalData[0] = 4;
+        writeRec(writer, NAME('DIAL'), {
+            subZ(NAME('NAME'), QStringLiteral("M31_JournalQuest")),
+            sub(NAME('DATA'), journalData),
+        });
+        for (int stage : {10, 20}) {
+            QVector<Tes3Sub> info;
+            info.append(subZ(NAME('INAM'), QString::number(stage)));
+            QByteArray data(12, '\0');
+            wrU32(data, 0, 4);
+            wrI32(data, 4, stage);
+            data[8] = static_cast<char>(static_cast<qint8>(-1));
+            data[9] = static_cast<char>(static_cast<qint8>(-1));
+            data[10] = static_cast<char>(static_cast<qint8>(-1));
+            info.append(sub(NAME('DATA'), data));
+            info.append(subZ(NAME('NAME'), stage == 10 ? QStringLiteral("Stage ten log")
+                                                       : QStringLiteral("Stage twenty log")));
+            writeRec(writer, NAME('INFO'), info);
+        }
+    }
+
+    // M32: greeting DIAL/INFO with SCVR Journal/Item/NotRace + one unmapped
+    // NotLocal rule, plus a BNAM result fragment and a topic DIAL/INFO.
+    {
+        QByteArray greetingData(1, '\0');
+        greetingData[0] = 2;
+        writeRec(writer, NAME('DIAL'), {
+            subZ(NAME('NAME'), QStringLiteral("M31_Greeting")),
+            sub(NAME('DATA'), greetingData),
+        });
+        QVector<Tes3Sub> info;
+        info.append(subZ(NAME('INAM'), QStringLiteral("1")));
+        info.append(subZ(NAME('ONAM'), QStringLiteral("M31_Guard")));
+        QByteArray data(12, '\0');
+        wrU32(data, 0, 2);
+        wrI32(data, 4, 30);
+        data[8] = static_cast<char>(static_cast<qint8>(-1));
+        data[9] = 0;
+        data[10] = static_cast<char>(static_cast<qint8>(-1));
+        info.append(sub(NAME('DATA'), data));
+        info.append(subZ(NAME('NAME'), QStringLiteral("Greetings, traveler.")));
+        auto appendScvrInt = [&](const QString& rule, qint32 value) {
+            info.append(subZ(NAME('SCVR'), rule));
+            QByteArray intv(4, '\0');
+            wrI32(intv, 0, value);
+            info.append(sub(NAME('INTV'), intv));
+        };
+        appendScvrInt(QStringLiteral("04JX3M31_JournalQuest"), 10);
+        appendScvrInt(QStringLiteral("05IX0M31_Sword"), 1);
+        appendScvrInt(QStringLiteral("0ARX0M31_Race"), 1);
+        appendScvrInt(QStringLiteral("0CsX0M31_Local"), 1);
+        info.append(subZ(NAME('BNAM'), QStringLiteral("Journal \"M31_JournalQuest\" 10")));
+        writeRec(writer, NAME('INFO'), info);
+
+        QByteArray topicData(1, '\0');
+        topicData[0] = 0;
+        writeRec(writer, NAME('DIAL'), {
+            subZ(NAME('NAME'), QStringLiteral("M31_Topic")),
+            sub(NAME('DATA'), topicData),
+        });
+        QVector<Tes3Sub> topicInfo;
+        topicInfo.append(subZ(NAME('INAM'), QStringLiteral("1")));
+        QByteArray topicInfoData(12, '\0');
+        wrU32(topicInfoData, 0, 0);
+        wrI32(topicInfoData, 4, 0);
+        topicInfoData[8] = static_cast<char>(static_cast<qint8>(-1));
+        topicInfoData[9] = static_cast<char>(static_cast<qint8>(-1));
+        topicInfoData[10] = static_cast<char>(static_cast<qint8>(-1));
+        topicInfo.append(sub(NAME('DATA'), topicInfoData));
+        topicInfo.append(subZ(NAME('NAME'), QStringLiteral("Topic response")));
+        topicInfo.append(subZ(NAME('SCVR'), QStringLiteral("05IX0M31_Sword")));
+        QByteArray topicIntv(4, '\0');
+        wrI32(topicIntv, 0, 1);
+        topicInfo.append(sub(NAME('INTV'), topicIntv));
+        writeRec(writer, NAME('INFO'), topicInfo);
+    }
 
     // Exterior cells: 2x2 source grid -> 4x4 TES5 cells after 2x2 split.
     const float extDoorDodt[6] = {64.0f, 32.0f, 16.0f, 0.0f, 0.0f, 0.3f};
@@ -882,6 +993,15 @@ void TestTes3To5Migrator::testMigrationAcceptance()
     QCOMPARE(report.landCellsWritten, 16);
     QCOMPARE(report.refsConverted, 6);
     QCOMPARE(report.doorsLinked, 2);
+    QCOMPARE(report.aiPackagesConverted, 2);
+    QCOMPARE(report.aiPackagesApproximated, 2);
+    QCOMPARE(report.questsConverted, 1);
+    QCOMPARE(report.dialogsConverted, 2);
+    QCOMPARE(report.infosConverted, 2);
+    QCOMPARE(report.conditionsConverted, 5);
+    QCOMPARE(report.conditionsUnmapped, 1);
+    QCOMPARE(report.scriptsConverted, 2);
+    QCOMPARE(report.scriptTodoLines, 1);
     QVERIFY(report.approximated >= 16);
     QVERIFY(report.skipped > 0);
     QCOMPARE(report.idMap.value(QStringLiteral("m31_dirt")), 0x00000800u);
@@ -898,6 +1018,18 @@ void TestTes3To5Migrator::testMigrationAcceptance()
     QVERIFY(warnings.contains(QStringLiteral("CREA 'M31_Bug': approximated as TES5 NPC_")));
     QVERIFY(warnings.contains(QStringLiteral("WPDT approximated")));
     QVERIFY(warnings.contains(QStringLiteral("unmapped TES3 subrecord")));
+    QVERIFY(warnings.contains(QStringLiteral("M31_Guard_Pack1")));
+    QVERIFY(warnings.contains(QStringLiteral("M31_Guard_Pack2")));
+    QVERIFY(warnings.contains(QStringLiteral("approximated as TES5 PACK")));
+    QVERIFY(warnings.contains(QStringLiteral("AI_W")));
+    QVERIFY(warnings.contains(QStringLiteral("AI_T")));
+    QVERIFY(warnings.contains(QStringLiteral("SCVR NotRace 'M31_Race'")));
+    QVERIFY(warnings.contains(QStringLiteral("SCVR '0CsX0M31_Local' (function C) has no TES5 CTDA mapping")));
+    QVERIFY(warnings.contains(QStringLiteral("disposition threshold 30 has no TES5 CTDA mapping")));
+    QVERIFY(warnings.contains(QStringLiteral("unsupported MWScript line 'Cast")));
+    const QString todos = report.todos.join(QLatin1Char('\n'));
+    QVERIFY(todos.contains(QStringLiteral("// TODO(migrate): Cast")));
+    QVERIFY(todos.contains(QStringLiteral("has no TES5 CTDA mapping")));
 
     // Clean JSON report.
     {
@@ -916,6 +1048,15 @@ void TestTes3To5Migrator::testMigrationAcceptance()
         QCOMPARE(obj.value(QStringLiteral("refsConverted")).toInt(), 6);
         QCOMPARE(obj.value(QStringLiteral("doorsLinked")).toInt(), 2);
         QCOMPARE(obj.value(QStringLiteral("npcsConverted")).toInt(), 2);
+        QCOMPARE(obj.value(QStringLiteral("aiPackagesConverted")).toInt(), 2);
+        QCOMPARE(obj.value(QStringLiteral("aiPackagesApproximated")).toInt(), 2);
+        QCOMPARE(obj.value(QStringLiteral("questsConverted")).toInt(), 1);
+        QCOMPARE(obj.value(QStringLiteral("dialogsConverted")).toInt(), 2);
+        QCOMPARE(obj.value(QStringLiteral("infosConverted")).toInt(), 2);
+        QCOMPARE(obj.value(QStringLiteral("conditionsConverted")).toInt(), 5);
+        QCOMPARE(obj.value(QStringLiteral("conditionsUnmapped")).toInt(), 1);
+        QCOMPARE(obj.value(QStringLiteral("scriptsConverted")).toInt(), 2);
+        QCOMPARE(obj.value(QStringLiteral("scriptTodoLines")).toInt(), 1);
         QVERIFY(obj.value(QStringLiteral("approximated")).toInt() >= 16);
         QVERIFY(obj.value(QStringLiteral("skipped")).toInt() > 0);
         const QJsonObject ids = obj.value(QStringLiteral("idMap")).toObject();
@@ -954,6 +1095,10 @@ void TestTes3To5Migrator::testMigrationAcceptance()
     QCOMPARE(countOutRecs(out, QStringLiteral("CELL")), 17);
     QCOMPARE(countOutRecs(out, QStringLiteral("LAND")), 16);
     QCOMPARE(countOutRecs(out, QStringLiteral("REFR")), 6);
+    QCOMPARE(countOutRecs(out, QStringLiteral("PACK")), 2);
+    QCOMPARE(countOutRecs(out, QStringLiteral("QUST")), 1);
+    QCOMPARE(countOutRecs(out, QStringLiteral("DIAL")), 2);
+    QCOMPARE(countOutRecs(out, QStringLiteral("INFO")), 2);
 
     QCOMPARE(recEditorId(*findOutRec(out, QStringLiteral("LTEX"), QStringLiteral("M31_Dirt"))),
              QStringLiteral("M31_Dirt"));
@@ -1263,6 +1408,165 @@ void TestTes3To5Migrator::testMigrationAcceptance()
         QVERIFY(nearly(rdF32(intXtel->data, 12), 128.0f));
         QVERIFY(nearly(rdF32(intXtel->data, 24), 0.2f));
         QCOMPARE(rdU32(intXtel->data, 28), 0u);
+    }
+
+    // M32: PACK/PKID, QUST stages, DIAL/INFO response + CTDA conditions, .psc sources.
+    {
+        auto decodeZ = [](const QByteArray& b) {
+            const int nul = b.indexOf('\0');
+            return QString::fromUtf8(b.constData(), nul < 0 ? b.size() : nul);
+        };
+        auto ctdaComparison = [](const OutSub* s) {
+            return static_cast<quint8>((static_cast<quint8>(s->data.at(0)) >> 5) & 7u);
+        };
+
+        const OutRec* guard = findOutRec(out, QStringLiteral("NPC_"), QStringLiteral("M31_Guard"));
+        QVERIFY(guard != nullptr);
+        const QVector<const OutSub*> pkids = findSubs(*guard, QStringLiteral("PKID"));
+        QCOMPARE(pkids.size(), 2);
+        QVector<quint32> pkidIds;
+        for (const OutSub* pkid : pkids) {
+            QVERIFY(pkid->data.size() == 4);
+            pkidIds.append(rdU32(pkid->data, 0));
+        }
+        QVector<const OutRec*> packs;
+        for (const OutRec& rec : out.records)
+            if (rec.type == QStringLiteral("PACK"))
+                packs.append(&rec);
+        QCOMPARE(packs.size(), 2);
+        QCOMPARE(packs[0]->formId, pkidIds[0]);
+        QCOMPARE(packs[1]->formId, pkidIds[1]);
+        QVERIFY(!recEditorId(*packs[0]).isEmpty());
+        QVERIFY(recEditorId(*packs[0]).contains(QStringLiteral("M31_Guard_Pack")));
+        QVERIFY(recEditorId(*packs[1]).contains(QStringLiteral("M31_Guard_Pack")));
+        for (int i = 0; i < 2; ++i) {
+            const OutSub* pkdt = findSub(*packs[i], QStringLiteral("PKDT"));
+            const OutSub* psdt = findSub(*packs[i], QStringLiteral("PSDT"));
+            const OutSub* pldt = findSub(*packs[i], QStringLiteral("PLDT"));
+            QVERIFY(pkdt != nullptr && pkdt->data.size() >= 12);
+            QVERIFY(psdt != nullptr && psdt->data.size() >= 12);
+            QVERIFY(pldt != nullptr && pldt->data.size() >= 12);
+            QCOMPARE(rdU32(pkdt->data, 0), 0u);
+            QCOMPARE(static_cast<quint8>(pkdt->data.at(4)), i == 0 ? quint8(18) : quint8(7));
+            if (i == 0) {
+                QCOMPARE(rdI32(pldt->data, 0), 2);
+                QCOMPARE(rdI32(pldt->data, 8), 256);
+            } else {
+                // AI_T CNDT cell resolved to PLDT type 1 (cell).
+                QCOMPARE(rdI32(pldt->data, 0), 1);
+                QVERIFY(rdU32(pldt->data, 4) != 0);
+            }
+        }
+
+        const OutRec* quest = findOutRec(out, QStringLiteral("QUST"), QStringLiteral("M31_JournalQuest"));
+        QVERIFY(quest != nullptr);
+        const QVector<const OutSub*> indx = findSubs(*quest, QStringLiteral("INDX"));
+        QCOMPARE(indx.size(), 2);
+        QCOMPARE(rdU32(indx[0]->data, 0), 10u);
+        QCOMPARE(rdU32(indx[1]->data, 0), 20u);
+        const QVector<const OutSub*> stageCnam = findSubs(*quest, QStringLiteral("CNAM"));
+        QCOMPARE(stageCnam.size(), 2);
+        QCOMPARE(decodeZ(stageCnam[0]->data), QStringLiteral("Stage ten log"));
+        QCOMPARE(decodeZ(stageCnam[1]->data), QStringLiteral("Stage twenty log"));
+
+        const OutRec* greeting = findOutRec(out, QStringLiteral("DIAL"), QStringLiteral("M31_Greeting"));
+        const OutRec* topic = findOutRec(out, QStringLiteral("DIAL"), QStringLiteral("M31_Topic"));
+        QVERIFY(greeting != nullptr && topic != nullptr);
+        const OutSub* greetingInam = findSub(*greeting, QStringLiteral("INAM"));
+        const OutSub* topicInam = findSub(*topic, QStringLiteral("INAM"));
+        QVERIFY(greetingInam != nullptr && greetingInam->data.size() >= 4);
+        QVERIFY(topicInam != nullptr && topicInam->data.size() >= 4);
+        const quint32 greetingInfoId = rdU32(greetingInam->data, 0);
+        const quint32 topicInfoId = rdU32(topicInam->data, 0);
+        const OutRec* greetingInfo = nullptr;
+        const OutRec* topicInfo = nullptr;
+        for (const OutRec& rec : out.records) {
+            if (rec.type != QStringLiteral("INFO"))
+                continue;
+            if (rec.formId == greetingInfoId)
+                greetingInfo = &rec;
+            else if (rec.formId == topicInfoId)
+                topicInfo = &rec;
+        }
+        QVERIFY(greetingInfo != nullptr && topicInfo != nullptr);
+
+        const OutSub* gCnam = findSub(*greetingInfo, QStringLiteral("CNAM"));
+        const OutSub* gNam1 = findSub(*greetingInfo, QStringLiteral("NAM1"));
+        const OutSub* gAnam = findSub(*greetingInfo, QStringLiteral("ANAM"));
+        QVERIFY(gCnam != nullptr && decodeZ(gCnam->data) == QStringLiteral("Greetings, traveler."));
+        QVERIFY(gNam1 != nullptr && decodeZ(gNam1->data) == QStringLiteral("Greetings, traveler."));
+        QVERIFY(gAnam != nullptr && gAnam->data.size() == 4);
+        QCOMPARE(rdU32(gAnam->data, 0), report.idMap.value(QStringLiteral("m31_guard")));
+
+        const QVector<const OutSub*> gCtda = findSubs(*greetingInfo, QStringLiteral("CTDA"));
+        QCOMPARE(gCtda.size(), 4);
+        bool sawStage = false, sawItem = false, sawRace = false, sawSex = false;
+        const quint32 swordFid = report.idMap.value(QStringLiteral("m31_sword"));
+        for (const OutSub* ctda : gCtda) {
+            QCOMPARE(ctda->data.size(), 32);
+            const quint16 functionId = rdU16(ctda->data, 8);
+            if (functionId == 58) {
+                sawStage = true;
+                QCOMPARE(rdU32(ctda->data, 12), quest->formId);
+                QCOMPARE(ctdaComparison(ctda), static_cast<quint8>(3));
+                QVERIFY(nearly(rdF32(ctda->data, 4), 10.0f));
+            } else if (functionId == 47) {
+                sawItem = true;
+                QCOMPARE(rdU32(ctda->data, 12), swordFid);
+                QCOMPARE(ctdaComparison(ctda), static_cast<quint8>(0));
+                QVERIFY(nearly(rdF32(ctda->data, 4), 1.0f));
+            } else if (functionId == 69) {
+                sawRace = true;
+                QCOMPARE(ctdaComparison(ctda), static_cast<quint8>(1));
+                QVERIFY(nearly(rdF32(ctda->data, 4), 1.0f));
+            } else if (functionId == 70) {
+                sawSex = true;
+                QCOMPARE(rdU32(ctda->data, 12), 0u);
+                QCOMPARE(ctdaComparison(ctda), static_cast<quint8>(0));
+            } else {
+                QFAIL(qPrintable(QStringLiteral("unexpected greeting CTDA function %1").arg(functionId)));
+            }
+        }
+        QVERIFY(sawStage && sawItem && sawRace && sawSex);
+
+        const OutSub* tCnam = findSub(*topicInfo, QStringLiteral("CNAM"));
+        const OutSub* tNam1 = findSub(*topicInfo, QStringLiteral("NAM1"));
+        QVERIFY(tCnam != nullptr && decodeZ(tCnam->data) == QStringLiteral("Topic response"));
+        QVERIFY(tNam1 != nullptr && decodeZ(tNam1->data) == QStringLiteral("Topic response"));
+        const QVector<const OutSub*> tCtda = findSubs(*topicInfo, QStringLiteral("CTDA"));
+        QCOMPARE(tCtda.size(), 1);
+        QCOMPARE(rdU16(tCtda[0]->data, 8), static_cast<quint16>(47));
+        QCOMPARE(rdU32(tCtda[0]->data, 12), swordFid);
+
+        const QString scriptRoot = QDir(QFileInfo(outPath).absolutePath()).filePath(QStringLiteral("Scripts/Source"));
+        QVERIFY(QDir(scriptRoot).exists());
+        const QString scriptPath = QDir(scriptRoot).filePath(QStringLiteral("M31_Script.psc"));
+        QVERIFY2(QFileInfo::exists(scriptPath), qPrintable(scriptPath));
+        QFile scriptFile(scriptPath);
+        QVERIFY(scriptFile.open(QIODevice::ReadOnly));
+        const QString psc = QString::fromUtf8(scriptFile.readAll());
+        QVERIFY(psc.contains(QStringLiteral("Event OnInit()")));
+        QVERIFY(psc.contains(QStringLiteral("EndEvent")));
+        QVERIFY(psc.contains(QStringLiteral("Int doOnce")));
+        QVERIFY(psc.contains(QStringLiteral("M31_JournalQuest.GetStage()")));
+        QVERIFY(psc.contains(QStringLiteral("M31_JournalQuest.SetStage(20)")));
+        QVERIFY(psc.contains(QStringLiteral("Game.GetPlayer().AddItem(\"M31_Sword\", 1)")));
+        QVERIFY(psc.contains(QStringLiteral("Game.GetPlayer().RemoveItem(\"M31_Sword\", 1)")));
+        QVERIFY(psc.contains(QStringLiteral("Game.GetPlayer().GetItemCount(\"M31_Sword\")")));
+        QVERIFY(psc.contains(QStringLiteral("Debug.Notification(\"Quest stage ten\")")));
+        QVERIFY(psc.contains(QStringLiteral("elseif (")));
+        QVERIFY(psc.contains(QStringLiteral("else")));
+        QVERIFY(psc.contains(QStringLiteral("endif")));
+        QVERIFY(psc.contains(QStringLiteral("// TODO(migrate): Cast \"M31_Spell\" M31_Guard")));
+
+        const QString fragmentPath = QDir(scriptRoot).filePath(QStringLiteral("TIF__M31_Greeting_Info1.psc"));
+        QVERIFY2(QFileInfo::exists(fragmentPath), qPrintable(fragmentPath));
+        QFile fragmentFile(fragmentPath);
+        QVERIFY(fragmentFile.open(QIODevice::ReadOnly));
+        const QString fragmentPsc = QString::fromUtf8(fragmentFile.readAll());
+        QVERIFY(fragmentPsc.contains(QStringLiteral("ScriptName TIF__M31_Greeting_Info1")));
+        QVERIFY(fragmentPsc.contains(QStringLiteral("M31_JournalQuest.SetStage(10)")));
+        QVERIFY(fragmentPsc.contains(QStringLiteral("EndFunction")));
     }
 
     // Engine headless load: direct plugin start cell is split cell (1,1),

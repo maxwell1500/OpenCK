@@ -16,15 +16,20 @@
 #include "../../../libs/files/esm/bookrecord.hpp"
 #include "../../../libs/files/esm/cellrecord.hpp"
 #include "../../../libs/files/esm/clothrecord.hpp"
+#include "../../../libs/files/esm/conditionrecord.hpp"
 #include "../../../libs/files/esm/contrecord.hpp"
+#include "../../../libs/files/esm/Dialrecord.hpp"
 #include "../../../libs/files/esm/doorrecord.hpp"
 #include "../../../libs/files/esm/esmreader.hpp"
 #include "../../../libs/files/esm/ingrrecord.hpp"
+#include "../../../libs/files/esm/Inforecord.hpp"
 #include "../../../libs/files/esm/landrecord.hpp"
 #include "../../../libs/files/esm/lighrecord.hpp"
 #include "../../../libs/files/esm/ltexrecord.hpp"
 #include "../../../libs/files/esm/miscrecord.hpp"
 #include "../../../libs/files/esm/npcrecord.hpp"
+#include "../../../libs/files/esm/Packagerecord.hpp"
+#include "../../../libs/files/esm/Questrecord.hpp"
 #include "../../../libs/files/esm/records.hpp"
 #include "../../../libs/files/esm/refrecord.hpp"
 #include "../../../libs/files/esm/statrecord.hpp"
@@ -38,6 +43,7 @@
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
 
@@ -554,6 +560,559 @@ void appendRawZ(QVector<RawSubRecord>& raws, NAME name, const QString& value)
         appendRaw(raws, name, zBytes(value));
 }
 
+QString decodeFixed(const QByteArray& bytes, int off, int width)
+{
+    if (off < 0 || off >= bytes.size())
+        return QString();
+    int end = qMin(bytes.size(), off + width);
+    const int nul = bytes.indexOf('\0', off);
+    if (nul >= 0 && nul < end)
+        end = nul;
+    return QString::fromUtf8(bytes.constData() + off, end - off);
+}
+
+QByteArray makeStandardCtda(quint16 functionId, quint32 param1, quint32 param2,
+                            float value, quint8 comparison)
+{
+    QByteArray bytes(32, '\0');
+    bytes[0] = static_cast<char>((comparison & 7u) << 5);
+    putF32(bytes, 4, value);
+    putU16(bytes, 8, functionId);
+    putU32(bytes, 12, param1);
+    putU32(bytes, 16, param2);
+    return bytes;
+}
+
+CtdaCondition makeCtdaCondition(quint16 functionId, quint32 param1, quint32 param2,
+                                float value, quint8 comparison)
+{
+    CtdaCondition condition;
+    condition.comparison = static_cast<CtdaCondition::Comparison>(comparison & 7u);
+    condition.flags = 0;
+    condition.functionId = functionId;
+    condition.param1 = param1;
+    condition.param2 = param2;
+    condition.runOn = CtdaCondition::RunOn::Subject;
+    condition.reference = 0;
+    condition.raw = makeStandardCtda(functionId, param1, param2, value, comparison);
+    return condition;
+}
+
+struct ScvrCondition
+{
+    bool valid = false;
+    char function = '0';
+    char valueType = 'l';
+    char comparison = '0';
+    int functionNumber = 0;
+    QString variable;
+    QString rawRule;
+    bool isFloat = false;
+    qint32 intValue = 0;
+    float floatValue = 0.0f;
+};
+
+bool parseScvrRule(const QString& rule, ScvrCondition& out)
+{
+    out = ScvrCondition{};
+    out.rawRule = rule;
+    if (rule.size() < 5)
+        return false;
+    const QChar index = rule.at(0);
+    if (index < QLatin1Char('0') || index > QLatin1Char('9'))
+        return false;
+    out.function = rule.at(1).toLatin1();
+    out.comparison = rule.at(4).toLatin1();
+    if (out.comparison < '0' || out.comparison > '5')
+        return false;
+    out.variable = rule.mid(5);
+    if (out.function == '1') {
+        if (!rule.at(2).isDigit() || !rule.at(3).isDigit())
+            return false;
+        out.functionNumber = (rule.at(2).digitValue() * 10) + rule.at(3).digitValue();
+        out.valid = true;
+        return true;
+    }
+    if (!((out.function >= '2' && out.function <= '9') ||
+          (out.function >= 'A' && out.function <= 'C')))
+        return false;
+    out.valueType = rule.at(2).toLatin1();
+    if (rule.at(3) != QLatin1Char('X'))
+        return false;
+    bool typeOk = true;
+    switch (out.function) {
+    case '2': case '3': case 'C':
+        typeOk = out.valueType == 's' || out.valueType == 'l' || out.valueType == 'f';
+        break;
+    case '4': typeOk = out.valueType == 'J'; break;
+    case '5': typeOk = out.valueType == 'I'; break;
+    case '6': typeOk = out.valueType == 'D'; break;
+    case '7': typeOk = out.valueType == 'X'; break;
+    case '8': typeOk = out.valueType == 'F'; break;
+    case '9': typeOk = out.valueType == 'C'; break;
+    case 'A': typeOk = out.valueType == 'R'; break;
+    case 'B': typeOk = out.valueType == 'L'; break;
+    default: break;
+    }
+    out.valid = typeOk;
+    return out.valid;
+}
+
+struct SourceInfo
+{
+    const InputRecord* record = nullptr;
+    QString id;
+    QString responseText;
+    QString actorEditorId;
+    QString raceEditorId;
+    QString classEditorId;
+    QString factionEditorId;
+    QString cellEditorId;
+    QString pcFactionEditorId;
+    QString sound;
+    QString resultScript;
+    int type = 0;
+    qint32 disposition = 0;
+    int rank = -1;
+    int gender = -1;
+    int pcRank = -1;
+    bool deleted = false;
+    int questStatus = 0;
+    QVector<ScvrCondition> conditions;
+};
+
+bool parseSourceInfo(const InputRecord& rec, SourceInfo& out, MigrationReport& report,
+                     const QString& context)
+{
+    out = SourceInfo{};
+    out.record = &rec;
+    out.id = subString(rec, NAME('INAM'));
+    out.responseText = subString(rec, NAME('NAME'));
+    out.actorEditorId = subString(rec, NAME('ONAM'));
+    out.raceEditorId = subString(rec, NAME('RNAM'));
+    out.classEditorId = subString(rec, NAME('CNAM'));
+    out.factionEditorId = subString(rec, NAME('FNAM'));
+    out.cellEditorId = subString(rec, NAME('ANAM'));
+    out.pcFactionEditorId = subString(rec, NAME('DNAM'));
+    out.sound = subString(rec, NAME('SNAM'));
+    out.resultScript = subString(rec, NAME('BNAM'));
+
+    const QByteArray* data = firstSub(rec, NAME('DATA'));
+    if (!data || data->size() < 12) {
+        report.warnings.append(QStringLiteral("INFO in DIAL '%1': missing/short DATA subrecord; INFO skipped").arg(context));
+        ++report.skipped;
+        return false;
+    }
+    out.type = static_cast<int>(getU32(*data, 0));
+    out.disposition = getI32(*data, 4);
+    out.rank = static_cast<qint8>(data->at(8));
+    out.gender = static_cast<qint8>(data->at(9));
+    out.pcRank = static_cast<qint8>(data->at(10));
+
+    bool pending = false;
+    ScvrCondition cur;
+    for (const InputSub& sub : rec.subs) {
+        if (sub.name == NAME('SCVR')) {
+            if (pending) {
+                report.warnings.append(QStringLiteral("INFO in DIAL '%1': SCVR '%2' is missing its INTV/FLTV value")
+                                           .arg(context, cur.rawRule));
+                ++report.skipped;
+                pending = false;
+            }
+            ScvrCondition parsed;
+            const QString rule = decodeZ(sub.data);
+            if (!parseScvrRule(rule, parsed)) {
+                report.warnings.append(QStringLiteral("INFO in DIAL '%1': invalid SCVR rule '%2' skipped")
+                                           .arg(context, rule));
+                ++report.skipped;
+                continue;
+            }
+            cur = parsed;
+            pending = true;
+        } else if (sub.name == NAME('INTV') || sub.name == NAME('FLTV')) {
+            if (!pending) {
+                report.warnings.append(QStringLiteral("INFO in DIAL '%1': %2 without preceding SCVR skipped")
+                                           .arg(context, codeName(sub.name)));
+                ++report.skipped;
+                continue;
+            }
+            if (sub.data.size() < 4) {
+                report.warnings.append(QStringLiteral("INFO in DIAL '%1': short %2 for SCVR '%3' skipped")
+                                           .arg(context, codeName(sub.name), cur.rawRule));
+                ++report.skipped;
+                pending = false;
+                continue;
+            }
+            if (sub.name == NAME('INTV')) {
+                cur.isFloat = false;
+                cur.intValue = getI32(sub.data, 0);
+            } else {
+                cur.isFloat = true;
+                cur.floatValue = getF32(sub.data, 0);
+                cur.intValue = static_cast<qint32>(cur.floatValue);
+            }
+            out.conditions.append(cur);
+            pending = false;
+        } else if (sub.name == NAME('QSTN')) {
+            out.questStatus = 1;
+        } else if (sub.name == NAME('QSTF')) {
+            out.questStatus = 2;
+        } else if (sub.name == NAME('QSTR')) {
+            out.questStatus = 3;
+        } else if (sub.name == NAME('DELE')) {
+            out.deleted = true;
+        }
+    }
+    if (pending) {
+        report.warnings.append(QStringLiteral("INFO in DIAL '%1': SCVR '%2' is missing its INTV/FLTV value")
+                                   .arg(context, cur.rawRule));
+        ++report.skipped;
+    }
+    return true;
+}
+
+struct SourceDialogue
+{
+    const InputRecord* dial = nullptr;
+    QString editorId;
+    int type = 0;
+    QVector<SourceInfo> infos;
+    quint32 formId = 0;
+    QVector<quint32> infoFormIds;
+    QVector<QString> infoEditorIds;
+};
+
+struct SourceAiPackage
+{
+    enum class Kind { Wander, Travel, Follow, Escort, Activate };
+    Kind kind = Kind::Wander;
+    const InputRecord* owner = nullptr;
+    QString ownerEditorId;
+    int index = 0;
+    qint16 distance = 0;
+    qint16 duration = 0;
+    quint8 timeOfDay = 0;
+    QByteArray idle;
+    bool shouldRepeat = false;
+    float posX = 0.0f;
+    float posY = 0.0f;
+    float posZ = 0.0f;
+    QString targetEditorId;
+    QString cellName;
+    QString packEditorId;
+    quint32 packFormId = 0;
+};
+
+void parseAiPackages(const InputRecord& rec, QVector<SourceAiPackage>& out, MigrationReport& report)
+{
+    const QString context = QStringLiteral("%1 '%2'").arg(codeName(rec.code), rec.editorId.trimmed());
+    for (const InputSub& sub : rec.subs) {
+        if (sub.name == NAME('AI_W')) {
+            if (sub.data.size() < 14) {
+                report.warnings.append(QStringLiteral("%1: truncated AI_W subrecord (%2 bytes) skipped")
+                                           .arg(context).arg(sub.data.size()));
+                ++report.skipped;
+                continue;
+            }
+            SourceAiPackage pkg;
+            pkg.kind = SourceAiPackage::Kind::Wander;
+            pkg.distance = static_cast<qint16>(getU16(sub.data, 0));
+            pkg.duration = static_cast<qint16>(getU16(sub.data, 2));
+            pkg.timeOfDay = static_cast<quint8>(sub.data.at(4));
+            pkg.idle = sub.data.mid(5, 8);
+            pkg.shouldRepeat = sub.data.at(13) != 0;
+            out.append(pkg);
+        } else if (sub.name == NAME('AI_T')) {
+            if (sub.data.size() < 16) {
+                report.warnings.append(QStringLiteral("%1: truncated AI_T subrecord (%2 bytes) skipped")
+                                           .arg(context).arg(sub.data.size()));
+                ++report.skipped;
+                continue;
+            }
+            SourceAiPackage pkg;
+            pkg.kind = SourceAiPackage::Kind::Travel;
+            pkg.posX = getF32(sub.data, 0);
+            pkg.posY = getF32(sub.data, 4);
+            pkg.posZ = getF32(sub.data, 8);
+            pkg.shouldRepeat = sub.data.at(12) != 0;
+            out.append(pkg);
+        } else if (sub.name == NAME('AI_F') || sub.name == NAME('AI_E')) {
+            if (sub.data.size() < 48) {
+                report.warnings.append(QStringLiteral("%1: truncated %2 subrecord (%3 bytes) skipped")
+                                           .arg(context, codeName(sub.name)).arg(sub.data.size()));
+                ++report.skipped;
+                continue;
+            }
+            SourceAiPackage pkg;
+            pkg.kind = sub.name == NAME('AI_F') ? SourceAiPackage::Kind::Follow
+                                                : SourceAiPackage::Kind::Escort;
+            pkg.posX = getF32(sub.data, 0);
+            pkg.posY = getF32(sub.data, 4);
+            pkg.posZ = getF32(sub.data, 8);
+            pkg.duration = static_cast<qint16>(getU16(sub.data, 12));
+            pkg.targetEditorId = decodeFixed(sub.data, 14, 32);
+            pkg.shouldRepeat = sub.data.at(46) != 0;
+            out.append(pkg);
+        } else if (sub.name == NAME('AI_A')) {
+            if (sub.data.size() < 32) {
+                report.warnings.append(QStringLiteral("%1: truncated AI_A subrecord (%2 bytes) skipped")
+                                           .arg(context).arg(sub.data.size()));
+                ++report.skipped;
+                continue;
+            }
+            SourceAiPackage pkg;
+            pkg.kind = SourceAiPackage::Kind::Activate;
+            pkg.targetEditorId = decodeFixed(sub.data, 0, 32);
+            pkg.shouldRepeat = sub.data.size() >= 33 && sub.data.at(32) != 0;
+            out.append(pkg);
+        } else if (sub.name == NAME('CNDT')) {
+            if (!out.isEmpty()) {
+                out.last().cellName = decodeZ(sub.data);
+            } else {
+                report.warnings.append(QStringLiteral("%1: CNDT cell subrecord without preceding AI package ignored").arg(context));
+                ++report.skipped;
+            }
+        }
+    }
+}
+
+QString sanitizePapyrusIdentifier(QString text)
+{
+    QString out;
+    for (const QChar ch : text) {
+        if (ch.isLetterOrNumber() || ch == QLatin1Char('_'))
+            out.append(ch);
+        else
+            out.append(QLatin1Char('_'));
+    }
+    if (out.isEmpty())
+        out = QStringLiteral("MigratedScript");
+    if (out.at(0).isDigit())
+        out.prepend(QLatin1Char('_'));
+    return out;
+}
+
+QString stripScriptQuotes(const QString& token)
+{
+    QString s = token.trimmed();
+    if (s.size() >= 2 && s.startsWith(QLatin1Char('"')) && s.endsWith(QLatin1Char('"')))
+        s = s.mid(1, s.size() - 2);
+    return s;
+}
+
+QStringList splitScriptArgs(const QString& text)
+{
+    QStringList out;
+    QString cur;
+    bool inQuote = false;
+    for (const QChar ch : text) {
+        if (ch == QLatin1Char('"')) {
+            inQuote = !inQuote;
+            cur.append(ch);
+        } else if (!inQuote && ch.isSpace()) {
+            if (!cur.isEmpty()) {
+                out.append(cur);
+                cur.clear();
+            }
+        } else {
+            cur.append(ch);
+        }
+    }
+    if (!cur.isEmpty())
+        out.append(cur);
+    return out;
+}
+
+template<typename Fn>
+QString replaceRegex(const QString& input, const QRegularExpression& re, Fn fn)
+{
+    QString out;
+    int last = 0;
+    auto it = re.globalMatch(input);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch match = it.next();
+        out.append(input.mid(last, match.capturedStart() - last));
+        out.append(fn(match));
+        last = match.capturedEnd();
+    }
+    out.append(input.mid(last));
+    return out;
+}
+
+QString translateMwExpr(const QString& input)
+{
+    QString expr = input;
+    static const QRegularExpression reJournalIndex(
+        QStringLiteral("\\bGetJournalIndex\\s*(?:\\(\\s*)?(\"[^\"]*\"|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*\\))?"));
+    static const QRegularExpression reItemCount(
+        QStringLiteral("\\bGetItemCount\\s*(?:\\(\\s*)?(\"[^\"]*\"|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*\\))?"));
+    static const QRegularExpression reJournal(
+        QStringLiteral("\\bJournal\\s+(\"[^\"]*\"|[A-Za-z_][A-Za-z0-9_]*)"));
+    expr = replaceRegex(expr, reJournalIndex, [](const QRegularExpressionMatch& m) {
+        return stripScriptQuotes(m.captured(1)) + QStringLiteral(".GetStage()");
+    });
+    expr = replaceRegex(expr, reItemCount, [](const QRegularExpressionMatch& m) {
+        return QStringLiteral("Game.GetPlayer().GetItemCount(") + m.captured(1) + QStringLiteral(")");
+    });
+    expr = replaceRegex(expr, reJournal, [](const QRegularExpressionMatch& m) {
+        return stripScriptQuotes(m.captured(1)) + QStringLiteral(".GetStage()");
+    });
+    return expr;
+}
+
+struct ScriptTranslation
+{
+    QString source;
+    int todoLines = 0;
+    QStringList todoMessages;
+};
+
+ScriptTranslation translateMwScript(const QString& source, const QString& headerName, bool fragment)
+{
+    ScriptTranslation result;
+    QString normalized = source;
+    normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    const QStringList lines = normalized.split(QLatin1Char('\n'));
+    QStringList out;
+    const auto indent = [](int depth) { return QString(depth * 4, QLatin1Char(' ')); };
+    out.append(QStringLiteral("ScriptName ") + headerName);
+    out.append(QString());
+    int depth = 0;
+    if (fragment) {
+        out.append(QStringLiteral("Function Fragment_0(ObjectReference akSpeakerRef)"));
+        depth = 1;
+    }
+    bool inEvent = false;
+    bool blockIsFunction = false;
+
+    auto appendTodo = [&](int atDepth, const QString& original) {
+        out.append(indent(atDepth) + QStringLiteral("// TODO(migrate): ") + original);
+        ++result.todoLines;
+        result.todoMessages.append(original);
+    };
+
+    const QRegularExpression reBegin(QStringLiteral("^Begin\\b\\s*(.*)$"), QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpression reEnd(QStringLiteral("^End\\b"), QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpression reIf(QStringLiteral("^(if|elseif)\\b\\s*(.*)$"), QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpression reElse(QStringLiteral("^else\\s*$"), QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpression reEndif(QStringLiteral("^endif\\s*$"), QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpression reSet(QStringLiteral("^set\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+to\\s+(.+)$"), QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpression reDecl(QStringLiteral("^(short|long|float)\\b\\s*(.*)$"), QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpression reMessage(QStringLiteral("^MessageBox\\b\\s*(.*)$"), QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpression reJournalStmt(QStringLiteral("^Journal\\b\\s*(.*)$"), QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpression reAction(QStringLiteral("^(?:(?:player)\\s*->\\s*)?(AddItem|RemoveItem)\\b\\s*(.*)$"), QRegularExpression::CaseInsensitiveOption);
+
+    for (const QString& rawLine : lines) {
+        const QString trimmed = rawLine.trimmed();
+        if (trimmed.isEmpty()) {
+            out.append(QString());
+            continue;
+        }
+        if (trimmed.startsWith(QLatin1Char(';'))) {
+            out.append(indent(depth) + trimmed);
+            continue;
+        }
+
+        QRegularExpressionMatch match;
+        if ((match = reBegin.match(trimmed)).hasMatch()) {
+            const QString blockName = match.captured(1).trimmed();
+            if (!fragment && !inEvent) {
+                out.append(indent(depth) + QStringLiteral("Event OnInit()"));
+                inEvent = true;
+                blockIsFunction = false;
+            } else {
+                const QString fnName = sanitizePapyrusIdentifier(blockName.isEmpty() ? QStringLiteral("Block") : blockName);
+                out.append(indent(depth) + QStringLiteral("Function ") + fnName + QStringLiteral("()"));
+                blockIsFunction = true;
+            }
+            ++depth;
+            continue;
+        }
+        if (reEnd.match(trimmed).hasMatch()) {
+            if (depth > (fragment ? 1 : 0)) {
+                --depth;
+                out.append(indent(depth) + (blockIsFunction ? QStringLiteral("EndFunction") : QStringLiteral("EndEvent")));
+                blockIsFunction = false;
+            } else {
+                appendTodo(depth, trimmed);
+            }
+            continue;
+        }
+        if ((match = reIf.match(trimmed)).hasMatch()) {
+            const QString keyword = match.captured(1).toLower();
+            const QString cond = translateMwExpr(match.captured(2).trimmed());
+            out.append(indent(depth) + keyword + (cond.isEmpty() ? QString() : QStringLiteral(" ") + cond));
+            continue;
+        }
+        if (reElse.match(trimmed).hasMatch()) {
+            out.append(indent(depth) + QStringLiteral("else"));
+            continue;
+        }
+        if (reEndif.match(trimmed).hasMatch()) {
+            out.append(indent(depth) + QStringLiteral("endif"));
+            continue;
+        }
+        if ((match = reSet.match(trimmed)).hasMatch()) {
+            const QString expr = translateMwExpr(match.captured(2).trimmed());
+            out.append(indent(depth) + match.captured(1) + QStringLiteral(" = ") + expr);
+            continue;
+        }
+        if ((match = reDecl.match(trimmed)).hasMatch()) {
+            const QString keyword = match.captured(1).toLower();
+            const QString rest = match.captured(2).trimmed();
+            if (rest.isEmpty()) {
+                appendTodo(depth, trimmed);
+                continue;
+            }
+            const QString papyrusType = keyword == QStringLiteral("float") ? QStringLiteral("Float") : QStringLiteral("Int");
+            out.append(indent(depth) + papyrusType + QStringLiteral(" ") + rest);
+            continue;
+        }
+        if ((match = reMessage.match(trimmed)).hasMatch()) {
+            const QStringList args = splitScriptArgs(match.captured(1).trimmed());
+            if (args.isEmpty()) {
+                appendTodo(depth, trimmed);
+                continue;
+            }
+            out.append(indent(depth) + QStringLiteral("Debug.Notification(") + args.first() + QStringLiteral(")"));
+            continue;
+        }
+        if ((match = reJournalStmt.match(trimmed)).hasMatch()) {
+            const QStringList args = splitScriptArgs(match.captured(1).trimmed());
+            if (args.size() < 2) {
+                appendTodo(depth, trimmed);
+                continue;
+            }
+            out.append(indent(depth) + stripScriptQuotes(args.at(0)) + QStringLiteral(".SetStage(") +
+                       stripScriptQuotes(args.at(1)) + QStringLiteral(")"));
+            continue;
+        }
+        if ((match = reAction.match(trimmed)).hasMatch()) {
+            const QString cmd = match.captured(1).toLower() == QStringLiteral("removeitem")
+                ? QStringLiteral("RemoveItem") : QStringLiteral("AddItem");
+            const QStringList args = splitScriptArgs(match.captured(2).trimmed());
+            if (args.isEmpty()) {
+                appendTodo(depth, trimmed);
+                continue;
+            }
+            const QString item = args.at(0);
+            const QString count = args.size() >= 2 ? stripScriptQuotes(args.at(1)) : QStringLiteral("1");
+            out.append(indent(depth) + QStringLiteral("Game.GetPlayer().") + cmd +
+                       QStringLiteral("(") + item + QStringLiteral(", ") + count + QStringLiteral(")"));
+            continue;
+        }
+        appendTodo(depth, trimmed);
+    }
+    if (fragment) {
+        out.append(QStringLiteral("EndFunction"));
+    } else if (depth > 0) {
+        appendTodo(0, QStringLiteral("unclosed Begin block"));
+    }
+    result.source = out.join(QLatin1Char('\n')) + QLatin1Char('\n');
+    return result;
+}
+
 struct PendingRef
 {
     quint32 formId = 0;
@@ -582,6 +1141,15 @@ QJsonObject MigrationReport::toJson() const
     obj.insert(QStringLiteral("refsConverted"), refsConverted);
     obj.insert(QStringLiteral("doorsLinked"), doorsLinked);
     obj.insert(QStringLiteral("npcsConverted"), npcsConverted);
+    obj.insert(QStringLiteral("aiPackagesConverted"), aiPackagesConverted);
+    obj.insert(QStringLiteral("aiPackagesApproximated"), aiPackagesApproximated);
+    obj.insert(QStringLiteral("questsConverted"), questsConverted);
+    obj.insert(QStringLiteral("dialogsConverted"), dialogsConverted);
+    obj.insert(QStringLiteral("infosConverted"), infosConverted);
+    obj.insert(QStringLiteral("conditionsConverted"), conditionsConverted);
+    obj.insert(QStringLiteral("conditionsUnmapped"), conditionsUnmapped);
+    obj.insert(QStringLiteral("scriptsConverted"), scriptsConverted);
+    obj.insert(QStringLiteral("scriptTodoLines"), scriptTodoLines);
     obj.insert(QStringLiteral("approximated"), approximated);
     obj.insert(QStringLiteral("skipped"), skipped);
 
@@ -723,11 +1291,55 @@ bool migrateTes3ToTes5(const QString& inputPath, const QString& outputPath,
     if (cells.isEmpty())
         return finish(false, QStringLiteral("TES3 plugin contains no CELL records"));
 
+    // M32: gather dialogue blocks (TES3 DIAL immediately followed by INFO)
+    // and SCPT source records before unsupported-record accounting.
+    QVector<SourceDialogue> dialogues;
+    QSet<const InputRecord*> dialogueRecords;
+    QVector<const InputRecord*> scriptRecords;
+    for (int i = 0; i < records.size(); ++i) {
+        const InputRecord& rec = records[i];
+        if (rec.code == NAME('DIAL')) {
+            dialogueRecords.insert(&rec);
+            SourceDialogue dialogue;
+            dialogue.dial = &rec;
+            dialogue.editorId = rec.editorId.trimmed();
+            const QByteArray* data = firstSub(rec, NAME('DATA'));
+            const bool valid = !dialogue.editorId.isEmpty() && data && data->size() >= 1;
+            if (valid)
+                dialogue.type = static_cast<quint8>(data->at(0));
+            else {
+                local.warnings.append(QStringLiteral("TES3 DIAL record without NAME/DATA skipped"));
+                ++local.skipped;
+            }
+            int j = i + 1;
+            while (j < records.size() && records[j].code == NAME('INFO')) {
+                dialogueRecords.insert(&records[j]);
+                if (valid) {
+                    SourceInfo info;
+                    if (parseSourceInfo(records[j], info, local, dialogue.editorId))
+                        dialogue.infos.append(info);
+                }
+                ++j;
+            }
+            if (valid)
+                dialogues.append(dialogue);
+            i = j - 1;
+        } else if (rec.code == NAME('INFO')) {
+            dialogueRecords.insert(&rec);
+            local.warnings.append(QStringLiteral("Orphan TES3 INFO record without preceding DIAL skipped"));
+            ++local.skipped;
+        } else if (rec.code == NAME('SCPT')) {
+            scriptRecords.append(&rec);
+        }
+    }
+
     // Unsupported TES3 record types: one warning per type, counted per record.
     QMap<QString, int> unsupportedCounts;
     QSet<NAME> seenUnsupported;
     for (const InputRecord& rec : records) {
         if (consumedRecords.contains(&rec) || rec.code == NAME('CELL') || rec.code == NAME('LAND'))
+            continue;
+        if (rec.code == NAME('DIAL') || rec.code == NAME('INFO') || rec.code == NAME('SCPT'))
             continue;
         if (supportedBaseCodes().contains(rec.code))
             continue;
@@ -1050,6 +1662,88 @@ bool migrateTes3ToTes5(const QString& inputPath, const QString& outputPath,
         ref.hasXtel = true;
         if (targetRefFormId != 0)
             ++local.doorsLinked;
+    }
+
+    // M32: resolve target/cell maps, then allocate PACK/QUST/DIAL/INFO form
+    // ids after all M31 ids so existing M31 output ids stay stable.
+    QHash<QString, quint32> cellFormIdByLower;
+    for (const SourceCell& cell : cells) {
+        if (cell.outCells.isEmpty())
+            continue;
+        cellFormIdByLower.insert(cell.editorId.toLower(), cell.outCells.first().cellFormId);
+        for (const SourceCell::OutCell& oc : cell.outCells)
+            cellFormIdByLower.insert(oc.editorId.toLower(), oc.cellFormId);
+    }
+    QHash<QString, quint32> refByBaseId;
+    for (const PendingRef& ref : pendingRefs) {
+        const QString baseKey = ref.source.baseId.trimmed().toLower();
+        if (!baseKey.isEmpty() && !refByBaseId.contains(baseKey))
+            refByBaseId.insert(baseKey, ref.formId);
+    }
+
+    QHash<const InputRecord*, QVector<SourceAiPackage>> aiByRecord;
+    QVector<SourceAiPackage> allAiPackages;
+    for (const InputRecord* recPtr : baseOrder) {
+        if (recPtr->code != NAME('NPC_') && recPtr->code != NAME('CREA'))
+            continue;
+        QVector<SourceAiPackage> packages;
+        parseAiPackages(*recPtr, packages, local);
+        if (packages.isEmpty())
+            continue;
+        const QString ownerId = recPtr->editorId.trimmed();
+        for (int i = 0; i < packages.size(); ++i) {
+            SourceAiPackage& pkg = packages[i];
+            pkg.owner = recPtr;
+            pkg.ownerEditorId = ownerId;
+            pkg.index = i;
+            const QString base = ownerId + QStringLiteral("_Pack") + QString::number(i + 1);
+            QString edid = base;
+            int suffix = 2;
+            while (usedEditorIds.contains(edid.toLower()))
+                edid = base + QStringLiteral("_") + QString::number(suffix++);
+            usedEditorIds.insert(edid.toLower());
+            pkg.packEditorId = edid;
+            pkg.packFormId = allocator.allocate(QStringLiteral("pack:") + edid.toLower());
+            recordId(edid.toLower(), pkg.packFormId);
+        }
+        aiByRecord.insert(recPtr, packages);
+        for (const SourceAiPackage& pkg : packages)
+            allAiPackages.append(pkg);
+    }
+
+    QHash<QString, quint32> questFormIdByLower;
+    for (SourceDialogue& dialogue : dialogues) {
+        const QString key = dialogue.editorId.toLower();
+        if (dialogue.type == 4) {
+            if (usedEditorIds.contains(key)) {
+                local.warnings.append(QStringLiteral("QUST '%1' editor id collides with an existing id; both records kept")
+                                          .arg(dialogue.editorId));
+            }
+            usedEditorIds.insert(key);
+            dialogue.formId = allocator.allocate(QStringLiteral("quest:") + key);
+            recordId(key, dialogue.formId);
+            questFormIdByLower.insert(key, dialogue.formId);
+        } else if (dialogue.type == 0 || dialogue.type == 2 || dialogue.type == 3) {
+            if (usedEditorIds.contains(key)) {
+                local.warnings.append(QStringLiteral("DIAL '%1' editor id collides with an existing id; both records kept")
+                                          .arg(dialogue.editorId));
+            }
+            usedEditorIds.insert(key);
+            dialogue.formId = allocator.allocate(QStringLiteral("dial:") + key);
+            recordId(key, dialogue.formId);
+            for (int i = 0; i < dialogue.infos.size(); ++i) {
+                const QString base = dialogue.editorId + QStringLiteral("_Info") + QString::number(i + 1);
+                QString edid = base;
+                int suffix = 2;
+                while (usedEditorIds.contains(edid.toLower()))
+                    edid = base + QStringLiteral("_") + QString::number(suffix++);
+                usedEditorIds.insert(edid.toLower());
+                dialogue.infoEditorIds.append(edid);
+                const quint32 infoFid = allocator.allocate(QStringLiteral("info:") + edid.toLower());
+                dialogue.infoFormIds.append(infoFid);
+                recordId(edid.toLower(), infoFid);
+            }
+        }
     }
 
     // Create the output plugin document (no disk write until save()).
@@ -1756,7 +2450,20 @@ bool migrateTes3ToTes5(const QString& inputPath, const QString& outputPath,
                 if (!consumeString(NAME('ENAM')).isEmpty())
                     noteSkipped(local, rec, QStringLiteral("CREA"), QStringLiteral("ENAM was not migrated"));
             }
+            consumed.insert(NAME('AI_W'));
+            consumed.insert(NAME('AI_T'));
+            consumed.insert(NAME('AI_F'));
+            consumed.insert(NAME('AI_E'));
+            consumed.insert(NAME('AI_A'));
+            consumed.insert(NAME('CNDT'));
             appendRawZ(out.rawSubRecords, NAME('MODL'), model);
+            if (const auto aiIt = aiByRecord.constFind(&rec); aiIt != aiByRecord.constEnd()) {
+                for (const SourceAiPackage& pkg : aiIt.value()) {
+                    QByteArray pkid(4, '\0');
+                    putU32(pkid, 0, pkg.packFormId);
+                    appendRaw(out.rawSubRecords, NAME('PKID'), pkid);
+                }
+            }
             if (creature) {
                 local.warnings.append(QStringLiteral("CREA '%1': approximated as TES5 NPC_ (%2 mapped inventory item(s))")
                                           .arg(id).arg(mappedItems));
@@ -1770,6 +2477,506 @@ bool migrateTes3ToTes5(const QString& inputPath, const QString& outputPath,
             ++local.objectsConverted;
             ++local.npcsConverted;
             noteUnmapped(rec, consumed, codeName(rec.code), local);
+        }
+    }
+
+    const QString scriptDir = QDir(outDir).filePath(QStringLiteral("Scripts/Source"));
+    QSet<QString> usedScriptFiles;
+    auto uniqueScriptName = [&](const QString& base) {
+        QString candidate = base;
+        int suffix = 2;
+        while (usedScriptFiles.contains(candidate.toLower())) {
+            const int dot = base.lastIndexOf(QLatin1Char('.'));
+            const QString stem = dot > 0 ? base.left(dot) : base;
+            const QString ext = dot > 0 ? base.mid(dot) : QString();
+            candidate = stem + QStringLiteral("_") + QString::number(suffix++) + ext;
+        }
+        usedScriptFiles.insert(candidate.toLower());
+        return candidate;
+    };
+    auto writeMigratedScript = [&](const QString& fileNameBase, const QString& source, bool fragment,
+                                   const QString& scriptEditorId, const QString& context) -> bool {
+        const QString headerName = sanitizePapyrusIdentifier(scriptEditorId);
+        const ScriptTranslation translation = translateMwScript(source, headerName, fragment);
+        const QString fileName = uniqueScriptName(fileNameBase);
+        QDir().mkpath(scriptDir);
+        QSaveFile file(QDir(scriptDir).filePath(fileName));
+        if (!file.open(QIODevice::WriteOnly)) {
+            local.warnings.append(QStringLiteral("%1: cannot write .psc '%2': %3")
+                                      .arg(context, fileName, file.errorString()));
+            ++local.skipped;
+            return false;
+        }
+        const QByteArray bytes = translation.source.toUtf8();
+        if (file.write(bytes) != bytes.size() || !file.commit()) {
+            local.warnings.append(QStringLiteral("%1: failed to write .psc '%2': %3")
+                                      .arg(context, fileName, file.errorString()));
+            ++local.skipped;
+            return false;
+        }
+        ++local.scriptsConverted;
+        local.scriptTodoLines += translation.todoLines;
+        for (const QString& todo : translation.todoMessages) {
+            local.warnings.append(QStringLiteral("%1: unsupported MWScript line '%2' emitted as // TODO(migrate): %2 in %3")
+                                      .arg(context, todo, fileName));
+            local.todos.append(QStringLiteral("TODO: %1 // TODO(migrate): %2").arg(context, todo));
+        }
+        return true;
+    };
+
+    // M32: emit TES5 PACK records for parsed TES3 AI packages.
+    for (const SourceAiPackage& pkg : allAiPackages) {
+        PackageRecord pack;
+        pack.blank();
+        pack.editorId = pkg.packEditorId;
+        pack.formId = pkg.packFormId;
+        pack.flags = 0;
+        pack.packageType = 0;
+        pack.hasPkdt = true;
+        quint8 kindByte = 18;
+        QString aiTag = QStringLiteral("W");
+        switch (pkg.kind) {
+        case SourceAiPackage::Kind::Wander: kindByte = 18; aiTag = QStringLiteral("W"); break;
+        case SourceAiPackage::Kind::Travel: kindByte = 7; aiTag = QStringLiteral("T"); break;
+        case SourceAiPackage::Kind::Follow: kindByte = 2; aiTag = QStringLiteral("F"); break;
+        case SourceAiPackage::Kind::Escort: kindByte = 3; aiTag = QStringLiteral("E"); break;
+        case SourceAiPackage::Kind::Activate: kindByte = 17; aiTag = QStringLiteral("A"); break;
+        }
+        QByteArray pkdt(12, '\0');
+        putU32(pkdt, 0, 0);
+        pkdt[4] = static_cast<char>(kindByte);
+        pkdt[6] = 1;
+        putU16(pkdt, 8, 0);
+        pack.pkdtRaw = pkdt;
+        pack.pkdtRaws.append(pkdt);
+
+        QByteArray psdt(12, '\0');
+        psdt[0] = static_cast<char>(0xff);
+        psdt[1] = static_cast<char>(0xff);
+        psdt[2] = 0;
+        int hour = -1;
+        int durationMinutes = 0;
+        auto durationHours = [](int raw) {
+            if (raw > 24)
+                raw /= 100;
+            return std::clamp(raw, 0, 24);
+        };
+        if (pkg.kind == SourceAiPackage::Kind::Wander) {
+            durationMinutes = durationHours(pkg.duration) * 60;
+            switch (pkg.timeOfDay) {
+            case 1: hour = 8; break;
+            case 2: hour = 22; break;
+            case 3: hour = 6; break;
+            case 4: hour = 14; break;
+            default: hour = -1; break;
+            }
+        } else if (pkg.kind == SourceAiPackage::Kind::Follow || pkg.kind == SourceAiPackage::Kind::Escort) {
+            durationMinutes = durationHours(pkg.duration) * 60;
+        }
+        psdt[3] = static_cast<char>(hour < 0 ? 0xff : hour);
+        psdt[4] = 0;
+        putU32(psdt, 8, static_cast<quint32>(durationMinutes));
+        appendRaw(pack.rawSubRecords, NAME('PSDT'), psdt);
+
+        quint32 targetFormId = 0;
+        if (!pkg.targetEditorId.trimmed().isEmpty()) {
+            const QString targetKey = pkg.targetEditorId.trimmed().toLower();
+            targetFormId = refByBaseId.value(targetKey, 0);
+            if (targetFormId == 0)
+                targetFormId = objectFormId.value(targetKey, 0);
+        }
+        const quint32 cellTargetFid = pkg.cellName.trimmed().isEmpty()
+            ? 0 : cellFormIdByLower.value(pkg.cellName.trimmed().toLower(), 0);
+        int pldtType = 2;
+        quint32 pldtFormId = 0;
+        qint32 pldtRadius = 0;
+        if (pkg.kind == SourceAiPackage::Kind::Wander) {
+            pldtType = 2;
+            pldtRadius = std::max(0, static_cast<int>(pkg.distance));
+        } else if (targetFormId != 0) {
+            pldtType = 0;
+            pldtFormId = targetFormId;
+        } else if (cellTargetFid != 0) {
+            pldtType = 1;
+            pldtFormId = cellTargetFid;
+        } else if (pkg.kind == SourceAiPackage::Kind::Travel) {
+            pldtType = 3;
+        }
+        QByteArray pldt(12, '\0');
+        putI32(pldt, 0, pldtType);
+        putU32(pldt, 4, pldtFormId);
+        putI32(pldt, 8, pldtRadius);
+        pack.targetType = static_cast<quint32>(pldtType);
+        pack.pldtRaw = pldt;
+        pack.pldtRaws.append(pldt);
+        pack.hasPldt = true;
+
+        pack.loadOrder = { NAME('EDID'), NAME('PKDT'), NAME('PSDT'), NAME('PLDT') };
+        if (pkg.kind == SourceAiPackage::Kind::Follow || pkg.kind == SourceAiPackage::Kind::Escort ||
+            pkg.kind == SourceAiPackage::Kind::Activate) {
+            QByteArray ptda(12, '\0');
+            putI32(ptda, 0, 0);
+            putU32(ptda, 4, targetFormId);
+            putU32(ptda, 8, 0);
+            appendRaw(pack.rawSubRecords, NAME('PTDA'), ptda);
+            pack.loadOrder.append(NAME('PTDA'));
+        }
+        if (!data.addPack(pack)) {
+            local.warnings.append(QStringLiteral("PACK '%1' could not be added").arg(pkg.packEditorId));
+            ++local.skipped;
+            continue;
+        }
+        ++local.aiPackagesConverted;
+        ++local.aiPackagesApproximated;
+        QString detail;
+        if (pkg.kind == SourceAiPackage::Kind::Wander) {
+            detail = QStringLiteral("distance=%1 duration=%2h timeOfDay=%3 repeat=%4")
+                         .arg(pkg.distance).arg(pkg.duration).arg(pkg.timeOfDay).arg(pkg.shouldRepeat ? 1 : 0);
+        } else if (pkg.kind == SourceAiPackage::Kind::Travel) {
+            detail = QStringLiteral("position=(%1,%2,%3) repeat=%4; raw world position has no ref target")
+                         .arg(pkg.posX, 0, 'f', 1).arg(pkg.posY, 0, 'f', 1).arg(pkg.posZ, 0, 'f', 1)
+                         .arg(pkg.shouldRepeat ? 1 : 0);
+        } else {
+            detail = QStringLiteral("target='%1' duration=%2h repeat=%3")
+                         .arg(pkg.targetEditorId).arg(pkg.duration).arg(pkg.shouldRepeat ? 1 : 0);
+        }
+        if (!pkg.cellName.trimmed().isEmpty()) {
+            detail += QStringLiteral(" cell='%1'%2")
+                          .arg(pkg.cellName,
+                               cellTargetFid == 0 ? QStringLiteral(" (unresolved)") : QString());
+        }
+        local.warnings.append(QStringLiteral("%1 '%2' AI_%3 package #%4 approximated as TES5 PACK '%5' (PKDT kind=%6, PSDT hour=%7 duration=%8min, PLDT type=%9 radius=%10; %11)")
+                                  .arg(codeName(pkg.owner ? pkg.owner->code : NAME('NPC_')),
+                                       pkg.ownerEditorId, aiTag)
+                                  .arg(pkg.index + 1)
+                                  .arg(pkg.packEditorId)
+                                  .arg(static_cast<int>(kindByte))
+                                  .arg(hour < 0 ? QStringLiteral("any") : QString::number(hour))
+                                  .arg(durationMinutes)
+                                  .arg(pldtType)
+                                  .arg(pldtRadius)
+                                  .arg(detail));
+        local.todos.append(QStringLiteral("TODO: AI package '%1' approximated from TES3 AI_%2 on %3")
+                               .arg(pkg.packEditorId, aiTag, pkg.ownerEditorId));
+    }
+
+    // M32: convert journal DIALs into QUST and topic/greeting/persuasion
+    // DIAL+INFO pairs with translated CTDA conditions.
+    auto appendInfoFilterCtda = [&](InfoRecord& info, const QString& infoEd, const QString& id,
+                                    quint16 functionId, const QString& label) {
+        const QString key = id.trimmed().toLower();
+        if (key.isEmpty())
+            return;
+        const quint32 fid = functionId == 67 ? cellFormIdByLower.value(key, 0)
+                                             : objectFormId.value(key, 0);
+        if (fid == 0) {
+            local.warnings.append(QStringLiteral("INFO '%1': %2 '%3' has no migrated form; CTDA param1=0")
+                                      .arg(infoEd, label, id));
+            ++local.approximated;
+        }
+        info.conditions.append(makeCtdaCondition(functionId, fid, 0, 1.0f, 0));
+        ++local.conditionsConverted;
+    };
+    auto mapScvrToCtda = [&](InfoRecord& info, const ScvrCondition& cond, const QString& infoEd) {
+        const QString var = cond.variable.trimmed();
+        const QString varKey = var.toLower();
+        const quint8 cmp = static_cast<quint8>(cond.comparison - '0');
+        const float value = cond.isFloat ? cond.floatValue : static_cast<float>(cond.intValue);
+        bool mapped = false;
+        quint16 functionId = 0;
+        quint32 param1 = 0;
+        quint32 param2 = 0;
+        float mappedValue = value;
+        quint8 mappedCmp = cmp;
+        switch (cond.function) {
+        case '4': { // Journal
+            const quint32 qfid = questFormIdByLower.value(varKey, 0);
+            if (qfid == 0) {
+                local.warnings.append(QStringLiteral("INFO '%1': SCVR Journal '%2' has no migrated QUST; GetStage param1=0")
+                                          .arg(infoEd, var));
+                ++local.approximated;
+            }
+            functionId = 58; // GetStage
+            param1 = qfid;
+            mapped = true;
+            break;
+        }
+        case '5': { // Item
+            const quint32 itemFid = objectFormId.value(varKey, 0);
+            if (itemFid == 0) {
+                local.warnings.append(QStringLiteral("INFO '%1': SCVR Item '%2' has no migrated item; GetItemCount param1=0")
+                                          .arg(infoEd, var));
+                ++local.approximated;
+            }
+            functionId = 47; // GetItemCount
+            param1 = itemFid;
+            mapped = true;
+            break;
+        }
+        case '6': { // Dead
+            const quint32 actorFid = objectFormId.value(varKey, 0);
+            functionId = 46; // GetDead
+            param1 = actorFid;
+            mapped = true;
+            local.warnings.append(QStringLiteral("INFO '%1': SCVR Dead '%2' approximated as GetDead on the subject")
+                                      .arg(infoEd, var));
+            ++local.approximated;
+            break;
+        }
+        case '7': { // NotId
+            const quint32 baseFid = objectFormId.value(varKey, 0);
+            if (baseFid == 0 && !var.isEmpty()) {
+                local.warnings.append(QStringLiteral("INFO '%1': SCVR NotId '%2' has no migrated base; GetIsID param1=0")
+                                          .arg(infoEd, var));
+                ++local.approximated;
+            }
+            functionId = 72; // GetIsID
+            param1 = baseFid;
+            mappedCmp = 1; // != 1
+            mappedValue = 1.0f;
+            mapped = true;
+            break;
+        }
+        case '8': { // NotFaction
+            const quint32 factionFid = objectFormId.value(varKey, 0);
+            if (factionFid == 0 && !var.isEmpty()) {
+                local.warnings.append(QStringLiteral("INFO '%1': SCVR NotFaction '%2' has no migrated FACT; GetInFaction param1=0")
+                                          .arg(infoEd, var));
+                ++local.approximated;
+            }
+            functionId = 71; // GetInFaction
+            param1 = factionFid;
+            mappedCmp = 1;
+            mappedValue = 1.0f;
+            mapped = true;
+            break;
+        }
+        case '9': { // NotClass
+            const quint32 classFid = objectFormId.value(varKey, 0);
+            if (classFid == 0 && !var.isEmpty()) {
+                local.warnings.append(QStringLiteral("INFO '%1': SCVR NotClass '%2' has no migrated CLAS; GetIsClass param1=0")
+                                          .arg(infoEd, var));
+                ++local.approximated;
+            }
+            functionId = 68; // GetIsClass
+            param1 = classFid;
+            mappedCmp = 1;
+            mappedValue = 1.0f;
+            mapped = true;
+            break;
+        }
+        case 'A': { // NotRace
+            const quint32 raceFid = objectFormId.value(varKey, 0);
+            if (raceFid == 0 && !var.isEmpty()) {
+                local.warnings.append(QStringLiteral("INFO '%1': SCVR NotRace '%2' has no migrated RACE; GetIsRace param1=0")
+                                          .arg(infoEd, var));
+                ++local.approximated;
+            }
+            functionId = 69; // GetIsRace
+            param1 = raceFid;
+            mappedCmp = 1;
+            mappedValue = 1.0f;
+            mapped = true;
+            break;
+        }
+        case 'B': { // NotCell
+            const quint32 cellFid = cellFormIdByLower.value(varKey, 0);
+            if (cellFid == 0) {
+                local.warnings.append(QStringLiteral("INFO '%1': SCVR NotCell '%2' has no migrated CELL; GetInCell param1=0")
+                                          .arg(infoEd, var));
+                ++local.approximated;
+            } else {
+                local.warnings.append(QStringLiteral("INFO '%1': SCVR NotCell '%2' mapped to GetInCell (TES3 cell-prefix semantics approximated)")
+                                          .arg(infoEd, var));
+                ++local.approximated;
+            }
+            functionId = 67; // GetInCell
+            param1 = cellFid;
+            mappedCmp = 1;
+            mappedValue = 1.0f;
+            mapped = true;
+            break;
+        }
+        default:
+            break;
+        }
+        if (!mapped) {
+            const QString message = QStringLiteral("INFO '%1': SCVR '%2' (function %3) has no TES5 CTDA mapping")
+                                        .arg(infoEd, cond.rawRule, QString(QChar(cond.function)));
+            local.warnings.append(message);
+            local.todos.append(QStringLiteral("TODO: ") + message);
+            ++local.conditionsUnmapped;
+            return;
+        }
+        info.conditions.append(makeCtdaCondition(functionId, param1, param2, mappedValue, mappedCmp));
+        ++local.conditionsConverted;
+    };
+
+    for (SourceDialogue& dialogue : dialogues) {
+        if (dialogue.type == 4) {
+            QuestRecord quest;
+            quest.blank();
+            quest.editorId = dialogue.editorId;
+            quest.formId = dialogue.formId;
+            quest.questName = dialogue.editorId;
+            quest.flags = 0;
+            quest.hasEdid = true;
+            for (const SourceInfo& src : dialogue.infos) {
+                const quint32 stage = static_cast<quint32>(std::max<qint32>(0, src.disposition));
+                quest.stageIds.append(stage);
+                quest.stageDescriptions.append(src.responseText);
+                quest.stageFlags.append(0);
+                if (!src.resultScript.trimmed().isEmpty()) {
+                    const QString scriptName = dialogue.editorId + QStringLiteral("_") + QString::number(stage);
+                    writeMigratedScript(QStringLiteral("TIF__") + sanitizePapyrusIdentifier(scriptName) + QStringLiteral(".psc"),
+                                        src.resultScript, true, QStringLiteral("TIF__") + scriptName,
+                                        QStringLiteral("QUST '%1' stage %2 BNAM").arg(dialogue.editorId).arg(stage));
+                }
+                if (!src.conditions.isEmpty()) {
+                    const QString message = QStringLiteral("QUST '%1' stage %2: %3 SCVR condition(s) are not represented on TES5 quest stages")
+                                                .arg(dialogue.editorId).arg(stage).arg(src.conditions.size());
+                    local.warnings.append(message);
+                    local.todos.append(QStringLiteral("TODO: ") + message);
+                    local.conditionsUnmapped += src.conditions.size();
+                }
+                if (!src.sound.trimmed().isEmpty()) {
+                    local.warnings.append(QStringLiteral("QUST '%1' stage %2: SNAM sound '%3' was not migrated")
+                                              .arg(dialogue.editorId).arg(stage).arg(src.sound));
+                    ++local.skipped;
+                }
+            }
+            if (quest.stageIds.isEmpty())
+                local.warnings.append(QStringLiteral("QUST '%1' has no journal stages").arg(dialogue.editorId));
+            if (!data.addQuest(quest)) {
+                local.warnings.append(QStringLiteral("QUST '%1' could not be added").arg(dialogue.editorId));
+                ++local.skipped;
+            } else {
+                ++local.questsConverted;
+            }
+            continue;
+        }
+        if (dialogue.type != 0 && dialogue.type != 2 && dialogue.type != 3) {
+            local.warnings.append(QStringLiteral("DIAL '%1': unsupported TES3 dialogue type %2 skipped")
+                                      .arg(dialogue.editorId).arg(dialogue.type));
+            ++local.skipped;
+            continue;
+        }
+        DialRecord dial;
+        dial.blank();
+        dial.editorId = dialogue.editorId;
+        dial.formId = dialogue.formId;
+        dial.topicName = dialogue.editorId;
+        dial.responseIds = dialogue.infoFormIds;
+        dial.hasInam = !dial.responseIds.isEmpty();
+        dial.hasEdid = true;
+        dial.flags = 0;
+        if (!data.addDial(dial)) {
+            local.warnings.append(QStringLiteral("DIAL '%1' could not be added").arg(dialogue.editorId));
+            ++local.skipped;
+        } else {
+            ++local.dialogsConverted;
+        }
+        for (int i = 0; i < dialogue.infos.size(); ++i) {
+            const SourceInfo& src = dialogue.infos.at(i);
+            const QString infoEd = dialogue.infoEditorIds.value(i);
+            InfoRecord info;
+            info.blank();
+            info.editorId = infoEd;
+            info.formId = dialogue.infoFormIds.value(i);
+            info.flags = 0;
+            info.responseText = src.responseText;
+            info.hasCnam = !src.responseText.isEmpty();
+            if (!src.responseText.isEmpty())
+                appendRawZ(info.rawSubRecords, NAME('NAM1'), src.responseText);
+            for (const ScvrCondition& cond : src.conditions)
+                mapScvrToCtda(info, cond, infoEd);
+            if (src.gender == 0 || src.gender == 1) {
+                info.conditions.append(makeCtdaCondition(70, static_cast<quint32>(src.gender), 0, 1.0f, 0));
+                ++local.conditionsConverted;
+            }
+            if (src.rank >= 0) {
+                const quint32 factionFid = objectFormId.value(src.factionEditorId.trimmed().toLower(), 0);
+                info.conditions.append(makeCtdaCondition(73, factionFid, 0, static_cast<float>(src.rank), 3));
+                ++local.conditionsConverted;
+                if (factionFid == 0) {
+                    local.warnings.append(QStringLiteral("INFO '%1': rank %2 mapped to GetFactionRank with unresolved faction form 0")
+                                              .arg(infoEd).arg(src.rank));
+                    ++local.approximated;
+                }
+            }
+            if (src.disposition > 0) {
+                const QString message = QStringLiteral("INFO '%1': TES3 disposition threshold %2 has no TES5 CTDA mapping")
+                                            .arg(infoEd).arg(src.disposition);
+                local.warnings.append(message);
+                local.todos.append(QStringLiteral("TODO: ") + message);
+                ++local.approximated;
+            }
+            if (!src.pcFactionEditorId.trimmed().isEmpty() || src.pcRank >= 0) {
+                const QString message = QStringLiteral("INFO '%1': PC faction/rank filter '%2'/%3 has no TES5 CTDA mapping")
+                                            .arg(infoEd, src.pcFactionEditorId).arg(src.pcRank);
+                local.warnings.append(message);
+                local.todos.append(QStringLiteral("TODO: ") + message);
+                ++local.approximated;
+            }
+            if (!src.actorEditorId.trimmed().isEmpty()) {
+                const quint32 speaker = objectFormId.value(src.actorEditorId.trimmed().toLower(), 0);
+                if (speaker != 0) {
+                    QByteArray anam(4, '\0');
+                    putU32(anam, 0, speaker);
+                    appendRaw(info.rawSubRecords, NAME('ANAM'), anam);
+                } else {
+                    const QString message = QStringLiteral("INFO '%1': ONAM actor '%2' has no migrated NPC_; speaker ANAM omitted")
+                                                .arg(infoEd, src.actorEditorId);
+                    local.warnings.append(message);
+                    local.todos.append(QStringLiteral("TODO: ") + message);
+                    ++local.approximated;
+                }
+            }
+            appendInfoFilterCtda(info, infoEd, src.raceEditorId, 69, QStringLiteral("RNAM race"));
+            appendInfoFilterCtda(info, infoEd, src.classEditorId, 68, QStringLiteral("CNAM class"));
+            appendInfoFilterCtda(info, infoEd, src.factionEditorId, 71, QStringLiteral("FNAM faction"));
+            appendInfoFilterCtda(info, infoEd, src.cellEditorId, 67, QStringLiteral("ANAM cell"));
+            if (!src.sound.trimmed().isEmpty()) {
+                local.warnings.append(QStringLiteral("INFO '%1': SNAM sound '%2' was not migrated")
+                                          .arg(infoEd, src.sound));
+                ++local.skipped;
+            }
+            if (!src.resultScript.trimmed().isEmpty()) {
+                writeMigratedScript(QStringLiteral("TIF__") + sanitizePapyrusIdentifier(infoEd) + QStringLiteral(".psc"),
+                                    src.resultScript, true, QStringLiteral("TIF__") + infoEd,
+                                    QStringLiteral("INFO '%1' BNAM").arg(infoEd));
+            }
+            if (!data.addInfo(info)) {
+                local.warnings.append(QStringLiteral("INFO '%1' could not be added").arg(infoEd));
+                ++local.skipped;
+            } else {
+                ++local.infosConverted;
+                data.setInfoParentDial(info.formId, dial.formId);
+            }
+        }
+    }
+
+    // M32: translate TES3 SCPT MWScript records into .psc sources.
+    for (const InputRecord* recPtr : scriptRecords) {
+        const InputRecord& rec = *recPtr;
+        const QString id = rec.editorId.trimmed();
+        if (id.isEmpty()) {
+            local.warnings.append(QStringLiteral("SCPT record has no NAME editor id; skipped"));
+            ++local.skipped;
+            continue;
+        }
+        const QString text = subString(rec, NAME('TEXT'));
+        if (text.trimmed().isEmpty()) {
+            local.warnings.append(QStringLiteral("SCPT '%1': missing/empty TEXT source; skipped").arg(id));
+            ++local.skipped;
+            continue;
+        }
+        const QString base = sanitizePapyrusIdentifier(id) + QStringLiteral(".psc");
+        if (writeMigratedScript(base, text, false, id, QStringLiteral("SCPT '%1'").arg(id))) {
+            QSet<NAME> consumed;
+            consumed.insert(NAME('NAME'));
+            consumed.insert(NAME('TEXT'));
+            noteUnmapped(rec, consumed, QStringLiteral("SCPT"), local);
         }
     }
 
