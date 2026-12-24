@@ -209,10 +209,16 @@ QWidget* PreferencesDialog::createDisplayPage()
     gform->addRow("Camera Speed:", mCameraSpeedSpin);
 
     mRenderDistanceSpin = new QSpinBox();
-    mRenderDistanceSpin->setRange(128, 65536);
-    mRenderDistanceSpin->setSingleStep(128);
-    mRenderDistanceSpin->setSuffix(" u");
-    gform->addRow("Render Distance:", mRenderDistanceSpin);
+    mRenderDistanceSpin->setRange(100, 600);
+    mRenderDistanceSpin->setSingleStep(10);
+    mRenderDistanceSpin->setSuffix(" m");
+    gform->addRow("View Distance:", mRenderDistanceSpin);
+
+    mLodRadiusSpin = new QSpinBox();
+    mLodRadiusSpin->setRange(0, 8);
+    mLodRadiusSpin->setSingleStep(1);
+    mLodRadiusSpin->setSuffix(" cells");
+    gform->addRow("LOD Radius:", mLodRadiusSpin);
 
     mVsyncCheck = new QCheckBox("Enable vertical sync");
     gform->addRow("", mVsyncCheck);
@@ -542,7 +548,8 @@ void PreferencesDialog::loadSettings()
     conf.beginGroup("Display");
     mFovSpin->setValue(conf.value("FOV", 75.0).toDouble());
     mCameraSpeedSpin->setValue(conf.value("CameraSpeed", 1.0).toDouble());
-    mRenderDistanceSpin->setValue(conf.value("RenderDistance", 4096).toInt());
+    mRenderDistanceSpin->setValue(conf.value("RenderDistance", 200).toInt());
+    mLodRadiusSpin->setValue(conf.value("LodRadius", 3).toInt());
     mVsyncCheck->setChecked(conf.value("VSync", true).toBool());
     conf.endGroup();
 
@@ -622,6 +629,7 @@ void PreferencesDialog::saveSettings()
     conf.setValue("FOV", mFovSpin->value());
     conf.setValue("CameraSpeed", mCameraSpeedSpin->value());
     conf.setValue("RenderDistance", mRenderDistanceSpin->value());
+    conf.setValue("LodRadius", mLodRadiusSpin->value());
     conf.setValue("VSync", mVsyncCheck->isChecked());
     conf.endGroup();
 

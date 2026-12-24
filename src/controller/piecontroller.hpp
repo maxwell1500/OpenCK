@@ -40,6 +40,8 @@ struct PieLaunchRequest
     float pitchRadians = 0.0f;
     QStringList masterPaths;          // repeated --master
     QString exitPoseFile;             // --exit-pose-file
+    int lodRadius = 3;                // --lod-radius (0..8)
+    float viewDistanceMeters = 200.0f; // --view-distance (100..600 m)
     QStringList extraArguments;
 };
 

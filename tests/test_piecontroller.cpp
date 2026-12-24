@@ -96,6 +96,8 @@ void TestPieController::testBuildArguments()
     QVERIFY(args.contains(QStringLiteral("--play-in-editor")));
     QCOMPARE(argumentAfter(args, QStringLiteral("--data-dir")), request.dataDir);
     QCOMPARE(argumentAfter(args, QStringLiteral("--exit-pose-file")), request.exitPoseFile);
+    QCOMPARE(argumentAfter(args, QStringLiteral("--lod-radius")), QStringLiteral("3"));
+    QCOMPARE(argumentAfter(args, QStringLiteral("--view-distance")), QStringLiteral("200"));
     QCOMPARE(argumentAfter(args, QStringLiteral("--yaw")), QStringLiteral("0.5"));
     QCOMPARE(argumentAfter(args, QStringLiteral("--pitch")), QStringLiteral("-0.1"));
     QCOMPARE(argumentCount(args, QStringLiteral("--master")), 2);
@@ -127,6 +129,12 @@ void TestPieController::testBuildArguments()
     QVERIFY(!headlessArgs.contains(QStringLiteral("--yaw")));
     QVERIFY(!headlessArgs.contains(QStringLiteral("--pitch")));
     QCOMPARE(argumentAfter(headlessArgs, QStringLiteral("--exit-pose-file")), headless.exitPoseFile);
+    PieLaunchRequest clampedView = request;
+    clampedView.lodRadius = 12;
+    clampedView.viewDistanceMeters = 999.0f;
+    const QStringList clampedArgs = PieController::buildArguments(clampedView);
+    QCOMPARE(argumentAfter(clampedArgs, QStringLiteral("--lod-radius")), QStringLiteral("8"));
+    QCOMPARE(argumentAfter(clampedArgs, QStringLiteral("--view-distance")), QStringLiteral("600"));
 }
 
 void TestPieController::testExitPoseParsing()

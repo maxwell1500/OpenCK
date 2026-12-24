@@ -14,6 +14,7 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -349,6 +350,181 @@ bool DecodeDds(const uint8_t *data, size_t size, RgbaImage &out, std::string &er
         dst[3] = ChannelFromMask(pixel, aMask, 255);
     }
     return true;
+}
+
+bool ParseCompressedDds(const uint8_t *data, size_t size, CompressedDdsImage &out, std::string &error)
+{
+    out = CompressedDdsImage{};
+    error.clear();
+    if (data == nullptr || size < 128)
+        return Fail(error, "truncated DDS header");
+    if (std::memcmp(data, "DDS ", 4) != 0)
+        return Fail(error, "not a DDS file (missing 'DDS ' magic)");
+    if (LeU32(data + 4) != 124)
+        return Fail(error, "unsupported DDS header size");
+    const uint32_t height = LeU32(data + 12);
+    const uint32_t width = LeU32(data + 16);
+    if (width == 0 || height == 0 || width > kMaxTextureDim || height > kMaxTextureDim)
+        return Fail(error, "DDS dimensions out of range");
+    if (LeU32(data + 76) != 32)
+        return Fail(error, "unsupported DDS pixel format size");
+    const uint32_t pfFlags = LeU32(data + 80);
+    const uint32_t fourCC = LeU32(data + 84);
+    if ((pfFlags & 0x4u) == 0)
+        return Fail(error, "DDS texture is not block-compressed");
+    size_t dataOffset = 128;
+    DdsCompressedFormat format = DdsCompressedFormat::Bc1;
+    bool srgb = false;
+    if (fourCC == 0x31545844u) { // "DXT1"
+        format = DdsCompressedFormat::Bc1;
+    } else if (fourCC == 0x33545844u) { // "DXT3"
+        format = DdsCompressedFormat::Bc2;
+    } else if (fourCC == 0x35545844u) { // "DXT5"
+        format = DdsCompressedFormat::Bc3;
+    } else if (fourCC == 0x31495441u) { // "ATI1" / BC4
+        format = DdsCompressedFormat::Bc4;
+    } else if (fourCC == 0x32495441u) { // "ATI2" / BC5
+        format = DdsCompressedFormat::Bc5;
+    } else if (fourCC == 0x30315844u) { // "DX10"
+        if (size < 148)
+            return Fail(error, "truncated DDS DX10 header");
+        const uint32_t dxgiFormat = LeU32(data + 128);
+        const uint32_t resourceDimension = LeU32(data + 132);
+        const uint32_t arraySize = LeU32(data + 140);
+        if (resourceDimension != 3u)
+            return Fail(error, "DDS DX10 resource is not a 2D texture");
+        if (arraySize != 1u)
+            return Fail(error, "DDS DX10 texture arrays are unsupported");
+        dataOffset = 148;
+        switch (dxgiFormat) {
+        case 71u: // BC1_UNORM
+            format = DdsCompressedFormat::Bc1;
+            break;
+        case 72u: // BC1_UNORM_SRGB
+            format = DdsCompressedFormat::Bc1;
+            srgb = true;
+            break;
+        case 74u: // BC2_UNORM
+            format = DdsCompressedFormat::Bc2;
+            break;
+        case 75u: // BC2_UNORM_SRGB
+            format = DdsCompressedFormat::Bc2;
+            srgb = true;
+            break;
+        case 77u: // BC3_UNORM
+            format = DdsCompressedFormat::Bc3;
+            break;
+        case 78u: // BC3_UNORM_SRGB
+            format = DdsCompressedFormat::Bc3;
+            srgb = true;
+            break;
+        case 80u: // BC4_UNORM
+            format = DdsCompressedFormat::Bc4;
+            break;
+        case 83u: // BC5_UNORM
+            format = DdsCompressedFormat::Bc5;
+            break;
+        case 98u: // BC7_UNORM
+            format = DdsCompressedFormat::Bc7;
+            break;
+        case 99u: // BC7_UNORM_SRGB
+            format = DdsCompressedFormat::Bc7;
+            srgb = true;
+            break;
+        default:
+            return Fail(error, "unsupported DDS DX10 DXGI compressed format " + std::to_string(dxgiFormat));
+        }
+    } else {
+        return Fail(error, "unsupported DDS compressed fourCC");
+    }
+
+    const uint32_t declaredMips = LeU32(data + 28);
+    const uint32_t mipCount = declaredMips == 0u ? 1u : declaredMips;
+    uint32_t maxMips = 1u;
+    for (uint32_t side = std::max(width, height); side > 1u; side >>= 1)
+        ++maxMips;
+    if (mipCount > maxMips || mipCount > 32u)
+        return Fail(error, "invalid DDS mip count");
+
+    const size_t blockBytes =
+        (format == DdsCompressedFormat::Bc1 || format == DdsCompressedFormat::Bc4) ? 8u : 16u;
+    out.format = format;
+    out.width = width;
+    out.height = height;
+    out.mipCount = mipCount;
+    out.srgb = srgb;
+    out.mips.reserve(mipCount);
+    uint64_t offset = dataOffset;
+    uint32_t mipWidth = width;
+    uint32_t mipHeight = height;
+    for (uint32_t level = 0; level < mipCount; ++level) {
+        const uint64_t blocksX = (uint64_t(mipWidth) + 3u) / 4u;
+        const uint64_t blocksY = (uint64_t(mipHeight) + 3u) / 4u;
+        const uint64_t levelBytes = blocksX * blocksY * blockBytes;
+        if (levelBytes > kMaxTextureBytes || offset > size || levelBytes > size - offset)
+            return Fail(error, "truncated DDS mip data");
+        if (format == DdsCompressedFormat::Bc7) {
+            // BC7 mode bits are unary; byte 0 == 0 is an invalid/malformed block.
+            for (size_t blockOffset = 0; blockOffset < size_t(levelBytes); blockOffset += 16u) {
+                if (data[offset + blockOffset] == 0)
+                    return Fail(error, "malformed BC7 block: invalid mode bits");
+            }
+        }
+        DdsCompressedMip mip;
+        mip.width = mipWidth;
+        mip.height = mipHeight;
+        mip.dataOffset = static_cast<size_t>(offset);
+        mip.dataSize = static_cast<size_t>(levelBytes);
+        out.mips.push_back(mip);
+        offset += levelBytes;
+        mipWidth = mipWidth > 1u ? mipWidth >> 1 : 1u;
+        mipHeight = mipHeight > 1u ? mipHeight >> 1 : 1u;
+    }
+    return true;
+}
+
+void DownsampleRgbaImage(RgbaImage &image, uint32_t maxDim)
+{
+    if (maxDim == 0u || image.width == 0u || image.height == 0u ||
+        image.pixels.size() != size_t(image.width) * size_t(image.height) * 4u)
+        return;
+    const uint32_t maxSide = std::max(image.width, image.height);
+    if (maxSide <= maxDim)
+        return;
+    const double scale = double(maxDim) / double(maxSide);
+    const uint32_t newWidth =
+        std::max(1u, std::min(maxDim, static_cast<uint32_t>(std::lround(double(image.width) * scale))));
+    const uint32_t newHeight =
+        std::max(1u, std::min(maxDim, static_cast<uint32_t>(std::lround(double(image.height) * scale))));
+    std::vector<uint8_t> pixels(size_t(newWidth) * size_t(newHeight) * 4u, 0u);
+    for (uint32_t y = 0; y < newHeight; ++y) {
+        const uint32_t sy0 = static_cast<uint32_t>(uint64_t(y) * image.height / newHeight);
+        uint32_t sy1 = static_cast<uint32_t>(uint64_t(y + 1u) * image.height / newHeight);
+        if (sy1 <= sy0)
+            sy1 = std::min(image.height, sy0 + 1u);
+        for (uint32_t x = 0; x < newWidth; ++x) {
+            const uint32_t sx0 = static_cast<uint32_t>(uint64_t(x) * image.width / newWidth);
+            uint32_t sx1 = static_cast<uint32_t>(uint64_t(x + 1u) * image.width / newWidth);
+            if (sx1 <= sx0)
+                sx1 = std::min(image.width, sx0 + 1u);
+            uint64_t sums[4] = {0, 0, 0, 0};
+            uint64_t count = 0;
+            for (uint32_t sy = sy0; sy < sy1; ++sy) {
+                for (uint32_t sx = sx0; sx < sx1; ++sx) {
+                    const uint8_t *src = image.pixels.data() + (size_t(sy) * image.width + sx) * 4u;
+                    for (int c = 0; c < 4; ++c)
+                        sums[c] += src[c];
+                    ++count;
+                }
+            }
+            uint8_t *dst = pixels.data() + (size_t(y) * newWidth + x) * 4u;
+            for (int c = 0; c < 4; ++c)
+                dst[c] = static_cast<uint8_t>((sums[c] + count / 2u) / std::max<uint64_t>(1u, count));
+        }
+    }
+    image.width = newWidth;
+    image.height = newHeight;
+    image.pixels.swap(pixels);
 }
 
 bool DecodeTextureMemory(const uint8_t *data, size_t size, RgbaImage &out, std::string &error)

@@ -12,10 +12,40 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#ifndef GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
+#define GL_COMPRESSED_RGBA_S3TC_DXT1_EXT 0x83F1
+#endif
+#ifndef GL_COMPRESSED_RGBA_S3TC_DXT3_EXT
+#define GL_COMPRESSED_RGBA_S3TC_DXT3_EXT 0x83F2
+#endif
+#ifndef GL_COMPRESSED_RGBA_S3TC_DXT5_EXT
+#define GL_COMPRESSED_RGBA_S3TC_DXT5_EXT 0x83F3
+#endif
+#ifndef GL_COMPRESSED_RED_RGTC1
+#define GL_COMPRESSED_RED_RGTC1 0x8DBB
+#endif
+#ifndef GL_COMPRESSED_RG_RGTC2
+#define GL_COMPRESSED_RG_RGTC2 0x8DBD
+#endif
+#ifndef GL_COMPRESSED_RGBA_BPTC_UNORM
+#define GL_COMPRESSED_RGBA_BPTC_UNORM 0x8E8C
+#endif
+#ifndef GL_TEXTURE_SWIZZLE_R
+#define GL_TEXTURE_SWIZZLE_R 0x8E42
+#define GL_TEXTURE_SWIZZLE_G 0x8E43
+#define GL_TEXTURE_SWIZZLE_B 0x8E44
+#define GL_TEXTURE_SWIZZLE_A 0x8E45
+#endif
+#ifndef GL_NUM_EXTENSIONS
+#define GL_NUM_EXTENSIONS 0x821D
+#endif
 
 #ifndef GL_PROGRAM_POINT_SIZE
 #define GL_PROGRAM_POINT_SIZE 0x8642
@@ -74,7 +104,8 @@ struct GlApi {
     X(PFNGLVERTEXATTRIBPOINTERPROC, glVertexAttribPointer)                                                             \
     X(PFNGLVERTEXATTRIBIPOINTERPROC, glVertexAttribIPointer)                                                           \
     X(PFNGLACTIVETEXTUREPROC, glActiveTexture)                                                                         \
-    X(PFNGLGENERATEMIPMAPPROC, glGenerateMipmap)
+    X(PFNGLGENERATEMIPMAPPROC, glGenerateMipmap)                                                                       \
+    X(PFNGLCOMPRESSEDTEXIMAGE2DPROC, glCompressedTexImage2D)
 
 #define OPENCK_DECL_GL(type, name) type name = nullptr;
     OPENCK_GL_FUNCTIONS(OPENCK_DECL_GL)
@@ -577,6 +608,14 @@ struct GlRenderer::Impl {
     uint64_t textureBytesTotal = 0;
     uint64_t evictedTextureCount = 0;
     uint64_t textureBudgetBytes = kDefaultTextureCacheBudgetBytes;
+    uint32_t maxTextureDim = 0; // OPENCK_MAX_TEX_DIM; 0 = uncapped
+    bool compressionS3tc = false;
+    bool compressionRgtc = false;
+    bool compressionBptc = false;
+    size_t compressedTextureUploads = 0;
+    uint64_t compressedTextureBytes = 0;
+    float viewDistanceMeters = kDefaultViewDistanceMeters;
+    PFNGLGETSTRINGIPROC glGetStringi = nullptr;
     std::string glVersion;
     std::string glRendererName;
     bool initialized = false;
@@ -686,6 +725,176 @@ struct GlRenderer::Impl {
             DeleteCachedTexture(key);
     }
 
+    bool SupportsCompressedFormat(DdsCompressedFormat format) const
+    {
+        switch (format) {
+        case DdsCompressedFormat::Bc1:
+        case DdsCompressedFormat::Bc2:
+        case DdsCompressedFormat::Bc3:
+            return compressionS3tc;
+        case DdsCompressedFormat::Bc4:
+        case DdsCompressedFormat::Bc5:
+            return compressionRgtc;
+        case DdsCompressedFormat::Bc7:
+            return compressionBptc;
+        }
+        return false;
+    }
+
+    static GLint CompressedInternalFormat(DdsCompressedFormat format)
+    {
+        switch (format) {
+        case DdsCompressedFormat::Bc1:
+            return GL_COMPRESSED_RGBA_S3TC_DXT1_EXT;
+        case DdsCompressedFormat::Bc2:
+            return GL_COMPRESSED_RGBA_S3TC_DXT3_EXT;
+        case DdsCompressedFormat::Bc3:
+            return GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+        case DdsCompressedFormat::Bc4:
+            return GL_COMPRESSED_RED_RGTC1;
+        case DdsCompressedFormat::Bc5:
+            return GL_COMPRESSED_RG_RGTC2;
+        case DdsCompressedFormat::Bc7:
+            return GL_COMPRESSED_RGBA_BPTC_UNORM;
+        }
+        return 0;
+    }
+
+    static bool ReadTextureBytes(const std::string &path, std::vector<uint8_t> &bytes, std::string &error)
+    {
+        error.clear();
+        std::error_code ec;
+        const std::filesystem::path filePath = std::filesystem::u8path(path);
+        if (!std::filesystem::is_regular_file(filePath, ec))
+            return false;
+        std::ifstream file(filePath, std::ios::binary);
+        if (!file) {
+            error = "cannot open texture '" + path + "'";
+            return false;
+        }
+        file.seekg(0, std::ios::end);
+        const std::streamoff length = file.tellg();
+        constexpr uint64_t kMaxFileBytes = 256ull * 1024ull * 1024ull;
+        if (length <= 0 || static_cast<uint64_t>(length) > kMaxFileBytes) {
+            error = "texture '" + path + "' has an invalid size";
+            return false;
+        }
+        file.seekg(0, std::ios::beg);
+        bytes.resize(static_cast<size_t>(length));
+        if (!file.read(reinterpret_cast<char *>(bytes.data()), length)) {
+            bytes.clear();
+            error = "failed to read texture '" + path + "'";
+            return false;
+        }
+        return true;
+    }
+
+    unsigned int UploadCompressedTexture(const CompressedDdsImage &compressed, const std::vector<uint8_t> &bytes,
+                                         uint64_t &outBytes, std::string &error)
+    {
+        outBytes = 0;
+        error.clear();
+        if (!SupportsCompressedFormat(compressed.format)) {
+            error = "compressed texture format unsupported by GPU";
+            return 0;
+        }
+        const uint32_t startMip = SelectCompressedDdsMipStart(compressed, maxTextureDim);
+        if (startMip >= compressed.mips.size()) {
+            error = "compressed DDS has no usable mip levels";
+            return 0;
+        }
+        const GLint internalFormat = CompressedInternalFormat(compressed.format);
+        unsigned int tex = 0;
+        glGenTextures(1, &tex);
+        if (tex == 0) {
+            error = "glGenTextures failed";
+            return 0;
+        }
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        while (glGetError() != GL_NO_ERROR) {
+        }
+        uint64_t uploadedBytes = 0;
+        for (uint32_t level = 0; startMip + level < compressed.mips.size(); ++level) {
+            const DdsCompressedMip &mip = compressed.mips[startMip + level];
+            if (mip.dataOffset > bytes.size() || mip.dataSize > bytes.size() - mip.dataOffset) {
+                error = "truncated compressed DDS mip data";
+                glBindTexture(GL_TEXTURE_2D, 0);
+                glDeleteTextures(1, &tex);
+                return 0;
+            }
+            gl.glCompressedTexImage2D(GL_TEXTURE_2D, static_cast<GLint>(level), internalFormat,
+                                      static_cast<GLsizei>(mip.width), static_cast<GLsizei>(mip.height), 0,
+                                      static_cast<GLsizei>(mip.dataSize), bytes.data() + mip.dataOffset);
+            const GLenum glError = glGetError();
+            if (glError != GL_NO_ERROR) {
+                error = "glCompressedTexImage2D failed (GL error " + std::to_string(glError) + ")";
+                glBindTexture(GL_TEXTURE_2D, 0);
+                glDeleteTextures(1, &tex);
+                return 0;
+            }
+            uploadedBytes += mip.dataSize;
+        }
+        const uint32_t uploadedLevels = static_cast<uint32_t>(compressed.mips.size() - startMip);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                        uploadedLevels > 1u ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        if (compressed.format == DdsCompressedFormat::Bc4) {
+            // Match the RGBA fallback (r,r,r,255) for single-channel BC4 diffuse textures.
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_RED);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+        }
+        glBindTexture(GL_TEXTURE_2D, 0);
+        outBytes = uploadedBytes;
+        return tex;
+    }
+
+    unsigned int UploadRgbaTexture(RgbaImage &image, uint64_t &outBytes, std::string &error)
+    {
+        outBytes = 0;
+        error.clear();
+        DownsampleRgbaImage(image, maxTextureDim);
+        if (image.width == 0 || image.height == 0 ||
+            image.pixels.size() != size_t(image.width) * size_t(image.height) * 4u) {
+            error = "decoded texture has invalid dimensions";
+            return 0;
+        }
+        unsigned int tex = 0;
+        glGenTextures(1, &tex);
+        if (tex == 0) {
+            error = "glGenTextures failed";
+            return 0;
+        }
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        while (glGetError() != GL_NO_ERROR) {
+        }
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(image.width), GLsizei(image.height), 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, image.pixels.data());
+        const GLenum glError = glGetError();
+        // The upload copied the RGBA8 pixels into the GL texture; release the CPU decode buffer now.
+        std::vector<uint8_t>().swap(image.pixels);
+        if (glError != GL_NO_ERROR) {
+            error = "glTexImage2D failed (GL error " + std::to_string(glError) + ")";
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glDeleteTextures(1, &tex);
+            return 0;
+        }
+        gl.glGenerateMipmap(GL_TEXTURE_2D);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        const uint64_t baseBytes = uint64_t(image.width) * uint64_t(image.height) * 4u;
+        outBytes = baseBytes + baseBytes / 3u;
+        return tex;
+    }
+
     unsigned int ResolveTexture(const std::string &texturePath, const std::string &dataDir,
                                 const std::vector<BsaReader> *bsaArchives = nullptr)
     {
@@ -736,11 +945,60 @@ struct GlRenderer::Impl {
             bases.push_back(rel.substr(textureMarker + 1));
         for (const std::string &base : bases)
             addBase(base);
-        RgbaImage image;
+
+        unsigned int tex = 0;
+        uint64_t uploadedBytes = 0;
+        bool compressedUpload = false;
         std::string error;
+        auto uploadBytes = [&](const std::vector<uint8_t> &bytes, const std::string &label) -> bool {
+            CompressedDdsImage compressed;
+            std::string parseError;
+            if (ParseCompressedDds(bytes.data(), bytes.size(), compressed, parseError) &&
+                SupportsCompressedFormat(compressed.format)) {
+                std::string uploadError;
+                uint64_t candidateBytes = 0;
+                const unsigned int candidateTex =
+                    UploadCompressedTexture(compressed, bytes, candidateBytes, uploadError);
+                if (candidateTex != 0) {
+                    tex = candidateTex;
+                    uploadedBytes = candidateBytes;
+                    compressedUpload = true;
+                    error.clear();
+                    return true;
+                }
+                error = label + ": " + uploadError;
+            }
+            RgbaImage decoded;
+            std::string decodeError;
+            if (DecodeTextureMemory(bytes.data(), bytes.size(), decoded, decodeError)) {
+                std::string uploadError;
+                uint64_t candidateBytes = 0;
+                const unsigned int candidateTex = UploadRgbaTexture(decoded, candidateBytes, uploadError);
+                if (candidateTex != 0) {
+                    tex = candidateTex;
+                    uploadedBytes = candidateBytes;
+                    compressedUpload = false;
+                    error.clear();
+                    return true;
+                }
+                error = label + ": " + uploadError;
+                return false;
+            }
+            error = label + ": " +
+                    (!parseError.empty() ? parseError : decodeError);
+            return false;
+        };
+
         bool loaded = false;
         for (const std::string &candidate : candidates) {
-            if (LoadTextureImage(dataDir + "/" + candidate, image, error)) {
+            std::vector<uint8_t> bytes;
+            std::string ioError;
+            if (!ReadTextureBytes(dataDir + "/" + candidate, bytes, ioError)) {
+                if (!ioError.empty())
+                    error = candidate + ": " + ioError;
+                continue;
+            }
+            if (uploadBytes(bytes, dataDir + "/" + candidate)) {
                 loaded = true;
                 break;
             }
@@ -751,13 +1009,10 @@ struct GlRenderer::Impl {
                     std::vector<uint8_t> bytes;
                     if (!archive.Extract(candidate, bytes, nullptr))
                         continue;
-                    std::string decodeError;
-                    if (DecodeTextureMemory(bytes.data(), bytes.size(), image, decodeError)) {
+                    if (uploadBytes(bytes, archive.Path() + ":" + candidate)) {
                         loaded = true;
-                        error.clear();
                         break;
                     }
-                    error = archive.Path() + ":" + candidate + ": " + decodeError;
                 }
                 if (loaded)
                     break;
@@ -770,25 +1025,13 @@ struct GlRenderer::Impl {
             textureLastUse[key] = ++textureClock;
             return 0;
         }
-        unsigned int tex = 0;
-        glGenTextures(1, &tex);
-        glBindTexture(GL_TEXTURE_2D, tex);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(image.width), GLsizei(image.height), 0, GL_RGBA,
-                     GL_UNSIGNED_BYTE, image.pixels.data());
-        // The upload copied the RGBA8 pixels into the GL texture; release the CPU decode buffer now.
-        std::vector<uint8_t>().swap(image.pixels);
-        gl.glGenerateMipmap(GL_TEXTURE_2D);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-        glBindTexture(GL_TEXTURE_2D, 0);
         textureCache[key] = tex;
-        const uint64_t baseBytes = uint64_t(image.width) * uint64_t(image.height) * 4u;
-        const uint64_t withMips = baseBytes + baseBytes / 3u;
-        textureBytes[key] = withMips;
-        textureBytesTotal += withMips;
+        textureBytes[key] = uploadedBytes;
+        textureBytesTotal += uploadedBytes;
+        if (compressedUpload) {
+            ++compressedTextureUploads;
+            compressedTextureBytes += uploadedBytes;
+        }
         textureLastUse[key] = ++textureClock;
         EnforceTextureBudget(key);
         return tex;
@@ -804,8 +1047,15 @@ GlRenderer::GlRenderer() : mImpl(std::make_unique<Impl>())
         mImpl->textureBudgetBytes = ParseTextureCacheBudgetBytes(budgetMb);
         std::free(budgetMb);
     }
+    char *maxDimText = nullptr;
+    size_t maxDimLength = 0;
+    if (_dupenv_s(&maxDimText, &maxDimLength, "OPENCK_MAX_TEX_DIM") == 0 && maxDimText != nullptr) {
+        mImpl->maxTextureDim = ParseMaxTextureDim(maxDimText);
+        std::free(maxDimText);
+    }
 #else
     mImpl->textureBudgetBytes = ParseTextureCacheBudgetBytes(std::getenv("OPENCK_TEXTURE_CACHE_MB"));
+    mImpl->maxTextureDim = ParseMaxTextureDim(std::getenv("OPENCK_MAX_TEX_DIM"));
 #endif
 }
 GlRenderer::~GlRenderer() { Shutdown(); }
@@ -823,6 +1073,33 @@ bool GlRenderer::Initialize(std::string &error)
     };
     mImpl->glVersion = glString(GL_VERSION);
     mImpl->glRendererName = glString(GL_RENDERER);
+    mImpl->glGetStringi = reinterpret_cast<PFNGLGETSTRINGIPROC>(SDL_GL_GetProcAddress("glGetStringi"));
+    auto hasExtension = [&](const char *target) {
+        if (mImpl->glGetStringi != nullptr) {
+            GLint count = 0;
+            glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+            for (GLint i = 0; i < count; ++i) {
+                const GLubyte *ext = mImpl->glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i));
+                if (ext != nullptr && std::strcmp(reinterpret_cast<const char *>(ext), target) == 0)
+                    return true;
+            }
+            return false;
+        }
+        const GLubyte *all = glGetString(GL_EXTENSIONS);
+        if (all == nullptr)
+            return false;
+        const std::string list = std::string(" ") + reinterpret_cast<const char *>(all) + " ";
+        return list.find(std::string(" ") + target + " ") != std::string::npos;
+    };
+    mImpl->compressionS3tc = hasExtension("GL_EXT_texture_compression_s3tc") ||
+                             hasExtension("GL_ARB_texture_compression_s3tc");
+    mImpl->compressionRgtc = hasExtension("GL_EXT_texture_compression_rgtc") ||
+                             hasExtension("GL_ARB_texture_compression_rgtc");
+    mImpl->compressionBptc = hasExtension("GL_ARB_texture_compression_bptc") ||
+                             hasExtension("GL_EXT_texture_compression_bptc");
+    std::printf("texture compression: s3tc=%d rgtc=%d bptc=%d max_tex_dim=%u\n",
+                mImpl->compressionS3tc ? 1 : 0, mImpl->compressionRgtc ? 1 : 0,
+                mImpl->compressionBptc ? 1 : 0, mImpl->maxTextureDim);
 
     if (!mImpl->CompileProgram(kLitVertexShader, kLitFragmentShader, mImpl->litProgram, error))
         return false;
@@ -1341,6 +1618,17 @@ size_t GlRenderer::CachedTextureCount() const { return mImpl ? mImpl->textureCac
 uint64_t GlRenderer::CachedTextureBytes() const { return mImpl ? mImpl->textureBytesTotal : 0; }
 uint64_t GlRenderer::EvictedTextureCount() const { return mImpl ? mImpl->evictedTextureCount : 0; }
 void GlRenderer::SetTextureCacheBudgetBytes(uint64_t bytes) { if (mImpl) mImpl->textureBudgetBytes = bytes; }
+size_t GlRenderer::CompressedTextureUploadCount() const { return mImpl ? mImpl->compressedTextureUploads : 0; }
+uint64_t GlRenderer::CompressedTextureBytes() const { return mImpl ? mImpl->compressedTextureBytes : 0; }
+void GlRenderer::SetViewDistanceMeters(float meters)
+{
+    if (mImpl)
+        mImpl->viewDistanceMeters = ClampViewDistanceMeters(meters);
+}
+float GlRenderer::ViewDistanceMeters() const
+{
+    return mImpl ? mImpl->viewDistanceMeters : kDefaultViewDistanceMeters;
+}
 
 void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMesh> &meshes, const RenderCamera &camera,
                              int width, int height, const std::vector<SkinnedDraw> &skinnedDraws,
@@ -1359,7 +1647,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
 
     const bool exteriorCell = world.cell.exterior;
     const Mat4 mainView = ViewMatrix(camera.eye, forward, right, up);
-    const Mat4 mainProj = Perspective(fovY, aspect, 0.05f, 200.0f);
+    const Mat4 mainProj = Perspective(fovY, aspect, 0.05f, mImpl->viewDistanceMeters);
     const Mat4 mainViewProj = MulMat(mainProj, mainView);
     const FrustumPlanes mainFrustum = ExtractFrustumPlanes(mainViewProj.m);
     mImpl->lastCulledInstances = 0;

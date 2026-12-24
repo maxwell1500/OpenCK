@@ -120,6 +120,8 @@ namespace {
         std::string dataDir;
         std::string exitPoseFile;
         int lodRadius = 3;
+        float viewDistanceMeters = openck::kDefaultViewDistanceMeters;
+        float fogEndScale = 1.0f;
         std::vector<std::string> masterPaths;
     };
 
@@ -525,6 +527,9 @@ namespace {
         openck::AudioEngine audio;
         bool audioInitialized = false;
         int exitCode = 1;
+        int viewLodRadius = openck::ClampLodRadius(cli.lodRadius);
+        float viewDistanceMeters = openck::ClampViewDistanceMeters(cli.viewDistanceMeters);
+        float fogEndScale = openck::ClampFogEndScale(cli.fogEndScale);
 
         auto destroyMorphMeshes = [&]() {
             for (auto &entry : morphMeshes)
@@ -686,6 +691,9 @@ namespace {
             std::printf("texture cache: resident=%zu bytes=%llu evicted=%llu\n", renderer.CachedTextureCount(),
                         static_cast<unsigned long long>(renderer.CachedTextureBytes()),
                         static_cast<unsigned long long>(renderer.EvictedTextureCount()));
+            std::printf("texture uploads: compressed=%zu compressed_bytes=%llu\n",
+                        renderer.CompressedTextureUploadCount(),
+                        static_cast<unsigned long long>(renderer.CompressedTextureBytes()));
             uploadedRevision = session.WorldRevision();
             return true;
         };
@@ -1166,6 +1174,7 @@ namespace {
                 break;
             }
             rendererInit = true;
+            renderer.SetViewDistanceMeters(viewDistanceMeters);
 
             if (!travelBenchmarkCells.empty()) {
                 std::vector<std::string> cells;
@@ -1332,7 +1341,10 @@ namespace {
                 }
                 camera.aspect = dh > 0 ? float(dw) / float(dh) : 1.0f;
                 const std::vector<openck::SkinnedDraw> skinnedDraws = buildSkinnedDraws(0.0f);
-                const openck::RenderEnvironment screenshotEnvironment = session.CurrentEnvironment();
+                openck::RenderEnvironment screenshotEnvironment = session.CurrentEnvironment();
+                openck::ApplyViewDistanceFog(screenshotEnvironment.fogStart, screenshotEnvironment.fogEnd,
+                                             fogEndScale, viewDistanceMeters, screenshotEnvironment.fogStart,
+                                             screenshotEnvironment.fogEnd);
                 renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &screenshotEnvironment);
                 glFinish();
                 const Uint64 benchFreq = SDL_GetPerformanceFrequency();
@@ -2000,7 +2012,9 @@ namespace {
                 }
                 if (audioInitialized)
                     audio.SetListenerPosition({st.position.x, st.position.y + 1.5f * session.PlayerScale(), st.position.z});
-                const openck::RenderEnvironment environment = session.CurrentEnvironment();
+                openck::RenderEnvironment environment = session.CurrentEnvironment();
+                openck::ApplyViewDistanceFog(environment.fogStart, environment.fogEnd, fogEndScale, viewDistanceMeters,
+                                             environment.fogStart, environment.fogEnd);
                 const bool talkingNow = session.Dialogue().active;
                 if (talkingNow && !wasTalking && !session.Dialogue().npcRefEditorId.empty() &&
                     !playedPendingVoice) {
@@ -3241,6 +3255,35 @@ namespace {
                             audio.SetMasterVolume(volume);
                         if (ImGui::Checkbox("Fullscreen", &fullscreen))
                             SDL_SetWindowFullscreen(window, fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+                        if (ImGui::SliderInt("LOD radius (cells)", &viewLodRadius, 0, 8)) {
+                            viewLodRadius = openck::ClampLodRadius(viewLodRadius);
+                            bool lodChanged = false;
+                            std::string lodError;
+                            if (openck::SetWorldLodRadius(world, viewLodRadius, lodChanged, lodError)) {
+                                worldOptions.lodRadius = viewLodRadius;
+                                if (lodChanged) {
+                                    std::string meshError;
+                                    if (!rebuildMeshes(meshError)) {
+                                        session.ShowMessage("LOD rebuild failed: " + meshError);
+                                        exitCode = 1;
+                                        running = false;
+                                    }
+                                }
+                            } else {
+                                session.ShowMessage("LOD update failed: " + lodError);
+                            }
+                        }
+                        if (ImGui::SliderFloat("View distance", &viewDistanceMeters, openck::kMinViewDistanceMeters,
+                                               openck::kMaxViewDistanceMeters, "%.0f m")) {
+                            viewDistanceMeters = openck::ClampViewDistanceMeters(viewDistanceMeters);
+                            renderer.SetViewDistanceMeters(viewDistanceMeters);
+                        }
+                        if (ImGui::SliderFloat("Fog end scale", &fogEndScale, openck::kMinFogEndScale,
+                                               openck::kMaxFogEndScale, "%.2fx")) {
+                            fogEndScale = openck::ClampFogEndScale(fogEndScale);
+                        }
+                        ImGui::TextDisabled("LOD %d cells, far %.0f m, fog x%.2f", viewLodRadius, viewDistanceMeters,
+                                            fogEndScale);
                     }
                     if (ImGui::Button("Quit", ImVec2(280.0f, 34.0f))) running = false;
                     if (!session.LastMessage().empty()) ImGui::TextDisabled("%s", session.LastMessage().c_str());
@@ -3459,6 +3502,8 @@ namespace {
                      "  --pitch <rad>                    initial PIE pitch in radians (clamped +/-1.5)\n"
                      "  --data-dir <path>                override asset, BSA, loose-file and MAST lookup directory\n"
                      "  --lod-radius <0..8>              distant terrain LOD ring radius in cells (default 3)\n"
+                     "  --view-distance <100..600>       camera far plane in metres (default 200)\n"
+                     "  --fog-end-scale <0.25..2.0>      scale weather fog end; clamped to view distance (default 1.0)\n"
                      "  --master <path>                  master plugin for an overlay .esp (repeatable)\n"
                      "  --exit-pose-file <path>          atomically write PIE exit pose JSON on clean quit\n"
                      "  --screenshot <file.ppm>          capture one rendered frame and exit\n"
@@ -3580,6 +3625,28 @@ int main(int argc, char **argv) {
                 return 2;
             }
             cli.lodRadius = int(value);
+        } else if (arg == "--view-distance") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--view-distance requires a value 100..600\n");
+                return 2;
+            }
+            float value = openck::kDefaultViewDistanceMeters;
+            if (!ParseFiniteFloat(argv[++i], value)) {
+                std::fprintf(stderr, "invalid --view-distance value: %s\n", argv[i]);
+                return 2;
+            }
+            cli.viewDistanceMeters = openck::ClampViewDistanceMeters(value);
+        } else if (arg == "--fog-end-scale") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--fog-end-scale requires a value 0.25..2.0\n");
+                return 2;
+            }
+            float value = 1.0f;
+            if (!ParseFiniteFloat(argv[++i], value)) {
+                std::fprintf(stderr, "invalid --fog-end-scale value: %s\n", argv[i]);
+                return 2;
+            }
+            cli.fogEndScale = openck::ClampFogEndScale(value);
         } else if (arg == "--exit-pose-file") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "--exit-pose-file requires a path\n");

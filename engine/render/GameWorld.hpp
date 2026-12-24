@@ -262,6 +262,10 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
 bool StreamExteriorWindow(GameWorld &world, int32_t centerGridX, int32_t centerGridY, bool &changed,
                           std::string &error);
 
+// Updates the distant terrain LOD ring radius (clamped 0..8) for the loaded world and
+// rebuilds the ring around the current active cell. changed is false when unchanged.
+bool SetWorldLodRadius(GameWorld &world, int lodRadius, bool &changed, std::string &error);
+
 // Cell edge length in game units (TES3 8192, TES4/TES5 4096).
 float CellUnitsForEsm(const EsmPlugin &esm);
 

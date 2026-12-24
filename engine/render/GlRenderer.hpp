@@ -175,6 +175,37 @@ inline uint64_t ParseTextureCacheBudgetBytes(const char *text)
     return mb * 1024ull * 1024ull;
 }
 
+// ---- View distance / LOD settings (pure helpers, shared by engine CLI/UI and tests) ----
+inline constexpr int kDefaultLodRadius = 3;
+inline constexpr float kDefaultViewDistanceMeters = 200.0f;
+inline constexpr float kMinViewDistanceMeters = 100.0f;
+inline constexpr float kMaxViewDistanceMeters = 600.0f;
+inline constexpr float kMinFogEndScale = 0.25f;
+inline constexpr float kMaxFogEndScale = 2.0f;
+
+inline int ClampLodRadius(int radius) { return std::clamp(radius, 0, 8); }
+inline float ClampViewDistanceMeters(float meters)
+{
+    return std::isfinite(meters) ? std::clamp(meters, kMinViewDistanceMeters, kMaxViewDistanceMeters)
+                                 : kDefaultViewDistanceMeters;
+}
+inline float ClampFogEndScale(float scale)
+{
+    return std::isfinite(scale) ? std::clamp(scale, kMinFogEndScale, kMaxFogEndScale) : 1.0f;
+}
+
+// Scales fog end and clamps it to the active far plane (keeping fogStart < fogEnd).
+inline void ApplyViewDistanceFog(float baseFogStart, float baseFogEnd, float fogEndScale, float viewDistanceMeters,
+                                 float &outFogStart, float &outFogEnd)
+{
+    const float clampedScale = ClampFogEndScale(fogEndScale);
+    const float clampedView = ClampViewDistanceMeters(viewDistanceMeters);
+    const float baseEnd = std::isfinite(baseFogEnd) && baseFogEnd > 0.0f ? baseFogEnd : 1.0f;
+    outFogEnd = std::clamp(baseEnd * clampedScale, 1.0f, clampedView);
+    const float baseStart = std::isfinite(baseFogStart) && baseFogStart >= 0.0f ? baseFogStart : 0.0f;
+    outFogStart = std::clamp(baseStart, 0.0f, std::max(0.0f, outFogEnd - 0.5f));
+}
+
 inline std::vector<std::string> PlanTextureBudgetEviction(const std::vector<TextureCacheCandidate> &lruOldestFirst,
                                                           uint64_t budgetBytes, uint64_t *bytesAfter = nullptr)
 {
@@ -267,6 +298,10 @@ public:
     uint64_t CachedTextureBytes() const;
     uint64_t EvictedTextureCount() const;
     void SetTextureCacheBudgetBytes(uint64_t bytes);
+    size_t CompressedTextureUploadCount() const;
+    uint64_t CompressedTextureBytes() const;
+    void SetViewDistanceMeters(float meters);
+    float ViewDistanceMeters() const;
 
     struct Impl;
 

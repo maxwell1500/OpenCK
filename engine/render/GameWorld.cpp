@@ -1961,6 +1961,25 @@ bool StreamExteriorWindow(GameWorld &world, int32_t centerGridX, int32_t centerG
     return true;
 }
 
+bool SetWorldLodRadius(GameWorld &world, int lodRadius, bool &changed, std::string &error)
+{
+    error.clear();
+    const int clamped = std::clamp(lodRadius, 0, 8);
+    if (world.lodRadius == clamped) {
+        changed = false;
+        return true;
+    }
+    world.lodRadius = clamped;
+    if (world.cell.exterior) {
+        UpdateLodTerrainRing(world, world.cell.gridX, world.cell.gridY);
+    } else {
+        world.lodTerrainTiles.clear();
+        world.lodTerrainTileCount = 0;
+    }
+    changed = true;
+    return true;
+}
+
 void SyncDynamicInstances(GameWorld &world)
 {
     for (GameInstance &inst : world.cell.instances) {

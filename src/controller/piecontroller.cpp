@@ -2,6 +2,7 @@
 
 #include "../model/doc/document.hpp"
 #include "../model/world/data.hpp"
+#include "filepaths.hpp"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -12,9 +13,11 @@
 #include <QJsonParseError>
 #include <QPointer>
 #include <QSet>
+#include <QSettings>
 #include <QTemporaryDir>
 #include <QTimer>
 
+#include <algorithm>
 #include <cmath>
 
 namespace
@@ -225,6 +228,12 @@ QStringList PieController::buildArguments(const PieLaunchRequest& request)
     }
     if (!request.exitPoseFile.trimmed().isEmpty())
         args << QStringLiteral("--exit-pose-file") << QDir::cleanPath(request.exitPoseFile.trimmed());
+    const int lodRadius = std::clamp(request.lodRadius, 0, 8);
+    const float viewDistance = std::isfinite(request.viewDistanceMeters)
+        ? std::clamp(request.viewDistanceMeters, 100.0f, 600.0f)
+        : 200.0f;
+    args << QStringLiteral("--lod-radius") << QString::number(lodRadius)
+         << QStringLiteral("--view-distance") << formatNumber(viewDistance);
     args << request.extraArguments;
     return args;
 }
@@ -484,6 +493,15 @@ bool PieController::startFromDocument(const QString& gameManifestPath,
     request.includeAim = true;
     request.yawRadians = yawRadians;
     request.pitchRadians = pitchRadians;
+    {
+        QSettings conf(FilePaths::configFilePath(), QSettings::IniFormat);
+        conf.beginGroup(QStringLiteral("Display"));
+        const int renderDistance = conf.value(QStringLiteral("RenderDistance"), 200).toInt();
+        const int lodRadius = conf.value(QStringLiteral("LodRadius"), 3).toInt();
+        conf.endGroup();
+        request.viewDistanceMeters = static_cast<float>(std::clamp(renderDistance, 100, 600));
+        request.lodRadius = std::clamp(lodRadius, 0, 8);
+    }
 
     if (!gameManifestPath.trimmed().isEmpty())
     {

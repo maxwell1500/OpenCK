@@ -67,6 +67,7 @@ private:
     QDoubleSpinBox* mFovSpin;
     QDoubleSpinBox* mCameraSpeedSpin;
     QSpinBox*       mRenderDistanceSpin;
+    QSpinBox*       mLodRadiusSpin;
     QCheckBox*      mVsyncCheck;
 
     // Edit
