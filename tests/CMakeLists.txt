@@ -750,6 +750,12 @@ target_link_libraries(test_worldauthoring PRIVATE openck_model test_stubs Qt6::T
 target_include_directories(test_worldauthoring PRIVATE ${TEST_INCLUDE_DIRS})
 openck_add_test(test_worldauthoring)
 
+# M34: editor UI dialog screenshots, NavMesh overlay, isolated launch, migration QA
+add_executable(test_m34_ui_qa test_m34_ui_qa.cpp)
+target_link_libraries(test_m34_ui_qa PRIVATE openck_view openck_model openck_files test_stubs ads::qtadvanceddocking-qt6 Qt6::Test Qt6::Widgets Qt6::OpenGL OpenGL32)
+target_include_directories(test_m34_ui_qa PRIVATE ${TEST_INCLUDE_DIRS})
+openck_add_test(test_m34_ui_qa)
+
 # M28: full end-to-end creator acceptance (TES5 tools + TES3 smoke + zero-Qt export)
 add_executable(test_creator_e2e test_creator_e2e.cpp)
 target_link_libraries(test_creator_e2e PRIVATE openck_model openck_files test_stubs Qt6::Test)

@@ -836,6 +836,10 @@ struct GlRenderer::Impl {
             uploadedBytes += mip.dataSize;
         }
         const uint32_t uploadedLevels = static_cast<uint32_t>(compressed.mips.size() - startMip);
+        // DDS files may declare a partial mip chain (e.g. Skyrim character textures stop at 2x2).
+        // Without MAX_LEVEL matching the uploaded chain the texture is mipmap-incomplete and samples black.
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(uploadedLevels - 1u));
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
                         uploadedLevels > 1u ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);

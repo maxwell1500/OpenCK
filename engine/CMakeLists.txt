@@ -57,6 +57,9 @@ FetchContent_Declare(zlib
     GIT_TAG v1.3.1
     GIT_SHALLOW TRUE
 )
+# zlib's example/minigzip binaries are unused and their CTest entry cannot find
+# the globally placed executable; keep only the static library and headers.
+set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(zlib)
 FetchContent_Declare(lz4
     GIT_REPOSITORY https://github.com/lz4/lz4.git
@@ -358,6 +361,13 @@ if(WIN32)
     target_link_libraries(test_engine_m30 PRIVATE psapi)
 endif()
 
+add_executable(test_engine_m34 tests/test_engine_m34.cpp)
+target_compile_definitions(test_engine_m34 PRIVATE NOMINMAX)
+target_link_libraries(test_engine_m34 PRIVATE openck_game openck_world openck_physics openck_security)
+if(WIN32)
+    target_link_libraries(test_engine_m34 PRIVATE psapi)
+endif()
+
 if(BUILD_TESTS)
     add_test(NAME test_engine_m0 COMMAND test_engine_m0)
     add_test(NAME test_physics_jolt COMMAND test_physics_jolt)
@@ -385,4 +395,5 @@ if(BUILD_TESTS)
     add_test(NAME test_engine_m27 COMMAND test_engine_m27)
     add_test(NAME test_engine_m29 COMMAND test_engine_m29)
     add_test(NAME test_engine_m30 COMMAND test_engine_m30)
+    add_test(NAME test_engine_m34 COMMAND test_engine_m34)
 endif()

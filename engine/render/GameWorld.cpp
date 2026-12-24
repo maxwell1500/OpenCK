@@ -1759,7 +1759,9 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     } else {
         if (!wantedCell.empty()) {
             sourceCell = world.esm.FindCell(wantedCell);
-            if (sourceCell == nullptr && !directPlugin)
+            // A direct plugin's default start cell is a fallback hint, but an explicit
+            // --cell miss must fail instead of silently rendering a different cell.
+            if (sourceCell == nullptr && (!directPlugin || !cellOverride.empty()))
                 return Fail(error, "cell '" + wantedCell + "' not found in '" + world.manifest.pluginPath + "'");
         }
         if (sourceCell == nullptr && !world.esm.cells.empty()) {

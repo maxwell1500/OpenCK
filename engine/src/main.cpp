@@ -122,6 +122,7 @@ namespace {
         int lodRadius = 3;
         float viewDistanceMeters = openck::kDefaultViewDistanceMeters;
         float fogEndScale = 1.0f;
+        bool settingsSmoke = false;
         std::vector<std::string> masterPaths;
     };
 
@@ -1282,6 +1283,53 @@ namespace {
 
             if (!rebuildMeshes(error)) break;
 
+            if (cli.settingsSmoke) {
+                openck::GameWorld &world = session.World();
+                std::string smokeError;
+                bool smokeOk = true;
+                bool lodChanged = false;
+                const size_t lodBefore = world.LodTerrainCount();
+                if (openck::SetWorldLodRadius(world, 0, lodChanged, smokeError) && lodChanged) {
+                    viewLodRadius = 0;
+                    worldOptions.lodRadius = 0;
+                    if (!rebuildMeshes(smokeError))
+                        smokeOk = false;
+                } else {
+                    smokeOk = false;
+                }
+                const size_t lod0 = world.LodTerrainCount();
+                lodChanged = false;
+                if (smokeOk && openck::SetWorldLodRadius(world, 4, lodChanged, smokeError) && lodChanged) {
+                    viewLodRadius = 4;
+                    worldOptions.lodRadius = 4;
+                    if (!rebuildMeshes(smokeError))
+                        smokeOk = false;
+                } else {
+                    smokeOk = false;
+                }
+                const size_t lod4 = world.LodTerrainCount();
+                renderer.SetViewDistanceMeters(100.0f);
+                const float vd100 = renderer.ViewDistanceMeters();
+                renderer.SetViewDistanceMeters(400.0f);
+                const float vd400 = renderer.ViewDistanceMeters();
+                viewDistanceMeters = vd400;
+                openck::RenderEnvironment env = session.CurrentEnvironment();
+                fogEndScale = 0.5f;
+                float fogStart05 = 0.0f, fogEnd05 = 0.0f, fogStart15 = 0.0f, fogEnd15 = 0.0f;
+                openck::ApplyViewDistanceFog(env.fogStart, env.fogEnd, fogEndScale, vd100, fogStart05, fogEnd05);
+                fogEndScale = 1.5f;
+                openck::ApplyViewDistanceFog(env.fogStart, env.fogEnd, fogEndScale, vd400, fogStart15, fogEnd15);
+                const bool pass = smokeOk && lodBefore > 0u && lod0 == 0u && lod4 > 0u && vd100 == 100.0f &&
+                                  vd400 == 400.0f && fogEnd15 > fogEnd05;
+                std::printf("settings-smoke: lod tiles %zu->0->%zu view readback=%.0fm->%.0fm fog_end=%.1fm->%.1fm "
+                            "result=%s%s%s\n",
+                            lodBefore, lod4, vd100, vd400, fogEnd05, fogEnd15, pass ? "PASS" : "FAIL",
+                            smokeError.empty() ? "" : " error=", smokeError.c_str());
+                std::fflush(stdout);
+                exitCode = pass ? 0 : 1;
+                break;
+            }
+
             if (!screenshotPath.empty()) {
                 // Settle dynamic pickups then capture a clean frame (no ImGui overlay).
                 openck::GameWorld &world = session.World();
@@ -1296,13 +1344,16 @@ namespace {
                 SDL_GL_GetDrawableSize(window, &dw, &dh);
                 openck::RenderCamera camera;
                 camera.eye = {st.position.x, st.position.y + 1.5f * session.PlayerScale(), st.position.z};
-                camera.yaw = 0.0f;
-                camera.pitch = -0.04f;
+                const bool explicitCamera = cli.hasYaw || cli.hasPitch;
+                camera.yaw = cli.hasYaw ? cli.yaw : 0.0f;
+                camera.pitch = cli.hasPitch ? cli.pitch : -0.04f;
                 // Frame an assembled character with a clear line of sight so the screenshot shows real bodies.
                 std::vector<const openck::GameInstance *> characterInstances;
-                for (const openck::GameInstance &inst : world.cell.instances) {
-                    if (inst.assembledCharacter && !inst.collected && world.IsInActiveCell(inst))
-                        characterInstances.push_back(&inst);
+                if (!explicitCamera) {
+                    for (const openck::GameInstance &inst : world.cell.instances) {
+                        if (inst.assembledCharacter && !inst.collected && world.IsInActiveCell(inst))
+                            characterInstances.push_back(&inst);
+                    }
                 }
                 std::sort(characterInstances.begin(), characterInstances.end(),
                           [&](const openck::GameInstance *a, const openck::GameInstance *b) {
@@ -3509,6 +3560,7 @@ namespace {
                      "  --screenshot <file.ppm>          capture one rendered frame and exit\n"
                      "  --travel-benchmark <cellA,cellB,...>  load/unload cells in one GL session and report memory\n"
                      "  --auto-smoke [--smoke-shot <file.ppm>]  run scripted interactive UI smoke test and exit\n"
+                     "  --settings-smoke                  live-toggle LOD/view/fog settings in one GL session and exit\n"
                      "  --hour <0..24>                   initial game hour\n"
                      "  --weather <clear|cloudy|foggy|overcast|rain|thunder|ashstorm|snow|blizzard>\n"
                      "  --headless-ticks <n>             legacy M0 box drop check\n"
@@ -3567,6 +3619,8 @@ int main(int argc, char **argv) {
             startupWeather = argv[++i];
         } else if (arg == "--auto-smoke") {
             autoSmoke = true;
+        } else if (arg == "--settings-smoke") {
+            cli.settingsSmoke = true;
         } else if (arg == "--smoke-shot" && i + 1 < argc) {
             smokeShotPath = argv[++i];
         } else if (arg == "--play-in-editor") {
