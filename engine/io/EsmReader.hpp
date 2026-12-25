@@ -666,8 +666,28 @@ struct EsmLandRef {
 };
 
 struct EsmPlugin {
-    enum Format { Unknown, Tes3, Tes4Tes5 };
+    // Tes4Tes5 is kept as the legacy name for the Skyrim SE (formVersion 44)
+    // family; every TES4-family game is also recognized distinctly.
+    enum Format {
+        Unknown = 0,
+        Tes3,
+        Tes4Tes5,
+        Oblivion,
+        Fallout3,
+        FalloutNewVegas,
+        SkyrimLE,
+        SkyrimSE = Tes4Tes5
+    };
+    static bool IsTes4Family(Format format)
+    {
+        return format == Oblivion || format == Fallout3 || format == FalloutNewVegas || format == SkyrimLE ||
+               format == SkyrimSE || format == Tes4Tes5;
+    }
     Format format = Unknown;
+    float hedrVersion = 0.0f;      // TES4 header HEDR version (e.g. 1.0, 0.94, 1.32, 1.70)
+    uint16_t formVersion = 0;      // TES4 header record form version (44 = Skyrim SE, 0 = 20-byte Oblivion)
+    bool hasFormVersionField = false; // true when records use 24-byte headers
+    uint8_t recordHeaderSize = 24;    // 20 for Oblivion, 24 for FO3/FNV/Skyrim LE/SE
     std::vector<EsmObject> objects;
     std::vector<EsmCell> cells;
     std::vector<EsmWorldspace> worldspaces;

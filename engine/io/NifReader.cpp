@@ -13,10 +13,29 @@
 namespace openck {
 namespace {
 
+constexpr uint32_t kNifVersion4002 = 0x04000002u;
+constexpr uint32_t kNifVersion20004 = 0x14000004u;
+constexpr uint32_t kNifVersion20005 = 0x14000005u;
 constexpr uint32_t kNifVersion20207 = 0x14020007u;
+constexpr uint32_t kNifBsVersionOblivion = 11u;
+constexpr uint32_t kNifBsVersionFallout3 = 34u;
 constexpr uint32_t kNifUserVersionSkyrim = 12u;
 constexpr uint32_t kNifBsVersionSkyrim = 83u;
 constexpr uint32_t kNifBsVersionSkyrimSe = 100u;
+// Header layout thresholds from the NIF format definition (nifgen Header).
+constexpr uint32_t kNifVersionStringTable = 0x14010001u;    // 20.1.0.1
+constexpr uint32_t kNifVersionIndexedStrings = 0x14010003u; // 20.1.0.3
+constexpr uint32_t kNifVersionBlockSizeTable = 0x14020005u; // 20.2.0.5
+constexpr uint32_t kNifVersionGeometryGroupId = 167837810u;
+constexpr uint32_t kNifVersionFlagsBytes = 167837696u;      // 10.1.0.0
+constexpr uint32_t kNifVersionConsistencyFlags = 167772416u;
+constexpr uint32_t kNifVersionAdditionalData = 335544324u;  // 20.0.0.4
+constexpr uint32_t kNifVersionMaterialList = 335675397u;    // 20.2.0.5
+constexpr uint32_t kNifVersionMaterialListUpdate = 335675399u; // 20.2.0.7
+constexpr uint32_t kNifVersionLegacyMaterialDataEnd = 335609859u; // 20.1.0.3
+constexpr uint32_t kNifVersionTriStripsPoints = 167772419u;
+constexpr uint32_t kNifVersionTriShapeHasTriangles = 167837696u;
+constexpr uint32_t kNifVersionTriShapeMatchGroups = 50397184u;
 constexpr uint32_t kMaxBlocks = 1000000u;
 constexpr uint32_t kMaxStrings = 1000000u;
 constexpr uint32_t kMaxStringLen = 1024u;
@@ -138,12 +157,41 @@ bool ReadSizedString(Cursor &c, std::string &out, uint32_t limit, std::string &e
     return true;
 }
 
+bool ReadNifString(Cursor &c, const Header &h, std::string &out, std::string &error)
+{
+    // Inline length-prefixed strings through 20.0.0.5; header string-table
+    // indices from 20.1.0.3 on (all 20.2.0.7 files).
+    if (h.version >= kNifVersionIndexedStrings)
+        return ReadIndexedString(c, h, out, error);
+    return ReadSizedString(c, out, 1024u, error);
+}
+
+bool SkipObjectNetPrefix(Cursor &c, const Header &h, std::string &error, std::string *outName = nullptr)
+{
+    std::string name;
+    if (!ReadNifString(c, h, name, error))
+        return false;
+    if (outName != nullptr)
+        *outName = name;
+    const uint32_t extraCount = c.U32();
+    if (!c.ok || extraCount > 100000u)
+        return Fail(error, "invalid extra data count");
+    if (!c.Skip(static_cast<size_t>(extraCount) * 4u))
+        return Fail(error, "truncated extra data list");
+    c.I32(); // controller
+    if (!c.ok)
+        return Fail(error, "truncated NiObjectNET");
+    return true;
+}
+
+bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::string &error);
+
 bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error)
 {
     if (data == nullptr)
         return Fail(error, "empty or truncated NIF file");
     if (size >= 4 && std::memcmp(data, "NNIF", 4) == 0)
-        return Fail(error, "custom NNIF container rejected: only real Gamebryo 20.2.0.7 and NetImmerse 4.0.0.2 NIF files are supported");
+        return Fail(error, "custom NNIF container rejected: only real Gamebryo 20.0.0.x/20.2.0.7 and NetImmerse 4.0.0.2 NIF files are supported");
     if (size < 16)
         return Fail(error, "empty or truncated NIF file");
     if (std::memcmp(data, "NetImmerse File Format", 22) == 0)
@@ -155,10 +203,20 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
     if (lineEnd >= size || lineEnd >= 256)
         return Fail(error, "missing Gamebryo version line");
     const std::string line(reinterpret_cast<const char *>(data), lineEnd);
-    if (line.rfind("Gamebryo File Format, Version ", 0) != 0)
+    const std::string linePrefix = "Gamebryo File Format, Version ";
+    if (line.rfind(linePrefix, 0) != 0)
         return Fail(error, "not a Gamebryo NIF (missing 'Gamebryo File Format' header)");
-    if (line.rfind("Gamebryo File Format, Version 20.2.0.7", 0) != 0)
-        return Fail(error, "unsupported Gamebryo version line '" + line + "' (expected 20.2.0.7)");
+    const std::string versionText = line.substr(linePrefix.size());
+    uint32_t expectedVersion = 0;
+    if (versionText == "20.2.0.7")
+        expectedVersion = kNifVersion20207;
+    else if (versionText == "20.0.0.5")
+        expectedVersion = kNifVersion20005;
+    else if (versionText == "20.0.0.4")
+        expectedVersion = kNifVersion20004;
+    else
+        return Fail(error, "unsupported Gamebryo version line '" + line +
+                               "' (expected 20.2.0.7, 20.0.0.5 or 20.0.0.4)");
 
     Cursor c(data, size);
     c.pos = lineEnd + 1;
@@ -169,17 +227,37 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
     h.bsVersion = c.U32();
     if (!c.ok)
         return Fail(error, "truncated NIF header");
-    if (h.version != kNifVersion20207)
+    if (h.version != expectedVersion)
         return Fail(error, "unsupported NIF file version 0x" + std::to_string(h.version));
     if (endian != 1)
         return Fail(error, "big-endian NIF files are unsupported");
-    if (h.userVersion != kNifUserVersionSkyrim)
-        return Fail(error, "unsupported NIF user version " + std::to_string(h.userVersion) +
-                               " (expected 12)");
-    if (h.bsVersion != kNifBsVersionSkyrim && h.bsVersion != kNifBsVersionSkyrimSe)
-        return Fail(error, "unsupported NIF bsVersion " + std::to_string(h.bsVersion) + " (expected 83 or 100)");
     if (h.blockCount == 0 || h.blockCount > kMaxBlocks)
         return Fail(error, "invalid NIF block count " + std::to_string(h.blockCount));
+
+    const bool legacy = h.version < kNifVersionBlockSizeTable;
+    if (legacy) {
+        if (h.bsVersion != kNifBsVersionOblivion)
+            return Fail(error, "unsupported NIF bsVersion " + std::to_string(h.bsVersion) +
+                                   " (expected 11 for 20.0.0.x)");
+        if (h.userVersion != 10u && h.userVersion != 11u)
+            return Fail(error, "unsupported NIF user version " + std::to_string(h.userVersion) +
+                                   " (expected 10 or 11 for 20.0.0.x)");
+    } else {
+        const bool supported = (h.bsVersion == kNifBsVersionFallout3 && h.userVersion == 11u) ||
+                               ((h.bsVersion == kNifBsVersionSkyrim || h.bsVersion == kNifBsVersionSkyrimSe) &&
+                                h.userVersion == kNifUserVersionSkyrim);
+        if (!supported) {
+            if (h.bsVersion != kNifBsVersionFallout3 && h.bsVersion != kNifBsVersionSkyrim &&
+                h.bsVersion != kNifBsVersionSkyrimSe)
+                return Fail(error, "unsupported NIF bsVersion " + std::to_string(h.bsVersion) +
+                                       " (expected 34, 83 or 100)");
+            if (h.userVersion != 11u && h.userVersion != kNifUserVersionSkyrim)
+                return Fail(error, "unsupported NIF user version " + std::to_string(h.userVersion) +
+                                       " (expected 11 for bsVersion 34, 12 for 83/100)");
+            return Fail(error, "unsupported NIF bsVersion " + std::to_string(h.bsVersion) +
+                                   " for user version " + std::to_string(h.userVersion));
+        }
+    }
 
     // Export info: three length-prefixed NUL-terminated strings.
     for (int i = 0; i < 3; ++i) {
@@ -212,40 +290,68 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
             return Fail(error, "NIF block type index out of range");
     }
 
-    std::vector<uint32_t> blockSizes(h.blockCount);
-    for (uint32_t i = 0; i < h.blockCount; ++i) {
-        blockSizes[i] = c.U32();
-        if (!c.ok)
-            return Fail(error, "truncated NIF block size table");
+    // Per-block size table arrived in 20.2.0.5; earlier containers (Oblivion)
+    // have to be walked sequentially to recover block boundaries.
+    std::vector<uint32_t> blockSizes;
+    if (!legacy) {
+        blockSizes.resize(h.blockCount);
+        for (uint32_t i = 0; i < h.blockCount; ++i) {
+            blockSizes[i] = c.U32();
+            if (!c.ok)
+                return Fail(error, "truncated NIF block size table");
+        }
     }
 
-    // String table.
-    const uint32_t stringCount = c.U32();
-    const uint32_t maxStringLen = c.U32();
-    if (!c.ok || stringCount > kMaxStrings || maxStringLen > kMaxStringLen)
-        return Fail(error, "invalid NIF string table header");
-    h.strings.reserve(stringCount);
-    for (uint32_t i = 0; i < stringCount; ++i) {
-        std::string s;
-        if (!ReadSizedString(c, s, kMaxStringLen, error))
-            return false;
-        h.strings.push_back(std::move(s));
+    // Header string table arrived in 20.1.0.1. Pre-20.1 containers use inline
+    // length-prefixed strings everywhere.
+    h.strings.clear();
+    if (h.version >= kNifVersionStringTable) {
+        const uint32_t stringCount = c.U32();
+        const uint32_t maxStringLen = c.U32();
+        if (!c.ok || stringCount > kMaxStrings || maxStringLen > kMaxStringLen)
+            return Fail(error, "invalid NIF string table header");
+        h.strings.reserve(stringCount);
+        for (uint32_t i = 0; i < stringCount; ++i) {
+            std::string s;
+            if (!ReadSizedString(c, s, kMaxStringLen, error))
+                return false;
+            h.strings.push_back(std::move(s));
+        }
     }
 
     const uint32_t numGroups = c.U32();
     if (!c.ok)
         return Fail(error, "truncated NIF groups field");
-    if (numGroups != 0)
-        return Fail(error, "NIF block groups are unsupported (" + std::to_string(numGroups) + ")");
+    if (numGroups > 10000u)
+        return Fail(error, "invalid NIF group count " + std::to_string(numGroups));
+    if (!c.Skip(size_t(numGroups) * 4u))
+        return Fail(error, "truncated NIF group id table");
 
     // Block payloads.
+    h.blocks.clear();
     h.blocks.reserve(h.blockCount);
-    for (uint32_t i = 0; i < h.blockCount; ++i) {
-        const uint32_t sz = blockSizes[i];
-        if (!c.Has(sz))
-            return Fail(error, "truncated NIF block payload " + std::to_string(i));
-        h.blocks.push_back(Block{blockTypes[typeIndices[i]], c.data + c.pos, sz});
-        c.pos += sz;
+    if (!legacy) {
+        for (uint32_t i = 0; i < h.blockCount; ++i) {
+            const uint32_t sz = blockSizes[i];
+            if (!c.Has(sz))
+                return Fail(error, "truncated NIF block payload " + std::to_string(i));
+            h.blocks.push_back(Block{blockTypes[typeIndices[i]], c.data + c.pos, sz});
+            c.pos += sz;
+        }
+    } else {
+        for (uint32_t i = 0; i < h.blockCount; ++i) {
+            const std::string &type = blockTypes[typeIndices[i]];
+            const size_t start = c.pos;
+            Cursor walk = c;
+            if (!WalkLegacyBlock(walk, h, type, error)) {
+                const std::string detail = error.empty() ? ("unsupported NIF block '" + type + "'") : error;
+                return Fail(error, "NIF block " + std::to_string(i) + " (" + type + "): " + detail);
+            }
+            if (!walk.ok || walk.pos < start)
+                return Fail(error, "truncated NIF block payload " + std::to_string(i));
+            h.blocks.push_back(Block{type, c.data + start, walk.pos - start});
+            c.pos = walk.pos;
+        }
     }
 
     // Footer roots.
@@ -362,7 +468,7 @@ bool IsNifSseShapeType(const std::string &type)
 
 bool IsNifShapeType(const std::string &type)
 {
-    return type == "NiTriShape" || type == "BSLODTriShape" || IsNifSseShapeType(type);
+    return type == "NiTriShape" || type == "NiTriStrips" || type == "BSLODTriShape" || IsNifSseShapeType(type);
 }
 
 struct NodeHeader {
@@ -371,6 +477,7 @@ struct NodeHeader {
     float translation[3] = {0, 0, 0};
     float rotation[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     float scale = 1.0f;
+    std::vector<int32_t> properties; // NiAVObject property list (bsVersion <= 34)
     int32_t collisionObject = -1;
     bool alphaTest = true;
     float alphaThreshold = 0.33f;
@@ -378,26 +485,28 @@ struct NodeHeader {
 
 bool ReadObjectPrefix(Cursor &c, const Header &h, NodeHeader &out, std::string &error)
 {
-    uint32_t nameIndex = c.U32();
-    if (!c.ok)
-        return Fail(error, "truncated object name");
-    if (nameIndex != 0xffffffffu) {
-        if (nameIndex >= h.strings.size())
-            return Fail(error, "object name string index out of range");
-        out.name = h.strings[nameIndex];
-    }
-    const uint32_t extraCount = c.U32();
-    if (!c.ok || extraCount > 100000u)
-        return Fail(error, "invalid extra data count");
-    if (!c.Skip(static_cast<size_t>(extraCount) * 4u))
-        return Fail(error, "truncated extra data list");
-    c.I32(); // controller
-    out.flags = c.U32();
+    if (!SkipObjectNetPrefix(c, h, error, &out.name))
+        return false;
+    if (h.bsVersion > 26u)
+        out.flags = c.U32();
+    else if (h.version >= 0x03000000u)
+        out.flags = c.U16();
+    else
+        return Fail(error, "unsupported NiAVObject flags layout");
     for (float &v : out.translation)
         v = c.F32();
     for (float &v : out.rotation)
         v = c.F32();
     out.scale = c.F32();
+    out.properties.clear();
+    if (h.bsVersion <= 34u) {
+        const uint32_t propertyCount = c.U32();
+        if (!c.ok || propertyCount > 100000u)
+            return Fail(error, "invalid NiAVObject property count");
+        out.properties.reserve(propertyCount);
+        for (uint32_t i = 0; i < propertyCount; ++i)
+            out.properties.push_back(c.I32());
+    }
     out.collisionObject = c.I32();
     if (!c.ok)
         return Fail(error, "truncated NiAVObject base fields");
@@ -440,86 +549,102 @@ struct ParsedShapeData {
     std::vector<std::array<float, 4>> skinWeights;
 };
 
-bool ParseTriShapeData(const Block &block, ParsedShapeData &out, std::string &error)
+bool ParseGeometryChannels(Cursor &c, const Header &h, ParsedShapeData &out, uint32_t &numVerticesOut,
+                           std::string &error)
 {
-    Cursor c(block.data, block.size);
-    c.I32(); // group id
+    if (h.version >= kNifVersionGeometryGroupId)
+        c.I32(); // group id
     const uint16_t numVertices = c.U16();
-    c.U8(); // keep flags
-    c.U8(); // compress flags
+    if (h.version >= kNifVersionFlagsBytes) {
+        c.U8(); // keep flags
+        c.U8(); // compress flags
+    }
     const uint8_t hasVertices = c.U8();
     if (!c.ok)
-        return Fail(error, "truncated NiTriShapeData header");
+        return Fail(error, "truncated NiGeometryData header");
     if (numVertices > kMaxVertices)
-        return Fail(error, "NiTriShapeData vertex count out of range");
+        return Fail(error, "NiGeometryData vertex count out of range");
     if (hasVertices != 1)
-        return Fail(error, "NiTriShapeData has no stored vertices (compressed/flags variant unsupported)");
+        return Fail(error, "NiGeometryData has no stored vertices (compressed/flags variant unsupported)");
 
     out.vertexCount = numVertices;
+    numVerticesOut = numVertices;
     out.positions.resize(size_t(numVertices) * 3u);
     for (float &v : out.positions) {
         v = c.F32();
         if (!c.ok)
-            return Fail(error, "truncated NiTriShapeData vertices");
+            return Fail(error, "truncated NiGeometryData vertices");
         if (!Finite(v))
-            return Fail(error, "non-finite NiTriShapeData vertex");
+            return Fail(error, "non-finite NiGeometryData vertex");
     }
 
-    const uint16_t bsDataFlags = c.U16();
-    c.U32(); // material crc
+    uint16_t dataFlags = 0;
+    uint32_t uvSetCount = 0;
+    if (h.version == kNifVersion20207 && h.bsVersion > 0u) {
+        dataFlags = c.U16(); // BSGeometryDataFlags
+        if (h.bsVersion > kNifBsVersionFallout3)
+            c.U32(); // material crc (Skyrim/SSE; absent in FO3/FNV)
+        uvSetCount = dataFlags & 1u;
+    } else if (h.version >= kNifVersionConsistencyFlags) {
+        dataFlags = c.U16(); // NiGeometryDataFlags
+        uvSetCount = dataFlags & 0x3fu;
+    }
+    if (!c.ok)
+        return Fail(error, "truncated NiGeometryData flags");
+    if (uvSetCount > 8u)
+        return Fail(error, "NiGeometryData UV set count out of range");
+    const bool hasTangentsBit = (dataFlags & 0x1000u) != 0;
+
     const uint8_t hasNormals = c.U8();
     if (!c.ok)
-        return Fail(error, "truncated NiTriShapeData normals flag");
+        return Fail(error, "truncated NiGeometryData normals flag");
     out.normals.assign(size_t(numVertices) * 3u, 0.0f);
     if (hasNormals == 1) {
         for (float &v : out.normals) {
             v = c.F32();
             if (!c.ok)
-                return Fail(error, "truncated NiTriShapeData normals");
+                return Fail(error, "truncated NiGeometryData normals");
             if (!Finite(v))
-                return Fail(error, "non-finite NiTriShapeData normal");
+                return Fail(error, "non-finite NiGeometryData normal");
         }
     } else if (hasNormals != 0) {
-        return Fail(error, "packed NiTriShapeData normals are unsupported");
+        return Fail(error, "packed NiGeometryData normals are unsupported");
     }
-    if (hasNormals == 1 && (bsDataFlags & 0x1000u) != 0) {
+    if (hasNormals == 1 && hasTangentsBit) {
         // Tangents + bitangents: two Vector3 arrays of numVertices.
         if (!c.Skip(size_t(numVertices) * 24u))
-            return Fail(error, "truncated NiTriShapeData tangents");
+            return Fail(error, "truncated NiGeometryData tangents");
     }
 
     // Bounding sphere: center + radius.
     if (!c.Skip(16))
-        return Fail(error, "truncated NiTriShapeData bounds");
+        return Fail(error, "truncated NiGeometryData bounds");
 
     const uint8_t hasColors = c.U8();
     if (!c.ok)
-        return Fail(error, "truncated NiTriShapeData colors flag");
+        return Fail(error, "truncated NiGeometryData colors flag");
     out.colors.assign(size_t(numVertices) * 4u, 1.0f);
     if (hasColors == 1) {
         for (float &v : out.colors) {
             v = c.F32();
             if (!c.ok)
-                return Fail(error, "truncated NiTriShapeData colors");
+                return Fail(error, "truncated NiGeometryData colors");
             if (!Finite(v))
-                return Fail(error, "non-finite NiTriShapeData color");
+                return Fail(error, "non-finite NiGeometryData color");
         }
-    } else if (hasColors == 0) {
-        // Default opaque white.
-    } else {
-        return Fail(error, "packed NiTriShapeData colors are unsupported");
+    } else if (hasColors != 0) {
+        return Fail(error, "packed NiGeometryData colors are unsupported");
     }
 
-    const uint32_t uvSetCount = bsDataFlags & 1u;
     out.uvs.assign(size_t(numVertices) * 2u, 0.0f);
     for (uint32_t set = 0; set < uvSetCount; ++set) {
         for (uint32_t i = 0; i < numVertices; ++i) {
             const float u = c.F32();
             const float v = c.F32();
             if (!c.ok)
-                return Fail(error, "truncated NiTriShapeData UVs");
+                return Fail(error, "truncated NiGeometryData UVs");
             if (!Finite(u) || !Finite(v))
-                return Fail(error, "non-finite NiTriShapeData UV");
+                return Fail(error, "non-finite NiGeometryData UV");
             if (set == 0) {
                 out.uvs[size_t(i) * 2u] = u;
                 out.uvs[size_t(i) * 2u + 1u] = v;
@@ -527,17 +652,33 @@ bool ParseTriShapeData(const Block &block, ParsedShapeData &out, std::string &er
         }
     }
 
-    c.U16(); // consistency flags
-    c.I32(); // additional data ref
+    if (h.version >= kNifVersionConsistencyFlags)
+        c.U16(); // consistency flags
+    if (h.version >= kNifVersionAdditionalData)
+        c.I32(); // additional data ref
+    if (!c.ok)
+        return Fail(error, "truncated NiGeometryData tail");
+    return true;
+}
+
+bool ParseTriShapeDataFromCursor(Cursor &c, const Header &h, ParsedShapeData &out, std::string &error)
+{
+    uint32_t numVertices = 0;
+    if (!ParseGeometryChannels(c, h, out, numVertices, error))
+        return false;
     const uint16_t numTriangles = c.U16();
     const uint32_t numTrianglePoints = c.U32();
-    const uint8_t hasTriangles = c.U8();
+    uint8_t hasTriangles = 1;
+    if (h.version >= kNifVersionTriShapeHasTriangles)
+        hasTriangles = c.U8();
     if (!c.ok)
         return Fail(error, "truncated NiTriShapeData triangle header");
     if (numTriangles > kMaxTriangles)
         return Fail(error, "NiTriShapeData triangle count out of range");
     if (numTrianglePoints != uint32_t(numTriangles) * 3u)
         return Fail(error, "NiTriShapeData triangle point count mismatch");
+    if (hasTriangles > 1)
+        return Fail(error, "invalid NiTriShapeData has_triangles flag");
     out.triangleCount = numTriangles;
     out.indices.reserve(size_t(numTriangles) * 3u);
     if (hasTriangles == 1) {
@@ -552,12 +693,86 @@ bool ParseTriShapeData(const Block &block, ParsedShapeData &out, std::string &er
             }
         }
     }
-    const uint16_t matchGroups = c.U16();
-    if (!c.ok)
-        return Fail(error, "truncated NiTriShapeData match groups");
-    if (matchGroups != 0)
-        return Fail(error, "NiTriShapeData match groups are unsupported");
+    if (h.version >= kNifVersionTriShapeMatchGroups) {
+        const uint16_t matchGroups = c.U16();
+        if (!c.ok)
+            return Fail(error, "truncated NiTriShapeData match groups");
+        for (uint16_t g = 0; g < matchGroups; ++g) {
+            const uint16_t count = c.U16();
+            if (!c.ok || !c.Skip(size_t(count) * 2u))
+                return Fail(error, "truncated NiTriShapeData match group");
+        }
+    }
     return true;
+}
+
+bool ParseTriStripsDataFromCursor(Cursor &c, const Header &h, ParsedShapeData &out, std::string &error)
+{
+    uint32_t numVertices = 0;
+    if (!ParseGeometryChannels(c, h, out, numVertices, error))
+        return false;
+    c.U16(); // declared triangle count (recomputed from the strips)
+    const uint16_t numStrips = c.U16();
+    if (!c.ok)
+        return Fail(error, "truncated NiTriStripsData header");
+    if (numStrips > 100000u)
+        return Fail(error, "NiTriStripsData strip count out of range");
+    std::vector<uint16_t> lengths(numStrips);
+    for (uint16_t &len : lengths) {
+        len = c.U16();
+        if (!c.ok)
+            return Fail(error, "truncated NiTriStripsData strip lengths");
+    }
+    uint8_t hasPoints = 1;
+    if (h.version >= kNifVersionTriStripsPoints)
+        hasPoints = c.U8();
+    if (!c.ok || hasPoints > 1)
+        return Fail(error, "invalid NiTriStripsData points flag");
+    out.indices.clear();
+    uint32_t triangles = 0;
+    if (hasPoints == 1) {
+        for (uint16_t len : lengths) {
+            if (len < 3) {
+                if (!c.Skip(size_t(len) * 2u))
+                    return Fail(error, "truncated NiTriStripsData points");
+                continue;
+            }
+            std::vector<uint16_t> strip(len);
+            for (uint16_t &idx : strip) {
+                idx = c.U16();
+                if (!c.ok)
+                    return Fail(error, "truncated NiTriStripsData points");
+                if (idx >= numVertices)
+                    return Fail(error, "NiTriStripsData index out of range");
+            }
+            for (size_t i = 0; i + 2 < strip.size(); ++i) {
+                const uint16_t a = strip[i];
+                const uint16_t b = strip[i + 1];
+                const uint16_t d = strip[i + 2];
+                if (a == b || b == d || a == d)
+                    continue;
+                const bool odd = (i & 1u) != 0u;
+                out.indices.push_back(a);
+                out.indices.push_back(odd ? d : b);
+                out.indices.push_back(odd ? b : d);
+                ++triangles;
+            }
+        }
+    }
+    out.triangleCount = triangles;
+    return true;
+}
+
+bool ParseTriShapeData(const Block &block, const Header &h, ParsedShapeData &out, std::string &error)
+{
+    Cursor c(block.data, block.size);
+    return ParseTriShapeDataFromCursor(c, h, out, error);
+}
+
+bool ParseTriStripsData(const Block &block, const Header &h, ParsedShapeData &out, std::string &error)
+{
+    Cursor c(block.data, block.size);
+    return ParseTriStripsDataFromCursor(c, h, out, error);
 }
 
 bool ParseShaderTexturePath(const Header &h, int32_t shaderRef, std::string &outTexture, std::string &error)
@@ -1449,6 +1664,485 @@ bool ParseSseSkinPartition(BuildContext &ctx, int32_t skinRef, ParsedShapeData &
     return true;
 }
 
+bool SkipMaterialData(Cursor &c, const Header &h, int32_t &shaderRef, int32_t &alphaRef, std::string &error)
+{
+    shaderRef = -1;
+    alphaRef = -1;
+    if (h.version >= kNifVersionMaterialList) {
+        const uint32_t numMaterials = c.U32();
+        if (!c.ok || numMaterials > 1024u)
+            return Fail(error, "invalid NiGeometry material count");
+        if (!c.Skip(size_t(numMaterials) * 4u)) // material name string indices
+            return Fail(error, "truncated NiGeometry material names");
+        if (!c.Skip(size_t(numMaterials) * 4u)) // material extra data
+            return Fail(error, "truncated NiGeometry material extra data");
+        c.I32(); // active material
+        if (h.version >= kNifVersionMaterialListUpdate)
+            c.U8(); // material needs update
+    } else if (h.version >= kNifVersionConsistencyFlags && h.version <= kNifVersionLegacyMaterialDataEnd) {
+        const uint8_t hasShader = c.U8();
+        if (!c.ok)
+            return Fail(error, "truncated NiGeometry MaterialData");
+        if (hasShader) {
+            std::string shaderName;
+            if (!ReadNifString(c, h, shaderName, error))
+                return false;
+            c.U32(); // shader extra data
+        }
+    }
+    if (h.bsVersion > kNifBsVersionFallout3) {
+        shaderRef = c.I32();
+        alphaRef = c.I32();
+    }
+    if (!c.ok)
+        return Fail(error, "truncated NiGeometry header");
+    return true;
+}
+
+bool ReadGeometryHeaderAfterPrefix(Cursor &c, const Header &h, int32_t &dataRef, int32_t &skinRef, int32_t &shaderRef,
+                                   int32_t &alphaRef, std::string &error)
+{
+    dataRef = c.I32();
+    skinRef = c.I32();
+    if (!c.ok)
+        return Fail(error, "truncated NiGeometry data/skin reference");
+    return SkipMaterialData(c, h, shaderRef, alphaRef, error);
+}
+
+bool WalkTexDesc(Cursor &c, const Header &h, int32_t *sourceRefOut, std::string &error)
+{
+    const int32_t source = c.I32();
+    if (sourceRefOut != nullptr)
+        *sourceRefOut = source;
+    if (h.version <= kNifVersion20005) {
+        c.U32(); // clamp mode
+        c.U32(); // filter mode
+    }
+    if (h.version >= kNifVersionLegacyMaterialDataEnd)
+        c.U32(); // packed TexturingMapFlags
+    if (h.version >= 335872004u)
+        c.U16(); // max anisotropy
+    if (h.version <= kNifVersion20005)
+        c.U32(); // UV set
+    if (h.version <= 168034305u) {
+        c.U16(); // PS2 L
+        c.U16(); // PS2 K
+    }
+    if (h.version <= 67174412u)
+        c.U16(); // unknown short
+    if (h.version >= kNifVersionFlagsBytes) {
+        const uint8_t hasTransform = c.U8();
+        if (!c.ok)
+            return Fail(error, "truncated NiTexturingProperty TexDesc");
+        if (hasTransform && !c.Skip(32)) // translation, scale, rotation, method, center
+            return Fail(error, "truncated NiTexturingProperty texture transform");
+    }
+    if (!c.ok)
+        return Fail(error, "truncated NiTexturingProperty TexDesc");
+    return true;
+}
+
+bool WalkNiTexturingProperty(Cursor &c, const Header &h, std::string &error, int32_t *baseSourceRefOut = nullptr)
+{
+    if (baseSourceRefOut != nullptr)
+        *baseSourceRefOut = -1;
+    if (!SkipObjectNetPrefix(c, h, error))
+        return false;
+    if (h.version <= 167772418u)
+        c.U16(); // legacy flags
+    else if (h.version >= 335609858u)
+        c.U16(); // TexturingFlags bitfield
+    if (h.version >= 50528269u && h.version <= 335609857u)
+        c.U32(); // apply mode
+    const uint32_t textureCount = c.U32();
+    if (!c.ok || textureCount > 64u)
+        return Fail(error, "invalid NiTexturingProperty texture count");
+    for (uint32_t i = 0; i < textureCount; ++i) {
+        const uint8_t present = c.U8();
+        if (!c.ok)
+            return Fail(error, "truncated NiTexturingProperty slot");
+        if (!present)
+            continue;
+        int32_t sourceRef = -1;
+        if (!WalkTexDesc(c, h, &sourceRef, error))
+            return false;
+        if (i == 0 && sourceRef >= 0 && baseSourceRefOut != nullptr)
+            *baseSourceRefOut = sourceRef;
+        if (i == 5) {
+            if (!c.Skip(24)) // luma scale/offset + matrix22
+                return Fail(error, "truncated NiTexturingProperty bump fields");
+        } else if (h.version >= 335675397u && i == 7) {
+            c.F32(); // parallax offset
+        }
+        if (!c.ok)
+            return Fail(error, "truncated NiTexturingProperty slot");
+    }
+    if (h.version >= kNifVersionConsistencyFlags) {
+        const uint32_t numShaderTextures = c.U32();
+        if (!c.ok || numShaderTextures > 1000u)
+            return Fail(error, "invalid NiTexturingProperty shader texture count");
+        for (uint32_t i = 0; i < numShaderTextures; ++i) {
+            const uint8_t hasMap = c.U8();
+            if (!c.ok)
+                return Fail(error, "truncated NiTexturingProperty shader texture");
+            if (hasMap) {
+                if (!WalkTexDesc(c, h, nullptr, error))
+                    return false;
+                c.U32(); // map id
+                if (!c.ok)
+                    return Fail(error, "truncated NiTexturingProperty shader texture map");
+            }
+        }
+    }
+    return true;
+}
+
+bool WalkNiSourceTexture(Cursor &c, const Header &h, std::string &error, std::string *fileNameOut = nullptr)
+{
+    if (fileNameOut != nullptr)
+        fileNameOut->clear();
+    if (!SkipObjectNetPrefix(c, h, error))
+        return false;
+    const uint8_t useExternal = c.U8();
+    if (!c.ok)
+        return Fail(error, "truncated NiSourceTexture");
+    if (h.version <= 167772419u && useExternal == 0)
+        c.U8(); // use internal
+    std::string fileName;
+    if (!ReadNifString(c, h, fileName, error))
+        return false;
+    const size_t nul = fileName.find('\0');
+    if (nul != std::string::npos)
+        fileName.resize(nul);
+    bool hasPixelDataRef = false;
+    if (h.version >= 167837696u && useExternal == 1)
+        hasPixelDataRef = true;
+    if (h.version >= 167772420u && useExternal == 0)
+        hasPixelDataRef = true;
+    if (hasPixelDataRef)
+        c.I32(); // pixel data ref
+    if (!c.Skip(12)) // format prefs (3 enums)
+        return Fail(error, "truncated NiSourceTexture format prefs");
+    c.U8(); // is static
+    if (h.version >= 167837799u)
+        c.U8(); // direct render
+    if (h.version >= 335675396u)
+        c.U8(); // persist render data
+    if (!c.ok)
+        return Fail(error, "truncated NiSourceTexture");
+    if (fileNameOut != nullptr)
+        *fileNameOut = fileName;
+    return true;
+}
+
+bool WalkNiAlphaProperty(Cursor &c, const Header &h, std::string &error, uint16_t *flagsOut = nullptr,
+                         uint8_t *thresholdOut = nullptr)
+{
+    if (!SkipObjectNetPrefix(c, h, error))
+        return false;
+    const uint16_t flags = c.U16();
+    const uint8_t threshold = c.U8();
+    if (flagsOut != nullptr)
+        *flagsOut = flags;
+    if (thresholdOut != nullptr)
+        *thresholdOut = threshold;
+    if (h.version <= 33751040u) {
+        c.U16();
+        c.U32();
+    } else if (h.version >= 335741185u && h.version <= 335741186u) {
+        c.U16();
+    }
+    if (!c.ok)
+        return Fail(error, "truncated NiAlphaProperty");
+    return true;
+}
+
+bool WalkBsShaderPPLightingProperty(Cursor &c, const Header &h, std::string &error, int32_t *textureSetRefOut = nullptr)
+{
+    if (textureSetRefOut != nullptr)
+        *textureSetRefOut = -1;
+    if (!SkipObjectNetPrefix(c, h, error))
+        return false;
+    if (h.bsVersion <= kNifBsVersionFallout3) {
+        c.U16(); // NiShadeProperty flags
+        c.U32(); // BSShaderType
+        c.U32(); // BSShaderFlags
+        c.U32(); // BSShaderFlags2
+        c.F32(); // environment map scale
+        c.U32(); // texture clamp mode
+    }
+    const int32_t textureSet = c.I32();
+    if (h.bsVersion > 14u) {
+        c.F32(); // refraction strength
+        c.I32(); // refraction fire period
+    }
+    if (h.bsVersion > 24u) {
+        c.F32(); // parallax max passes
+        c.F32(); // parallax scale
+    }
+    if (h.bsVersion > 34u)
+        c.Skip(16); // emissive color
+    if (!c.ok)
+        return Fail(error, "truncated BSShaderPPLightingProperty");
+    if (textureSetRefOut != nullptr)
+        *textureSetRefOut = textureSet;
+    return true;
+}
+
+bool WalkBsShaderTextureSet(Cursor &c, std::string &firstTexture, std::string &error)
+{
+    firstTexture.clear();
+    const uint32_t numTextures = c.U32();
+    if (!c.ok || numTextures > 64u)
+        return Fail(error, "invalid BSShaderTextureSet texture count");
+    for (uint32_t i = 0; i < numTextures; ++i) {
+        std::string slot;
+        if (!ReadSizedString(c, slot, 1024u, error))
+            return false;
+        const size_t nul = slot.find('\0');
+        if (nul != std::string::npos)
+            slot.resize(nul);
+        if (i == 0)
+            firstTexture = slot;
+    }
+    return true;
+}
+
+bool ResolveLegacyShapeAppearance(const Header &h, NodeHeader &shape, std::string &diffuse, std::string &error)
+{
+    for (int32_t ref : shape.properties) {
+        if (ref < 0)
+            continue;
+        if (static_cast<size_t>(ref) >= h.blocks.size())
+            return Fail(error, "shape property reference out of range");
+        const Block &prop = h.blocks[static_cast<size_t>(ref)];
+        if (prop.type == "BSShaderPPLightingProperty") {
+            Cursor c(prop.data, prop.size);
+            int32_t textureSetRef = -1;
+            if (!WalkBsShaderPPLightingProperty(c, h, error, &textureSetRef))
+                return false;
+            if (textureSetRef < 0)
+                continue;
+            if (static_cast<size_t>(textureSetRef) >= h.blocks.size())
+                return Fail(error, "BSShaderPPLightingProperty texture set reference out of range");
+            const Block &textureSet = h.blocks[static_cast<size_t>(textureSetRef)];
+            if (textureSet.type != "BSShaderTextureSet")
+                return Fail(error, "BSShaderPPLightingProperty references " + textureSet.type +
+                                       " instead of BSShaderTextureSet");
+            Cursor tc(textureSet.data, textureSet.size);
+            std::string first;
+            if (!WalkBsShaderTextureSet(tc, first, error))
+                return false;
+            if (diffuse.empty() && !first.empty())
+                diffuse = first;
+        } else if (prop.type == "NiTexturingProperty") {
+            Cursor c(prop.data, prop.size);
+            int32_t sourceRef = -1;
+            if (!WalkNiTexturingProperty(c, h, error, &sourceRef))
+                return false;
+            if (sourceRef < 0)
+                continue;
+            if (static_cast<size_t>(sourceRef) >= h.blocks.size())
+                return Fail(error, "NiTexturingProperty source texture reference out of range");
+            const Block &texture = h.blocks[static_cast<size_t>(sourceRef)];
+            if (texture.type != "NiSourceTexture")
+                return Fail(error, "NiTexturingProperty references " + texture.type + " instead of NiSourceTexture");
+            Cursor tc(texture.data, texture.size);
+            std::string fileName;
+            if (!WalkNiSourceTexture(tc, h, error, &fileName))
+                return false;
+            if (diffuse.empty() && !fileName.empty())
+                diffuse = fileName;
+        } else if (prop.type == "NiAlphaProperty") {
+            Cursor c(prop.data, prop.size);
+            uint16_t flags = 0;
+            uint8_t threshold = 0;
+            if (!WalkNiAlphaProperty(c, h, error, &flags, &threshold))
+                return false;
+            shape.alphaTest = (flags & 0x0200u) != 0 && ((flags >> 10) & 0x7u) != 0;
+            shape.alphaThreshold = float(threshold) / 255.0f;
+        }
+    }
+    return true;
+}
+
+bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::string &error)
+{
+    if (type == "NiNode" || type == "NiBillboardNode") {
+        NodeHeader node;
+        if (!ReadObjectPrefix(c, h, node, error))
+            return false;
+        const uint32_t numChildren = c.U32();
+        if (!c.ok || numChildren > 100000u || !c.Skip(size_t(numChildren) * 4u))
+            return Fail(error, "truncated NiNode children");
+        const uint32_t numEffects = c.U32();
+        if (!c.ok || numEffects > 100000u || !c.Skip(size_t(numEffects) * 4u))
+            return Fail(error, "truncated NiNode effects");
+        if (type == "NiBillboardNode" && h.version >= kNifVersionFlagsBytes) {
+            if (!c.Skip(2))
+                return Fail(error, "truncated NiBillboardNode");
+        }
+        return true;
+    }
+    if (type == "NiTriShape" || type == "NiTriStrips" || type == "NiGeometry" || type == "BSLODTriShape") {
+        NodeHeader node;
+        if (!ReadObjectPrefix(c, h, node, error))
+            return false;
+        int32_t dataRef = -1, skinRef = -1, shaderRef = -1, alphaRef = -1;
+        return ReadGeometryHeaderAfterPrefix(c, h, dataRef, skinRef, shaderRef, alphaRef, error);
+    }
+    if (type == "NiTriShapeData") {
+        ParsedShapeData data;
+        return ParseTriShapeDataFromCursor(c, h, data, error);
+    }
+    if (type == "NiTriStripsData") {
+        ParsedShapeData data;
+        return ParseTriStripsDataFromCursor(c, h, data, error);
+    }
+    if (type == "NiTexturingProperty")
+        return WalkNiTexturingProperty(c, h, error);
+    if (type == "NiSourceTexture")
+        return WalkNiSourceTexture(c, h, error);
+    if (type == "NiAlphaProperty")
+        return WalkNiAlphaProperty(c, h, error);
+    if (type == "NiMaterialProperty") {
+        if (!SkipObjectNetPrefix(c, h, error))
+            return false;
+        if (h.version >= 50331648u && h.version <= 167772418u)
+            c.U16(); // legacy flags
+        if (h.bsVersion < 26u)
+            c.Skip(24); // ambient + diffuse
+        c.Skip(24);     // specular + emissive
+        c.F32();        // glossiness
+        c.F32();        // alpha
+        if (h.bsVersion > 21u)
+            c.F32(); // emissive multiplier
+        if (!c.ok)
+            return Fail(error, "truncated NiMaterialProperty");
+        return true;
+    }
+    if (type == "NiSpecularProperty" || type == "NiDitherProperty" || type == "NiWireframeProperty") {
+        if (!SkipObjectNetPrefix(c, h, error))
+            return false;
+        c.U16();
+        if (!c.ok)
+            return Fail(error, "truncated " + type);
+        return true;
+    }
+    if (type == "NiShadeProperty") {
+        if (!SkipObjectNetPrefix(c, h, error))
+            return false;
+        if (h.bsVersion <= kNifBsVersionFallout3) {
+            c.U16();
+            if (!c.ok)
+                return Fail(error, "truncated NiShadeProperty");
+        }
+        return true;
+    }
+    if (type == "NiZBufferProperty") {
+        if (!SkipObjectNetPrefix(c, h, error))
+            return false;
+        c.U16(); // flags
+        if (h.version >= 67174412u && h.version <= 335544325u)
+            c.U32(); // test function
+        if (!c.ok)
+            return Fail(error, "truncated NiZBufferProperty");
+        return true;
+    }
+    if (type == "NiVertexColorProperty") {
+        if (!SkipObjectNetPrefix(c, h, error))
+            return false;
+        c.U16(); // flags
+        if (h.version <= 335544325u) {
+            c.U32(); // vertex mode
+            c.U32(); // lighting mode
+        }
+        if (!c.ok)
+            return Fail(error, "truncated NiVertexColorProperty");
+        return true;
+    }
+    if (type == "NiFogProperty") {
+        if (!SkipObjectNetPrefix(c, h, error))
+            return false;
+        if (!c.Skip(2 + 4 + 12)) // flags, depth, color
+            return Fail(error, "truncated NiFogProperty");
+        return true;
+    }
+    if (type == "NiStencilProperty") {
+        if (!SkipObjectNetPrefix(c, h, error))
+            return false;
+        if (h.version >= kNifVersionLegacyMaterialDataEnd) {
+            if (!c.Skip(8)) // flags + stencil ref
+                return Fail(error, "truncated NiStencilProperty");
+        } else {
+            if (h.version <= 167772418u)
+                c.U16(); // legacy flags
+            if (!c.Skip(1 + 28)) // enabled byte + seven action/ref words
+                return Fail(error, "truncated NiStencilProperty");
+        }
+        return true;
+    }
+    if (type == "NiStringExtraData") {
+        std::string name, data;
+        if (!ReadNifString(c, h, name, error) || !ReadNifString(c, h, data, error))
+            return false;
+        return true;
+    }
+    if (type == "NiBinaryExtraData") {
+        std::string name;
+        if (!ReadNifString(c, h, name, error))
+            return false;
+        const uint32_t len = c.U32();
+        if (!c.ok || len > 64u * 1024u * 1024u || !c.Skip(len))
+            return Fail(error, "truncated NiBinaryExtraData");
+        return true;
+    }
+    if (type == "NiIntegerExtraData" || type == "NiFloatExtraData") {
+        std::string name;
+        if (!ReadNifString(c, h, name, error))
+            return false;
+        if (!c.Skip(4))
+            return Fail(error, "truncated " + type);
+        return true;
+    }
+    if (type == "NiBooleanExtraData") {
+        std::string name;
+        if (!ReadNifString(c, h, name, error))
+            return false;
+        if (!c.Skip(1))
+            return Fail(error, "truncated NiBooleanExtraData");
+        return true;
+    }
+    if (type == "NiExtraData") {
+        std::string name;
+        return ReadNifString(c, h, name, error);
+    }
+    if (type == "BSXFlags") {
+        std::string name;
+        if (!ReadNifString(c, h, name, error))
+            return false;
+        if (!c.Skip(4))
+            return Fail(error, "truncated BSXFlags");
+        return true;
+    }
+    if (type == "NiTextKeyExtraData") {
+        std::string name;
+        if (!ReadNifString(c, h, name, error))
+            return false;
+        const uint32_t count = c.U32();
+        if (!c.ok || count > 100000u)
+            return Fail(error, "invalid NiTextKeyExtraData count");
+        for (uint32_t i = 0; i < count; ++i) {
+            c.F32(); // time
+            std::string text;
+            if (!ReadNifString(c, h, text, error))
+                return false;
+        }
+        return true;
+    }
+    return Fail(error, "unsupported legacy NIF block type '" + type + "'");
+}
+
 bool ParseAlphaProperty(const Header &h, int32_t alphaRef, bool &hasAlpha, uint16_t &flags, uint8_t &threshold,
                         std::string &error)
 {
@@ -1466,23 +2160,13 @@ bool ParseAlphaProperty(const Header &h, int32_t alphaRef, bool &hasAlpha, uint1
         return Fail(error, "shape references " + block.type + " instead of NiAlphaProperty");
     }
     Cursor c(block.data, block.size);
-    c.I32(); // name
-    const uint32_t extraCount = c.U32();
-    if (!c.ok || extraCount > 100000u) {
+    if (!SkipObjectNetPrefix(c, h, error)) {
         if (h.bsVersion >= kNifBsVersionSkyrimSe) {
             error.clear();
             return true;
         }
-        return Fail(error, "invalid NiAlphaProperty extra data count");
+        return false;
     }
-    if (!c.Skip(size_t(extraCount) * 4u)) {
-        if (h.bsVersion >= kNifBsVersionSkyrimSe) {
-            error.clear();
-            return true;
-        }
-        return Fail(error, "truncated NiAlphaProperty extra data");
-    }
-    c.I32(); // controller
     flags = c.U16();
     threshold = c.U8();
     if (!c.ok) {
@@ -1647,32 +2331,21 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
         return true;
     }
 
-    if (block.type == "NiTriShape" || block.type == "BSLODTriShape") {
+    if (block.type == "NiTriShape" || block.type == "NiTriStrips" || block.type == "BSLODTriShape") {
         ctx.state[blockIndex] = 1;
         Cursor c(block.data, block.size);
         NodeHeader shape;
         if (!ReadObjectPrefix(c, ctx.h, shape, error))
             return false;
-        const int32_t dataRef = c.I32();
-        c.I32(); // skin instance
-        const uint32_t numMaterials = c.U32();
-        if (!c.ok || numMaterials > 1024u)
-            return Fail(error, "invalid NiTriShape material count");
-        if (!c.Skip(size_t(numMaterials) * 4u)) // material name string indices
-            return Fail(error, "truncated NiTriShape material names");
-        if (!c.Skip(size_t(numMaterials) * 4u)) // material extra data
-            return Fail(error, "truncated NiTriShape material extra data");
-        c.I32(); // active material
-        c.U8();  // material needs update
-        const int32_t shaderRef = c.I32();
-        const int32_t alphaRef = c.I32();
-        if (!c.ok)
-            return Fail(error, "truncated NiTriShape");
+        int32_t dataRef = -1, skinRef = -1, shaderRef = -1, alphaRef = -1;
+        if (!ReadGeometryHeaderAfterPrefix(c, ctx.h, dataRef, skinRef, shaderRef, alphaRef, error))
+            return Fail(error, block.type + " '" + shape.name + "': " + error);
+        (void)skinRef;
         if (shape.collisionObject >= 0 && ctx.collisionRef < 0) {
             ctx.collisionRef = shape.collisionObject;
             ctx.collisionXform = MulXform(parent, LocalXform(shape));
         }
-        {
+        if (ctx.h.bsVersion > kNifBsVersionFallout3) {
             bool hasAlpha = false;
             uint16_t alphaFlags = 0;
             uint8_t alphaThreshold = 0;
@@ -1682,18 +2355,30 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
             shape.alphaThreshold = float(alphaThreshold) / 255.0f;
         }
         if (dataRef < 0 || static_cast<size_t>(dataRef) >= ctx.h.blocks.size())
-            return Fail(error, "NiTriShape data reference out of range");
+            return Fail(error, block.type + " data reference out of range");
         const Block &dataBlock = ctx.h.blocks[static_cast<size_t>(dataRef)];
-        if (dataBlock.type != "NiTriShapeData")
-            return Fail(error, "NiTriShape references " + dataBlock.type + " instead of NiTriShapeData");
+        const bool strips = block.type == "NiTriStrips";
+        const char *expectedType = strips ? "NiTriStripsData" : "NiTriShapeData";
+        if (dataBlock.type != expectedType)
+            return Fail(error, block.type + " references " + dataBlock.type + " instead of " + expectedType);
 
         ParsedShapeData data;
-        if (!ParseTriShapeData(dataBlock, data, error))
-            return Fail(error, "NiTriShape '" + shape.name + "': " + error);
+        if (strips) {
+            if (!ParseTriStripsData(dataBlock, ctx.h, data, error))
+                return Fail(error, block.type + " '" + shape.name + "': " + error);
+        } else {
+            if (!ParseTriShapeData(dataBlock, ctx.h, data, error))
+                return Fail(error, block.type + " '" + shape.name + "': " + error);
+        }
 
         std::string diffuse;
-        if (!ParseShaderTexturePath(ctx.h, shaderRef, diffuse, error))
-            return Fail(error, "NiTriShape '" + shape.name + "': " + error);
+        if (ctx.h.bsVersion > kNifBsVersionFallout3) {
+            if (!ParseShaderTexturePath(ctx.h, shaderRef, diffuse, error))
+                return Fail(error, block.type + " '" + shape.name + "': " + error);
+        } else {
+            if (!ResolveLegacyShapeAppearance(ctx.h, shape, diffuse, error))
+                return Fail(error, block.type + " '" + shape.name + "': " + error);
+        }
 
         if (!AppendParsedShape(ctx, shape, data, diffuse, parent, error))
             return false;
@@ -1711,8 +2396,6 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
 }
 
 // ---- NetImmerse 4.0.0.2 (Morrowind) NIF parsing --------------------------------
-
-constexpr uint32_t kNifVersion4002 = 0x04000002u;
 
 bool SkipImmBoundingVolume(Cursor &c, int depth, std::string &error)
 {

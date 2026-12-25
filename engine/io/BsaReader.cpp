@@ -165,10 +165,12 @@ bool LoadV104(Source &source, uint32_t &version, std::vector<BsaReader::Entry> &
     if (!source.ReadAt(0, header, sizeof(header), error))
         return false;
     if (LeU32(header) != kBsaMagic)
-        return Fail(error, "not a BSA v104/v105 archive");
+        return Fail(error, "not a BSA v103/v104/v105 archive");
     version = LeU32(header + 4);
-    if (version != 104 && version != 105)
-        return Fail(error, "unsupported BSA version " + std::to_string(version));
+    // v103 (Oblivion) shares the 16-byte folder record and inline name tables
+    // with v104; only the compression codec differs (both zlib).
+    if (version != 103 && version != 104 && version != 105)
+        return Fail(error, "unsupported BSA version " + std::to_string(version) + " (expected 103, 104 or 105)");
     const uint32_t folderOffset = LeU32(header + 8);
     const uint32_t flags = LeU32(header + 12);
     const uint32_t folderCount = LeU32(header + 16);
@@ -619,7 +621,7 @@ bool BsaReader::Extract(const std::string &relativePath, std::vector<uint8_t> &o
         out = std::move(decoded);
         return true;
     }
-    if (mFormat == 104) {
+    if (mFormat == 104 || mFormat == 103) {
         std::vector<uint8_t> decoded(expected > 0 ? expected : 1u);
         uLongf destination = expected;
         const int result = uncompress(reinterpret_cast<Bytef *>(decoded.data()), &destination,

@@ -2634,7 +2634,7 @@ bool GameSession::Impl::BuildNavMesh(std::string *error)
     std::vector<Vec3> vertices;
     std::vector<uint32_t> indices;
     bool hasCollisionBackedSource = false;
-    if (world->esm.format == EsmPlugin::Tes4Tes5) {
+    if (EsmPlugin::IsTes4Family(world->esm.format)) {
         for (const GameInstance &inst : world->cell.instances) {
             if (!world->cell.exterior && !world->IsInActiveCell(inst))
                 continue;
@@ -2820,7 +2820,7 @@ bool GameSession::Impl::InitNpcs(std::string *error)
                     }
                 }
             }
-            if (base->type == "NPC_" && world->esm.format == EsmPlugin::Tes4Tes5 &&
+            if (base->type == "NPC_" && EsmPlugin::IsTes4Family(world->esm.format) &&
                 base->skyrimNpc.present) {
                 LoadSkyrimNpcPackages(*base, entry.skyrimPackages);
             }
@@ -8406,7 +8406,7 @@ void GameSession::Impl::UpdateSkyrimNpcPackageSchedule(NpcEntry &npc)
 
 void GameSession::Impl::ProjectInteriorSkyrimNpcs()
 {
-    if (world == nullptr || !world->cell.exterior || world->esm.format != EsmPlugin::Tes4Tes5 || !navMesh.IsBaked())
+    if (world == nullptr || !world->cell.exterior || !EsmPlugin::IsTes4Family(world->esm.format) || !navMesh.IsBaked())
         return;
     const EsmPlugin &esm = world->esm;
     const float cellUnits = CellUnitsForEsm(esm);

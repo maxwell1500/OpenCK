@@ -1090,7 +1090,7 @@ void TestBsaV104(const std::filesystem::path &tempDir)
     }
     {
         std::vector<uint8_t> bad = archive;
-        PutU32(bad, 4, 103);
+        PutU32(bad, 4, 106);
         BsaReader rd;
         error.clear();
         CHECK(!rd.LoadMemory(bad.data(), bad.size(), &error));

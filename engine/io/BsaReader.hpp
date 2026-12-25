@@ -1,4 +1,4 @@
-// OpenCK v3.0: lazy file-backed reader for TES3, TES4 and Skyrim SE archives.
+// OpenCK v3.0: lazy file-backed reader for TES3, Oblivion v103, TES4/Skyrim LE v104 and Skyrim SE v105 archives.
 #pragma once
 
 #include <cstddef>

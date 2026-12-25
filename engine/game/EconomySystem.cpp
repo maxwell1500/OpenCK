@@ -241,7 +241,7 @@ std::string EconomySystem::TravelDestinationLabel(const EsmPlugin &plugin, const
 {
     if (!destination.cellName.empty())
         return destination.cellName;
-    const float cellUnits = plugin.format == EsmPlugin::Tes4Tes5 ? 4096.0f : 8192.0f;
+    const float cellUnits = EsmPlugin::IsTes4Family(plugin.format) ? 4096.0f : 8192.0f;
     const int32_t gx = static_cast<int32_t>(std::floor(destination.position.x / cellUnits));
     const int32_t gy = static_cast<int32_t>(std::floor(destination.position.y / cellUnits));
     if (const EsmCell *cell = plugin.FindExteriorCell(gx, gy); cell != nullptr) {

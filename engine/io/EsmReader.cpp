@@ -15,7 +15,8 @@
 namespace openck {
 namespace {
 
-constexpr size_t kRecordHeaderSize = 24;
+constexpr uint16_t kTes4RecordHeaderSize = 24;
+constexpr uint16_t kTes4OblivionRecordHeaderSize = 20;
 constexpr uint32_t kRecordFlagCompressed = 0x00040000u;
 constexpr int kMaxGroupDepth = 16;
 constexpr uint32_t kMaxKnownRecordBytes = 256u * 1024u * 1024u;
@@ -109,6 +110,117 @@ float LeF32(const uint8_t *p)
 }
 
 int32_t LeI32(const uint8_t *p) { return static_cast<int32_t>(LeU32(p)); }
+
+bool LooksLikeCompressedPayload(const uint8_t *payload, size_t size)
+{
+    if (payload == nullptr || size < 6)
+        return false;
+    const uint32_t expected = LeU32(payload);
+    if (expected == 0 || expected > 256u * 1024u * 1024u)
+        return false;
+    const uint8_t cmf = payload[4];
+    const uint8_t flg = payload[5];
+    if (cmf != 0x78)
+        return false;
+    if ((uint32_t(cmf) * 256u + flg) % 31u != 0)
+        return false;
+    return (flg & 0x20u) == 0;
+}
+
+// Oblivion (TES4 v1.0) sets the 0x40000 record flag for unrelated reasons on
+// many records, so only treat it as zlib compression when a valid zlib header
+// follows the size prefix.
+uint32_t EffectiveTes4Flags(uint32_t flags, bool header20, const uint8_t *payload, size_t payloadSize)
+{
+    if (!header20 || (flags & kRecordFlagCompressed) == 0)
+        return flags;
+    if (LooksLikeCompressedPayload(payload, payloadSize))
+        return flags;
+    return flags & ~kRecordFlagCompressed;
+}
+
+bool LooksLikeTes4BlockStart(const uint8_t *data, size_t availSize, uint64_t offset)
+{
+    if (offset > availSize || availSize - offset < 8)
+        return false;
+    for (int i = 0; i < 4; ++i) {
+        const unsigned char ch = data[offset + static_cast<size_t>(i)];
+        const bool tagChar = (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+        if (!tagChar)
+            return false;
+    }
+    const uint32_t blockSize = LeU32(data + offset + 4);
+    return blockSize <= 0x0fffffffu && uint64_t(blockSize) <= availSize - offset;
+}
+
+// Detects the TES4 record header size (20 bytes for Oblivion, 24 bytes for
+// FO3/FNV/Skyrim+) and extracts the header record's formVersion and HEDR
+// version from the first record. availSize only needs to cover the header
+// record plus a few bytes of the following block.
+bool DetectTes4HeaderLayout(const uint8_t *data, size_t availSize, size_t &headerSize, uint16_t &formVersion,
+                            float &hedrVersion)
+{
+    if (data == nullptr || availSize < 20)
+        return false;
+    const uint32_t recSize = LeU32(data + 4);
+    const uint64_t shortNext = 20ull + recSize;
+    const uint64_t longNext = 24ull + recSize;
+    const bool shortOk = LooksLikeTes4BlockStart(data, availSize, shortNext);
+    const bool longOk = LooksLikeTes4BlockStart(data, availSize, longNext);
+    const bool shortHedr = availSize >= 24 && std::memcmp(data + 20, "HEDR", 4) == 0;
+    if (shortOk && !longOk)
+        headerSize = kTes4OblivionRecordHeaderSize;
+    else if (longOk && !shortOk)
+        headerSize = kTes4RecordHeaderSize;
+    else
+        headerSize = shortHedr ? kTes4OblivionRecordHeaderSize : kTes4RecordHeaderSize;
+    formVersion = (headerSize == kTes4RecordHeaderSize && availSize >= 22) ? LeU16(data + 20) : 0;
+    hedrVersion = 0.0f;
+    uint64_t pos = headerSize;
+    const uint64_t payloadEnd = std::min<uint64_t>(availSize, pos + recSize);
+    while (pos + 6 <= payloadEnd) {
+        const uint8_t *sh = data + pos;
+        uint32_t subSize = LeU16(sh + 4);
+        pos += 6;
+        if (std::memcmp(sh, "XXXX", 4) == 0) {
+            if (subSize != 4 || pos + 4 > payloadEnd)
+                break;
+            subSize = LeU32(data + pos);
+            pos += 4;
+            if (pos + 6 > payloadEnd)
+                break;
+            sh = data + pos;
+            if (LeU16(sh + 4) != 0)
+                break;
+            pos += 6;
+        }
+        if (uint64_t(subSize) > payloadEnd - pos)
+            break;
+        if (std::memcmp(sh, "HEDR", 4) == 0 && subSize >= 4)
+            hedrVersion = LeF32(data + pos);
+        pos += subSize;
+    }
+    return true;
+}
+
+EsmPlugin::Format ClassifyTes4Format(size_t headerSize, uint16_t formVersion, float hedrVersion)
+{
+    if (headerSize == kTes4OblivionRecordHeaderSize)
+        return EsmPlugin::Oblivion;
+    if (formVersion >= 44)
+        return EsmPlugin::SkyrimSE;
+    if (formVersion == 43)
+        return EsmPlugin::SkyrimLE;
+    if (hedrVersion >= 1.6f)
+        return EsmPlugin::SkyrimLE;
+    if (hedrVersion >= 1.2f)
+        return EsmPlugin::FalloutNewVegas;
+    if (hedrVersion >= 0.9f)
+        return EsmPlugin::Fallout3;
+    if (hedrVersion >= 0.7f)
+        return EsmPlugin::Oblivion;
+    return EsmPlugin::SkyrimSE;
+}
 
 bool IsSupportedObjectType(const std::string &type)
 {
@@ -2014,10 +2126,14 @@ struct Parser {
     size_t size = 0;
     EsmPlugin &out;
     bool localized = false;
+    size_t recordHeaderSize = kTes4RecordHeaderSize;
+    bool header20 = false;
 
     bool ParseRecord(const uint8_t *payload, size_t payloadSize, const std::string &type, uint32_t flags,
                      uint32_t formId, const Tes4Context &context, std::string &error)
     {
+        if (header20)
+            flags = EffectiveTes4Flags(flags, true, payload, payloadSize);
         const bool isCell = type == "CELL";
         const bool isRefr = IsTes4RefType(type);
         const bool isWorldspace = type == "WRLD";
@@ -2339,21 +2455,21 @@ struct Parser {
             return Fail(error, "ESM container is out of range");
         size_t pos = start;
         Tes4Context current = context;
-        while (pos <= end && end - pos >= kRecordHeaderSize) {
+        while (pos <= end && end - pos >= recordHeaderSize) {
             const char *typePtr = reinterpret_cast<const char *>(data + pos);
             const uint32_t dataSize = LeU32(data + pos + 4);
             if (std::memcmp(typePtr, "GRUP", 4) == 0) {
-                if (dataSize < kRecordHeaderSize || uint64_t(dataSize) > end - pos)
+                if (dataSize < recordHeaderSize || uint64_t(dataSize) > end - pos)
                     return Fail(error, "GRUP extends past its container");
                 const int32_t groupType = static_cast<int32_t>(LeU32(data + pos + 12));
                 Tes4Context next = current;
                 EnterTes4Group(groupType, data + pos, next);
-                if (!WalkRange(pos + kRecordHeaderSize, pos + dataSize, next, depth + 1, error))
+                if (!WalkRange(pos + recordHeaderSize, pos + dataSize, next, depth + 1, error))
                     return false;
                 pos += dataSize;
                 continue;
             }
-            if (uint64_t(dataSize) > end - pos - kRecordHeaderSize)
+            if (uint64_t(dataSize) > end - pos - recordHeaderSize)
                 return Fail(error, "record extends past its container");
             const std::string type(typePtr, 4);
             const uint32_t flags = LeU32(data + pos + 8);
@@ -2364,10 +2480,11 @@ struct Parser {
                 if (cellIt != out.cellIndex.end() && cellIt->second < out.cells.size() &&
                     !out.cells[cellIt->second].IsInterior()) {
                     const EsmCell &cell = out.cells[cellIt->second];
-                    const uint8_t *payload = data + pos + kRecordHeaderSize;
+                    const uint8_t *payload = data + pos + recordHeaderSize;
                     size_t payloadSize = dataSize;
+                    const uint32_t effectiveFlags = EffectiveTes4Flags(flags, header20, payload, payloadSize);
                     std::vector<uint8_t> inflated;
-                    if (flags & kRecordFlagCompressed) {
+                    if (effectiveFlags & kRecordFlagCompressed) {
                         if (!InflatePayload(payload, payloadSize, inflated, error))
                             return false;
                         payload = inflated.data();
@@ -2381,10 +2498,10 @@ struct Parser {
                     land.worldspaceFormId = cell.worldspaceFormId;
                     out.inlineLands.push_back(std::move(land));
                 }
-                pos += kRecordHeaderSize + dataSize;
+                pos += recordHeaderSize + dataSize;
                 continue;
             }
-            if (!ParseRecord(data + pos + kRecordHeaderSize, dataSize, type, flags, formId, current, error))
+            if (!ParseRecord(data + pos + recordHeaderSize, dataSize, type, flags, formId, current, error))
                 return false;
             if (type == "DIAL") {
                 const auto dialogueIt = out.dialogueFormIndex.find(formId);
@@ -2400,7 +2517,7 @@ struct Parser {
                     current.exterior = !cell.IsInterior();
                 }
             }
-            pos += kRecordHeaderSize + dataSize;
+            pos += recordHeaderSize + dataSize;
         }
         if (pos != end)
             return Fail(error, "trailing bytes in ESM container");
@@ -2412,6 +2529,8 @@ class DiskParser {
     std::ifstream file;
     EsmPlugin &out;
     bool localized = false;
+    size_t recordHeaderSize = kTes4RecordHeaderSize;
+    bool header20 = false;
 
     bool ReadAt(uint64_t offset, size_t size, std::vector<uint8_t> &bytes, std::string &error)
     {
@@ -2432,24 +2551,24 @@ class DiskParser {
             return Fail(error, "ESM container is out of range");
         uint64_t pos = start;
         Tes4Context current = context;
-        while (pos <= end && end - pos >= kRecordHeaderSize) {
+        while (pos <= end && end - pos >= recordHeaderSize) {
             std::vector<uint8_t> header;
-            if (!ReadAt(pos, kRecordHeaderSize, header, error))
+            if (!ReadAt(pos, recordHeaderSize, header, error))
                 return false;
             const std::string type(reinterpret_cast<const char *>(header.data()), 4);
             const uint32_t dataSize = LeU32(header.data() + 4);
             if (type == "GRUP") {
-                if (dataSize < kRecordHeaderSize || uint64_t(dataSize) > end - pos)
+                if (dataSize < recordHeaderSize || uint64_t(dataSize) > end - pos)
                     return Fail(error, "GRUP extends past its container");
                 const int32_t groupType = static_cast<int32_t>(LeU32(header.data() + 12));
                 Tes4Context next = current;
                 EnterTes4Group(groupType, header.data(), next);
-                if (!WalkRange(pos + kRecordHeaderSize, pos + dataSize, next, depth + 1, error))
+                if (!WalkRange(pos + recordHeaderSize, pos + dataSize, next, depth + 1, error))
                     return false;
                 pos += dataSize;
                 continue;
             }
-            const uint64_t payloadOffset = pos + kRecordHeaderSize;
+            const uint64_t payloadOffset = pos + recordHeaderSize;
             if (uint64_t(dataSize) > end - payloadOffset)
                 return Fail(error, "record extends past its container");
             const uint32_t flags = LeU32(header.data() + 8);
@@ -2461,13 +2580,25 @@ class DiskParser {
                     const EsmCell &cell = out.cells[cellIt->second];
                     const uint64_t key = Tes4LandKey(cell.worldspaceFormId, cell.gridX, cell.gridY);
                     if (out.tes4LandIndex.find(key) == out.tes4LandIndex.end()) {
+                        uint32_t effectiveFlags = flags;
+                        if (header20 && (effectiveFlags & kRecordFlagCompressed) != 0) {
+                            if (dataSize >= 6) {
+                                std::vector<uint8_t> peek;
+                                if (!ReadAt(payloadOffset, 6, peek, error))
+                                    return false;
+                                if (!LooksLikeCompressedPayload(peek.data(), peek.size()))
+                                    effectiveFlags &= ~kRecordFlagCompressed;
+                            } else {
+                                effectiveFlags &= ~kRecordFlagCompressed;
+                            }
+                        }
                         EsmLandRef ref;
                         ref.gridX = cell.gridX;
                         ref.gridY = cell.gridY;
                         ref.fileOffset = payloadOffset;
                         ref.payloadSize = dataSize;
                         ref.worldspaceFormId = cell.worldspaceFormId;
-                        ref.flags = flags;
+                        ref.flags = effectiveFlags;
                         out.tes4LandIndex.emplace(key, out.lands.size());
                         out.lands.push_back(ref);
                     }
@@ -2488,6 +2619,8 @@ class DiskParser {
                 return false;
             const uint32_t formId = LeU32(header.data() + 12);
             Parser parser{nullptr, 0, out, localized};
+            parser.recordHeaderSize = recordHeaderSize;
+            parser.header20 = header20;
             if (!parser.ParseRecord(payload.data(), payload.size(), type, flags, formId, current, error))
                 return false;
             if (type == "DIAL") {
@@ -2512,8 +2645,9 @@ class DiskParser {
     }
 
 public:
-    DiskParser(const std::string &path, EsmPlugin &plugin, bool pluginLocalized)
-        : out(plugin), localized(pluginLocalized)
+    DiskParser(const std::string &path, EsmPlugin &plugin, bool pluginLocalized, size_t recordHeader = kTes4RecordHeaderSize)
+        : out(plugin), localized(pluginLocalized), recordHeaderSize(recordHeader),
+          header20(recordHeader == kTes4OblivionRecordHeaderSize)
     {
         file = std::ifstream(std::filesystem::u8path(path), std::ios::binary);
     }
@@ -2539,19 +2673,14 @@ bool LoadPluginFile(const std::string &path, EsmPlugin &out, std::string &error,
         return Fail(error, "ESM '" + path + "' has an invalid size");
     file.seekg(0, std::ios::beg);
     std::array<uint8_t, 24> header{};
-    if (!file.read(reinterpret_cast<char *>(header.data()), header.size()))
+    file.read(reinterpret_cast<char *>(header.data()), header.size());
+    const size_t headerRead = static_cast<size_t>(file.gcount());
+    if (headerRead < 20)
         return Fail(error, "failed to read ESM header '" + path + "'");
-    const uint32_t dataSize = LeU32(header.data() + 4);
-    const uint64_t firstGroup = 24ull + dataSize;
     const bool tes3 = std::memcmp(header.data(), "TES3", 4) == 0;
-    if (!tes3) {
-        if (std::memcmp(header.data(), "TES4", 4) != 0)
-            return Fail(error, "not a TES3 or TES4 plugin '" + path + "'");
-        if (firstGroup > static_cast<uint64_t>(length))
-            return Fail(error, "truncated TES4 header in '" + path + "'");
-    }
     if (tes3) {
         std::vector<uint8_t> bytes(static_cast<size_t>(length));
+        file.clear();
         file.seekg(0, std::ios::beg);
         if (!file.read(reinterpret_cast<char *>(bytes.data()), length))
             return Fail(error, "failed to read ESM '" + path + "'");
@@ -2559,20 +2688,48 @@ bool LoadPluginFile(const std::string &path, EsmPlugin &out, std::string &error,
             error = path + ": " + error;
             return false;
         }
-    } else {
-        DiskParser parser(path, out, (LeU32(header.data() + 8) & 0x80u) != 0);
+        out.sourcePath = path;
+        return true;
+    }
+    if (std::memcmp(header.data(), "TES4", 4) != 0)
+        return Fail(error, "not a TES3 or TES4 plugin '" + path + "'");
+    const uint32_t dataSize = LeU32(header.data() + 4);
+    constexpr uint64_t kMaxHeaderBytes = 64ull * 1024ull * 1024ull;
+    if (dataSize > kMaxHeaderBytes)
+        return Fail(error, "truncated TES4 header in '" + path + "'");
+    const uint64_t firstGroupProbe = 24ull + dataSize + 16ull;
+    const uint64_t probeSize = std::min<uint64_t>(static_cast<uint64_t>(length), firstGroupProbe);
+    std::vector<uint8_t> probe(static_cast<size_t>(probeSize));
+    file.clear();
+    file.seekg(0, std::ios::beg);
+    if (probeSize > 0 && !file.read(reinterpret_cast<char *>(probe.data()), static_cast<std::streamsize>(probeSize)))
+        return Fail(error, "failed to read ESM header '" + path + "'");
+    size_t headerSize = kTes4RecordHeaderSize;
+    uint16_t formVersion = 0;
+    float hedrVersion = 0.0f;
+    if (!DetectTes4HeaderLayout(probe.data(), probe.size(), headerSize, formVersion, hedrVersion))
+        return Fail(error, "truncated TES4 header in '" + path + "'");
+    const uint64_t firstGroup = uint64_t(headerSize) + dataSize;
+    if (firstGroup > static_cast<uint64_t>(length))
+        return Fail(error, "truncated TES4 header in '" + path + "'");
+    out.format = ClassifyTes4Format(headerSize, formVersion, hedrVersion);
+    out.hedrVersion = hedrVersion;
+    out.formVersion = formVersion;
+    out.hasFormVersionField = headerSize == kTes4RecordHeaderSize;
+    out.recordHeaderSize = static_cast<uint8_t>(headerSize);
+    {
+        DiskParser parser(path, out, (LeU32(header.data() + 8) & 0x80u) != 0, headerSize);
         if (!parser.Run(firstGroup, static_cast<uint64_t>(length), error)) {
             error = path + ": " + error;
             return false;
         }
-        out.format = EsmPlugin::Tes4Tes5;
-        if (requireCells && out.cells.empty()) {
-            error = path + ": ESM contains no CELL records";
-            return false;
-        }
-        FinalizeTes4LandTexturePaths(out);
-        FinalizeTes4ReferenceIndex(out);
     }
+    if (requireCells && out.cells.empty()) {
+        error = path + ": ESM contains no CELL records";
+        return false;
+    }
+    FinalizeTes4LandTexturePaths(out);
+    FinalizeTes4ReferenceIndex(out);
     out.sourcePath = path;
     return true;
 }
@@ -2602,12 +2759,13 @@ bool ReadMasterNamesFromFile(const std::string &path, std::vector<std::string> &
     const std::streamoff length = file.tellg();
     if (length < 16)
         return Fail(error, "plugin '" + path + "' is too small to contain a header");
+    constexpr uint64_t kMaxHeaderBytes = 64ull * 1024ull * 1024ull;
     file.seekg(0, std::ios::beg);
     std::array<uint8_t, 24> header{};
     file.read(reinterpret_cast<char *>(header.data()), header.size());
     const size_t headerRead = static_cast<size_t>(file.gcount());
     const bool tes3 = headerRead >= 16 && std::memcmp(header.data(), "TES3", 4) == 0;
-    const bool tes4 = headerRead >= 24 && std::memcmp(header.data(), "TES4", 4) == 0;
+    const bool tes4 = headerRead >= 20 && std::memcmp(header.data(), "TES4", 4) == 0;
     if (!tes3 && !tes4)
         return Fail(error, "plugin '" + path + "' does not start with a TES3 or TES4 header");
     uint64_t payloadOffset = 0;
@@ -2616,11 +2774,25 @@ bool ReadMasterNamesFromFile(const std::string &path, std::vector<std::string> &
         payloadOffset = 16;
         payloadSize = LeU32(header.data() + 4);
     } else {
-        payloadOffset = 24;
         payloadSize = LeU32(header.data() + 4);
+        if (payloadSize > kMaxHeaderBytes)
+            return Fail(error, "plugin '" + path + "' has an invalid header size");
+        const uint64_t probeSize =
+            std::min<uint64_t>(static_cast<uint64_t>(length), 24ull + payloadSize + 16ull);
+        std::vector<uint8_t> probe(static_cast<size_t>(probeSize));
+        file.clear();
+        file.seekg(0, std::ios::beg);
+        if (probeSize > 0 && !file.read(reinterpret_cast<char *>(probe.data()),
+                                        static_cast<std::streamsize>(probeSize)))
+            return Fail(error, "plugin '" + path + "' has an invalid header size");
+        size_t headerSize = kTes4RecordHeaderSize;
+        uint16_t formVersion = 0;
+        float hedrVersion = 0.0f;
+        if (!DetectTes4HeaderLayout(probe.data(), probe.size(), headerSize, formVersion, hedrVersion))
+            return Fail(error, "plugin '" + path + "' has an invalid header size");
+        payloadOffset = headerSize;
     }
-    constexpr uint64_t kMaxHeaderBytes = 64ull * 1024ull * 1024ull;
-    if (payloadSize > kMaxHeaderBytes || payloadOffset + payloadSize > static_cast<uint64_t>(length))
+    if (payloadOffset + payloadSize > static_cast<uint64_t>(length))
         return Fail(error, "plugin '" + path + "' has an invalid header size");
     std::vector<uint8_t> payload(static_cast<size_t>(payloadSize));
     file.seekg(static_cast<std::streamoff>(payloadOffset), std::ios::beg);
@@ -2708,7 +2880,7 @@ bool ApplyOverlayImpl(EsmPlugin &base, const EsmPlugin &patch, std::string &erro
         return Fail(error, "overlay plugin has no TES3/TES4 format");
     if (base.format == EsmPlugin::Unknown)
         return Fail(error, "overlay master has no TES3/TES4 format");
-    if (base.format != patch.format)
+    if ((base.format == EsmPlugin::Tes3) != (patch.format == EsmPlugin::Tes3))
         return Fail(error, "overlay plugin format does not match its master");
 
     if (base.format == EsmPlugin::Tes3) {
@@ -3048,7 +3220,7 @@ const EsmLandRef *EsmPlugin::FindLandRef(int32_t gridX, int32_t gridY) const
 
 const EsmLandRef *EsmPlugin::FindLandRef(uint32_t worldspaceFormId, int32_t gridX, int32_t gridY) const
 {
-    if (format != EsmPlugin::Tes4Tes5 && worldspaceFormId == 0)
+    if (!EsmPlugin::IsTes4Family(format) && worldspaceFormId == 0)
         return FindLandRef(gridX, gridY);
     if (worldspaceFormId != 0) {
         const auto it = tes4LandIndex.find(Tes4LandKey(worldspaceFormId, gridX, gridY));
@@ -3442,7 +3614,7 @@ bool EsmReader::ParseTes4Land(const uint8_t *data, size_t size, EsmLandData &out
 bool EsmReader::LoadLand(const EsmPlugin &plugin, uint32_t worldspaceFormId, int32_t gridX, int32_t gridY,
                          EsmLandData &out, std::string *error)
 {
-    if (plugin.format != EsmPlugin::Tes4Tes5)
+    if (!EsmPlugin::IsTes4Family(plugin.format))
         return LoadLand(plugin, gridX, gridY, out, error);
     out = EsmLandData{};
     if (error != nullptr)
@@ -3731,18 +3903,28 @@ bool EsmReader::Parse(const uint8_t *data, size_t size, EsmPlugin &out, std::str
         return Fail(error, "empty or truncated ESM file");
     if (std::memcmp(data, "TES3", 4) == 0)
         return ParseTes3(data, size, out, error, false);
-    if (size < kRecordHeaderSize)
+    if (size < kTes4OblivionRecordHeaderSize)
         return Fail(error, "empty or truncated ESM file");
     if (std::memcmp(data, "TES4", 4) != 0)
         return Fail(error, "not a TES4 plugin (missing TES4 header)");
-    out.format = EsmPlugin::Tes4Tes5;
-    const uint32_t headerSize = LeU32(data + 4);
-    if (size_t(kRecordHeaderSize) + headerSize > size)
+    const uint32_t payloadSize = LeU32(data + 4);
+    size_t recordHeaderSize = kTes4RecordHeaderSize;
+    uint16_t formVersion = 0;
+    float hedrVersion = 0.0f;
+    if (!DetectTes4HeaderLayout(data, size, recordHeaderSize, formVersion, hedrVersion))
         return Fail(error, "truncated TES4 header");
-    // The header record payload itself (HEDR, CNAM, ...) is not needed for cells.
+    if (recordHeaderSize + size_t(payloadSize) > size)
+        return Fail(error, "truncated TES4 header");
+    out.format = ClassifyTes4Format(recordHeaderSize, formVersion, hedrVersion);
+    out.hedrVersion = hedrVersion;
+    out.formVersion = formVersion;
+    out.hasFormVersionField = recordHeaderSize == kTes4RecordHeaderSize;
+    out.recordHeaderSize = static_cast<uint8_t>(recordHeaderSize);
 
     Parser parser{data, size, out, (LeU32(data + 8) & 0x80u) != 0};
-    if (!parser.WalkRange(kRecordHeaderSize + headerSize, size, Tes4Context{}, 0, error))
+    parser.recordHeaderSize = recordHeaderSize;
+    parser.header20 = recordHeaderSize == kTes4OblivionRecordHeaderSize;
+    if (!parser.WalkRange(recordHeaderSize + payloadSize, size, Tes4Context{}, 0, error))
         return false;
     if (out.cells.empty())
         return Fail(error, "ESM contains no CELL records");

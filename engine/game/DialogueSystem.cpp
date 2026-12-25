@@ -181,7 +181,7 @@ bool DialogueSystem::EnsureLoaded(std::string *error)
             *error = "dialogue system has no plugin";
         return false;
     }
-    if (mEsm->format == EsmPlugin::Tes4Tes5) {
+    if (EsmPlugin::IsTes4Family(mEsm->format)) {
         mLoaded = true;
         return true;
     }

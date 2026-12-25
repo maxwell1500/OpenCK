@@ -15,7 +15,7 @@ namespace openck {
 
 float CellUnitsForEsm(const EsmPlugin &esm)
 {
-    return esm.format == EsmPlugin::Tes4Tes5 ? 4096.0f : 8192.0f;
+    return EsmPlugin::IsTes4Family(esm.format) ? 4096.0f : 8192.0f;
 }
 
 namespace {
@@ -1012,7 +1012,7 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
     if (exterior) {
         bool tes4Water = false;
         float tes4WaterGame = 0.0f;
-        if (world.esm.format == EsmPlugin::Tes4Tes5) {
+        if (EsmPlugin::IsTes4Family(world.esm.format)) {
             if (esmCell != nullptr && esmCell->hasWaterHeight) {
                 tes4Water = true;
                 tes4WaterGame = esmCell->waterHeight;
@@ -1072,12 +1072,12 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                 const int mid = gridSize / 2;
                 info.centerTerrainHeight = land.heights[size_t(mid) + size_t(mid) * size_t(gridSize)] *
                                            kNifGameUnitToMeters;
-                if (world.esm.format != EsmPlugin::Tes4Tes5)
+                if (!EsmPlugin::IsTes4Family(world.esm.format))
                     info.hasWater = land.minHeight < 0.0f;
-            } else if (world.esm.format != EsmPlugin::Tes4Tes5) {
+            } else if (!EsmPlugin::IsTes4Family(world.esm.format)) {
                 info.hasWater = true; // flat ocean LAND record without VHGT
             }
-        } else if (world.esm.format != EsmPlugin::Tes4Tes5) {
+        } else if (!EsmPlugin::IsTes4Family(world.esm.format)) {
             info.hasWater = true; // no LAND record: open ocean
         }
     }
@@ -1327,7 +1327,7 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
             BhkBodyDesc body = model.nif.collision;
             if (pickup)
                 body.dynamic = true; // loose pickups are simulated even if their NIF authors a fixed box
-            else if (world.esm.format == EsmPlugin::Tes4Tes5)
+            else if (EsmPlugin::IsTes4Family(world.esm.format))
                 body.dynamic = false; // placed Skyrim fixtures stay static even if the NIF authors a movable body
             ScaleBhkBody(body, scale);
             body.position = Add(inst.position, Rotate(inst.rotation, body.position));

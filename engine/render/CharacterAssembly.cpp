@@ -1995,7 +1995,7 @@ long long EnsureCharacterModel(GameWorld &world, const EsmObject &npcBase, std::
     const auto cacheIt = world.characterModelCache.find(cacheKey);
     if (cacheIt != world.characterModelCache.end() && cacheIt->second < world.characterModels.size())
         return static_cast<long long>(cacheIt->second);
-    if (world.esm.format == EsmPlugin::Tes4Tes5)
+    if (EsmPlugin::IsTes4Family(world.esm.format))
         return EnsureSkyrimCharacterModel(world, npcBase, error);
 
     const bool female = npcBase.female;
