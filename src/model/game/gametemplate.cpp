@@ -2,6 +2,7 @@
 
 #include "../doc/document.hpp"
 #include "../tools/procedurallandscape.hpp"
+#include "../tools/proceduraltextures.hpp"
 #include "../tools/worldspacebuilder.hpp"
 #include "../tools/worldauthoring.hpp"
 #include "../world/data.hpp"
@@ -26,6 +27,7 @@
 #include "../../../libs/files/esm/scriptrecord.hpp"
 #include "../../../libs/files/esm/spellrecord.hpp"
 #include "../../../libs/files/esm/statrecord.hpp"
+#include "../../../libs/files/esm/texturesetrecord.hpp"
 #include "../../../libs/files/esm/Tes3record.hpp"
 #include "../../../libs/files/esm/weaprecord.hpp"
 #include "../../../libs/files/nif/nifblockfile.hpp"
@@ -1085,16 +1087,46 @@ bool appendStarterTes5Exterior(Data& data,
     const QString roadLtexId = prefix + QStringLiteral("_RoadLtex");
     const QString cliffLtexId = prefix + QStringLiteral("_CliffLtex");
     const QString accentLtexId = prefix + QStringLiteral("_AccentLtex");
-    auto addLtex = [&](const QString& editorId) -> bool {
+    const QString groundStem = isFantasy ? QStringLiteral("grass")       : QStringLiteral("desert_sand");
+    const QString roadStem   = isFantasy ? QStringLiteral("cobble_road") : QStringLiteral("desert_road");
+    const QString cliffStem  = isFantasy ? QStringLiteral("rock_cliff")  : QStringLiteral("basalt_cliff");
+    const QString accentStem = isFantasy ? QStringLiteral("snow")        : QStringLiteral("ochre_dune");
+    auto addTxstAndLtex = [&](const QString& editorId, const QString& stem) -> bool {
+        const QString txstId = editorId + QStringLiteral("_Txst");
+        const QString diffusePath = QStringLiteral("textures\\openck_starter\\%1.dds").arg(stem);
+        const QString normalPath = QStringLiteral("textures\\openck_starter\\%1_n.dds").arg(stem);
+
+        quint32 txstFormId = 0;
+        const int existingTxst = data.getTxstCollection().searchId(txstId);
+        if (existingTxst >= 0)
+        {
+            txstFormId = data.getTxstCollection().getRecord(existingTxst).get().formId;
+        }
+        else
+        {
+            TextureSetRecord txst;
+            txst.blank();
+            txst.editorId = txstId;
+            txst.formId = data.createNewRecord(CkId::Type_Txst_, txstId);
+            txst.rawSubRecords.append(RawSubRecord{ NAME('TX00'), makeZBytes(diffusePath) });
+            txst.rawSubRecords.append(RawSubRecord{ NAME('TX01'), makeZBytes(normalPath) });
+            data.getTxstCollection().add(txst);
+            txstFormId = txst.formId;
+        }
+
         LtexRecord ltex;
         ltex.blank();
         ltex.editorId = editorId;
         ltex.formId = data.createNewRecord(CkId::Type_Ltex_, editorId);
         ltex.iconPath.clear();
+        QByteArray tnam(4, '\0');
+        std::memcpy(tnam.data(), &txstFormId, 4);
+        ltex.rawSubRecords.append(RawSubRecord{ NAME('TNAM'), tnam });
         return data.addLtex(ltex);
     };
-    if (!addLtex(groundLtexId) || !addLtex(roadLtexId) || !addLtex(cliffLtexId) || !addLtex(accentLtexId))
-        return fail(QStringLiteral("failed to register starter terrain LTEX records"));
+    if (!addTxstAndLtex(groundLtexId, groundStem) || !addTxstAndLtex(roadLtexId, roadStem) ||
+        !addTxstAndLtex(cliffLtexId, cliffStem) || !addTxstAndLtex(accentLtexId, accentStem))
+        return fail(QStringLiteral("failed to register starter terrain LTEX/TXST records"));
 
     ProceduralLandscapeOptions procOpts;
     procOpts.worldspaceEditorId = prefix + QStringLiteral("World");
@@ -1283,19 +1315,25 @@ bool appendStarterTes3Exterior(Data& data,
     const QString roadLtexId = prefix + QStringLiteral("_RoadLtex");
     const QString cliffLtexId = prefix + QStringLiteral("_CliffLtex");
     const QString accentLtexId = prefix + QStringLiteral("_AccentLtex");
-    auto addLtex = [&](const QString& editorId, int index) -> bool {
+    const QString groundStem = isFantasy ? QStringLiteral("grass")       : QStringLiteral("desert_sand");
+    const QString roadStem   = isFantasy ? QStringLiteral("cobble_road") : QStringLiteral("desert_road");
+    const QString cliffStem  = isFantasy ? QStringLiteral("rock_cliff")  : QStringLiteral("basalt_cliff");
+    const QString accentStem = isFantasy ? QStringLiteral("snow")        : QStringLiteral("ochre_dune");
+    auto addLtex = [&](const QString& editorId, int index, const QString& stem) -> bool {
         Tes3Record ltex;
         initTes3NamedRecord(ltex, NAME('LTEX'), data.nextTes3FormId(), editorId);
         QByteArray intv(4, '\0');
         std::memcpy(intv.data(), &index, 4);
         addTes3Sub(ltex, NAME('INTV'), intv);
+        const QString texPath = QStringLiteral("textures\\openck_starter\\%1.dds").arg(stem);
+        addTes3Sub(ltex, NAME('DATA'), makeZBytes(texPath));
         ltex.parseComponents();
         if (IdCollection<Tes3Record>* ltexes = data.tes3CollectionFor(NAME('LTEX')))
             ltexes->add(ltex);
         return true;
     };
-    if (!addLtex(groundLtexId, 1) || !addLtex(roadLtexId, 2) ||
-        !addLtex(cliffLtexId, 3) || !addLtex(accentLtexId, 4))
+    if (!addLtex(groundLtexId, 1, groundStem) || !addLtex(roadLtexId, 2, roadStem) ||
+        !addLtex(cliffLtexId, 3, cliffStem) || !addLtex(accentLtexId, 4, accentStem))
         return fail(QStringLiteral("failed to register starter TES3 terrain LTEX records"));
 
     ProceduralLandscapeOptions procOpts;
@@ -2404,6 +2442,18 @@ GameTemplateResult GameTemplate::populateData(Data& data,
         }
         if (generatedMeshesOut)
             *generatedMeshesOut = result.generatedMeshes;
+        // Generate procedural tileable terrain DDS diffuse + normal maps separately
+        // (kept out of result.generatedMeshes, which only lists meshes/openck_starter/).
+        if (config.kind == GameTemplateKind::FantasyRpgStarter
+            || config.kind == GameTemplateKind::SciFiShooterStarter)
+        {
+            QString texErr;
+            if (!ProceduralTextureGenerator::generateStarterTerrainTextures(meshTargetDir, nullptr, &texErr))
+            {
+                result.error = texErr;
+                return result;
+            }
+        }
     }
 
     data.configureNewFile(config.schemaFormat, {}, author, 0x00000800u);
