@@ -142,6 +142,7 @@ public:
     static constexpr int kNpcXpReward = 120;
     static constexpr float kBreathSeconds = 10.0f;
     static constexpr int kRestockDays = 3;
+    static constexpr int kCurrentSaveSchemaVersion = 2;
 
     GameSession();
     ~GameSession();
@@ -423,6 +424,7 @@ public:
     bool Load(const std::string &path, std::string *error = nullptr);
     bool QuickSave(std::string *error = nullptr);
     bool QuickLoad(std::string *error = nullptr);
+    int LastLoadedSaveSchemaVersion() const;
 
     int MagazineAmmo() const;
     int MagazineSize() const;

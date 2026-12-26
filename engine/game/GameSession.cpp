@@ -742,6 +742,124 @@ bool WriteFileAtomic(const std::string &path, const std::string &data, std::stri
     return true;
 }
 
+void EnsureJsonObject(std::map<std::string, JsonValue> &obj, const char *key)
+{
+    if (obj.find(key) == obj.end()) {
+        JsonValue val;
+        val.type = JsonValue::Type::Object;
+        obj.emplace(key, std::move(val));
+    }
+}
+
+void EnsureJsonArray(std::map<std::string, JsonValue> &obj, const char *key)
+{
+    if (obj.find(key) == obj.end()) {
+        JsonValue val;
+        val.type = JsonValue::Type::Array;
+        obj.emplace(key, std::move(val));
+    }
+}
+
+void EnsureJsonNumber(std::map<std::string, JsonValue> &obj, const char *key, double value)
+{
+    if (obj.find(key) == obj.end()) {
+        JsonValue val;
+        val.type = JsonValue::Type::Number;
+        val.number = value;
+        obj.emplace(key, std::move(val));
+    }
+}
+
+void MigrateSaveJson(int sourceVersion, JsonValue &root)
+{
+    if (root.type != JsonValue::Type::Object)
+        return;
+    if (sourceVersion < 2) {
+        // v1 -> v2: stamp schema version and ensure optional v2 containers/scalars
+        // exist without altering any existing v1 player/cell/inventory/quest data.
+        JsonValue schemaVal;
+        schemaVal.type = JsonValue::Type::Number;
+        schemaVal.number = static_cast<double>(GameSession::kCurrentSaveSchemaVersion);
+        root.object["saveSchemaVersion"] = std::move(schemaVal);
+
+        static const char *const kOptionalObjects[] = {
+            "equipment",
+            "containerContents",
+            "runtimeGlobals",
+            "soulGemCharges",
+            "merchantGold",
+            "toolUses",
+            "merchantStocks",
+            "dispositions",
+            "enchantedItemCharges",
+            "enchantedItemMaxCharge",
+            "enchantedItemCastCosts",
+            "regionForcedWeather",
+            "regionWeatherMods",
+            "scriptAngles",
+            "scriptLocals",
+            "refAuxLocals",
+            "parity",
+        };
+        for (const char *key : kOptionalObjects)
+            EnsureJsonObject(root.object, key);
+
+        static const char *const kOptionalArrays[] = {
+            "journal",
+            "defeatedNpcs",
+            "collectedPickups",
+            "openedContainers",
+            "disabledRefs",
+            "unlockedRefs",
+            "lockedRefs",
+            "triggeredTraps",
+            "openedDoors",
+            "pickpocketedLoot",
+            "knownTopics",
+            "learnedSpells",
+            "npcs",
+            "brewedPotions",
+            "customSpells",
+            "enchantedItems",
+            "usedPowers",
+            "expelledFactions",
+            "stolenItems",
+            "activeScripts",
+            "npcRuntime",
+            "objectScripts",
+            "droppedPickups",
+        };
+        for (const char *key : kOptionalArrays)
+            EnsureJsonArray(root.object, key);
+
+        EnsureJsonNumber(root.object, "gold", 0.0);
+        EnsureJsonNumber(root.object, "bounty", 0.0);
+        EnsureJsonNumber(root.object, "gameDay", 0.0);
+
+        auto parityIt = root.object.find("parity");
+        if (parityIt != root.object.end() && parityIt->second.type == JsonValue::Type::Object) {
+            static const char *const kParityArrays[] = {
+                "readBooks",
+                "disarmedTraps",
+                "visitedLocations",
+            };
+            for (const char *key : kParityArrays)
+                EnsureJsonArray(parityIt->second.object, key);
+
+            static const char *const kParityObjects[] = {
+                "itemConditions",
+                "merchantRestockDay",
+                "merchantInitialGold",
+                "containerOpenDay",
+                "enchantedItemTypes",
+                "merchantInitialStocks",
+            };
+            for (const char *key : kParityObjects)
+                EnsureJsonObject(parityIt->second.object, key);
+        }
+    }
+}
+
 } // namespace
 
 const char *GenreModeName(GenreMode mode)
@@ -1349,6 +1467,7 @@ struct GameSession::Impl {
     std::set<std::string> expelledFactions;                     // lower faction ids
     std::set<std::string> usedPowers;                           // lower spell ids used today
     int gameDay = 0;                                            // monotonic game day for daily powers
+    int lastLoadedSaveSchemaVersion = 0;                        // schema version of last successfully loaded save
     std::map<std::string, float> playingSounds;                 // lower sound id -> seconds remaining
     std::set<std::string> unsupportedScriptCommands;            // commands the dispatcher rejected
     float fadeAlpha = 0.0f;
@@ -13894,13 +14013,18 @@ bool GameSession::Save(const std::string &path, std::string *error)
     {
         std::error_code dirEc;
         const std::filesystem::path parent = std::filesystem::u8path(path).parent_path();
-        if (!parent.empty())
+        if (!parent.empty()) {
             std::filesystem::create_directories(parent, dirEc);
+            std::error_code existsEc;
+            if (dirEc && !std::filesystem::exists(parent, existsEc))
+                return Fail(error, "failed to create save directory '" + parent.u8string() + "': " + dirEc.message());
+        }
     }
     const Vec3 pos = PlayerPosition();
     const PlayerStats &s = mImpl->stats;
     out << "{\n";
     out << "  \"version\": 1,\n";
+    out << "  \"saveSchemaVersion\": " << kCurrentSaveSchemaVersion << ",\n";
     out << "  \"meta\": {\"character\": \"" << JsonEscape(characterLabel) << "\", \"cell\": \""
         << JsonEscape(mImpl->cellEditorId) << "\", \"savedAt\": \"" << JsonEscape(timeStream.str()) << "\"},\n";
     out << "  \"cell\": \"" << JsonEscape(mImpl->cellEditorId) << "\",\n";
@@ -14448,6 +14572,18 @@ bool GameSession::Load(const std::string &path, std::string *error)
         return Fail(error, "save JSON parse error: " + parser.error);
     if (root.type != JsonValue::Type::Object)
         return Fail(error, "save root must be a JSON object");
+
+    int schemaVersion = 1; // legacy saves omit saveSchemaVersion
+    if (const JsonValue *schemaValue = root.Find("saveSchemaVersion")) {
+        if (!JsonInt(schemaValue, schemaVersion))
+            return Fail(error, "save has invalid 'saveSchemaVersion'");
+    }
+    if (schemaVersion <= 0 || schemaVersion > kCurrentSaveSchemaVersion) {
+        return Fail(error, "unsupported save schema version " + std::to_string(schemaVersion) +
+                               " (max supported: " + std::to_string(kCurrentSaveSchemaVersion) + ")");
+    }
+    if (schemaVersion < kCurrentSaveSchemaVersion)
+        MigrateSaveJson(schemaVersion, root);
 
     const JsonValue *cellValue = root.Find("cell");
     if (cellValue == nullptr || cellValue->type != JsonValue::Type::String || cellValue->string.empty())
@@ -15574,17 +15710,21 @@ bool GameSession::Load(const std::string &path, std::string *error)
     mImpl->staminaIdleTimer = 0.0f;
     mImpl->hasLastStaminaPos = false;
     mImpl->dialogue = DialogueState{};
+    mImpl->lastLoadedSaveSchemaVersion = schemaVersion;
     ShowMessage("Loaded save");
     return true;
 }
 
 std::string GameSession::SaveDirectory()
 {
+#ifdef _WIN32
+    if (const wchar_t *overrideDir = _wgetenv(L"OPENCK_SAVE_DIR"); overrideDir != nullptr && *overrideDir != L'\0')
+        return std::filesystem::path(overrideDir).u8string();
+    if (const wchar_t *local = _wgetenv(L"LOCALAPPDATA"); local != nullptr && *local != L'\0')
+        return (std::filesystem::path(local) / "OpenCK" / "saves").u8string();
+#else
     if (const char *overrideDir = std::getenv("OPENCK_SAVE_DIR"); overrideDir != nullptr && *overrideDir != '\0')
         return overrideDir;
-#ifdef _WIN32
-    if (const char *local = std::getenv("LOCALAPPDATA"); local != nullptr && *local != '\0')
-        return (std::filesystem::u8path(local) / "OpenCK" / "saves").u8string();
 #endif
     return (std::filesystem::current_path() / "OpenCK_saves").u8string();
 }
@@ -15723,6 +15863,10 @@ bool GameSession::QuickSave(std::string *error)
     return Save(path, error);
 }
 bool GameSession::QuickLoad(std::string *error) { return Load(SaveSlotPath(0), error); }
+int GameSession::LastLoadedSaveSchemaVersion() const
+{
+    return mImpl ? mImpl->lastLoadedSaveSchemaVersion : 0;
+}
 
 int GameSession::MagazineAmmo() const { return mImpl->magazineAmmo; }
 int GameSession::MagazineSize() const { return mImpl->magazineSize; }
