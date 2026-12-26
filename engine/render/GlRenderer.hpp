@@ -184,6 +184,54 @@ inline constexpr float kMaxViewDistanceMeters = 600.0f;
 inline constexpr float kMinFogEndScale = 0.25f;
 inline constexpr float kMaxFogEndScale = 2.0f;
 
+// ---- ACES filmic tone mapping & 2-cascade shadow map helpers (pure, unit-testable) ----
+inline constexpr float kDefaultNearCascadeMeters = 20.0f;
+inline constexpr float kDefaultFarCascadeMeters = 120.0f;
+
+// Narkowicz (2015) ACES filmic tone mapping approximation: monotonic, bounded [0, 1].
+inline float AcesToneMap(float x)
+{
+    if (std::isnan(x) || x <= 0.0f)
+        return 0.0f;
+    if (!std::isfinite(x))
+        return 1.0f;
+    constexpr float a = 2.51f;
+    constexpr float b = 0.03f;
+    constexpr float c = 2.43f;
+    constexpr float d = 0.59f;
+    constexpr float e = 0.14f;
+    const float denom = x * (c * x + d) + e;
+    if (denom <= 0.0f)
+        return 0.0f;
+    const float mapped = (x * (a * x + b)) / denom;
+    return std::clamp(mapped, 0.0f, 1.0f);
+}
+
+inline Vec3 AcesToneMapRgb(Vec3 color)
+{
+    return {AcesToneMap(color.x), AcesToneMap(color.y), AcesToneMap(color.z)};
+}
+
+// Computes 2-cascade shadow map split distances (meters):
+//   outSplits[0] = near plane
+//   outSplits[1] = near crisp cascade end (~20m, safely clamped inside (near, far))
+//   outSplits[2] = far cascade end (~120m, safely clamped to farPlane)
+inline void ComputeCascadeSplits(float nearPlane, float farPlane, float outSplits[3])
+{
+    const float nearZ = (std::isfinite(nearPlane) && nearPlane > 0.0f) ? nearPlane : 0.05f;
+    const float farZ = (std::isfinite(farPlane) && farPlane > nearZ) ? farPlane : (nearZ + 1.0f);
+    const float farSplit = (nearZ < kDefaultFarCascadeMeters) ? (std::min)(farZ, kDefaultFarCascadeMeters) : farZ;
+    const float farSpan = farSplit - nearZ;
+    float nearSplit = (std::min)(kDefaultNearCascadeMeters, farSplit);
+    if (nearSplit <= nearZ || nearSplit >= farSplit * 0.9f)
+        nearSplit = nearZ + farSpan * (kDefaultNearCascadeMeters / kDefaultFarCascadeMeters);
+    const float minGap = (std::min)(0.001f, farSpan * 0.1f);
+    nearSplit = std::clamp(nearSplit, nearZ + minGap, farSplit - minGap);
+    outSplits[0] = nearZ;
+    outSplits[1] = nearSplit;
+    outSplits[2] = farSplit;
+}
+
 inline int ClampLodRadius(int radius) { return std::clamp(radius, 0, 8); }
 inline float ClampViewDistanceMeters(float meters)
 {

@@ -62,6 +62,9 @@
 #ifndef GL_DEPTH_COMPONENT24
 #define GL_DEPTH_COMPONENT24 0x81A6
 #endif
+#ifndef GL_TEXTURE3
+#define GL_TEXTURE3 0x84C3
+#endif
 
 namespace openck {
 namespace {
@@ -318,18 +321,71 @@ uniform sampler2D uNormalMap;
 uniform int uHasNormalMap;
 uniform int uAlphaTest;
 uniform float uAlphaCutoff;
-uniform sampler2D uShadowMap;
+uniform sampler2D uShadowMap0;
+uniform sampler2D uShadowMap1;
 uniform int uShadowEnabled;
-uniform float uShadowTexel;
-uniform mat4 uLightViewProj[3];
+uniform float uShadowTexel0;
+uniform float uShadowTexel1;
+uniform mat4 uLightViewProj[2];
 uniform vec3 uShadowSplits;
 uniform int uPointLightCount;
 uniform vec4 uPointLightPosRadius[8];
 uniform vec4 uPointLightColor[8];
 out vec4 fragColor;
-float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+vec3 toLinear(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+vec3 acesToneMap(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+vec3 encodeDisplay(vec3 linearColor) {
+    vec3 mapped = acesToneMap(max(linearColor, vec3(0.0)) * 0.75);
+    return pow(max(mapped, vec3(0.0)), vec3(1.0 / 2.2));
+}
+
+float sampleShadowCascade0(vec3 worldPos, float ndl) {
+    vec4 clip = uLightViewProj[0] * vec4(worldPos, 1.0);
+    vec3 sc = clip.xyz / max(clip.w, 1e-6) * 0.5 + 0.5;
+    if (sc.x <= 0.0 || sc.x >= 1.0 || sc.y <= 0.0 || sc.y >= 1.0 || sc.z <= 0.0 || sc.z >= 1.0)
+        return 1.0;
+    float bias = 0.00045 + 0.0014 * (1.0 - ndl);
+    float occ = 0.0;
+    for (int x = -1; x <= 1; ++x) {
+        for (int y = -1; y <= 1; ++y) {
+            vec2 uv = sc.xy + vec2(float(x), float(y)) * uShadowTexel0;
+            float depth = texture(uShadowMap0, uv).r;
+            occ += (sc.z - bias > depth) ? 0.0 : 1.0;
+        }
+    }
+    return occ / 9.0;
+}
+
+float sampleShadowCascade1(vec3 worldPos, float ndl) {
+    vec4 clip = uLightViewProj[1] * vec4(worldPos, 1.0);
+    vec3 sc = clip.xyz / max(clip.w, 1e-6) * 0.5 + 0.5;
+    if (sc.x <= 0.0 || sc.x >= 1.0 || sc.y <= 0.0 || sc.y >= 1.0 || sc.z <= 0.0 || sc.z >= 1.0)
+        return 1.0;
+    float bias = 0.0012 + 0.0036 * (1.0 - ndl);
+    float occ = 0.0;
+    for (int x = -1; x <= 1; ++x) {
+        for (int y = -1; y <= 1; ++y) {
+            vec2 uv = sc.xy + vec2(float(x), float(y)) * uShadowTexel1;
+            float depth = texture(uShadowMap1, uv).r;
+            occ += (sc.z - bias > depth) ? 0.0 : 1.0;
+        }
+    }
+    return occ / 9.0;
+}
+
 void main() {
-    vec3 N = normalize(vNormal);
+    float nLen = length(vNormal);
+    vec3 N = nLen > 1e-5 ? (vNormal / nLen) : vec3(0.0, 1.0, 0.0);
     if (!gl_FrontFacing) {
         N = -N;
     }
@@ -358,38 +414,38 @@ void main() {
         base.rgb *= texel.rgb;
         base.a *= texel.a;
     }
-    float ndl = max(dot(N, normalize(uSunDir)), 0.0);
-    vec3 hemi = mix(vec3(0.55, 0.55, 0.60), vec3(1.0, 1.0, 1.0), N.y * 0.5 + 0.5);
+    float sunLen = length(uSunDir);
+    vec3 L = sunLen > 1e-5 ? (uSunDir / sunLen) : vec3(0.35, 0.80, 0.45);
+    float ndl = max(dot(N, L), 0.0);
+    float camDist = distance(vWorldPos, uCameraPos);
     float shadow = 1.0;
-    if (uShadowEnabled != 0) {
-        // Three cascades packed side-by-side in one depth atlas (1024^2 each).
-        float camDist = distance(vWorldPos, uCameraPos);
-        int cascade = camDist < uShadowSplits.x ? 0 : ((camDist < uShadowSplits.y) ? 1 : 2);
-        if (camDist < uShadowSplits.z) {
-            vec4 clip = uLightViewProj[cascade] * vec4(vWorldPos, 1.0);
-            vec3 sc = clip.xyz / clip.w * 0.5 + 0.5;
-            if (sc.x > 0.0 && sc.x < 1.0 && sc.y > 0.0 && sc.y < 1.0 && sc.z < 1.0) {
-                float bias = 0.0016 + 0.0035 * (1.0 - ndl);
-                float tile = 1.0 / 3.0;
-                float occ = 0.0;
-                for (int x = -1; x <= 1; ++x) {
-                    for (int y = -1; y <= 1; ++y) {
-                        vec2 uv = vec2((sc.x + float(cascade)) * tile + float(x) * uShadowTexel * tile,
-                                       sc.y + float(y) * uShadowTexel);
-                        float depth = texture(uShadowMap, uv).r;
-                        occ += (sc.z - bias > depth) ? 0.0 : 1.0;
-                    }
-                }
-                shadow = occ / 9.0;
-            }
+    if (uShadowEnabled != 0 && camDist < uShadowSplits.z) {
+        float blendStart = mix(uShadowSplits.x, uShadowSplits.y, 0.80);
+        if (camDist < blendStart) {
+            shadow = sampleShadowCascade0(vWorldPos, ndl);
+        } else if (camDist < uShadowSplits.y) {
+            float blendT = smoothstep(blendStart, uShadowSplits.y, camDist);
+            float s0 = sampleShadowCascade0(vWorldPos, ndl);
+            float s1 = sampleShadowCascade1(vWorldPos, ndl);
+            shadow = mix(s0, s1, blendT);
+        } else {
+            shadow = sampleShadowCascade1(vWorldPos, ndl);
         }
+        float fadeStart = mix(uShadowSplits.y, uShadowSplits.z, 0.90);
+        float farFade = 1.0 - smoothstep(fadeStart, uShadowSplits.z, camDist);
+        shadow = mix(1.0, shadow, farFade);
     }
+    vec3 albedoLin = toLinear(base.rgb);
+    vec3 fogLin = toLinear(uFogColor);
+    vec3 hemi = mix(vec3(0.45, 0.47, 0.54), vec3(1.0, 1.0, 1.0), N.y * 0.5 + 0.5);
     vec3 light = uAmbient * hemi + uSunColor * ndl * shadow;
-    vec3 color = base.rgb * light;
+    vec3 color = albedoLin * light;
     if (uHasNormalMap != 0 && ndl > 0.0) {
-        vec3 V = normalize(uCameraPos - vWorldPos);
-        vec3 H = normalize(normalize(uSunDir) + V);
-        float spec = pow(max(dot(N, H), 0.0), 24.0) * 0.14 * shadow;
+        vec3 toCam = uCameraPos - vWorldPos;
+        float vLen = length(toCam);
+        vec3 V = vLen > 1e-5 ? (toCam / vLen) : vec3(0.0, 0.0, 1.0);
+        vec3 H = normalize(L + V);
+        float spec = pow(max(dot(N, H), 0.0), 28.0) * 0.16 * shadow;
         color += uSunColor * spec;
     }
     for (int i = 0; i < 8; ++i) {
@@ -397,18 +453,16 @@ void main() {
         vec3 toLight = uPointLightPosRadius[i].xyz - vWorldPos;
         float ld = length(toLight);
         float radius = max(uPointLightPosRadius[i].w, 0.001);
-        // Smooth radius window with inverse-square-ish distance falloff (tuned for LHDT radii).
         float x = clamp(ld / radius, 0.0, 1.0);
         float x2 = x * x;
         float window = clamp(1.0 - x2 * x2, 0.0, 1.0);
         float att = (window * window) / (1.0 + 0.35 * ld * ld);
         float pndl = max(dot(N, toLight / max(ld, 0.001)), 0.0);
-        color += base.rgb * uPointLightColor[i].rgb * att * (0.25 + 0.75 * pndl);
+        color += albedoLin * uPointLightColor[i].rgb * att * (0.25 + 0.75 * pndl);
     }
-    float dist = distance(vWorldPos, uCameraPos);
-    float fog = clamp((dist - uFogStart) / max(uFogEnd - uFogStart, 0.001), 0.0, 1.0);
-    color = mix(color, uFogColor, fog * fog * (3.0 - 2.0 * fog));
-    fragColor = vec4(color, base.a);
+    float fog = clamp((camDist - uFogStart) / max(uFogEnd - uFogStart, 0.001), 0.0, 1.0);
+    color = mix(color, fogLin, fog * fog * (3.0 - 2.0 * fog));
+    fragColor = vec4(encodeDisplay(color), base.a);
 }
 )GLSL";
 
@@ -431,11 +485,30 @@ uniform float uAspect;
 uniform vec3 uSkyZenith;
 uniform vec3 uSkyHorizon;
 uniform vec3 uGroundColor;
+uniform vec3 uFogColor;
 uniform vec3 uSunDir;
+uniform vec3 uSunColor;
 uniform float uDayFactor;
 uniform float uCloudCover;
 uniform float uMoonRed;
+uniform float uTime;
 out vec4 fragColor;
+
+vec3 toLinear(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+vec3 acesToneMap(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+vec3 encodeDisplay(vec3 linearColor) {
+    vec3 mapped = acesToneMap(max(linearColor, vec3(0.0)) * 0.75);
+    return pow(max(mapped, vec3(0.0)), vec3(1.0 / 2.2));
+}
 float cloudHash(vec2 p) {
     return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
 }
@@ -449,35 +522,80 @@ float cloudNoise(vec2 p) {
     float d = cloudHash(i + vec2(1.0, 1.0));
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
+float cloudFbm(vec2 p) {
+    float sum = 0.0;
+    float amp = 0.5;
+    mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+    for (int i = 0; i < 4; ++i) {
+        sum += cloudNoise(p) * amp;
+        p = rot * p * 2.04 + vec2(3.1, 1.7);
+        amp *= 0.5;
+    }
+    return sum;
+}
 void main() {
     vec3 dir = normalize(uCamForward + uCamRight * (vNdc.x * uAspect * uTanHalfFov) +
                          uCamUp * (vNdc.y * uTanHalfFov));
     float up = clamp(dir.y, -1.0, 1.0);
-    vec3 sky = mix(uSkyHorizon, uSkyZenith, pow(clamp(up, 0.0, 1.0), 0.55));
+    float sunLen = length(uSunDir);
+    vec3 sunDir = sunLen > 1e-5 ? (uSunDir / sunLen) : vec3(0.35, 0.80, 0.45);
+    float day = clamp(uDayFactor, 0.0, 1.0);
+    float night = 1.0 - day;
+    float cloudAmt = clamp(uCloudCover, 0.0, 1.0);
+
+    vec3 zenithLin = toLinear(uSkyZenith);
+    vec3 horizonLin = mix(toLinear(uSkyHorizon), toLinear(uFogColor), 0.35);
+    vec3 groundLin = toLinear(uGroundColor);
+    vec3 sunTint = max(uSunColor, vec3(0.05));
+
+    float sunDot = dot(dir, sunDir);
+    float twilight = pow(clamp(1.0 - abs(sunDir.y), 0.0, 1.0), 3.0) * smoothstep(-0.22, 0.08, sunDir.y);
+    float sunAz = pow(max(sunDot, 0.0), 4.0);
+    horizonLin = mix(horizonLin, vec3(1.0, 0.42, 0.16), twilight * sunAz * 0.45 * (1.0 - 0.55 * cloudAmt));
+
+    vec3 sky = mix(horizonLin, zenithLin, pow(clamp(up, 0.0, 1.0), 0.52));
     if (up >= 0.0) {
-        float night = 1.0 - uDayFactor;
-        vec3 sunDir = normalize(uSunDir);
-        float sunAmt = smoothstep(0.9990, 0.9997, dot(dir, sunDir));
-        sky += vec3(1.0, 0.94, 0.80) * sunAmt * smoothstep(-0.08, 0.05, sunDir.y) * 1.8;
+        float sunVis = smoothstep(-0.10, 0.06, sunDir.y) * (1.0 - 0.65 * cloudAmt);
+        // Soft Mie scattering halo + solar disc along sun direction.
+        float mieWide = pow(max(sunDot, 0.0), 8.0) * 0.28;
+        float mieTight = pow(max(sunDot, 0.0), 64.0) * 0.72;
+        sky += sunTint * (mieWide + mieTight) * sunVis;
+        float sunDisc = smoothstep(0.9988, 0.9996, sunDot);
+        sky += sunTint * sunDisc * 4.0 * sunVis;
+
         float moonAmt = smoothstep(0.9992, 0.9997, dot(dir, -sunDir));
-        vec3 moonColor = mix(vec3(0.82, 0.88, 1.0), vec3(0.86, 0.12, 0.10), clamp(uMoonRed, 0.0, 1.0));
-        sky += moonColor * moonAmt * night * 0.9;
+        vec3 moonColor = mix(vec3(0.70, 0.80, 1.0), vec3(0.85, 0.08, 0.06), clamp(uMoonRed, 0.0, 1.0));
+        sky += moonColor * moonAmt * night * (1.0 - 0.7 * cloudAmt) * 1.1;
+
         vec3 cell = floor(dir * 180.0);
         float h = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
-        float star = step(0.9955, h) * clamp(up * 3.0, 0.0, 1.0) * night * (1.0 - uCloudCover);
-        sky += vec3(0.85, 0.90, 1.0) * star * 0.9;
-        if (uCloudCover > 0.01 && up > 0.015) {
-            vec2 p = dir.xz / max(up + 0.18, 0.08) * 1.8 + vec2(0.31, 0.17);
-            float n = cloudNoise(p) * 0.60 + cloudNoise(p * 2.1 + 3.7) * 0.28 +
-                      cloudNoise(p * 4.3 + 8.1) * 0.12;
-            float cover = smoothstep(1.0 - uCloudCover, 1.0 - uCloudCover + 0.35, n);
-            vec3 cloudColor = mix(uSkyHorizon, vec3(0.86, 0.88, 0.92), 0.35) * (0.45 + 0.55 * uDayFactor);
-            float horizonFade = smoothstep(0.015, 0.16, up);
-            sky = mix(sky, cloudColor, cover * 0.78 * horizonFade);
+        float star = step(0.9955, h) * clamp(up * 3.0, 0.0, 1.0) * night * (1.0 - cloudAmt);
+        sky += vec3(0.78, 0.86, 1.0) * star * 0.85;
+
+        // Drifting procedural 4-octave FBM cloud layer.
+        if (cloudAmt > 0.005 && up > 0.01) {
+            vec2 cloudUv = dir.xz / max(up + 0.16, 0.08) * 1.45;
+            vec2 driftA = vec2(uTime * 0.018, uTime * 0.008);
+            vec2 driftB = vec2(-uTime * 0.011, uTime * 0.015);
+            float nBase = cloudFbm(cloudUv + driftA);
+            float nDetail = cloudFbm(cloudUv * 2.15 + driftB + vec2(5.2, 1.3));
+            float n = nBase * 0.72 + nDetail * 0.28;
+            float threshold = mix(0.72, 0.16, cloudAmt);
+            float softness = mix(0.24, 0.42, cloudAmt);
+            float density = smoothstep(threshold, threshold + softness, n) * smoothstep(0.0, 0.05, cloudAmt);
+            float nLit = cloudFbm(cloudUv + driftA + sunDir.xz * 0.14);
+            float litTerm = clamp(0.55 + (nBase - nLit) * 2.2, 0.15, 1.0);
+            float silverLining = pow(max(sunDot, 0.0), 10.0) * 0.42 * (1.0 - density * 0.5);
+            vec3 cloudDark = mix(horizonLin, zenithLin, 0.35) * (0.45 + 0.15 * day);
+            vec3 cloudLight = mix(vec3(0.90, 0.92, 0.96), sunTint, 0.35) * (0.18 + 0.92 * day);
+            vec3 cloudColor = mix(cloudDark, cloudLight, litTerm) + sunTint * silverLining * day;
+            float horizonFade = smoothstep(0.01, 0.16, up);
+            sky = mix(sky, cloudColor, density * 0.85 * horizonFade);
         }
     }
-    vec3 ground = mix(uSkyHorizon, uGroundColor, clamp(-up * 2.0, 0.0, 1.0));
-    fragColor = vec4(up >= 0.0 ? sky : ground, 1.0);
+    vec3 ground = mix(horizonLin, groundLin, clamp(-up * 2.2, 0.0, 1.0));
+    vec3 finalLinear = up >= 0.0 ? sky : ground;
+    fragColor = vec4(encodeDisplay(finalLinear), 1.0);
 }
 )GLSL";
 
@@ -573,12 +691,99 @@ uniform vec3 uWaterColor;
 uniform vec3 uFogColor;
 uniform float uFogStart;
 uniform float uFogEnd;
+uniform vec3 uSkyZenith;
+uniform vec3 uSkyHorizon;
+uniform vec3 uSunDir;
+uniform vec3 uSunColor;
+uniform float uTime;
+uniform float uCloudCover;
 out vec4 fragColor;
+
+vec3 toLinear(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+vec3 acesToneMap(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+vec3 encodeDisplay(vec3 linearColor) {
+    vec3 mapped = acesToneMap(max(linearColor, vec3(0.0)) * 0.75);
+    return pow(max(mapped, vec3(0.0)), vec3(1.0 / 2.2));
+}
+float waterHash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+float waterNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = waterHash(i);
+    float b = waterHash(i + vec2(1.0, 0.0));
+    float c = waterHash(i + vec2(0.0, 1.0));
+    float d = waterHash(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+// Dual-scrolling animated ripple height field + capillary detail.
+float waterHeight(vec2 xz, float t) {
+    vec2 p1 = xz * 0.20 + vec2(t * 0.22, t * 0.13);
+    vec2 p2 = xz * 0.37 + vec2(-t * 0.17, t * 0.25);
+    float h1 = waterNoise(p1);
+    float h2 = waterNoise(p2);
+    float swell = 0.5 + 0.5 * sin(xz.x * 0.42 + t * 0.95) * cos(xz.y * 0.31 - t * 0.72);
+    return h1 * 0.45 + h2 * 0.35 + swell * 0.20;
+}
 void main() {
-    float dist = distance(vWorldPos, uCameraPos);
+    vec3 toCam = uCameraPos - vWorldPos;
+    float dist = length(toCam);
+    vec3 V = dist > 1e-5 ? (toCam / dist) : vec3(0.0, 1.0, 0.0);
+    float sunLen = length(uSunDir);
+    vec3 sunDir = sunLen > 1e-5 ? (uSunDir / sunLen) : vec3(0.35, 0.80, 0.45);
+    float cloudAmt = clamp(uCloudCover, 0.0, 1.0);
+
+    // Finite-difference ripple normal attenuated with distance to avoid horizon aliasing.
+    float eps = 0.25;
+    float hC = waterHeight(vWorldPos.xz, uTime);
+    float hX = waterHeight(vWorldPos.xz + vec2(eps, 0.0), uTime);
+    float hZ = waterHeight(vWorldPos.xz + vec2(0.0, eps), uTime);
+    float normalStrength = mix(0.28, 0.04, clamp(dist / 120.0, 0.0, 1.0));
+    vec3 N = normalize(vec3((hC - hX) * normalStrength / eps, 1.0, (hC - hZ) * normalStrength / eps));
+
+    vec3 waterLin = toLinear(uWaterColor);
+    vec3 zenithLin = toLinear(uSkyZenith);
+    vec3 horizonLin = mix(toLinear(uSkyHorizon), toLinear(uFogColor), 0.35);
+    vec3 fogLin = toLinear(uFogColor);
+    vec3 sunTint = max(uSunColor, vec3(0.05));
+
+    // Schlick Fresnel sky reflection tint.
+    float ndv = max(dot(N, V), 0.0);
+    float f0 = 0.04;
+    float fresnel = f0 + (1.0 - f0) * pow(1.0 - ndv, 4.0);
+    vec3 R = reflect(-V, N);
+    vec3 skyRefl = mix(horizonLin, zenithLin, pow(clamp(R.y, 0.0, 1.0), 0.55));
+    vec3 color = mix(waterLin * 0.85, skyRefl, clamp(fresnel * 0.88, 0.0, 0.92));
+
+    // Crisp sun specular glint across animated ripples.
+    float sunVis = smoothstep(-0.04, 0.10, sunDir.y) * (1.0 - 0.65 * cloudAmt);
+    vec3 H = normalize(sunDir + V);
+    float specBroad = pow(max(dot(N, H), 0.0), 48.0) * 0.18;
+    float specSharp = pow(max(dot(N, H), 0.0), 220.0) * 0.85;
+    color += sunTint * (specBroad + specSharp) * sunVis;
+
+    // Subtle crest / shoreline shimmer foam highlight.
+    float foamNoise = waterNoise(vWorldPos.xz * 1.15 + vec2(uTime * 0.28, -uTime * 0.21));
+    float crest = hC * 0.7 + foamNoise * 0.3;
+    float foam = smoothstep(0.68, 0.94, crest) * (1.0 - clamp(dist / 90.0, 0.0, 1.0));
+    vec3 foamColor = mix(horizonLin, vec3(0.88, 0.92, 0.96), 0.55) * (0.45 + 0.55 * sunVis);
+    color = mix(color, foamColor, foam * 0.42);
+
     float fog = clamp((dist - uFogStart) / max(uFogEnd - uFogStart, 0.001), 0.0, 1.0);
-    vec3 color = mix(uWaterColor, uFogColor, fog * fog * (3.0 - 2.0 * fog));
-    fragColor = vec4(color, 0.72);
+    color = mix(color, fogLin, fog * fog * (3.0 - 2.0 * fog));
+    float alpha = clamp(mix(0.68, 0.92, fresnel) + foam * 0.10, 0.0, 0.96);
+    fragColor = vec4(encodeDisplay(color), alpha);
 }
 )GLSL";
 
@@ -591,10 +796,10 @@ struct GlRenderer::Impl {
     unsigned int skyProgram = 0;
     unsigned int waterProgram = 0;
     unsigned int weatherProgram = 0;
-    unsigned int shadowFbo = 0;
-    unsigned int shadowDepthTex = 0;
-    static constexpr int kShadowSize = 1024;
-    static constexpr int kShadowCascades = 3;
+    static constexpr int kShadowCascades = 2;
+    static constexpr int kShadowSizes[2] = {2048, 1024};
+    unsigned int shadowFbo[2] = {0, 0};
+    unsigned int shadowDepthTex[2] = {0, 0};
     unsigned int skyVao = 0;
     unsigned int weatherVao = 0;
     unsigned int weatherVbo = 0;
@@ -614,14 +819,18 @@ struct GlRenderer::Impl {
     int uLitFogColor = -1, uLitFogStart = -1, uLitFogEnd = -1, uLitDiffuse = -1, uLitHasDiffuse = -1, uLitNormalMap = -1, uLitHasNormalMap = -1, uLitAlphaTest = -1,
         uLitAlphaCutoff = -1;
     int uLitBones = -1, uLitSkinned = -1;
-    int uLitLightViewProj = -1, uLitShadowMap = -1, uLitShadowEnabled = -1, uLitShadowTexel = -1, uLitShadowSplits = -1;
+    int uLitLightViewProj = -1, uLitShadowMap0 = -1, uLitShadowMap1 = -1, uLitShadowEnabled = -1;
+    int uLitShadowTexel0 = -1, uLitShadowTexel1 = -1, uLitShadowSplits = -1;
     int uShadowModel = -1, uShadowLightViewProj = -1, uShadowBones = -1, uShadowSkinned = -1;
     int uLitPointCount = -1, uLitPointPosRadius = -1, uLitPointColor = -1;
     int uSkyForward = -1, uSkyRight = -1, uSkyUp = -1, uSkyTanHalfFov = -1, uSkyAspect = -1;
-    int uSkyZenith = -1, uSkyHorizon = -1, uSkyGround = -1, uSkySunDir = -1, uSkyDayFactor = -1, uSkyCloudCover = -1;
-    int uSkyMoonRed = -1;
+    int uSkyZenith = -1, uSkyHorizon = -1, uSkyGround = -1, uSkyFogColor = -1;
+    int uSkySunDir = -1, uSkySunColor = -1, uSkyDayFactor = -1, uSkyCloudCover = -1;
+    int uSkyMoonRed = -1, uSkyTime = -1;
     int uWaterViewProj = -1, uWaterCenter = -1, uWaterHalfExtent = -1, uWaterY = -1, uWaterCameraPos = -1;
     int uWaterColor = -1, uWaterFogColor = -1, uWaterFogStart = -1, uWaterFogEnd = -1;
+    int uWaterSkyZenith = -1, uWaterSkyHorizon = -1, uWaterSunDir = -1, uWaterSunColor = -1;
+    int uWaterTime = -1, uWaterCloudCover = -1;
     int uWeatherViewProj = -1, uWeatherCamPos = -1, uWeatherTime = -1, uWeatherKind = -1, uWeatherIntensity = -1;
     int uVfxViewProj = -1;
     int uWeatherColor = -1;
@@ -700,6 +909,36 @@ struct GlRenderer::Impl {
             return false;
         }
         return true;
+    }
+
+    void DeleteShadowResources()
+    {
+        for (int i = 0; i < kShadowCascades; ++i) {
+            if (shadowFbo[i] != 0) {
+                gl.glDeleteFramebuffers(1, &shadowFbo[i]);
+                shadowFbo[i] = 0;
+            }
+            if (shadowDepthTex[i] != 0) {
+                glDeleteTextures(1, &shadowDepthTex[i]);
+                shadowDepthTex[i] = 0;
+            }
+        }
+    }
+
+    void DeletePrograms()
+    {
+        auto del = [&](unsigned int &prog) {
+            if (prog != 0) {
+                gl.glDeleteProgram(prog);
+                prog = 0;
+            }
+        };
+        del(litProgram);
+        del(skyProgram);
+        del(waterProgram);
+        del(weatherProgram);
+        del(vfxProgram);
+        del(shadowProgram);
     }
 
     void DeleteCachedTexture(const std::string &key)
@@ -1131,71 +1370,37 @@ bool GlRenderer::Initialize(std::string &error)
                 mImpl->compressionS3tc ? 1 : 0, mImpl->compressionRgtc ? 1 : 0,
                 mImpl->compressionBptc ? 1 : 0, mImpl->maxTextureDim);
 
-    if (!mImpl->CompileProgram(kLitVertexShader, kLitFragmentShader, mImpl->litProgram, error))
-        return false;
-    if (!mImpl->CompileProgram(kSkyVertexShader, kSkyFragmentShader, mImpl->skyProgram, error)) {
-        mImpl->gl.glDeleteProgram(mImpl->litProgram);
-        mImpl->litProgram = 0;
-        return false;
-    }
-    if (!mImpl->CompileProgram(kWaterVertexShader, kWaterFragmentShader, mImpl->waterProgram, error)) {
-        mImpl->gl.glDeleteProgram(mImpl->litProgram);
-        mImpl->litProgram = 0;
-        mImpl->gl.glDeleteProgram(mImpl->skyProgram);
-        mImpl->skyProgram = 0;
+    if (!mImpl->CompileProgram(kLitVertexShader, kLitFragmentShader, mImpl->litProgram, error) ||
+        !mImpl->CompileProgram(kSkyVertexShader, kSkyFragmentShader, mImpl->skyProgram, error) ||
+        !mImpl->CompileProgram(kWaterVertexShader, kWaterFragmentShader, mImpl->waterProgram, error) ||
+        !mImpl->CompileProgram(kWeatherVertexShader, kWeatherFragmentShader, mImpl->weatherProgram, error) ||
+        !mImpl->CompileProgram(kVfxVertexShader, kVfxFragmentShader, mImpl->vfxProgram, error) ||
+        !mImpl->CompileProgram(kShadowVertexShader, kShadowFragmentShader, mImpl->shadowProgram, error)) {
+        mImpl->DeletePrograms();
         return false;
     }
-    if (!mImpl->CompileProgram(kWeatherVertexShader, kWeatherFragmentShader, mImpl->weatherProgram, error)) {
-        mImpl->gl.glDeleteProgram(mImpl->litProgram);
-        mImpl->litProgram = 0;
-        mImpl->gl.glDeleteProgram(mImpl->skyProgram);
-        mImpl->skyProgram = 0;
-        mImpl->gl.glDeleteProgram(mImpl->waterProgram);
-        mImpl->waterProgram = 0;
-        return false;
-    }
-    if (!mImpl->CompileProgram(kVfxVertexShader, kVfxFragmentShader, mImpl->vfxProgram, error)) {
-        mImpl->gl.glDeleteProgram(mImpl->litProgram);
-        mImpl->litProgram = 0;
-        mImpl->gl.glDeleteProgram(mImpl->skyProgram);
-        mImpl->skyProgram = 0;
-        mImpl->gl.glDeleteProgram(mImpl->waterProgram);
-        mImpl->waterProgram = 0;
-        mImpl->gl.glDeleteProgram(mImpl->weatherProgram);
-        mImpl->weatherProgram = 0;
-        return false;
-    }
-    if (!mImpl->CompileProgram(kShadowVertexShader, kShadowFragmentShader, mImpl->shadowProgram, error)) {
-        mImpl->gl.glDeleteProgram(mImpl->litProgram);
-        mImpl->litProgram = 0;
-        mImpl->gl.glDeleteProgram(mImpl->skyProgram);
-        mImpl->skyProgram = 0;
-        mImpl->gl.glDeleteProgram(mImpl->waterProgram);
-        mImpl->waterProgram = 0;
-        mImpl->gl.glDeleteProgram(mImpl->weatherProgram);
-        mImpl->weatherProgram = 0;
-        return false;
-    }
-    {
-        glGenTextures(1, &mImpl->shadowDepthTex);
-        glBindTexture(GL_TEXTURE_2D, mImpl->shadowDepthTex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, GlRenderer::Impl::kShadowSize * GlRenderer::Impl::kShadowCascades,
-                     GlRenderer::Impl::kShadowSize, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+    for (int cascade = 0; cascade < GlRenderer::Impl::kShadowCascades; ++cascade) {
+        const int sz = GlRenderer::Impl::kShadowSizes[cascade];
+        glGenTextures(1, &mImpl->shadowDepthTex[cascade]);
+        glBindTexture(GL_TEXTURE_2D, mImpl->shadowDepthTex[cascade]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, sz, sz, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glBindTexture(GL_TEXTURE_2D, 0);
-        mImpl->gl.glGenFramebuffers(1, &mImpl->shadowFbo);
-        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->shadowFbo);
+        mImpl->gl.glGenFramebuffers(1, &mImpl->shadowFbo[cascade]);
+        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->shadowFbo[cascade]);
         mImpl->gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D,
-                                         mImpl->shadowDepthTex, 0);
+                                         mImpl->shadowDepthTex[cascade], 0);
         glDrawBuffer(GL_NONE);
         glReadBuffer(GL_NONE);
         const GLenum status = mImpl->gl.glCheckFramebufferStatus(GL_FRAMEBUFFER);
         mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
         if (status != GL_FRAMEBUFFER_COMPLETE) {
-            error = "shadow framebuffer incomplete";
+            error = "shadow framebuffer incomplete for cascade " + std::to_string(cascade);
+            mImpl->DeleteShadowResources();
+            mImpl->DeletePrograms();
             return false;
         }
     }
@@ -1254,9 +1459,11 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitBones = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBonePalette[0]");
     mImpl->uLitSkinned = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSkinned");
     mImpl->uLitLightViewProj = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLightViewProj[0]");
-    mImpl->uLitShadowMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowMap");
+    mImpl->uLitShadowMap0 = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowMap0");
+    mImpl->uLitShadowMap1 = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowMap1");
     mImpl->uLitShadowEnabled = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowEnabled");
-    mImpl->uLitShadowTexel = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowTexel");
+    mImpl->uLitShadowTexel0 = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowTexel0");
+    mImpl->uLitShadowTexel1 = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowTexel1");
     mImpl->uLitShadowSplits = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowSplits");
     mImpl->uShadowModel = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uModel");
     mImpl->uShadowLightViewProj = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uLightViewProj");
@@ -1272,11 +1479,14 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uSkyAspect = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uAspect");
     mImpl->uSkyZenith = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uSkyZenith");
     mImpl->uSkyHorizon = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uSkyHorizon");
-    mImpl->uSkyGround = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uSkyGround");
+    mImpl->uSkyGround = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uGroundColor");
+    mImpl->uSkyFogColor = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uFogColor");
     mImpl->uSkySunDir = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uSunDir");
+    mImpl->uSkySunColor = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uSunColor");
     mImpl->uSkyDayFactor = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uDayFactor");
     mImpl->uSkyCloudCover = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uCloudCover");
     mImpl->uSkyMoonRed = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uMoonRed");
+    mImpl->uSkyTime = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uTime");
     mImpl->uWaterViewProj = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uViewProj");
     mImpl->uWaterCenter = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uCenter");
     mImpl->uWaterHalfExtent = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uHalfExtent");
@@ -1286,6 +1496,12 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uWaterFogColor = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uFogColor");
     mImpl->uWaterFogStart = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uFogStart");
     mImpl->uWaterFogEnd = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uFogEnd");
+    mImpl->uWaterSkyZenith = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uSkyZenith");
+    mImpl->uWaterSkyHorizon = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uSkyHorizon");
+    mImpl->uWaterSunDir = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uSunDir");
+    mImpl->uWaterSunColor = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uSunColor");
+    mImpl->uWaterTime = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uTime");
+    mImpl->uWaterCloudCover = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uCloudCover");
     mImpl->uWeatherViewProj = mImpl->gl.glGetUniformLocation(mImpl->weatherProgram, "uViewProj");
     mImpl->uWeatherCamPos = mImpl->gl.glGetUniformLocation(mImpl->weatherProgram, "uCamPos");
     mImpl->uWeatherTime = mImpl->gl.glGetUniformLocation(mImpl->weatherProgram, "uTime");
@@ -1342,22 +1558,6 @@ void GlRenderer::Shutdown()
         mImpl->gl.glDeleteBuffers(1, &mImpl->weatherVbo);
         mImpl->weatherVbo = 0;
     }
-    if (mImpl->litProgram != 0) {
-        mImpl->gl.glDeleteProgram(mImpl->litProgram);
-        mImpl->litProgram = 0;
-    }
-    if (mImpl->skyProgram != 0) {
-        mImpl->gl.glDeleteProgram(mImpl->skyProgram);
-        mImpl->skyProgram = 0;
-    }
-    if (mImpl->waterProgram != 0) {
-        mImpl->gl.glDeleteProgram(mImpl->waterProgram);
-        mImpl->waterProgram = 0;
-    }
-    if (mImpl->vfxProgram != 0) {
-        mImpl->gl.glDeleteProgram(mImpl->vfxProgram);
-        mImpl->vfxProgram = 0;
-    }
     if (mImpl->vfxVbo != 0) {
         mImpl->gl.glDeleteBuffers(1, &mImpl->vfxVbo);
         mImpl->vfxVbo = 0;
@@ -1366,22 +1566,8 @@ void GlRenderer::Shutdown()
         mImpl->gl.glDeleteVertexArrays(1, &mImpl->vfxVao);
         mImpl->vfxVao = 0;
     }
-    if (mImpl->weatherProgram != 0) {
-        mImpl->gl.glDeleteProgram(mImpl->weatherProgram);
-        mImpl->weatherProgram = 0;
-    }
-    if (mImpl->shadowProgram != 0) {
-        mImpl->gl.glDeleteProgram(mImpl->shadowProgram);
-        mImpl->shadowProgram = 0;
-    }
-    if (mImpl->shadowFbo != 0) {
-        mImpl->gl.glDeleteFramebuffers(1, &mImpl->shadowFbo);
-        mImpl->shadowFbo = 0;
-    }
-    if (mImpl->shadowDepthTex != 0) {
-        glDeleteTextures(1, &mImpl->shadowDepthTex);
-        mImpl->shadowDepthTex = 0;
-    }
+    mImpl->DeletePrograms();
+    mImpl->DeleteShadowResources();
     mImpl->initialized = false;
 }
 
@@ -1692,8 +1878,9 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     const Vec3 up = Normalize(Cross(right, forward));
 
     const bool exteriorCell = world.cell.exterior;
+    constexpr float kNearPlane = 0.05f;
     const Mat4 mainView = ViewMatrix(camera.eye, forward, right, up);
-    const Mat4 mainProj = Perspective(fovY, aspect, 0.05f, mImpl->viewDistanceMeters);
+    const Mat4 mainProj = Perspective(fovY, aspect, kNearPlane, mImpl->viewDistanceMeters);
     const Mat4 mainViewProj = MulMat(mainProj, mainView);
     const FrustumPlanes mainFrustum = ExtractFrustumPlanes(mainViewProj.m);
     mImpl->lastCulledInstances = 0;
@@ -1723,9 +1910,11 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         glClearColor(0.02f, 0.02f, 0.025f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    // Sky gradient: exterior only; interior cells must never show outdoor sky through gaps.
+    // Procedural sky dome: exterior only; interior cells must never show outdoor sky through gaps.
+    // Drawn at z = 1.0 with depth write disabled and GL_LEQUAL so world geometry always occludes it.
     if (exteriorCell) {
-        glDisable(GL_DEPTH_TEST);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
         glDepthMask(GL_FALSE);
         mImpl->gl.glUseProgram(mImpl->skyProgram);
         mImpl->gl.glUniform3f(mImpl->uSkyForward, forward.x, forward.y, forward.z);
@@ -1736,19 +1925,25 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         mImpl->gl.glUniform3f(mImpl->uSkyZenith, env.skyZenith.x, env.skyZenith.y, env.skyZenith.z);
         mImpl->gl.glUniform3f(mImpl->uSkyHorizon, env.skyHorizon.x, env.skyHorizon.y, env.skyHorizon.z);
         mImpl->gl.glUniform3f(mImpl->uSkyGround, env.groundColor.x, env.groundColor.y, env.groundColor.z);
-        mImpl->gl.glUniform3f(mImpl->uSkySunDir, env.sunDirection.x, env.sunDirection.y, env.sunDirection.z);
-        mImpl->gl.glUniform1f(mImpl->uSkyDayFactor, std::clamp((env.sunDirection.y + 0.08f) / 0.30f, 0.0f, 1.0f));
+        mImpl->gl.glUniform3f(mImpl->uSkyFogColor, env.fogColor.x, env.fogColor.y, env.fogColor.z);
+        mImpl->gl.glUniform3f(mImpl->uSkySunDir, sunDir.x, sunDir.y, sunDir.z);
+        mImpl->gl.glUniform3f(mImpl->uSkySunColor, env.sunColor.x, env.sunColor.y, env.sunColor.z);
+        mImpl->gl.glUniform1f(mImpl->uSkyDayFactor, std::clamp((sunDir.y + 0.08f) / 0.30f, 0.0f, 1.0f));
         mImpl->gl.glUniform1f(mImpl->uSkyCloudCover, std::clamp(env.cloudCover, 0.0f, 1.0f));
         mImpl->gl.glUniform1f(mImpl->uSkyMoonRed, env.moonRed ? 1.0f : 0.0f);
+        mImpl->gl.glUniform1f(mImpl->uSkyTime, timeSeconds);
         mImpl->gl.glBindVertexArray(mImpl->skyVao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
+        glDepthMask(GL_TRUE);
     }
 
-    // Cascaded directional sun shadow pass (3 cascades packed in a 3072x1024 depth atlas, PCF in lit shader).
-    Mat4 shadowLightViewProj[3];
-    const float shadowSplits[3] = {8.0f, 22.0f, 60.0f};
+    // 2-cascade directional sun shadow pass (crisp ~20m near @ 2048^2 + ~120m far @ 1024^2).
+    Mat4 shadowLightViewProj[Impl::kShadowCascades];
+    float shadowSplits[3] = {};
+    ComputeCascadeSplits(kNearPlane, mImpl->viewDistanceMeters, shadowSplits);
     bool shadowEnabled = false;
-    if (mImpl->shadowFbo != 0 && mImpl->shadowDepthTex != 0 && sunDir.y > 0.03f) {
+    if (mImpl->shadowFbo[0] != 0 && mImpl->shadowFbo[1] != 0 &&
+        mImpl->shadowDepthTex[0] != 0 && mImpl->shadowDepthTex[1] != 0 && sunDir.y > 0.03f) {
         const Vec3 lightForward{-sunDir.x, -sunDir.y, -sunDir.z};
         Vec3 lightRight = Cross(lightForward, {0.0f, 1.0f, 0.0f});
         const float lightRightLen =
@@ -1758,32 +1953,58 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                          : Vec3{lightRight.x / lightRightLen, lightRight.y / lightRightLen,
                                 lightRight.z / lightRightLen};
         const Vec3 lightUp = Normalize(Cross(lightRight, lightForward));
-        const float cascadeHalfExtent[3] = {6.0f, 15.0f, 34.0f};
-        const float cascadeCenterDist[3] = {4.0f, 15.0f, 41.0f};
-        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->shadowFbo);
+        const float tanHalfV = std::tan(fovY * 0.5f);
+        const float tanHalfH = tanHalfV * aspect;
+        const float kSq = tanHalfV * tanHalfV + tanHalfH * tanHalfH;
+
         glDepthMask(GL_TRUE);
         glEnable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);
         glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(2.0f, 4.0f);
         mImpl->gl.glUseProgram(mImpl->shadowProgram);
+
         for (int cascade = 0; cascade < Impl::kShadowCascades; ++cascade) {
-            const float texelWorld = 2.0f * cascadeHalfExtent[cascade] / float(Impl::kShadowSize);
-            const float rawX = camera.eye.x + forward.x * cascadeCenterDist[cascade];
-            const float rawY = camera.eye.y + forward.y * cascadeCenterDist[cascade];
-            const float rawZ = camera.eye.z + forward.z * cascadeCenterDist[cascade];
-            const Vec3 shadowCenter{std::round(rawX / texelWorld) * texelWorld,
-                                    std::round(rawY / texelWorld) * texelWorld,
-                                    std::round(rawZ / texelWorld) * texelWorld};
-            const Vec3 lightEye{shadowCenter.x + sunDir.x * 80.0f, shadowCenter.y + sunDir.y * 80.0f,
-                                shadowCenter.z + sunDir.z * 80.0f};
+            const int cascadeRes = Impl::kShadowSizes[cascade];
+            const float sliceNear = (cascade == 0) ? shadowSplits[0] : shadowSplits[1];
+            const float sliceFar = (cascade == 0) ? shadowSplits[1] : shadowSplits[2];
+            const float midZ = 0.5f * (sliceNear + sliceFar);
+            const float sphereCenterZ =
+                std::clamp(midZ + (sliceFar - sliceNear) * 0.5f * kSq, midZ, sliceFar);
+            const float dzF = sliceFar - sphereCenterZ;
+            const float dzN = sphereCenterZ - sliceNear;
+            const float radF = std::sqrt(dzF * dzF + sliceFar * sliceFar * kSq);
+            const float radN = std::sqrt(dzN * dzN + sliceNear * sliceNear * kSq);
+            const float maxExtent = (cascade == 0) ? 28.0f : 140.0f;
+            const float halfExtent = (std::max)(8.0f, (std::min)((std::max)(radF, radN), maxExtent));
+
+            // Light-space texel snapping eliminates shadow-edge swimming under camera motion.
+            const Vec3 rawCenter{camera.eye.x + forward.x * sphereCenterZ,
+                                 camera.eye.y + forward.y * sphereCenterZ,
+                                 camera.eye.z + forward.z * sphereCenterZ};
+            const float texelWorld = (2.0f * halfExtent) / float(cascadeRes);
+            const float lx = rawCenter.x * lightRight.x + rawCenter.y * lightRight.y + rawCenter.z * lightRight.z;
+            const float ly = rawCenter.x * lightUp.x + rawCenter.y * lightUp.y + rawCenter.z * lightUp.z;
+            const float lz = rawCenter.x * lightForward.x + rawCenter.y * lightForward.y + rawCenter.z * lightForward.z;
+            const float snappedX = std::round(lx / texelWorld) * texelWorld;
+            const float snappedY = std::round(ly / texelWorld) * texelWorld;
+            const Vec3 shadowCenter{lightRight.x * snappedX + lightUp.x * snappedY + lightForward.x * lz,
+                                    lightRight.y * snappedX + lightUp.y * snappedY + lightForward.y * lz,
+                                    lightRight.z * snappedX + lightUp.z * snappedY + lightForward.z * lz};
+            const Vec3 lightEye{shadowCenter.x + sunDir.x * 160.0f, shadowCenter.y + sunDir.y * 160.0f,
+                                shadowCenter.z + sunDir.z * 160.0f};
             const Mat4 lightView = ViewMatrix(lightEye, lightForward, lightRight, lightUp);
-            const Mat4 lightProj = OrthoMatrix(-cascadeHalfExtent[cascade], cascadeHalfExtent[cascade],
-                                               -cascadeHalfExtent[cascade], cascadeHalfExtent[cascade], 1.0f, 180.0f);
+            const Mat4 lightProj = OrthoMatrix(-halfExtent, halfExtent, -halfExtent, halfExtent, 1.0f, 360.0f);
             shadowLightViewProj[cascade] = MulMat(lightProj, lightView);
             const FrustumPlanes lightFrustum = ExtractFrustumPlanes(shadowLightViewProj[cascade].m);
-            glViewport(cascade * Impl::kShadowSize, 0, Impl::kShadowSize, Impl::kShadowSize);
+
+            mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->shadowFbo[cascade]);
+            glViewport(0, 0, cascadeRes, cascadeRes);
             glClear(GL_DEPTH_BUFFER_BIT);
+            if (cascade == 0)
+                glPolygonOffset(1.5f, 3.0f);
+            else
+                glPolygonOffset(2.0f, 4.0f);
+
             mImpl->gl.glUniformMatrix4fv(mImpl->uShadowLightViewProj, 1, GL_FALSE, shadowLightViewProj[cascade].m);
             mImpl->gl.glUniform1i(mImpl->uShadowSkinned, 0);
             for (const GameInstance &inst : world.cell.instances) {
@@ -1842,20 +2063,27 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     // Opaque lit scene.
     glDepthMask(GL_TRUE);
     glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
     const Mat4 &viewProj = mainViewProj;
 
     mImpl->gl.glUseProgram(mImpl->litProgram);
     mImpl->gl.glUniformMatrix4fv(mImpl->uLitViewProj, 1, GL_FALSE, viewProj.m);
     mImpl->gl.glUniformMatrix4fv(mImpl->uLitLightViewProj, Impl::kShadowCascades, GL_FALSE, shadowLightViewProj[0].m);
     mImpl->gl.glUniform3f(mImpl->uLitShadowSplits, shadowSplits[0], shadowSplits[1], shadowSplits[2]);
-    mImpl->gl.glUniform1i(mImpl->uLitShadowMap, 1);
+    mImpl->gl.glUniform1i(mImpl->uLitShadowMap0, 1);
+    mImpl->gl.glUniform1i(mImpl->uLitShadowMap1, 3);
     mImpl->gl.glUniform1i(mImpl->uLitShadowEnabled, shadowEnabled ? 1 : 0);
-    mImpl->gl.glUniform1f(mImpl->uLitShadowTexel, 1.0f / float(Impl::kShadowSize));
-    if (mImpl->shadowDepthTex != 0) {
+    mImpl->gl.glUniform1f(mImpl->uLitShadowTexel0, 1.0f / float(Impl::kShadowSizes[0]));
+    mImpl->gl.glUniform1f(mImpl->uLitShadowTexel1, 1.0f / float(Impl::kShadowSizes[1]));
+    if (mImpl->shadowDepthTex[0] != 0) {
         mImpl->gl.glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, mImpl->shadowDepthTex);
-        mImpl->gl.glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, mImpl->shadowDepthTex[0]);
     }
+    if (mImpl->shadowDepthTex[1] != 0) {
+        mImpl->gl.glActiveTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_2D, mImpl->shadowDepthTex[1]);
+    }
+    mImpl->gl.glActiveTexture(GL_TEXTURE0);
     mImpl->gl.glUniform3f(mImpl->uLitCameraPos, camera.eye.x, camera.eye.y, camera.eye.z);
     mImpl->gl.glUniform3f(mImpl->uLitSunDir, sunDir.x, sunDir.y, sunDir.z);
     mImpl->gl.glUniform3f(mImpl->uLitSunColor, env.sunColor.x, env.sunColor.y, env.sunColor.z);
@@ -2067,6 +2295,12 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         mImpl->gl.glUniform3f(mImpl->uWaterFogColor, env.fogColor.x, env.fogColor.y, env.fogColor.z);
         mImpl->gl.glUniform1f(mImpl->uWaterFogStart, env.fogStart);
         mImpl->gl.glUniform1f(mImpl->uWaterFogEnd, env.fogEnd);
+        mImpl->gl.glUniform3f(mImpl->uWaterSkyZenith, env.skyZenith.x, env.skyZenith.y, env.skyZenith.z);
+        mImpl->gl.glUniform3f(mImpl->uWaterSkyHorizon, env.skyHorizon.x, env.skyHorizon.y, env.skyHorizon.z);
+        mImpl->gl.glUniform3f(mImpl->uWaterSunDir, sunDir.x, sunDir.y, sunDir.z);
+        mImpl->gl.glUniform3f(mImpl->uWaterSunColor, env.sunColor.x, env.sunColor.y, env.sunColor.z);
+        mImpl->gl.glUniform1f(mImpl->uWaterTime, timeSeconds);
+        mImpl->gl.glUniform1f(mImpl->uWaterCloudCover, std::clamp(env.cloudCover, 0.0f, 1.0f));
         mImpl->gl.glBindVertexArray(mImpl->skyVao);
         glDrawArrays(GL_TRIANGLES, 0, 6);
         glDepthMask(GL_TRUE);
