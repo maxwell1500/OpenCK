@@ -1,0 +1,80 @@
+# OpenCK v4.0 Unified Roadmap & Gap Audit
+
+**Baseline:** `v3.10.0-alpha` (`3e1a0e5`)  
+**Updated:** 2026-12-26
+
+---
+
+## 1. Unified Vision (Why This Is One Goal, Not a Split Focus)
+
+Bethesda's Creation Kit already exists for deep retail modding. On its own, matching 100% of CK's legacy quirks isn't compelling enough.
+
+OpenCK's **killer value** is combining two tightly linked things into one toolchain:
+1. **Play-in-Editor (`F5`) on Real Gamebryo / Creation Engine Formats** — Test a cell, door, road, script, or mod in ~1–2 seconds with real Jolt physics, HKX animation, and zero-Qt `openck_engine.exe`, instead of relaunching a retail game.
+2. **An "RPG or Shooter in an Afternoon" Creator Platform** — Clean, built-in game shells (physics, polished HUD, health/mana/fatigue, XP, inventory, dialogue, weapons) + **procedural landscape generation** + **one-click zero-Qt `.exe` export** with zero retail assets required.
+
+Validating compatibility across real Gamebryo/CE2 files directly hardens the exact same loaders, physics, rendering, and scripting that standalone creator games run on.
+
+---
+
+## 2. Current Verified Baseline (`v3.10.0-alpha` @ `3e1a0e5`)
+
+| Area | Status | Notes |
+| :--- | :--- | :--- |
+| **Zero-Qt Engine (`openck_engine.exe`)** | **Verified** | `~11.6 MB`, `0` `Qt6*.dll` imports; Jolt Physics (MIT), SDL2, OpenGL 3.3, Dear ImGui, Recast/Detour, Lua 5.4.8, Papyrus PEX 3.2/3.9 VM, clean-room `HkxReader`, dynamic OpenAL + `minimp3` + `stb_vorbis`, `bcdec` BC7. |
+| **Morrowind (`TES3`)** | **Live verified** | M8–M16 + Parity Fix Packs 1 & 2 (`Seyda Neen`, `Balmora`, `Census`, 3×3 streaming, `LAND`/`LTEX`/`VTEX`, `BODY`/`ARMO`/`CLOT`, `.kf`, `DIAL`/`INFO`/`SCVR`, RPG stats, economy, `MWScript`, `REGN` weather). |
+| **Skyrim SE (`TES5`)** | **Live verified** | M17–M21 + M29–M30 + M34–M35 (`Skyrim.esm`, 39 lazy LZ4 BSAs, `bsVersion 100` `BSTriShape`, 33×33 `LAND` + `ATXT`/`VTXT`, FaceGen/hair tint, `PACK`/`XESP` AI, `14,026/14,026` `.pex`, GPU BC1–BC7 compression `4.77×` less RAM / `8.3×` faster, 6-hold travel benchmark `1.46 GB` peak). |
+| **Oblivion (`TES4`), FO3, FNV, Skyrim LE** | **Synthetic verified** | M37: `BSA v103`, `NIF 20.0.0.5/bs11`, `20.2.0.7/bs34/bs83`, 20B/24B ESM headers, `OwnershipGuard` exits `2` on unowned masters. |
+| **Fallout 4 (`FO4`)** | **Synthetic verified** | M38: lazy `BA2 v1` (`GNRL`/`DX10`), `NIF bsVersion 130`, `PEX 3.9` structs. |
+| **Starfield (`SF`)** | **Partial live + synthetic** | M39: live `CreationKit - Shaders.ba2` (`v2`, `109.96 MB`), synthetic `v3` raw LZ4, CE2 `.mesh` reader, `TranslateHknpPhysicsSystem` wired. |
+| **Play-in-Editor (`F5`) & Creator Tools** | **Verified** | M22–M28: `.esp` mod overlays, `PieController` subprocess + exit-pose camera return, live Jolt ragdolls, New Worldspace Wizard (`TES3`/`TES5`), heightmap import, seam-stitched brushes + undo/redo, bi-directional door linker, foliage scatter, road painter, NavMesh overlay, distant LOD ring, zero-Qt standalone export (`test_creator_e2e`). |
+| **`TES3 → TES5` Migration Tool** | **Verified** | M31–M33: `2×2` `LAND` split, objects, `XTEL` doors, `PACK`/`PKID` AI, `QUST`/`DIAL`/`INFO`/`CTDA`, `MWScript → .psc`, static custom NIF upgrade (`4.0.0.2 → 20.2.0.7`), wizard UI + `migration_report.json`. |
+| **Security & Reliability Audit** | **Verified** | M36: shared zero-Qt `ownershipguardcore`, full-header streaming scan, `HKCU` bypass removed, `QSaveFile` atomic writes, path-traversal checks, `Loader` race fix, AppData fallbacks. |
+
+*Explicitly parked out of scope:* **Fallout 76** (multiplayer/hosting is massive scope creep for now).
+
+---
+
+## 3. Honest Inventory of What Is Left
+
+### A. Real-Asset & Rendering Gaps
+- **No real-asset end-to-end validation** for Oblivion, FO3, FNV, Skyrim LE, Fallout 4, or base Starfield (`Starfield.esm` not installed locally — only CK is present).
+- **Starfield `.mesh` / `BSGeometry` wiring:** `MeshReader` parses `.mesh` standalone, and `Ba2Reader` reads `v2`/`v3`, but `GameWorld` does not yet automatically resolve `BSGeometry → geometries/<hash>.mesh` during a full cell load.
+- **No normal mapping (`_n.dds`, BC5) in `GlRenderer`:** Engine currently renders diffuse + vertex color + sun + point lights + shadows + fog. Normal mapping is the single biggest visual upgrade per line of code.
+- **No Skyrim SE `.xwm`/`.fuz` audio decoding:** Morrowind MP3/WAV/OGG works; Skyrim voice/music streams are currently silent.
+- **No automated golden-image visual regression test** in CTest to catch subtle shader/DDS regressions automatically.
+
+### B. Physics, Gameplay & Havok-Replacement Gaps
+- **Live ragdoll on *real* dying SSE & Morrowind NPCs** hasn't been automated end-to-end (99-bone SSE mapping verified in M29; collapse verified on synthetic rig in M24).
+- **Dropped item / door physics polish:** `DropItem` uses box bounds rather than actual convex hulls; local swinging doors can clip fast-moving actors.
+- **Clean built-in RPG & Shooter shells:** Existing starter templates are minimal; creators need a cohesive, polished default game shell with clean UI for health/magicka/stamina, XP/level-up, inventory, quests, dialogue, weapons, ammo, and menus.
+
+### C. Editor UX, Cleanup & Packaging Gaps
+- **Stale `openck_player` code & UI hooks:** Still exists in the repo alongside `openck_engine.exe` — needs retiring/removing so there is one unambiguous runtime.
+- **First-run Welcome Hub:** New users should see clear top-level choices (*Open Mod*, *New Standalone Game*, *Migrate TES3 → TES5*) instead of hunting in menus.
+- **Procedural Landscape Generator:** Creators can currently sculpt, import heightmaps, scatter props, and paint roads — they cannot yet click **"Generate Terrain"** (biome preset, hills/mountains, water/rivers, auto-road, auto-forest/rocks, auto-NavMesh) to get a playable landscape in seconds.
+- **PIE polish:** Dedicated PIE Console tab for live engine stdout/stderr, better launch/staging feedback, and graceful Windows shutdown instead of relying on timed `kill()`.
+- **Downloadable Release `.zip`:** Recent `v3.x-alpha` prereleases are source tags only; users need a ready-to-run **Windows portable `.zip`** (Qt 6 editor + zero-Qt `openck_engine.exe` + Blender 4.2.5) attached to GitHub releases.
+- **Full unfiltered CTest rerun** has not been run since M34 (`203/203` at `6d77832`).
+- **`THIRD_PARTY_LICENSES.md`** should consolidate attribution for every vendored/fetched dependency (`Jolt` MIT, `SDL2` zlib, `ImGui` MIT, `Lua` MIT, `Recast/Detour` zlib, `minimp3` CC0, `bcdec` MIT/Unlicense, `stb_vorbis` PD, `zlib`, `LZ4`).
+
+### D. Questions to Keep Exploring (Future-Proofing)
+1. **Multi-mod load order & ESL light plugins:** `EsmReader::LoadWithOverlay` handles master + 1 `.esp` patch. How should 3–10 overlapping `.esp`s and `.esl` files resolve conflicts?
+2. **Save-file schema versioning:** How do saves from a creator game built on `v3.10` migrate cleanly when the engine updates to `v4.0`?
+3. **Asset pipeline for non-artists:** Built-in procedural/CC0 starter kit (rocks, trees, roads, buildings, weapons, icons) so an afternoon RPG doesn't look like grey boxes.
+4. **Install auto-detection polish:** Sync `filepaths.hpp` multi-drive `XboxGames` scanning with `ownershipguardcore.cpp` and optionally add Epic Games Store manifest discovery.
+5. **What defines "v4.0 Public Beta"?** Suggested bar: downloadable portable `.zip` + normal maps + procedural terrain + polished RPG/shooter shell + 10+ stress cells audited + `THIRD_PARTY_LICENSES.md` + full unfiltered CTest 100% green.
+
+---
+
+## 4. Proposed Roadmap (`M40–M44`)
+
+| Milestone | Theme | Key Deliverables |
+| :--- | :--- | :--- |
+| **M40** | **Stress-Test, Asset Rendering & PIE Soak** | • Audit **10+ real stress cells**: Skyrim SE (Dwemer ruin, Nordic tomb, Falkreath/Riften heavy foliage, interior combat) + Morrowind (Vivec cantons, Red Mountain/Ghostgate ashstorm, Daedric shrine).<br>• Fix rendering/alpha/collision bugs uncovered.<br>• Automate **live dying SSE guard ragdoll** + **10× repeated PIE open/close soak test** (zero leaks/crashes).<br>• Re-run **full unfiltered CTest** suite. |
+| **M41** | **Visual Leap, Licenses & Portable Release** | • Wire **BC5 normal maps (`_n.dds`)** + basic specular into `GlRenderer` (huge upgrade for both Skyrim SE & creator games).<br>• Add deterministic **golden-image visual regression test**.<br>• Add **`THIRD_PARTY_LICENSES.md`**.<br>• Build & publish a **real downloadable Windows portable `.zip`** on GitHub verified under isolated `PATH=C:\Windows\System32`. |
+| **M42** | **Procedural Landscape Generator** | • One-click **Generate Worldspace** mode in `openck.exe`: biome presets (temperate valley, alpine peaks, desert/ashland, coastal island), seeded fBm/ridged noise, hydraulic-lite erosion, auto-river/coast flattening, auto-road between POIs, auto-scattered rocks/trees/grass, and instant NavMesh bake.<br>• Full undo/redo + `F5` PIE verification on both `TES5` and `TES3` formats. |
+| **M43** | **Clean Built-In RPG & Shooter Game Shells** | • Polished, clean-room starter game templates (zero retail assets):<br>  - **RPG Shell:** HP/MP/Stamina/XP/level-up HUD, clean inventory/equip/barter/journal/dialogue UI, melee + spellcasting, starter quest + NPCs.<br>  - **Shooter Shell:** crosshair/hit-marker/ammo/reload HUD, hitscan/projectile weapons, cover/patrol AI, pickups/health.<br>• Clean procedural/starter asset pack so exported games look playable right out of the wizard. |
+| **M44** | **First-Run Hub, Retire `openck_player` & `v4.0.0-beta`** | • Clean **3-button Welcome Hub** (*Open Mod*, *New Standalone Game*, *Migrate TES3 → TES5*).<br>• Dedicated **PIE Console tab** + graceful Windows shutdown.<br>• Retire/remove stale `openck_player` runtime paths so `openck_engine.exe` is the single engine.<br>• Final creator acceptance test: *"shell of an RPG in an hour, playable in an afternoon"* + publish **`v4.0.0-beta`**. |
+
+*(Backlog after `v4.0.0-beta`: `.xwm`/`.fuz` Skyrim audio decoders, Starfield `BSGeometry → .mesh` full cell loading, multi-mod `.esp`/`.esl` load-order UI, save-schema migration, and real-asset validation of Oblivion/FO3/FNV/FO4/Starfield once installs are available.)*
