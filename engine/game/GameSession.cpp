@@ -754,6 +754,34 @@ const char *GenreModeName(GenreMode mode)
     return "rpg";
 }
 
+const char *CompassDirectionName(float yawRadians)
+{
+    if (!std::isfinite(yawRadians))
+        return "N";
+    constexpr double kTwoPi = 6.28318530717958647692;
+    double norm = std::fmod(static_cast<double>(yawRadians), kTwoPi);
+    if (norm < 0.0)
+        norm += kTwoPi;
+    const int sector = static_cast<int>(std::floor((norm / kTwoPi) * 8.0 + 0.5)) & 7;
+    static const char *kDirs[8] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+    return kDirs[sector];
+}
+
+std::string FormatGameClock(float gameHour)
+{
+    if (!std::isfinite(gameHour))
+        return "08:00";
+    double h = std::fmod(static_cast<double>(gameHour), 24.0);
+    if (h < 0.0)
+        h += 24.0;
+    const int totalMinutes = static_cast<int>(std::floor(h * 60.0 + 0.5)) % (24 * 60);
+    const int hh = totalMinutes / 60;
+    const int mm = totalMinutes % 60;
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%02d:%02d", hh, mm);
+    return std::string(buf);
+}
+
 GenreMode ParseGenreMode(const std::string &genre)
 {
     std::string lower;

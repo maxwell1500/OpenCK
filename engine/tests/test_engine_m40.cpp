@@ -204,11 +204,27 @@ void TestPieSoakSunforge()
                 firstMb, lastMb, peakMb);
 }
 
+void TestCompassAndClockHelpers()
+{
+    constexpr float kPi = 3.14159265358979323846f;
+    CHECK(std::string(openck::CompassDirectionName(0.0f)) == "N");
+    CHECK(std::string(openck::CompassDirectionName(kPi * 0.25f)) == "NE");
+    CHECK(std::string(openck::CompassDirectionName(kPi * 0.5f)) == "E");
+    CHECK(std::string(openck::CompassDirectionName(kPi)) == "S");
+    CHECK(std::string(openck::CompassDirectionName(-kPi * 0.5f)) == "W");
+    CHECK(std::string(openck::CompassDirectionName(kPi * 1.75f)) == "NW");
+    CHECK(openck::FormatGameClock(8.5f) == "08:30");
+    CHECK(openck::FormatGameClock(24.0f) == "00:00");
+    CHECK(openck::FormatGameClock(14.25f) == "14:15");
+    std::printf("M43 HUD helpers: compass 8-way + clock formatting ok\n");
+}
+
 } // namespace
 
 int main()
 {
     openck::PhysicsWorld::InitializeJolt();
+    TestCompassAndClockHelpers();
     TestLiveSkyrimDyingRagdoll();
     TestPieSoakSunforge();
     openck::PhysicsWorld::ShutdownJolt();

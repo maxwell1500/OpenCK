@@ -40,7 +40,12 @@ void LandRecord::load(ESMReader& esm, bool)
                 QByteArray data;
                 esm.readRawSubData(data);
                 if (data.size() >= 4)
-                    std::memcpy(&baseHeight, data.constData(), 4);
+                {
+                    float vhgtOffset = 0.0f;
+                    std::memcpy(&vhgtOffset, data.constData(), 4);
+                    // VHGT stores the base offset in 8-unit steps; LandRecord::baseHeight is game units.
+                    baseHeight = vhgtOffset * 8.0f;
+                }
                 for (int z = 0; z < 33; ++z)
                     for (int x = 0; x < 33; ++x)
                     {
@@ -143,7 +148,8 @@ void LandRecord::save(ESMWriter& esm) const
     const auto writeVhgt = [&]()
     {
         esm.startSubRecord('VHGT');
-        esm.writeType<float>(baseHeight);
+        // VHGT on disk stores the base offset in 8-unit steps (exact IEEE-754 exponent shift).
+        esm.writeType<float>(baseHeight / 8.0f);
         for (int z = 0; z < 33; ++z)
             for (int x = 0; x < 33; ++x)
                 esm.writeType<qint8>(heightData[z][x]);

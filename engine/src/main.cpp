@@ -1435,6 +1435,40 @@ namespace {
             IMGUI_CHECKVERSION();
             ImGui::CreateContext();
             ImGui::StyleColorsDark();
+            {
+                // M43: Stylized dark-glass RPG (antique gold) vs Shooter/Hybrid (tactical cyan) shell theme.
+                ImGuiStyle &st = ImGui::GetStyle();
+                st.WindowRounding = 6.0f;
+                st.ChildRounding = 5.0f;
+                st.FrameRounding = 4.0f;
+                st.GrabRounding = 4.0f;
+                st.ScrollbarRounding = 4.0f;
+                st.WindowBorderSize = 1.0f;
+                st.FrameBorderSize = 1.0f;
+                st.WindowPadding = ImVec2(11.0f, 9.0f);
+                st.ItemSpacing = ImVec2(8.0f, 6.0f);
+
+                const bool isShooter = (session.Genre() != openck::GenreMode::Rpg);
+                const ImVec4 accent = isShooter ? ImVec4(0.18f, 0.80f, 0.96f, 1.00f)
+                                                : ImVec4(0.84f, 0.68f, 0.30f, 1.00f);
+                const ImVec4 accentDim = isShooter ? ImVec4(0.12f, 0.45f, 0.58f, 0.72f)
+                                                   : ImVec4(0.48f, 0.38f, 0.16f, 0.72f);
+                st.Colors[ImGuiCol_WindowBg] = isShooter ? ImVec4(0.06f, 0.09f, 0.13f, 0.86f)
+                                                         : ImVec4(0.08f, 0.07f, 0.07f, 0.86f);
+                st.Colors[ImGuiCol_Border] = accentDim;
+                st.Colors[ImGuiCol_TitleBg] = isShooter ? ImVec4(0.07f, 0.12f, 0.18f, 0.95f)
+                                                        : ImVec4(0.12f, 0.10f, 0.08f, 0.95f);
+                st.Colors[ImGuiCol_TitleBgActive] = isShooter ? ImVec4(0.10f, 0.24f, 0.34f, 0.96f)
+                                                              : ImVec4(0.26f, 0.20f, 0.10f, 0.96f);
+                st.Colors[ImGuiCol_FrameBg] = ImVec4(0.12f, 0.14f, 0.17f, 0.85f);
+                st.Colors[ImGuiCol_FrameBgHovered] = ImVec4(0.18f, 0.22f, 0.27f, 0.92f);
+                st.Colors[ImGuiCol_Button] = accentDim;
+                st.Colors[ImGuiCol_ButtonHovered] = accent;
+                st.Colors[ImGuiCol_ButtonActive] = accent;
+                st.Colors[ImGuiCol_Header] = accentDim;
+                st.Colors[ImGuiCol_HeaderHovered] = accent;
+                st.Colors[ImGuiCol_Separator] = accentDim;
+            }
             ImGui_ImplSDL2_InitForOpenGL(window, glContext);
             ImGui_ImplOpenGL3_Init("#version 330 core");
             imguiInit = true;
@@ -2194,66 +2228,143 @@ namespace {
                         }
                     }
 
-                    ImGui::SetNextWindowPos(ImVec2(14.0f, 14.0f), ImGuiCond_Always);
-                    ImGui::SetNextWindowBgAlpha(0.58f);
+                    const ImVec4 accentCol = (genre != openck::GenreMode::Rpg)
+                                                 ? ImVec4(0.24f, 0.86f, 1.00f, 1.00f)
+                                                 : ImVec4(0.92f, 0.76f, 0.36f, 1.00f);
+
+                    // Top-center compass & location strip
+                    ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, 14.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+                    ImGui::SetNextWindowBgAlpha(0.68f);
+                    ImGui::Begin("##compass", nullptr,
+                                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+                                     ImGuiWindowFlags_AlwaysAutoResize);
+                    const std::string clockText = openck::FormatGameClock(session.GameHour());
+                    ImGui::TextColored(accentCol, "[ %s ]", openck::CompassDirectionName(session.PlayerYaw()));
+                    ImGui::SameLine();
+                    ImGui::Text("%s  -  %s", world.manifest.title.c_str(), world.cell.name.c_str());
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("|  %s %s", clockText.c_str(), openck::WeatherTypeName(session.CurrentWeather()));
+                    ImGui::End();
+
+                    // Top-right active objective & notifications panel
+                    {
+                        const std::vector<openck::JournalEntry> &journalEntries = session.JournalEntries();
+                        const std::map<std::string, int> &qStages = session.QuestStages();
+                        const std::vector<std::string> &notes = session.Notifications();
+                        if (!journalEntries.empty() || !qStages.empty() || !notes.empty()) {
+                            ImGui::SetNextWindowPos(ImVec2(display.x - 14.0f, 14.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+                            ImGui::SetNextWindowSizeConstraints(ImVec2(240.0f, 0.0f), ImVec2(360.0f, 240.0f));
+                            ImGui::SetNextWindowBgAlpha(0.68f);
+                            ImGui::Begin("##objective", nullptr,
+                                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+                                             ImGuiWindowFlags_AlwaysAutoResize);
+                            if (!journalEntries.empty()) {
+                                const openck::JournalEntry &latest = journalEntries.back();
+                                ImGui::TextColored(accentCol, genre == openck::GenreMode::Shooter ? "MISSION" : "ACTIVE QUEST");
+                                ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 320.0f);
+                                ImGui::TextUnformatted(latest.text.empty() ? latest.questId.c_str() : latest.text.c_str());
+                                ImGui::PopTextWrapPos();
+                            } else if (!qStages.empty()) {
+                                const auto &activeQ = *qStages.begin();
+                                ImGui::TextColored(accentCol, genre == openck::GenreMode::Shooter ? "MISSION" : "ACTIVE QUEST");
+                                ImGui::Text("%s (Stage %d)", activeQ.first.c_str(), activeQ.second);
+                            }
+                            if (!notes.empty()) {
+                                if (!journalEntries.empty() || !qStages.empty())
+                                    ImGui::Separator();
+                                const size_t start = notes.size() > 3 ? notes.size() - 3 : 0;
+                                for (size_t i = start; i < notes.size(); ++i) {
+                                    ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + 320.0f);
+                                    ImGui::TextColored(ImVec4(0.92f, 0.94f, 0.96f, 0.95f), "%s", notes[i].c_str());
+                                    ImGui::PopTextWrapPos();
+                                }
+                            }
+                            ImGui::End();
+                        }
+                    }
+
+                    // Bottom-left color-coded vitals panel (HP / MP / Stamina / XP)
+                    ImGui::SetNextWindowPos(ImVec2(14.0f, display.y - 14.0f), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+                    ImGui::SetNextWindowBgAlpha(0.72f);
                     ImGui::Begin("##hud", nullptr,
                                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
                                      ImGuiWindowFlags_AlwaysAutoResize);
-                    ImGui::Text("%s - %s", world.manifest.title.c_str(), world.cell.name.c_str());
-                    if (session.IsSwimming())
-                        ImGui::TextColored(ImVec4(0.35f, 0.75f, 1.0f, 1.0f), "Swimming  (Space up / Ctrl dive)");
-                    char label[80];
-                    std::snprintf(label, sizeof(label), "HP %.0f / %.0f", ps.health, ps.maxHealth);
-                    ImGui::ProgressBar(ps.maxHealth > 0.0f ? std::max(0.0f, std::min(1.0f, ps.health / ps.maxHealth))
-                                                           : 0.0f,
-                                       ImVec2(210.0f, 14.0f), label);
-                    std::snprintf(label, sizeof(label), "MP %.0f / %.0f", ps.magicka, ps.maxMagicka);
-                    ImGui::ProgressBar(ps.maxMagicka > 0.0f
-                                           ? std::max(0.0f, std::min(1.0f, ps.magicka / ps.maxMagicka))
-                                           : 0.0f,
-                                       ImVec2(210.0f, 14.0f), label);
-                    std::snprintf(label, sizeof(label), "Fatigue %.0f / %.0f", ps.stamina, ps.maxStamina);
-                    ImGui::ProgressBar(ps.maxStamina > 0.0f
-                                           ? std::max(0.0f, std::min(1.0f, ps.stamina / ps.maxStamina))
-                                           : 0.0f,
-                                       ImVec2(210.0f, 14.0f), label);
-                    if (session.IsOverEncumbered())
-                        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), "Over encumbered");
-                    if (session.IsSneaking())
-                        ImGui::TextDisabled("Sneaking");
-                    if (session.InCombat())
-                        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.3f, 1.0f), "In combat");
-                    if (genre != openck::GenreMode::Rpg) {
-                        ImGui::Text("Ammo: %d / %d", session.MagazineAmmo(), session.MagazineSize());
-                        if (session.IsReloading()) {
-                            const float progress = std::max(
-                                0.0f, std::min(1.0f, 1.0f - session.ReloadTimer() / openck::GameSession::kReloadDuration));
-                            std::snprintf(label, sizeof(label), "Reloading %.1fs", std::max(0.0f, session.ReloadTimer()));
-                            ImGui::ProgressBar(progress, ImVec2(210.0f, 14.0f), label);
-                        } else {
-                            ImGui::TextUnformatted("R: Reload");
-                        }
+                    char label[96];
+                    auto drawVitalBar = [&](const char *text, float value, float maxValue, const ImVec4 &fillCol,
+                                            float barHeight = 16.0f) {
+                        const float frac = maxValue > 0.0f ? std::max(0.0f, std::min(1.0f, value / maxValue)) : 0.0f;
+                        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, fillCol);
+                        ImGui::ProgressBar(frac, ImVec2(236.0f, barHeight), text);
+                        ImGui::PopStyleColor();
+                    };
+                    std::snprintf(label, sizeof(label), "HP  %.0f / %.0f", ps.health, ps.maxHealth);
+                    drawVitalBar(label, ps.health, ps.maxHealth, ImVec4(0.78f, 0.16f, 0.18f, 1.00f));
+
+                    if (genre != openck::GenreMode::Shooter) {
+                        std::snprintf(label, sizeof(label), "MP  %.0f / %.0f", ps.magicka, ps.maxMagicka);
+                        drawVitalBar(label, ps.magicka, ps.maxMagicka, ImVec4(0.16f, 0.46f, 0.86f, 1.00f));
                     }
-                    if (genre != openck::GenreMode::Shooter)
-                        ImGui::Text("Lv %d  XP %d / %d", ps.level, ps.xp, session.XpForNextLevel());
+                    std::snprintf(label, sizeof(label), "%s  %.0f / %.0f",
+                                  genre == openck::GenreMode::Shooter ? "SHIELD / STAM" : "STAMINA",
+                                  ps.stamina, ps.maxStamina);
+                    drawVitalBar(label, ps.stamina, ps.maxStamina, ImVec4(0.18f, 0.68f, 0.34f, 1.00f));
+
+                    if (genre != openck::GenreMode::Shooter) {
+                        const int nextXp = std::max(1, session.XpForNextLevel());
+                        std::snprintf(label, sizeof(label), "LV %d   XP %d / %d", ps.level, ps.xp, nextXp);
+                        drawVitalBar(label, float(ps.xp), float(nextXp), ImVec4(0.84f, 0.66f, 0.22f, 1.00f), 13.0f);
+                    }
+                    if (session.InCombat())
+                        ImGui::TextColored(ImVec4(1.0f, 0.36f, 0.28f, 1.0f), "[!] IN COMBAT");
+                    if (session.IsSneaking())
+                        ImGui::TextColored(ImVec4(0.75f, 0.80f, 0.88f, 1.0f), "[SNEAKING]");
+                    if (session.IsOverEncumbered())
+                        ImGui::TextColored(ImVec4(1.0f, 0.62f, 0.26f, 1.0f), "[OVER-ENCUMBERED]");
                     if (session.IsSwimming())
-                        ImGui::Text("Swimming   Breath %.0fs", session.BreathRemaining());
+                        ImGui::TextColored(ImVec4(0.35f, 0.78f, 1.0f, 1.0f), "Swimming  Breath %.0fs (Space up / Ctrl dive)",
+                                           session.BreathRemaining());
                     {
                         const std::vector<std::string> detected = session.DetectedTargets();
                         if (!detected.empty()) {
                             std::string line = "Detected:";
                             for (const std::string &name : detected)
                                 line += " " + name;
-                            ImGui::TextUnformatted(line.c_str());
+                            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.35f, 1.0f), "%s", line.c_str());
                         }
                     }
-                    if (ps.dead) ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "You are dead");
-                    const std::vector<std::string> &notes = session.Notifications();
-                    if (!notes.empty()) {
-                        ImGui::Separator();
-                        for (const std::string &note : notes) ImGui::TextUnformatted(note.c_str());
+                    if (ps.dead)
+                        ImGui::TextColored(ImVec4(1.0f, 0.28f, 0.28f, 1.0f), "YOU ARE DEAD  (Press Esc to Load / Restart)");
+                    ImGui::End();
+
+                    // Bottom-right tactical loadout / ammo & quick controls card
+                    ImGui::SetNextWindowPos(ImVec2(display.x - 14.0f, display.y - 14.0f), ImGuiCond_Always, ImVec2(1.0f, 1.0f));
+                    ImGui::SetNextWindowBgAlpha(0.72f);
+                    ImGui::Begin("##loadout", nullptr,
+                                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+                                     ImGuiWindowFlags_AlwaysAutoResize);
+                    const std::string &equippedWeap = session.Equipped("Weapon");
+                    ImGui::TextColored(accentCol, "%s", equippedWeap.empty() ? "Unarmed" : equippedWeap.c_str());
+                    if (genre != openck::GenreMode::Rpg) {
+                        ImGui::SameLine();
+                        ImGui::Text("|  AMMO %d / %d", session.MagazineAmmo(), session.MagazineSize());
+                        if (session.IsReloading()) {
+                            const float progress = std::max(
+                                0.0f, std::min(1.0f, 1.0f - session.ReloadTimer() / openck::GameSession::kReloadDuration));
+                            std::snprintf(label, sizeof(label), "RELOADING  %.1fs", std::max(0.0f, session.ReloadTimer()));
+                            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.18f, 0.80f, 0.96f, 1.00f));
+                            ImGui::ProgressBar(progress, ImVec2(210.0f, 14.0f), label);
+                            ImGui::PopStyleColor();
+                        }
+                        ImGui::TextDisabled("WASD Move | LMB Fire | R Reload | E Interact | I Gear | J Mission | Esc Pause");
+                    } else {
+                        if (!session.ActiveSpellId().empty()) {
+                            ImGui::SameLine();
+                            ImGui::TextDisabled("|  Spell: %s", session.ActiveSpellId().c_str());
+                        }
+                        ImGui::SameLine();
+                        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.36f, 1.0f), "|  %d g", session.PlayerGold());
+                        ImGui::TextDisabled("WASD Move | LMB Attack | RMB Block | C Cast | E Interact | J Journal | I Inv | Tab Stats | Esc Pause");
                     }
-                    ImGui::TextDisabled("WASD move | LMB attack | R reload | E interact | C cast | X spell | T rest | P potion | J journal | I inventory | Tab character | Esc pause");
                     ImGui::End();
 
                     if (session.Dialogue().active && uiState == UiState::Playing) {

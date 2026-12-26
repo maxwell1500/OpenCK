@@ -25,6 +25,8 @@ enum class GenreMode {
 
 const char *GenreModeName(GenreMode mode);
 GenreMode ParseGenreMode(const std::string &genre);
+const char *CompassDirectionName(float yawRadians);
+std::string FormatGameClock(float gameHour);
 
 struct PlayerStats {
     float health = 100.0f;

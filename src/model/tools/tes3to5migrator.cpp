@@ -3410,9 +3410,6 @@ bool migrateTes3ToTes5(const QString& inputPath, const QString& outputPath,
             land.cellY = outCell.gridY;
             land.flags = 0;
             WorldTerrainEditor::encodeLandHeights(land, localHeights, localHeights.value(0, 0.0f), false);
-            // LandRecord stores baseHeight in game units for in-memory decoding, but
-            // TES5 VHGT writes it verbatim as the 8-unit offset the game/engine multiplies by 8.
-            land.baseHeight = localHeights.value(0, 0.0f) / 8.0f;
             if (land.heightExtra.size() != 3)
                 land.heightExtra = QByteArray(3, '\0');
             land.hasNormalData = true;

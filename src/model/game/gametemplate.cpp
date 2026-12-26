@@ -1,6 +1,7 @@
 #include "gametemplate.hpp"
 
 #include "../doc/document.hpp"
+#include "../tools/procedurallandscape.hpp"
 #include "../tools/worldspacebuilder.hpp"
 #include "../tools/worldauthoring.hpp"
 #include "../world/data.hpp"
@@ -1007,10 +1008,70 @@ void addTes3Glob(Data& data, const QString& editorId, float val)
     data.tes3CollectionFor(NAME('GLOB'))->add(rec);
 }
 
+float sampleTes3CenterLandHeight(Data& data, float localX, float localY, float fallbackZ)
+{
+    IdCollection<Tes3Record>* lands = data.tes3CollectionFor(NAME('LAND'));
+    if (!lands)
+        return fallbackZ;
+    for (int i = 0; i < lands->size(); ++i)
+    {
+        const Tes3Record& land = lands->getRecord(i).get();
+        bool isOrigin = false;
+        const RawSubRecord* vhgt = nullptr;
+        for (const RawSubRecord& raw : land.rawSubRecords)
+        {
+            if (raw.name == NAME('INTV') && raw.data.size() >= 8)
+            {
+                qint32 gx = 0, gy = 0;
+                std::memcpy(&gx, raw.data.constData(), 4);
+                std::memcpy(&gy, raw.data.constData() + 4, 4);
+                isOrigin = (gx == 0 && gy == 0);
+            }
+            else if (raw.name == NAME('VHGT') && raw.data.size() >= 4 + 65 * 65)
+            {
+                vhgt = &raw;
+            }
+        }
+        if (!isOrigin || !vhgt)
+            continue;
+        float rowUnits = 0.0f;
+        std::memcpy(&rowUnits, vhgt->data.constData(), 4);
+        QVector<float> heights(65 * 65);
+        for (int y = 0; y < 65; ++y)
+        {
+            rowUnits += static_cast<float>(static_cast<qint8>(vhgt->data[4 + y * 65]));
+            float colUnits = rowUnits;
+            heights[y * 65] = colUnits * 8.0f;
+            for (int x = 1; x < 65; ++x)
+            {
+                colUnits += static_cast<float>(static_cast<qint8>(vhgt->data[4 + y * 65 + x]));
+                heights[y * 65 + x] = colUnits * 8.0f;
+            }
+        }
+        const float fx = std::clamp(localX / 128.0f, 0.0f, 64.0f);
+        const float fy = std::clamp(localY / 128.0f, 0.0f, 64.0f);
+        const int x0 = static_cast<int>(std::floor(fx));
+        const int y0 = static_cast<int>(std::floor(fy));
+        const int x1 = (std::min)(x0 + 1, 64);
+        const int y1 = (std::min)(y0 + 1, 64);
+        const float tx = fx - static_cast<float>(x0);
+        const float ty = fy - static_cast<float>(y0);
+        const float top = heights[y0 * 65 + x0] + (heights[y0 * 65 + x1] - heights[y0 * 65 + x0]) * tx;
+        const float bot = heights[y1 * 65 + x0] + (heights[y1 * 65 + x1] - heights[y1 * 65 + x0]) * tx;
+        return top + (bot - top) * ty;
+    }
+    return fallbackZ;
+}
+
 bool appendStarterTes5Exterior(Data& data,
                                const GameTemplateConfig& config,
                                quint32 hubCellFormId,
                                quint32 doorBaseFormId,
+                               quint32 landmarkBaseFormId,
+                               quint32 coverOrBeaconFormId,
+                               quint32 naturalAFormId,
+                               quint32 naturalBFormId,
+                               quint32 outdoorEnemyFormId,
                                GameTemplateResult& result)
 {
     auto fail = [&](const QString& message) {
@@ -1022,6 +1083,8 @@ bool appendStarterTes5Exterior(Data& data,
     const QString prefix = isFantasy ? QStringLiteral("Starter_Sunforge") : QStringLiteral("Starter_Orbital");
     const QString groundLtexId = prefix + QStringLiteral("_GroundLtex");
     const QString roadLtexId = prefix + QStringLiteral("_RoadLtex");
+    const QString cliffLtexId = prefix + QStringLiteral("_CliffLtex");
+    const QString accentLtexId = prefix + QStringLiteral("_AccentLtex");
     auto addLtex = [&](const QString& editorId) -> bool {
         LtexRecord ltex;
         ltex.blank();
@@ -1030,73 +1093,107 @@ bool appendStarterTes5Exterior(Data& data,
         ltex.iconPath.clear();
         return data.addLtex(ltex);
     };
-    if (!addLtex(groundLtexId) || !addLtex(roadLtexId))
+    if (!addLtex(groundLtexId) || !addLtex(roadLtexId) || !addLtex(cliffLtexId) || !addLtex(accentLtexId))
         return fail(QStringLiteral("failed to register starter terrain LTEX records"));
 
-    NewWorldspaceOptions wsOptions;
-    wsOptions.editorId = prefix + QStringLiteral("World");
-    wsOptions.displayName = isFantasy ? QStringLiteral("Sunforge Vale") : QStringLiteral("Orbital Rim");
-    wsOptions.format = WorldspaceFormat::Tes5SkyrimSe;
-    wsOptions.gridSize = 3;
-    wsOptions.baseGroundHeight = 256.0f;
-    wsOptions.waterHeight = 0.0f;
-    wsOptions.defaultGroundLtex = groundLtexId;
-    wsOptions.profile = StarterHeightProfile::GentleHills;
-    NewWorldspaceResult wsResult;
-    if (!WorldspaceBuilder::createWorldspace(data, wsOptions, &wsResult))
-        return fail(QStringLiteral("starter exterior worldspace failed: %1").arg(wsResult.error));
+    ProceduralLandscapeOptions procOpts;
+    procOpts.worldspaceEditorId = prefix + QStringLiteral("World");
+    procOpts.displayName = isFantasy ? QStringLiteral("Sunforge Vale") : QStringLiteral("Orbital Rim");
+    procOpts.format = WorldspaceFormat::Tes5SkyrimSe;
+    procOpts.gridSize = 3;
+    procOpts.createWorldspaceIfMissing = true;
+    procOpts.biome = isFantasy ? ProceduralBiome::TemperateValley : ProceduralBiome::DesertAshland;
+    procOpts.seed = isFantasy ? 0x5053554eull : 0x4f524249ull;
+    procOpts.baseGroundHeight = 256.0f;
+    procOpts.waterHeight = 0.0f;
+    procOpts.elevationScale = isFantasy ? 0.90f : 0.85f;
+    procOpts.erosionIterations = 6;
+    procOpts.carveRiverOrCoast = true;
+    procOpts.generateRoad = true;
+    procOpts.roadWidth = 224.0f;
+    procOpts.roadFalloff = 192.0f;
+    procOpts.defaultGroundLtex = groundLtexId;
+    procOpts.roadLtex = roadLtexId;
+    procOpts.cliffLtex = cliffLtexId;
+    procOpts.accentLtex = accentLtexId;
+    procOpts.scatterFoliage = true;
+    procOpts.scatterCount = 120;
+    procOpts.scatterMinSpacing = 192.0f;
+    procOpts.scatterMinScale = 0.85f;
+    procOpts.scatterMaxScale = 1.25f;
+    procOpts.bakeNavMesh = true;
+    if (isFantasy)
+    {
+        procOpts.scatterProps = {
+            BaseObjectRef{ 0, QStringLiteral("Starter_PineTree") },
+            BaseObjectRef{ 0, QStringLiteral("Starter_PineTree") },
+            BaseObjectRef{ 0, QStringLiteral("Starter_Boulder") },
+            BaseObjectRef{ 0, QStringLiteral("Starter_LanternPost") }
+        };
+    }
+    else
+    {
+        procOpts.scatterProps = {
+            BaseObjectRef{ 0, QStringLiteral("Starter_CoverBarrier") },
+            BaseObjectRef{ 0, QStringLiteral("Starter_RockSpire") },
+            BaseObjectRef{ 0, QStringLiteral("Starter_SciPylon") }
+        };
+    }
+
+    ProceduralLandscapeResult procResult;
+    if (!ProceduralLandscapeGenerator::generate(data, procOpts, nullptr, &procResult))
+        return fail(QStringLiteral("starter procedural exterior failed: %1").arg(procResult.error));
 
     quint32 centerCellFormId = 0;
-    for (int i = 0; i < wsResult.cellGrids.size(); ++i)
+    for (int i = 0; i < procResult.cellGrids.size(); ++i)
     {
-        if (wsResult.cellGrids.at(i).first == 0 && wsResult.cellGrids.at(i).second == 0)
+        if (procResult.cellGrids.at(i).first == 0 && procResult.cellGrids.at(i).second == 0)
         {
-            centerCellFormId = wsResult.cellFormIds.at(i);
+            centerCellFormId = procResult.cellFormIds.at(i);
             break;
         }
     }
     if (centerCellFormId == 0)
         return fail(QStringLiteral("starter exterior worldspace has no cell (0,0)"));
-    result.exteriorWorldEditorId = wsOptions.editorId;
-    result.exteriorStartCellEditorId = wsOptions.editorId + QStringLiteral("_Cell_0_0");
+    result.exteriorWorldEditorId = procOpts.worldspaceEditorId;
+    result.exteriorStartCellEditorId = procOpts.worldspaceEditorId + QStringLiteral("_Cell_0_0");
 
-    const QVector<QPointF> roadPoints = {
-        QPointF(-1800.0, -1400.0),
-        QPointF(-300.0, 700.0),
-        QPointF(1700.0, 1500.0),
-        QPointF(3500.0, -600.0),
-        QPointF(5600.0, 1200.0),
-    };
-    RoadPaintResult roadResult;
-    if (!paintRoadPath(data, wsOptions.editorId, roadPoints, 220.0f, 170.0f, true, roadLtexId,
-                       nullptr, &roadResult))
-        return fail(QStringLiteral("starter road paint failed: %1").arg(roadResult.error));
-
-    QVector<BaseObjectRef> scatterPropsList;
-    scatterPropsList.append(BaseObjectRef{ 0, QStringLiteral("Starter_KeepPillar") });
-    scatterPropsList.append(BaseObjectRef{
-        0, isFantasy ? QStringLiteral("Starter_SunforgeBeacon") : QStringLiteral("Starter_ReactorCoreProp") });
-    ScatterPropsOptions scatterOpts;
-    scatterOpts.count = 10;
-    scatterOpts.seed = 0x5711ull;
-    scatterOpts.radius = 1300.0f;
-    scatterOpts.minSpacing = 180.0f;
-    scatterOpts.minScale = 0.8f;
-    scatterOpts.maxScale = 1.2f;
-    ScatterPropsResult scatterResult;
-    if (!scatterProps(data, wsOptions.editorId, 700.0f, 700.0f, scatterPropsList, scatterOpts, nullptr,
-                      &scatterResult))
-        return fail(QStringLiteral("starter prop scatter failed: %1").arg(scatterResult.error));
-
-    float gateZ = 256.0f;
+    // Pick a guaranteed dry spot inside cell (0,0) for the hub entrance gate.
+    const LandRecord* centerLand = nullptr;
     const IdCollection<LandRecord>& lands = data.getLandCollection();
     for (int i = 0; i < lands.size(); ++i)
     {
         const LandRecord& land = lands.getRecord(i).get();
         if (land.cellX == 0 && land.cellY == 0)
         {
-            gateZ = land.sampleHeight(2600.0f / 4096.0f, 900.0f / 4096.0f);
+            centerLand = &land;
             break;
+        }
+    }
+    auto sampleCenterZ = [&](float x, float y) -> float {
+        if (!centerLand)
+            return procOpts.baseGroundHeight;
+        return centerLand->sampleHeight(std::clamp(x / 4096.0f, 0.0f, 1.0f),
+                                        std::clamp(y / 4096.0f, 0.0f, 1.0f));
+    };
+
+    float gateX = 2048.0f;
+    float gateY = 2048.0f;
+    float gateZ = sampleCenterZ(gateX, gateY);
+    if (gateZ < procOpts.waterHeight + 32.0f)
+    {
+        for (float candY : { 1024.0f, 2048.0f, 3072.0f })
+        {
+            for (float candX : { 1024.0f, 2048.0f, 3072.0f })
+            {
+                const float z = sampleCenterZ(candX, candY);
+                if (z > gateZ)
+                {
+                    gateX = candX;
+                    gateY = candY;
+                    gateZ = z;
+                }
+            }
         }
     }
 
@@ -1105,13 +1202,43 @@ bool appendStarterTes5Exterior(Data& data,
     extDoor.formId = data.createNewRecord(CkId::Type_Refr_, QStringLiteral("Starter_ExteriorGateRef"));
     extDoor.editorId = QStringLiteral("Starter_ExteriorGateRef");
     extDoor.baseId = doorBaseFormId;
-    extDoor.posX = 2600.0f;
-    extDoor.posY = 900.0f;
+    extDoor.posX = gateX;
+    extDoor.posY = gateY;
     extDoor.posZ = gateZ;
     extDoor.scale = 1.0f;
     if (!data.addRef(extDoor))
         return fail(QStringLiteral("failed to place starter exterior gate"));
     data.setRefrParentCell(extDoor.formId, centerCellFormId);
+
+    // Place flanking outdoor landmarks & an outdoor scout encounter near the gate.
+    auto placeExtRef = [&](const QString& edid, quint32 baseId, float x, float y, float yaw = 0.0f) {
+        if (baseId == 0)
+            return;
+        RefrRecord r;
+        r.blank();
+        r.formId = data.createNewRecord(CkId::Type_Refr_, edid);
+        r.editorId = edid;
+        r.baseId = baseId;
+        r.posX = x;
+        r.posY = y;
+        r.posZ = sampleCenterZ(x, y);
+        r.rotZ = yaw;
+        r.scale = 1.0f;
+        if (data.addRef(r))
+            data.setRefrParentCell(r.formId, centerCellFormId);
+    };
+    placeExtRef(QStringLiteral("Starter_GateLandmarkLRef"), landmarkBaseFormId, gateX - 180.0f, gateY + 140.0f, 0.0f);
+    placeExtRef(QStringLiteral("Starter_GateLandmarkRRef"), landmarkBaseFormId, gateX + 180.0f, gateY + 140.0f, kPi);
+    placeExtRef(QStringLiteral("Starter_GateOutpostPropRef"), coverOrBeaconFormId, gateX, gateY + 340.0f, 0.0f);
+    placeExtRef(QStringLiteral("Starter_GateFlankCoverLRef"), coverOrBeaconFormId, gateX - 240.0f, gateY + 380.0f, 0.35f);
+    placeExtRef(QStringLiteral("Starter_GateFlankCoverRRef"), coverOrBeaconFormId, gateX + 240.0f, gateY + 380.0f, -0.35f);
+    placeExtRef(QStringLiteral("Starter_GateGrove1Ref"), naturalAFormId, gateX - 420.0f, gateY + 260.0f, 0.4f);
+    placeExtRef(QStringLiteral("Starter_GateGrove2Ref"), naturalAFormId, gateX + 430.0f, gateY + 310.0f, 1.8f);
+    placeExtRef(QStringLiteral("Starter_GateGrove3Ref"), naturalAFormId, gateX - 300.0f, gateY + 620.0f, 2.7f);
+    placeExtRef(QStringLiteral("Starter_GateGrove4Ref"), naturalAFormId, gateX + 340.0f, gateY + 660.0f, 0.9f);
+    placeExtRef(QStringLiteral("Starter_GateRock1Ref"), naturalBFormId, gateX - 260.0f, gateY + 180.0f, 1.1f);
+    placeExtRef(QStringLiteral("Starter_GateRock2Ref"), naturalBFormId, gateX + 320.0f, gateY + 220.0f, 2.3f);
+    placeExtRef(QStringLiteral("Starter_ExteriorScoutRef"), outdoorEnemyFormId, gateX + 120.0f, gateY + 540.0f, kPi);
 
     RefrRecord intDoor;
     intDoor.blank();
@@ -1142,6 +1269,7 @@ bool appendStarterTes3Exterior(Data& data,
                                const GameTemplateConfig& config,
                                const QString& hubCellEditorId,
                                const QString& doorBaseEditorId,
+                               const QString& landmarkEditorId,
                                GameTemplateResult& result)
 {
     auto fail = [&](const QString& message) {
@@ -1153,6 +1281,8 @@ bool appendStarterTes3Exterior(Data& data,
     const QString prefix = isFantasy ? QStringLiteral("Starter_Sunforge") : QStringLiteral("Starter_Orbital");
     const QString groundLtexId = prefix + QStringLiteral("_GroundLtex");
     const QString roadLtexId = prefix + QStringLiteral("_RoadLtex");
+    const QString cliffLtexId = prefix + QStringLiteral("_CliffLtex");
+    const QString accentLtexId = prefix + QStringLiteral("_AccentLtex");
     auto addLtex = [&](const QString& editorId, int index) -> bool {
         Tes3Record ltex;
         initTes3NamedRecord(ltex, NAME('LTEX'), data.nextTes3FormId(), editorId);
@@ -1164,54 +1294,61 @@ bool appendStarterTes3Exterior(Data& data,
             ltexes->add(ltex);
         return true;
     };
-    if (!addLtex(groundLtexId, 1) || !addLtex(roadLtexId, 2))
+    if (!addLtex(groundLtexId, 1) || !addLtex(roadLtexId, 2) ||
+        !addLtex(cliffLtexId, 3) || !addLtex(accentLtexId, 4))
         return fail(QStringLiteral("failed to register starter TES3 terrain LTEX records"));
 
-    NewWorldspaceOptions wsOptions;
-    wsOptions.editorId = prefix + QStringLiteral("World");
-    wsOptions.displayName = isFantasy ? QStringLiteral("Sunforge Vale") : QStringLiteral("Orbital Rim");
-    wsOptions.format = WorldspaceFormat::Tes3Morrowind;
-    wsOptions.gridSize = 3;
-    wsOptions.baseGroundHeight = 256.0f;
-    wsOptions.waterHeight = 0.0f;
-    wsOptions.defaultGroundLtex = QStringLiteral("1");
-    wsOptions.profile = StarterHeightProfile::GentleHills;
-    NewWorldspaceResult wsResult;
-    if (!WorldspaceBuilder::createWorldspace(data, wsOptions, &wsResult))
-        return fail(QStringLiteral("starter TES3 exterior worldspace failed: %1").arg(wsResult.error));
-    result.exteriorWorldEditorId = wsOptions.editorId;
-    result.exteriorStartCellEditorId = wsOptions.editorId + QStringLiteral("_Cell_0_0");
+    ProceduralLandscapeOptions procOpts;
+    procOpts.worldspaceEditorId = prefix + QStringLiteral("World");
+    procOpts.displayName = isFantasy ? QStringLiteral("Sunforge Vale") : QStringLiteral("Orbital Rim");
+    procOpts.format = WorldspaceFormat::Tes3Morrowind;
+    procOpts.gridSize = 3;
+    procOpts.createWorldspaceIfMissing = true;
+    procOpts.biome = isFantasy ? ProceduralBiome::TemperateValley : ProceduralBiome::DesertAshland;
+    procOpts.seed = isFantasy ? 0x5053554eull : 0x4f524249ull;
+    procOpts.baseGroundHeight = 256.0f;
+    procOpts.waterHeight = 0.0f;
+    procOpts.elevationScale = isFantasy ? 0.90f : 0.85f;
+    procOpts.erosionIterations = 4;
+    procOpts.carveRiverOrCoast = true;
+    procOpts.generateRoad = true;
+    procOpts.roadWidth = 224.0f;
+    procOpts.roadFalloff = 192.0f;
+    procOpts.defaultGroundLtex = QStringLiteral("1");
+    procOpts.roadLtex = QStringLiteral("2");
+    procOpts.cliffLtex = QStringLiteral("3");
+    procOpts.accentLtex = QStringLiteral("4");
+    procOpts.scatterFoliage = true;
+    procOpts.scatterCount = 90;
+    procOpts.scatterMinSpacing = 256.0f;
+    procOpts.bakeNavMesh = true;
+    if (isFantasy)
+    {
+        procOpts.scatterProps = {
+            BaseObjectRef{ 0, QStringLiteral("Starter_PineTree") },
+            BaseObjectRef{ 0, QStringLiteral("Starter_Boulder") },
+            BaseObjectRef{ 0, QStringLiteral("Starter_LanternPost") }
+        };
+    }
+    else
+    {
+        procOpts.scatterProps = {
+            BaseObjectRef{ 0, QStringLiteral("Starter_CoverBarrier") },
+            BaseObjectRef{ 0, QStringLiteral("Starter_RockSpire") },
+            BaseObjectRef{ 0, QStringLiteral("Starter_SciPylon") }
+        };
+    }
 
-    const QVector<QPointF> roadPoints = {
-        QPointF(-1800.0, -1400.0),
-        QPointF(-300.0, 700.0),
-        QPointF(1700.0, 1500.0),
-        QPointF(3500.0, -600.0),
-        QPointF(5600.0, 1200.0),
-    };
-    RoadPaintResult roadResult;
-    if (!paintRoadPath(data, wsOptions.editorId, roadPoints, 220.0f, 170.0f, true, roadLtexId,
-                       nullptr, &roadResult))
-        return fail(QStringLiteral("starter TES3 road paint failed: %1").arg(roadResult.error));
-
-    QVector<BaseObjectRef> scatterPropsList;
-    scatterPropsList.append(BaseObjectRef{ 0, QStringLiteral("Starter_KeepPillar") });
-    ScatterPropsOptions scatterOpts;
-    scatterOpts.count = 10;
-    scatterOpts.seed = 0x5711ull;
-    scatterOpts.radius = 1300.0f;
-    scatterOpts.minSpacing = 180.0f;
-    scatterOpts.minScale = 0.8f;
-    scatterOpts.maxScale = 1.2f;
-    ScatterPropsResult scatterResult;
-    if (!scatterProps(data, wsOptions.editorId, 700.0f, 700.0f, scatterPropsList, scatterOpts, nullptr,
-                      &scatterResult))
-        return fail(QStringLiteral("starter TES3 prop scatter failed: %1").arg(scatterResult.error));
+    ProceduralLandscapeResult procResult;
+    if (!ProceduralLandscapeGenerator::generate(data, procOpts, nullptr, &procResult))
+        return fail(QStringLiteral("starter TES3 procedural exterior failed: %1").arg(procResult.error));
+    result.exteriorWorldEditorId = procOpts.worldspaceEditorId;
+    result.exteriorStartCellEditorId = procOpts.worldspaceEditorId + QStringLiteral("_Cell_0_0");
 
     IdCollection<Tes3Record>* cells = data.tes3CollectionFor(NAME('CELL'));
     if (!cells)
         return fail(QStringLiteral("TES3 CELL collection missing"));
-    const QString centerCellEditorId = wsOptions.editorId + QStringLiteral("_Cell_0_0");
+    const QString centerCellEditorId = procOpts.worldspaceEditorId + QStringLiteral("_Cell_0_0");
     int hubIndex = -1;
     int extIndex = -1;
     for (int i = 0; i < cells->size(); ++i)
@@ -1228,10 +1365,39 @@ bool appendStarterTes3Exterior(Data& data,
     const quint32 hubCellFormId = cells->getRecord(hubIndex).get().formId;
     const quint32 extCellFormId = cells->getRecord(extIndex).get().formId;
 
+    float gateX = 4096.0f;
+    float gateY = 4096.0f;
+    float gateZ = sampleTes3CenterLandHeight(data, gateX, gateY, procOpts.baseGroundHeight);
+    if (gateZ < procOpts.waterHeight + 32.0f)
+    {
+        for (float candY : { 2048.0f, 4096.0f, 6144.0f })
+        {
+            for (float candX : { 2048.0f, 4096.0f, 6144.0f })
+            {
+                const float z = sampleTes3CenterLandHeight(data, candX, candY, procOpts.baseGroundHeight);
+                if (z > gateZ)
+                {
+                    gateX = candX;
+                    gateY = candY;
+                    gateZ = z;
+                }
+            }
+        }
+    }
+
     const int extRefIndex = data.tes3CellRefs(extCellFormId).size();
     Tes3Record extCellAfter = cells->getRecord(extIndex).get();
     appendTes3CellPlacedRef(extCellAfter, static_cast<quint32>(extRefIndex + 1), doorBaseEditorId,
-                            2600.0f, 900.0f, 256.0f);
+                            gateX, gateY, gateZ);
+    if (!landmarkEditorId.isEmpty())
+    {
+        const float lmZ1 = sampleTes3CenterLandHeight(data, gateX - 180.0f, gateY + 120.0f, gateZ);
+        const float lmZ2 = sampleTes3CenterLandHeight(data, gateX + 180.0f, gateY + 120.0f, gateZ);
+        appendTes3CellPlacedRef(extCellAfter, static_cast<quint32>(extRefIndex + 2), landmarkEditorId,
+                                gateX - 180.0f, gateY + 120.0f, lmZ1);
+        appendTes3CellPlacedRef(extCellAfter, static_cast<quint32>(extRefIndex + 3), landmarkEditorId,
+                                gateX + 180.0f, gateY + 120.0f, lmZ2);
+    }
     extCellAfter.parseComponents();
     cells->getRecord(extIndex).setModified(extCellAfter);
 
@@ -1286,6 +1452,18 @@ void populateTes3(Data& data, const GameTemplateConfig& config, GameTemplateResu
     addTes3Stat(data,
                 isFantasy ? QStringLiteral("Starter_SunforgeBeacon") : QStringLiteral("Starter_ReactorCoreProp"),
                 isFantasy ? QStringLiteral("meshes/openck_starter/sunforge_beacon.nif") : QStringLiteral("meshes/openck_starter/reactor_core.nif"));
+    if (isFantasy)
+    {
+        addTes3Stat(data, QStringLiteral("Starter_PineTree"), QStringLiteral("meshes/openck_starter/pine_tree.nif"));
+        addTes3Stat(data, QStringLiteral("Starter_Boulder"), QStringLiteral("meshes/openck_starter/boulder.nif"));
+        addTes3Stat(data, QStringLiteral("Starter_LanternPost"), QStringLiteral("meshes/openck_starter/lantern_post.nif"));
+    }
+    else
+    {
+        addTes3Stat(data, QStringLiteral("Starter_CoverBarrier"), QStringLiteral("meshes/openck_starter/cover_barrier.nif"));
+        addTes3Stat(data, QStringLiteral("Starter_RockSpire"), QStringLiteral("meshes/openck_starter/rock_spire.nif"));
+        addTes3Stat(data, QStringLiteral("Starter_SciPylon"), QStringLiteral("meshes/openck_starter/sci_pylon.nif"));
+    }
 
     // Doors
     const QString doorA = isFantasy ? QStringLiteral("Starter_KeepToCatacombDoor") : QStringLiteral("Starter_DeckToReactorDoor");
@@ -1389,7 +1567,8 @@ void populateTes3(Data& data, const GameTemplateConfig& config, GameTemplateResu
         data.tes3CollectionFor(NAME('CELL'))->add(cell);
     }
 
-    if (!appendStarterTes3Exterior(data, config, hubCell, doorA, result))
+    const QString tes3Landmark = isFantasy ? QStringLiteral("Starter_LanternPost") : QStringLiteral("Starter_SciPylon");
+    if (!appendStarterTes3Exterior(data, config, hubCell, doorA, tes3Landmark, result))
         return;
 
     result.ok = true;
@@ -1895,6 +2074,58 @@ QStringList GameTemplate::ensureStarterMeshes(const QString& dataDir,
                 }))
                 return {};
         }
+
+        // M43 outdoor RPG starter pack: pine_tree.nif, boulder.nif, lantern_post.nif
+        {
+            if (!emitMesh(QStringLiteral("pine_tree.nif"), {
+                    makeFrustumShape(QStringLiteral("RootFlare"), 0.0f, 0.0f, 0.0f, 36.0f, 26.0f, 15.0f, 8,
+                                     { 0.32f, 0.22f, 0.14f, 1.0f }),
+                    makeFrustumShape(QStringLiteral("Trunk"), 0.0f, 0.0f, 32.0f, 260.0f, 15.0f, 6.0f, 8,
+                                     { 0.38f, 0.25f, 0.15f, 1.0f }),
+                    makeFrustumShape(QStringLiteral("BoughTier1"), 0.0f, 0.0f, 96.0f, 210.0f, 108.0f, 26.0f, 10,
+                                     { 0.14f, 0.34f, 0.16f, 1.0f }),
+                    makeFrustumShape(QStringLiteral("BoughTier2"), 0.0f, 0.0f, 165.0f, 275.0f, 84.0f, 18.0f, 10,
+                                     { 0.17f, 0.40f, 0.19f, 1.0f }, 0.31f),
+                    makeFrustumShape(QStringLiteral("BoughTier3"), 0.0f, 0.0f, 232.0f, 332.0f, 58.0f, 10.0f, 10,
+                                     { 0.20f, 0.46f, 0.22f, 1.0f }, 0.62f),
+                    makeFrustumShape(QStringLiteral("Crown"), 0.0f, 0.0f, 295.0f, 385.0f, 34.0f, 0.0f, 8,
+                                     { 0.24f, 0.50f, 0.25f, 1.0f })
+                }))
+                return {};
+        }
+        {
+            if (!emitMesh(QStringLiteral("boulder.nif"), {
+                    makeFrustumShape(QStringLiteral("MainRockBase"), 0.0f, 0.0f, -8.0f, 44.0f, 76.0f, 64.0f, 7,
+                                     { 0.44f, 0.45f, 0.43f, 1.0f }),
+                    makeFrustumShape(QStringLiteral("MainRockCap"), 4.0f, -2.0f, 44.0f, 78.0f, 62.0f, 24.0f, 7,
+                                     { 0.50f, 0.51f, 0.48f, 1.0f }, 0.35f),
+                    makeFrustumShape(QStringLiteral("SideRockA"), 56.0f, 26.0f, -6.0f, 42.0f, 42.0f, 18.0f, 6,
+                                     { 0.40f, 0.42f, 0.38f, 1.0f }, 0.20f),
+                    makeFrustumShape(QStringLiteral("SideRockB"), -52.0f, -22.0f, -6.0f, 34.0f, 36.0f, 16.0f, 6,
+                                     { 0.36f, 0.44f, 0.34f, 1.0f }, 0.50f)
+                }))
+                return {};
+        }
+        {
+            Nif::TriShape arm;
+            arm.name = QStringLiteral("LanternBracket");
+            arm.baseColor = { 0.22f, 0.22f, 0.24f, 1.0f };
+            appendBoxToShape(arm, -4.0f, 0.0f, 224.0f, 4.0f, 52.0f, 232.0f, { 0.22f, 0.22f, 0.24f, 1.0f });
+            appendStrutToShape(arm, { 0.0f, 8.0f, 188.0f }, { 0.0f, 38.0f, 226.0f }, 3.0f, 3.0f, { 0.22f, 0.22f, 0.24f, 1.0f });
+
+            if (!emitMesh(QStringLiteral("lantern_post.nif"), {
+                    makeBoxShape(QStringLiteral("StoneBase"), -20.0f, -20.0f, 0.0f, 20.0f, 20.0f, 32.0f,
+                                 { 0.44f, 0.42f, 0.40f, 1.0f }),
+                    makeFrustumShape(QStringLiteral("TimberPost"), 0.0f, 0.0f, 32.0f, 240.0f, 10.0f, 7.5f, 8,
+                                     { 0.38f, 0.24f, 0.14f, 1.0f }),
+                    arm,
+                    makeBoxShape(QStringLiteral("LanternCap"), -12.0f, 34.0f, 212.0f, 12.0f, 58.0f, 222.0f,
+                                 { 0.24f, 0.24f, 0.26f, 1.0f }),
+                    makeCrystalShape(QStringLiteral("LanternGlow"), 0.0f, 46.0f, 184.0f, 198.0f, 212.0f, 11.0f, 6,
+                                     { 1.0f, 0.82f, 0.32f, 1.0f })
+                }))
+                return {};
+        }
     }
     else if (kind == GameTemplateKind::SciFiShooterStarter)
     {
@@ -2086,6 +2317,67 @@ QStringList GameTemplate::ensureStarterMeshes(const QString& dataDir,
                 }))
                 return {};
         }
+
+        // M43 outdoor Shooter starter pack: cover_barrier.nif, rock_spire.nif, sci_pylon.nif
+        {
+            Nif::TriShape struts;
+            struts.name = QStringLiteral("SupportStruts");
+            struts.baseColor = { 0.20f, 0.24f, 0.30f, 1.0f };
+            for (float sx : { -64.0f, 0.0f, 64.0f })
+            {
+                appendBoxToShape(struts, sx - 8.0f, -26.0f, 0.0f, sx + 8.0f, 26.0f, 20.0f, { 0.20f, 0.24f, 0.30f, 1.0f });
+                appendStrutToShape(struts, { sx, -22.0f, 16.0f }, { sx, -10.0f, 82.0f }, 5.0f, 5.0f, { 0.24f, 0.28f, 0.35f, 1.0f });
+            }
+
+            if (!emitMesh(QStringLiteral("cover_barrier.nif"), {
+                    makeBoxShape(QStringLiteral("BarrierBase"), -84.0f, -22.0f, 0.0f, 84.0f, 22.0f, 28.0f,
+                                 { 0.26f, 0.30f, 0.36f, 1.0f }),
+                    makeBoxShape(QStringLiteral("BlastShield"), -82.0f, -12.0f, 28.0f, 82.0f, 12.0f, 86.0f,
+                                 { 0.38f, 0.43f, 0.50f, 1.0f }),
+                    makeBoxShape(QStringLiteral("TacticalStripe"), -83.0f, -13.5f, 66.0f, 83.0f, 13.5f, 74.0f,
+                                 { 0.18f, 0.84f, 0.96f, 1.0f }),
+                    makeBoxShape(QStringLiteral("TopLip"), -84.0f, -14.0f, 86.0f, 84.0f, 14.0f, 94.0f,
+                                 { 0.24f, 0.28f, 0.34f, 1.0f }),
+                    struts
+                }))
+                return {};
+        }
+        {
+            if (!emitMesh(QStringLiteral("rock_spire.nif"), {
+                    makeFrustumShape(QStringLiteral("TalusBase"), 0.0f, 0.0f, -10.0f, 64.0f, 92.0f, 56.0f, 7,
+                                     { 0.58f, 0.42f, 0.30f, 1.0f }),
+                    makeFrustumShape(QStringLiteral("MidSpire"), 4.0f, -4.0f, 60.0f, 195.0f, 52.0f, 24.0f, 6,
+                                     { 0.66f, 0.46f, 0.32f, 1.0f }, 0.30f),
+                    makeFrustumShape(QStringLiteral("PeakTip"), 8.0f, -6.0f, 190.0f, 290.0f, 24.0f, 4.0f, 5,
+                                     { 0.72f, 0.52f, 0.36f, 1.0f }, 0.50f),
+                    makeFrustumShape(QStringLiteral("SideCrag"), -54.0f, 28.0f, -8.0f, 120.0f, 44.0f, 12.0f, 6,
+                                     { 0.54f, 0.38f, 0.28f, 1.0f }, 0.15f)
+                }))
+                return {};
+        }
+        {
+            Nif::TriShape fins;
+            fins.name = QStringLiteral("RelayFins");
+            fins.baseColor = { 0.30f, 0.36f, 0.44f, 1.0f };
+            for (int i = 0; i < 4; ++i)
+            {
+                const float a = (kPi * 0.5f) * i;
+                const float c = std::cos(a), s = std::sin(a);
+                appendStrutToShape(fins, { 16.0f * c, 16.0f * s, 160.0f }, { 48.0f * c, 48.0f * s, 210.0f },
+                                   4.5f, 10.0f, { 0.30f, 0.36f, 0.44f, 1.0f });
+            }
+
+            if (!emitMesh(QStringLiteral("sci_pylon.nif"), {
+                    makeFrustumShape(QStringLiteral("PylonBase"), 0.0f, 0.0f, 0.0f, 36.0f, 44.0f, 28.0f, 8,
+                                     { 0.24f, 0.28f, 0.34f, 1.0f }),
+                    makeFrustumShape(QStringLiteral("Mast"), 0.0f, 0.0f, 36.0f, 224.0f, 18.0f, 10.0f, 8,
+                                     { 0.36f, 0.42f, 0.49f, 1.0f }),
+                    fins,
+                    makeCrystalShape(QStringLiteral("RelayBeacon"), 0.0f, 0.0f, 218.0f, 246.0f, 274.0f, 16.0f, 8,
+                                     { 0.18f, 0.88f, 1.0f, 1.0f })
+                }))
+                return {};
+        }
     }
 
     return created;
@@ -2174,6 +2466,24 @@ GameTemplateResult GameTemplate::populateData(Data& data,
     const quint32 focalPropId = addStat(
         isFantasy ? QStringLiteral("Starter_SunforgeBeacon") : QStringLiteral("Starter_ReactorCoreProp"),
         isFantasy ? QStringLiteral("meshes/openck_starter/sunforge_beacon.nif") : QStringLiteral("meshes/openck_starter/reactor_core.nif"));
+
+    quint32 extLandmarkId = 0;
+    quint32 extCoverOrBeaconId = focalPropId;
+    quint32 extNaturalAId = 0;
+    quint32 extNaturalBId = 0;
+    if (isFantasy)
+    {
+        extNaturalAId = addStat(QStringLiteral("Starter_PineTree"), QStringLiteral("meshes/openck_starter/pine_tree.nif"));
+        extNaturalBId = addStat(QStringLiteral("Starter_Boulder"), QStringLiteral("meshes/openck_starter/boulder.nif"));
+        extLandmarkId = addStat(QStringLiteral("Starter_LanternPost"), QStringLiteral("meshes/openck_starter/lantern_post.nif"));
+    }
+    else
+    {
+        extCoverOrBeaconId = addStat(QStringLiteral("Starter_CoverBarrier"), QStringLiteral("meshes/openck_starter/cover_barrier.nif"));
+        extNaturalAId = addStat(QStringLiteral("Starter_RockSpire"), QStringLiteral("meshes/openck_starter/rock_spire.nif"));
+        extNaturalBId = addStat(QStringLiteral("Starter_SciPylon"), QStringLiteral("meshes/openck_starter/sci_pylon.nif"));
+        extLandmarkId = extNaturalBId;
+    }
 
     // 2. Doors
     auto addDoor = [&](const QString& edid, const QString& full) -> quint32 {
@@ -2458,6 +2768,11 @@ GameTemplateResult GameTemplate::populateData(Data& data,
         isFantasy ? QStringLiteral("Starter_AshbladeRaider") : QStringLiteral("Starter_SynthCommander"),
         isFantasy ? QStringLiteral("Ashblade Marauder") : QStringLiteral("Rogue Unit Prime"),
         2, 110, 6, { weap1Id }, 0);
+
+    const quint32 outdoorScoutId = addNpc(
+        isFantasy ? QStringLiteral("Starter_ValleyScout") : QStringLiteral("Starter_OutpostDrone"),
+        isFantasy ? QStringLiteral("Valley Raider Scout") : QStringLiteral("Perimeter Recon Drone"),
+        2, isFantasy ? 75 : 65, 3, { isFantasy ? weap1Id : ammoId }, 0);
 
     // 10. Global Variable (GLOB)
     const quint32 globId = [&]() -> quint32 {
@@ -2775,7 +3090,10 @@ GameTemplateResult GameTemplate::populateData(Data& data,
 
     if (config.schemaFormat == GameFormat::Game::Skyrim)
     {
-        if (!appendStarterTes5Exterior(data, config, hubCell.formId, doorAId, result))
+        if (!appendStarterTes5Exterior(data, config, hubCell.formId, doorAId,
+                                       extLandmarkId, extCoverOrBeaconId,
+                                       extNaturalAId, extNaturalBId,
+                                       outdoorScoutId, result))
             return result;
     }
 
