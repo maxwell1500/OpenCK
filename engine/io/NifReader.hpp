@@ -68,6 +68,7 @@ struct NifShapePart {
 struct NifShape {
     std::string name;
     std::string diffuseTexture;
+    std::string normalTexture; // BSShaderTextureSet slot 1 (BC5 _n.dds), optional
     std::string materialPath; // FO4 BSLightingShaderProperty root material (.bgsm/.bgem), recorded only
     uint32_t firstIndex = 0;
     uint32_t indexCount = 0;

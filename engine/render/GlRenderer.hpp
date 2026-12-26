@@ -71,7 +71,8 @@ struct RenderMesh {
     struct Range {
         unsigned int firstIndex = 0;
         unsigned int indexCount = 0;
-        unsigned int texture = 0; // 0 = vertex colors only
+        unsigned int texture = 0;       // 0 = vertex colors only
+        unsigned int normalTexture = 0; // 0 = no tangent-space normal map
         bool alphaTest = true;    // NIF cutouts use diffuse alpha; terrain/opaque meshes skip it
         float alphaCutoff = 0.33f;
         bool alphaBlend = false;  // terrain detail overlays blend with vertex alpha
