@@ -217,6 +217,7 @@ struct GameWorld {
     size_t assembledNpcs = 0;  // NPC refs rendered from assembled BODY meshes
     bool hasWater = false;
     float waterLevel = 0.0f;   // engine-space Y of the water surface (Set/ModWaterLevel)
+    float gravity = PhysicsWorld::Gravity; // per-world/cell gravity metadata (m/s^2; Starfield low-G/zero-G)
     bool directPlugin = false;
     uint32_t exteriorWorldspaceFormId = 0; // active Skyrim exterior WRLD form id
     std::map<std::string, size_t> modelErrors; // summarized NIF/model failures -> count
@@ -268,8 +269,16 @@ bool StreamExteriorWindow(GameWorld &world, int32_t centerGridX, int32_t centerG
 // rebuilds the ring around the current active cell. changed is false when unchanged.
 bool SetWorldLodRadius(GameWorld &world, int lodRadius, bool &changed, std::string &error);
 
-// Cell edge length in game units (TES3 8192, TES4/TES5 4096).
+// World unit scale (metres per game unit): 1.0 for Starfield (100m cells),
+// kNifGameUnitToMeters (0.01) for TES3/TES4/FO3/FNV/Skyrim/FO4.
+float GameUnitToMetersForEsm(const EsmPlugin &esm);
+
+// Cell edge length in game units (TES3 8192, TES4/TES5/FO4 4096, Starfield 100m).
 float CellUnitsForEsm(const EsmPlugin &esm);
+
+// Resolves external .mesh geometry references and .bgsm/.bgem/.mat material references
+// on a loaded NifModel using loose files under dataDir and the world's BA2/BSA archives.
+void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir, NifModel &model);
 
 // Builds a renderable terrain mesh (TES3 VTEX tiles or TES4/TES5 BTXT/ATXT layers).
 NifModel BuildTerrainModel(const EsmLandData &land, const EsmPlugin &esm);

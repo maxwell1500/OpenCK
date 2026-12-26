@@ -676,12 +676,14 @@ struct EsmPlugin {
         Fallout3,
         FalloutNewVegas,
         SkyrimLE,
-        SkyrimSE = Tes4Tes5
+        SkyrimSE = Tes4Tes5,
+        Fallout4,
+        Starfield
     };
     static bool IsTes4Family(Format format)
     {
         return format == Oblivion || format == Fallout3 || format == FalloutNewVegas || format == SkyrimLE ||
-               format == SkyrimSE || format == Tes4Tes5;
+               format == SkyrimSE || format == Tes4Tes5 || format == Fallout4 || format == Starfield;
     }
     Format format = Unknown;
     float hedrVersion = 0.0f;      // TES4 header HEDR version (e.g. 1.0, 0.94, 1.32, 1.70)
@@ -752,6 +754,10 @@ public:
     // loads masters first and overlays the plugin on top. Standalone plugins load unchanged.
     static bool LoadWithOverlay(const std::string &path, const std::vector<std::string> &explicitMasterPaths,
                                 const std::string &searchDir, EsmPlugin &out, std::string &error);
+    // Stacks a master plugin and 0..N .esp/.esl overlays in order with last-wins record override
+    // and FormID load-order remapping.
+    static bool LoadWithOverlays(const std::string &masterPath, const std::vector<std::string> &overlayPaths,
+                                 EsmPlugin &out, std::string *error = nullptr);
     // Merges patch onto base: TES3 by case-insensitive editorId, TES4/TES5 by formId.
     static bool ApplyOverlay(EsmPlugin &base, const EsmPlugin &patch, std::string &error);
     static bool ReadMasterNames(const std::string &path, std::vector<std::string> &out, std::string &error);

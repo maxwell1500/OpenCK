@@ -1,4 +1,6 @@
 #include "render/GameWorld.hpp"
+#include "io/MaterialReader.hpp"
+#include "io/MeshReader.hpp"
 #include "render/CharacterAssembly.hpp"
 
 #include <algorithm>
@@ -6,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <unordered_map>
@@ -13,8 +16,15 @@
 
 namespace openck {
 
+float GameUnitToMetersForEsm(const EsmPlugin &esm)
+{
+    return esm.format == EsmPlugin::Starfield ? 1.0f : kNifGameUnitToMeters;
+}
+
 float CellUnitsForEsm(const EsmPlugin &esm)
 {
+    if (esm.format == EsmPlugin::Starfield)
+        return 100.0f;
     return EsmPlugin::IsTes4Family(esm.format) ? 4096.0f : 8192.0f;
 }
 
@@ -61,9 +71,9 @@ Quat Multiply(Quat a, Quat b)
 
 Quat Conjugate(Quat q) { return {-q.x, -q.y, -q.z, q.w}; }
 
-Vec3 GameToEnginePoint(Vec3 p)
+Vec3 GameToEnginePoint(Vec3 p, float scale = kNifGameUnitToMeters)
 {
-    return {p.x * kNifGameUnitToMeters, p.z * kNifGameUnitToMeters, -p.y * kNifGameUnitToMeters};
+    return {p.x * scale, p.z * scale, -p.y * scale};
 }
 
 Quat EngineQuatFromGameEuler(Vec3 r)
@@ -163,6 +173,107 @@ bool FileExists(const std::string &path)
     return std::filesystem::is_regular_file(std::filesystem::u8path(path), ec);
 }
 
+std::string NormalizeRelAssetPath(const std::string &raw)
+{
+    std::string rel = raw;
+    std::replace(rel.begin(), rel.end(), '\\', '/');
+    while (!rel.empty() && rel.front() == '/')
+        rel.erase(rel.begin());
+    return rel;
+}
+
+bool HasSafeRelPath(const std::string &rel)
+{
+    if (rel.empty())
+        return false;
+    size_t start = 0;
+    while (start <= rel.size()) {
+        const size_t slash = rel.find('/', start);
+        const size_t len = (slash == std::string::npos) ? (rel.size() - start) : (slash - start);
+        if (len == 2 && rel[start] == '.' && rel[start + 1] == '.')
+            return false;
+        if (slash == std::string::npos)
+            break;
+        start = slash + 1;
+    }
+    return true;
+}
+
+bool EndsWithInsensitive(const std::string &value, const std::string &suffix)
+{
+    if (value.size() < suffix.size())
+        return false;
+    const size_t off = value.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(value[off + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i])))
+            return false;
+    }
+    return true;
+}
+
+bool ReadLooseFileBytes(const std::string &path, std::vector<uint8_t> &out)
+{
+    out.clear();
+    std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
+    if (!file)
+        return false;
+    file.seekg(0, std::ios::end);
+    const std::streamoff len = file.tellg();
+    if (len <= 0)
+        return false;
+    file.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(len));
+    return static_cast<bool>(file.read(reinterpret_cast<char *>(out.data()), len));
+}
+
+bool TryLoadAssetBytes(const std::string &rawRel, const std::string &extraPrefix,
+                       const std::string &dataDir, const GameWorld &world,
+                       std::vector<uint8_t> &outBytes, std::string &outSource)
+{
+    outBytes.clear();
+    outSource.clear();
+    const std::string rel = NormalizeRelAssetPath(rawRel);
+    if (!HasSafeRelPath(rel))
+        return false;
+
+    std::vector<std::string> candidates;
+    candidates.push_back(rel);
+    if (!extraPrefix.empty()) {
+        const std::string lowerRel = LowerAscii(rel);
+        const std::string prefixSlash = LowerAscii(extraPrefix) + "/";
+        if (lowerRel.rfind(prefixSlash, 0) != 0)
+            candidates.push_back(extraPrefix + "/" + rel);
+    }
+
+    if (!dataDir.empty()) {
+        for (const std::string &cand : candidates) {
+            const std::string full = dataDir + "/" + cand;
+            if (FileExists(full) && ReadLooseFileBytes(full, outBytes)) {
+                outSource = full;
+                return true;
+            }
+        }
+    }
+    for (const Ba2Reader &archive : world.ba2Archives) {
+        for (const std::string &cand : candidates) {
+            if (archive.Extract(cand, outBytes, nullptr)) {
+                outSource = archive.Path() + ":" + cand;
+                return true;
+            }
+        }
+    }
+    for (const BsaReader &archive : world.bsaArchives) {
+        for (const std::string &cand : candidates) {
+            if (archive.Extract(cand, outBytes, nullptr)) {
+                outSource = archive.Path() + ":" + cand;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, GameWorld &world,
                      const std::unordered_map<std::string, size_t> &cache, size_t &outIndex, std::string &error)
 {
@@ -172,15 +283,31 @@ bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, Ga
         outIndex = it->second;
         return true;
     }
-    std::string rel = modelRel;
-    std::replace(rel.begin(), rel.end(), '\\', '/');
-    while (!rel.empty() && rel.front() == '/')
-        rel.erase(rel.begin());
+    const std::string rel = NormalizeRelAssetPath(modelRel);
     GameModel model;
     model.relativePath = modelRel;
+
+    if (EndsWithInsensitive(rel, ".mesh")) {
+        std::vector<uint8_t> bytes;
+        std::string source;
+        if (!TryLoadAssetBytes(rel, "geometries", dataDir, world, bytes, source)) {
+            return Fail(error, "missing .mesh for model '" + modelRel +
+                                   "' (not found loose or in BA2/BSA archives)");
+        }
+        model.path = source;
+        if (!MeshReader::Parse(bytes.data(), bytes.size(), model.nif, error)) {
+            error = model.path + ": " + error;
+            return false;
+        }
+        ResolveModelExternalRefs(world, dataDir, model.nif);
+        outIndex = world.models.size();
+        world.models.push_back(std::move(model));
+        return true;
+    }
+
     std::string loosePath;
     for (const std::string &candidate : {dataDir + "/" + rel, dataDir + "/meshes/" + rel}) {
-        if (FileExists(candidate)) {
+        if (!dataDir.empty() && FileExists(candidate)) {
             loosePath = candidate;
             break;
         }
@@ -226,6 +353,7 @@ bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, Ga
             return false;
         }
     }
+    ResolveModelExternalRefs(world, dataDir, model.nif);
     outIndex = world.models.size();
     world.models.push_back(std::move(model));
     return true;
@@ -336,7 +464,8 @@ NifModel BuildTerrainModelImpl(const EsmLandData &land, const EsmPlugin &esm)
 {
     const int gridSize = land.gridSize > 1 ? land.gridSize : EsmLandData::kSize;
     const int quads = gridSize - 1;
-    const float cellUnits = land.tes4 ? 4096.0f : CellUnitsForEsm(esm);
+    const float cellUnits = (esm.format == EsmPlugin::Starfield) ? 100.0f : (land.tes4 ? 4096.0f : CellUnitsForEsm(esm));
+    const float unitScale = GameUnitToMetersForEsm(esm);
     const size_t numVerts = size_t(gridSize) * size_t(gridSize);
     const float step = cellUnits / float(quads);
     const float baseX = static_cast<float>(land.gridX) * cellUnits;
@@ -352,7 +481,7 @@ NifModel BuildTerrainModelImpl(const EsmLandData &land, const EsmPlugin &esm)
         for (int ix = 0; ix < gridSize; ++ix) {
             const size_t idx = size_t(iy) * gridSize + size_t(ix);
             const float height = idx < land.heights.size() ? land.heights[idx] : 0.0f;
-            const Vec3 enginePos = GameToEnginePoint({baseX + float(ix) * step, baseY + float(iy) * step, height});
+            const Vec3 enginePos = GameToEnginePoint({baseX + float(ix) * step, baseY + float(iy) * step, height}, unitScale);
             NifVertex v;
             v.px = enginePos.x;
             v.py = enginePos.y;
@@ -579,7 +708,8 @@ NifModel BuildLodTerrainModelImpl(const EsmLandData &land, const EsmPlugin &esm)
     const int gridSize = land.gridSize > 1 ? land.gridSize : EsmLandData::kSize;
     const int quads = kLodGridSize - 1;
     const int sampleStep = std::max(1, (gridSize - 1) / quads);
-    const float cellUnits = land.tes4 ? 4096.0f : CellUnitsForEsm(esm);
+    const float cellUnits = (esm.format == EsmPlugin::Starfield) ? 100.0f : (land.tes4 ? 4096.0f : CellUnitsForEsm(esm));
+    const float unitScale = GameUnitToMetersForEsm(esm);
     const float step = cellUnits / float(quads);
     const float baseX = static_cast<float>(land.gridX) * cellUnits;
     const float baseY = static_cast<float>(land.gridY) * cellUnits;
@@ -621,7 +751,7 @@ NifModel BuildLodTerrainModelImpl(const EsmLandData &land, const EsmPlugin &esm)
                 (float(yp - ym) * step);
 
             NifVertex v;
-            const Vec3 enginePos = GameToEnginePoint({baseX + float(ix) * step, baseY + float(iy) * step, h});
+            const Vec3 enginePos = GameToEnginePoint({baseX + float(ix) * step, baseY + float(iy) * step, h}, unitScale);
             v.px = enginePos.x;
             v.py = enginePos.y + kLodVerticalOffset;
             v.pz = enginePos.z;
@@ -1057,7 +1187,7 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                 }
             }
             info.hasWater = true; // sea-level fallback even when no WRLD/cell water height is authored
-            info.waterLevel = tes4Water ? tes4WaterGame * kNifGameUnitToMeters : 0.0f;
+            info.waterLevel = tes4Water ? tes4WaterGame * GameUnitToMetersForEsm(world.esm) : 0.0f;
         }
         EsmLandData land;
         std::string landError;
@@ -1096,7 +1226,7 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                 info.hasTerrain = true;
                 const int mid = gridSize / 2;
                 info.centerTerrainHeight = land.heights[size_t(mid) + size_t(mid) * size_t(gridSize)] *
-                                           kNifGameUnitToMeters;
+                                           GameUnitToMetersForEsm(world.esm);
                 if (!EsmPlugin::IsTes4Family(world.esm.format))
                     info.hasWater = land.minHeight < 0.0f;
             } else if (!EsmPlugin::IsTes4Family(world.esm.format)) {
@@ -1214,7 +1344,7 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
         inst.cellExterior = exterior;
         inst.cellGridX = gridX;
         inst.cellGridY = gridY;
-        inst.position = GameToEnginePoint(ref.position);
+        inst.position = GameToEnginePoint(ref.position, GameUnitToMetersForEsm(world.esm));
         inst.rotation = EngineQuatFromGameEuler(ref.rotation);
         const float scale = std::isfinite(ref.scale) && ref.scale > 0.0f ? ref.scale : 1.0f;
         inst.scale = scale;
@@ -1482,8 +1612,9 @@ bool FindPathgridSpawnPosition(GameWorld &world, Vec3 &out)
     if (pathgrid == nullptr || pathgrid->points.empty())
         return false;
     const float cellUnits = CellUnitsForEsm(world.esm);
-    const float cellCenterX = (static_cast<float>(world.cell.gridX) * cellUnits + cellUnits * 0.5f) * kNifGameUnitToMeters;
-    const float cellCenterZ = -(static_cast<float>(world.cell.gridY) * cellUnits + cellUnits * 0.5f) * kNifGameUnitToMeters;
+    const float unitScale = GameUnitToMetersForEsm(world.esm);
+    const float cellCenterX = (static_cast<float>(world.cell.gridX) * cellUnits + cellUnits * 0.5f) * unitScale;
+    const float cellCenterZ = -(static_cast<float>(world.cell.gridY) * cellUnits + cellUnits * 0.5f) * unitScale;
     std::vector<const EsmPathgridPoint *> points;
     points.reserve(pathgrid->points.size());
     for (const EsmPathgridPoint &point : pathgrid->points)
@@ -1491,10 +1622,10 @@ bool FindPathgridSpawnPosition(GameWorld &world, Vec3 &out)
     std::sort(points.begin(), points.end(), [&](const EsmPathgridPoint *a, const EsmPathgridPoint *b) {
         if (a->connectionCount != b->connectionCount)
             return a->connectionCount > b->connectionCount;
-        const float ax = (static_cast<float>(world.cell.gridX) * cellUnits + a->x) * kNifGameUnitToMeters;
-        const float az = -(static_cast<float>(world.cell.gridY) * cellUnits + a->y) * kNifGameUnitToMeters;
-        const float bx = (static_cast<float>(world.cell.gridX) * cellUnits + b->x) * kNifGameUnitToMeters;
-        const float bz = -(static_cast<float>(world.cell.gridY) * cellUnits + b->y) * kNifGameUnitToMeters;
+        const float ax = (static_cast<float>(world.cell.gridX) * cellUnits + a->x) * unitScale;
+        const float az = -(static_cast<float>(world.cell.gridY) * cellUnits + a->y) * unitScale;
+        const float bx = (static_cast<float>(world.cell.gridX) * cellUnits + b->x) * unitScale;
+        const float bz = -(static_cast<float>(world.cell.gridY) * cellUnits + b->y) * unitScale;
         const float adx = ax - cellCenterX, adz = az - cellCenterZ;
         const float bdx = bx - cellCenterX, bdz = bz - cellCenterZ;
         return adx * adx + adz * adz < bdx * bdx + bdz * bdz;
@@ -1502,7 +1633,7 @@ bool FindPathgridSpawnPosition(GameWorld &world, Vec3 &out)
     for (const EsmPathgridPoint *point : points) {
         const Vec3 expected = GameToEnginePoint(
             {static_cast<float>(world.cell.gridX) * cellUnits + point->x,
-             static_cast<float>(world.cell.gridY) * cellUnits + point->y, static_cast<float>(point->z)});
+             static_cast<float>(world.cell.gridY) * cellUnits + point->y, static_cast<float>(point->z)}, unitScale);
         const RayHit hit = world.physics.CastRay({expected.x, expected.y + 2.0f, expected.z}, {0.0f, -5.0f, 0.0f});
         if (!hit.hit || hit.normal.y < 0.6f)
             continue;
@@ -1566,7 +1697,7 @@ void FindSpawnPosition(GameWorld &world, Vec3 &out)
                 const EsmObject *base = world.esm.FindObjectByEditorId(ref.baseEditorId);
                 if (base == nullptr || base->type != "DOOR")
                     continue;
-                const Vec3 arrival = GameToEnginePoint(ref.xtelPosition);
+                const Vec3 arrival = GameToEnginePoint(ref.xtelPosition, GameUnitToMetersForEsm(world.esm));
                 const RayHit hit = world.physics.CastRay({arrival.x, arrival.y + 1.5f, arrival.z},
                                                          {0.0f, -7.5f, 0.0f});
                 if (!hit.hit || hit.normal.y < 0.6f)
@@ -1582,9 +1713,10 @@ void FindSpawnPosition(GameWorld &world, Vec3 &out)
     std::vector<SpawnCandidate> candidates;
     if (world.cell.exterior) {
         const float cellUnits = CellUnitsForEsm(world.esm);
+        const float unitScale = GameUnitToMetersForEsm(world.esm);
         const float centerOffset = cellUnits * 0.5f;
-        const float cx = (static_cast<float>(world.cell.gridX) * cellUnits + centerOffset) * kNifGameUnitToMeters;
-        const float cy = (static_cast<float>(world.cell.gridY) * cellUnits + centerOffset) * kNifGameUnitToMeters;
+        const float cx = (static_cast<float>(world.cell.gridX) * cellUnits + centerOffset) * unitScale;
+        const float cy = (static_cast<float>(world.cell.gridY) * cellUnits + centerOffset) * unitScale;
         const Vec3 exteriorCenter{cx, 0.0f, -cy};
         target = exteriorCenter;
         SpawnCandidate center;
@@ -1672,6 +1804,69 @@ void FindSpawnPosition(GameWorld &world, Vec3 &out)
 }
 
 } // namespace
+
+void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir, NifModel &model)
+{
+    for (NifShape &shape : model.shapes) {
+        // Bridge BSGeometry external .mesh references using existing NifShape fields.
+        if (shape.vertexCount == 0u && shape.indexCount == 0u && !shape.name.empty()) {
+            const std::string normalizedName = NormalizeRelAssetPath(shape.name);
+            std::vector<std::string> meshCandidates;
+            if (EndsWithInsensitive(normalizedName, ".mesh")) {
+                meshCandidates.push_back(normalizedName);
+            } else {
+                meshCandidates.push_back(normalizedName + ".mesh");
+            }
+            for (const std::string &cand : meshCandidates) {
+                std::vector<uint8_t> meshBytes;
+                std::string meshSource;
+                if (!TryLoadAssetBytes(cand, "geometries", dataDir, world, meshBytes, meshSource))
+                    continue;
+                NifModel externalMesh;
+                std::string meshError;
+                if (!MeshReader::Parse(meshBytes.data(), meshBytes.size(), externalMesh, meshError))
+                    continue;
+                if (externalMesh.vertices.empty() || externalMesh.indices.empty())
+                    continue;
+                const uint32_t baseVertex = static_cast<uint32_t>(model.vertices.size());
+                const uint32_t baseIndex = static_cast<uint32_t>(model.indices.size());
+                model.vertices.insert(model.vertices.end(), externalMesh.vertices.begin(),
+                                      externalMesh.vertices.end());
+                model.indices.reserve(model.indices.size() + externalMesh.indices.size());
+                for (uint32_t idx : externalMesh.indices)
+                    model.indices.push_back(baseVertex + idx);
+                shape.firstVertex = baseVertex;
+                shape.vertexCount = static_cast<uint32_t>(externalMesh.vertices.size());
+                shape.firstIndex = baseIndex;
+                shape.indexCount = static_cast<uint32_t>(externalMesh.indices.size());
+                break;
+            }
+        }
+
+        // Resolve .bgsm / .bgem / .mat material references to populate diffuse/normal slots.
+        if (!shape.materialPath.empty()) {
+            std::vector<uint8_t> matBytes;
+            std::string matSource;
+            if (TryLoadAssetBytes(shape.materialPath, "materials", dataDir, world, matBytes, matSource)) {
+                MaterialInfo matInfo;
+                if (ParseMaterial(shape.materialPath, matBytes.data(), matBytes.size(), matInfo, nullptr)) {
+                    if (shape.diffuseTexture.empty() && !matInfo.diffuseTexture.empty())
+                        shape.diffuseTexture = matInfo.diffuseTexture;
+                    if (shape.normalTexture.empty() && !matInfo.normalTexture.empty())
+                        shape.normalTexture = matInfo.normalTexture;
+                    if (matInfo.alphaTest) {
+                        shape.alphaTest = true;
+                        if (matInfo.alphaRef > 0.0f)
+                            shape.alphaThreshold = matInfo.alphaRef;
+                    }
+                }
+            }
+        }
+    }
+    model.vertexCount = static_cast<uint32_t>(model.vertices.size());
+    model.triangleCount = static_cast<uint32_t>(model.indices.size() / 3u);
+    model.shapeCount = static_cast<uint32_t>(model.shapes.size());
+}
 
 NifModel BuildTerrainModel(const EsmLandData &land, const EsmPlugin &esm)
 {
@@ -1776,8 +1971,9 @@ void EnginePositionToCellGrid(Vec3 enginePosition, int32_t &gridX, int32_t &grid
 void EnginePositionToCellGrid(const EsmPlugin &esm, Vec3 enginePosition, int32_t &gridX, int32_t &gridY)
 {
     const float units = CellUnitsForEsm(esm);
-    const float gameX = enginePosition.x / kNifGameUnitToMeters;
-    const float gameY = -enginePosition.z / kNifGameUnitToMeters;
+    const float unitScale = GameUnitToMetersForEsm(esm);
+    const float gameX = enginePosition.x / unitScale;
+    const float gameY = -enginePosition.z / unitScale;
     gridX = static_cast<int32_t>(std::floor(gameX / units));
     gridY = static_cast<int32_t>(std::floor(gameY / units));
 }
@@ -1814,6 +2010,8 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     world.placeholderNpcs = 0;
     world.assembledNpcs = 0;
     world.hasWater = false;
+    world.waterLevel = 0.0f;
+    world.gravity = PhysicsWorld::Gravity;
     world.player = CharacterId{};
     world.directPlugin = false;
     world.exteriorWorldspaceFormId = 0;
@@ -1972,9 +2170,10 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         const bool havePathgridSpawn = FindPathgridSpawnPosition(world, pathgridSpawn);
         if (active != nullptr && active->hasTerrain) {
             const float cellUnits = CellUnitsForEsm(world.esm);
+            const float unitScale = GameUnitToMetersForEsm(world.esm);
             const float centerOffset = cellUnits * 0.5f;
-            const float cx = (static_cast<float>(world.cell.gridX) * cellUnits + centerOffset) * kNifGameUnitToMeters;
-            const float cy = (static_cast<float>(world.cell.gridY) * cellUnits + centerOffset) * kNifGameUnitToMeters;
+            const float cx = (static_cast<float>(world.cell.gridX) * cellUnits + centerOffset) * unitScale;
+            const float cy = (static_cast<float>(world.cell.gridY) * cellUnits + centerOffset) * unitScale;
             const Vec3 centerSpawn{cx, active->centerTerrainHeight + 0.05f, -cy};
             if (havePathgridSpawn && centerSpawn.y > pathgridSpawn.y + 4.0f)
                 spawnPosition = pathgridSpawn;

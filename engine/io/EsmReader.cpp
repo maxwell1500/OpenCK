@@ -207,6 +207,12 @@ EsmPlugin::Format ClassifyTes4Format(size_t headerSize, uint16_t formVersion, fl
 {
     if (headerSize == kTes4OblivionRecordHeaderSize)
         return EsmPlugin::Oblivion;
+    // Starfield uses formVersion >= 500 (e.g. 556+, HEDR 0.96).
+    if (formVersion >= 500)
+        return EsmPlugin::Starfield;
+    // Fallout 4 uses formVersion 131 (HEDR 0.95).
+    if (formVersion >= 120 && formVersion < 500)
+        return EsmPlugin::Fallout4;
     if (formVersion >= 44)
         return EsmPlugin::SkyrimSE;
     if (formVersion == 43)
@@ -215,6 +221,10 @@ EsmPlugin::Format ClassifyTes4Format(size_t headerSize, uint16_t formVersion, fl
         return EsmPlugin::SkyrimLE;
     if (hedrVersion >= 1.2f)
         return EsmPlugin::FalloutNewVegas;
+    if (hedrVersion >= 0.955f && hedrVersion < 0.965f)
+        return EsmPlugin::Starfield;
+    if (hedrVersion >= 0.945f && hedrVersion < 0.955f)
+        return EsmPlugin::Fallout4;
     if (hedrVersion >= 0.9f)
         return EsmPlugin::Fallout3;
     if (hedrVersion >= 0.7f)
@@ -4017,6 +4027,236 @@ bool EsmReader::LoadWithOverlay(const std::string &path, const std::vector<std::
     if (!ApplyOverlayImpl(merged, patch, error))
         return false;
     merged.masterNames = masterNames;
+    out = std::move(merged);
+    return true;
+}
+
+struct OverlayLoadSlot {
+    bool isLight = false;
+    uint32_t index = 0;
+    bool valid = false;
+};
+
+bool IsLightPluginPath(const std::string &path)
+{
+    std::string ext = std::filesystem::u8path(path).extension().u8string();
+    return LowerAscii(ext) == ".esl";
+}
+
+uint32_t RemapFormId(uint32_t id, const std::vector<OverlayLoadSlot> &masterSlots,
+                     OverlayLoadSlot selfSlot, bool hasMasters)
+{
+    if (id == 0u || !hasMasters)
+        return id;
+    const uint32_t high = (id >> 24) & 0xFFu;
+    OverlayLoadSlot target{};
+    if (high < masterSlots.size()) {
+        target = masterSlots[high];
+        if (!target.valid)
+            return id;
+    } else {
+        target = selfSlot;
+    }
+    if (target.isLight)
+        return 0xFE000000u | ((target.index & 0x0FFFu) << 12) | (id & 0x00000FFFu);
+    return ((target.index & 0xFFu) << 24) | (id & 0x00FFFFFFu);
+}
+
+void RemapVmadFormIds(EsmVmAd &vmad, const std::vector<OverlayLoadSlot> &masterSlots,
+                      OverlayLoadSlot selfSlot, bool hasMasters)
+{
+    if (!vmad.present)
+        return;
+    for (EsmVmAdScript &script : vmad.scripts) {
+        for (EsmVmAdProperty &prop : script.properties) {
+            if (prop.objectFormId != 0u)
+                prop.objectFormId = RemapFormId(prop.objectFormId, masterSlots, selfSlot, hasMasters);
+        }
+    }
+}
+
+void RemapTes4PluginFormIds(EsmPlugin &plugin, const std::vector<OverlayLoadSlot> &masterSlots,
+                            OverlayLoadSlot selfSlot, bool hasMasters)
+{
+    if (!hasMasters)
+        return;
+    auto map = [&](uint32_t &id) { id = RemapFormId(id, masterSlots, selfSlot, hasMasters); };
+    for (EsmObject &obj : plugin.objects) {
+        map(obj.formId);
+        map(obj.skyrimRace.skinArmorFormId);
+        for (uint32_t &id : obj.skyrimRace.maleHeadParts)
+            map(id);
+        for (uint32_t &id : obj.skyrimRace.femaleHeadParts)
+            map(id);
+        map(obj.skyrimNpc.raceFormId);
+        map(obj.skyrimNpc.templateFormId);
+        map(obj.skyrimNpc.outfitFormId);
+        map(obj.skyrimNpc.faceTextureFormId);
+        map(obj.skyrimNpc.hairColorFormId);
+        for (uint32_t &id : obj.skyrimNpc.headParts)
+            map(id);
+        for (auto &item : obj.skyrimNpc.items)
+            map(item.first);
+        for (uint32_t &id : obj.skyrimNpc.packageFormIds)
+            map(id);
+        for (uint32_t &id : obj.skyrimArmor.armatures)
+            map(id);
+        map(obj.skyrimArmature.raceFormId);
+        for (uint32_t &id : obj.skyrimArmature.raceFormIds)
+            map(id);
+        map(obj.skyrimArmature.maleBaseTexture);
+        map(obj.skyrimArmature.femaleBaseTexture);
+        for (EsmSkyrimAltTexture &alt : obj.skyrimArmature.maleAltTextures)
+            map(alt.textureSetFormId);
+        for (EsmSkyrimAltTexture &alt : obj.skyrimArmature.femaleAltTextures)
+            map(alt.textureSetFormId);
+        map(obj.skyrimHeadPart.extraFormId);
+        map(obj.skyrimPackage.templateFormId);
+        for (EsmSkyrimPackageLocation &loc : obj.skyrimPackage.locations)
+            map(loc.formId);
+        map(obj.skyrimPackage.targetRefFormId);
+        for (uint32_t &id : obj.skyrimItems)
+            map(id);
+        for (EsmLevelItem &item : obj.leveledList.items)
+            map(item.formId);
+        RemapVmadFormIds(obj.vmad, masterSlots, selfSlot, hasMasters);
+    }
+    for (EsmWorldspace &ws : plugin.worldspaces)
+        map(ws.formId);
+    for (EsmCell &cell : plugin.cells) {
+        map(cell.formId);
+        map(cell.worldspaceFormId);
+        map(cell.locationFormId);
+        for (EsmRef &ref : cell.refs) {
+            map(ref.formId);
+            map(ref.baseFormId);
+            map(ref.cellFormId);
+            map(ref.xtelDoorRef);
+            map(ref.enableParentFormId);
+            RemapVmadFormIds(ref.vmad, masterSlots, selfSlot, hasMasters);
+        }
+    }
+    plugin.landTextureFormIndex.clear();
+    for (size_t i = 0; i < plugin.landTextures.size(); ++i) {
+        map(plugin.landTextures[i].formId);
+        map(plugin.landTextures[i].textureSetFormId);
+        if (plugin.landTextures[i].formId != 0u)
+            plugin.landTextureFormIndex[plugin.landTextures[i].formId] = i;
+    }
+    std::unordered_map<uint32_t, std::string> remappedTxst;
+    for (const auto &entry : plugin.textureSetPaths) {
+        uint32_t key = entry.first;
+        map(key);
+        remappedTxst[key] = entry.second;
+    }
+    plugin.textureSetPaths = std::move(remappedTxst);
+    plugin.tes4LandIndex.clear();
+    for (size_t i = 0; i < plugin.lands.size(); ++i) {
+        map(plugin.lands[i].worldspaceFormId);
+        const uint64_t key = Tes4LandKey(plugin.lands[i].worldspaceFormId, plugin.lands[i].gridX,
+                                         plugin.lands[i].gridY);
+        plugin.tes4LandIndex.emplace(key, i);
+    }
+    plugin.dialogueFormIndex.clear();
+    for (size_t i = 0; i < plugin.dialogues.size(); ++i) {
+        EsmDialogue &dial = plugin.dialogues[i];
+        map(dial.formId);
+        map(dial.firstInfoFormId);
+        for (EsmDialogueInfo &info : dial.infos) {
+            map(info.formId);
+            map(info.speakerFormId);
+            RemapVmadFormIds(info.vmad, masterSlots, selfSlot, hasMasters);
+        }
+        if (dial.formId != 0u)
+            plugin.dialogueFormIndex[dial.formId] = i;
+    }
+    RebuildOverlayIndices(plugin);
+}
+
+bool EsmReader::LoadWithOverlays(const std::string &masterPath, const std::vector<std::string> &overlayPaths,
+                                 EsmPlugin &out, std::string *error)
+{
+    out = EsmPlugin{};
+    if (error != nullptr)
+        error->clear();
+    std::string localError;
+    EsmPlugin merged;
+    if (!LoadPluginFile(masterPath, merged, localError, true)) {
+        if (error != nullptr)
+            *error = "master '" + masterPath + "': " + localError;
+        return false;
+    }
+
+    std::unordered_map<std::string, OverlayLoadSlot> loadedSlots;
+    uint32_t nextFullSlot = 0u;
+    uint32_t nextLightSlot = 0u;
+    auto registerSlot = [&](const std::string &pluginPath, OverlayLoadSlot &outSlot) -> bool {
+        const bool isLight = IsLightPluginPath(pluginPath);
+        if (isLight) {
+            if (nextLightSlot >= 4096u) {
+                localError = "light plugin (.esl) slot limit exceeded";
+                return false;
+            }
+            outSlot = OverlayLoadSlot{true, nextLightSlot++, true};
+        } else {
+            if (nextFullSlot >= 255u) {
+                localError = "plugin load-order slot limit (255) exceeded";
+                return false;
+            }
+            outSlot = OverlayLoadSlot{false, nextFullSlot++, true};
+        }
+        loadedSlots[LowerAscii(MasterBaseName(pluginPath))] = outSlot;
+        return true;
+    };
+
+    OverlayLoadSlot masterSlot{};
+    if (!registerSlot(masterPath, masterSlot)) {
+        if (error != nullptr)
+            *error = localError;
+        return false;
+    }
+
+    merged.masterNames.clear();
+    merged.masterNames.push_back(MasterBaseName(masterPath));
+
+    for (const std::string &overlayPath : overlayPaths) {
+        if (overlayPath.empty())
+            continue;
+        std::vector<std::string> overlayMasters;
+        if (!ReadMasterNamesFromFile(overlayPath, overlayMasters, localError)) {
+            if (error != nullptr)
+                *error = "overlay '" + overlayPath + "': " + localError;
+            return false;
+        }
+        EsmPlugin patch;
+        if (!LoadPluginFile(overlayPath, patch, localError, false)) {
+            if (error != nullptr)
+                *error = "overlay '" + overlayPath + "': " + localError;
+            return false;
+        }
+        OverlayLoadSlot selfSlot{};
+        if (!registerSlot(overlayPath, selfSlot)) {
+            if (error != nullptr)
+                *error = localError;
+            return false;
+        }
+        if (EsmPlugin::IsTes4Family(patch.format) && !overlayMasters.empty()) {
+            std::vector<OverlayLoadSlot> masterSlots;
+            masterSlots.reserve(overlayMasters.size());
+            for (const std::string &rawMaster : overlayMasters) {
+                const auto it = loadedSlots.find(LowerAscii(MasterBaseName(rawMaster)));
+                masterSlots.push_back(it != loadedSlots.end() ? it->second : OverlayLoadSlot{});
+            }
+            RemapTes4PluginFormIds(patch, masterSlots, selfSlot, true);
+        }
+        if (!ApplyOverlayImpl(merged, patch, localError)) {
+            if (error != nullptr)
+                *error = "overlay '" + overlayPath + "': " + localError;
+            return false;
+        }
+        merged.masterNames.push_back(MasterBaseName(overlayPath));
+    }
+
     out = std::move(merged);
     return true;
 }
