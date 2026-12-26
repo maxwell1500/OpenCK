@@ -741,6 +741,7 @@ set(MODEL_SOURCES
     src/model/tools/worldspacebuilder.cpp
     src/model/tools/worldauthoring.cpp
     src/model/tools/procedurallandscape.cpp
+    src/model/tools/proceduraltextures.cpp
     src/model/tools/iconrenderer.cpp
     src/model/tools/plugincompactor.cpp
     src/model/tools/mastermanagement.cpp
@@ -895,6 +896,7 @@ set(MODEL_HEADERS
     src/model/tools/worldspacebuilder.hpp
     src/model/tools/worldauthoring.hpp
     src/model/tools/procedurallandscape.hpp
+    src/model/tools/proceduraltextures.hpp
     src/model/tools/deleterecordcommandbase.hpp
     src/model/tools/navmeshgenerator.hpp
     src/model/tools/navmeshtoolkit.hpp

@@ -3097,14 +3097,14 @@ std::string FindFileInDirectory(const std::string &dir, const std::string &name)
     const std::filesystem::path base = std::filesystem::u8path(dir);
     const std::filesystem::path direct = base / std::filesystem::u8path(name);
     if (std::filesystem::is_regular_file(direct, ec))
-        return direct.lexically_normal().generic_string();
+        return direct.lexically_normal().generic_u8string();
     const std::string target = LowerAscii(name);
     std::filesystem::directory_iterator it(base, ec);
     for (const std::filesystem::directory_iterator end; !ec && it != end; it.increment(ec)) {
         if (!it->is_regular_file(ec))
             continue;
         if (LowerAscii(it->path().filename().u8string()) == target)
-            return it->path().lexically_normal().generic_string();
+            return it->path().lexically_normal().generic_u8string();
     }
     return {};
 }
@@ -3962,7 +3962,7 @@ bool EsmReader::LoadWithOverlay(const std::string &path, const std::vector<std::
     std::vector<std::string> masterNames;
     if (!ReadMasterNamesFromFile(path, masterNames, error))
         return false;
-    std::string pluginDir = std::filesystem::u8path(path).parent_path().lexically_normal().generic_string();
+    std::string pluginDir = std::filesystem::u8path(path).parent_path().lexically_normal().generic_u8string();
     std::vector<std::string> resolvedMasters;
     std::vector<bool> explicitUsed(explicitMasterPaths.size(), false);
     auto baseNameLower = [](const std::string &p) { return LowerAscii(MasterBaseName(p)); };

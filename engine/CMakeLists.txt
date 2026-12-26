@@ -145,6 +145,7 @@ else()
 endif()
 add_library(openck_audio STATIC
     audio/AudioEngine.cpp
+    audio/FuzXwmDecoder.cpp
     ../external/stb_vorbis.c
 )
 target_include_directories(openck_audio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -171,6 +172,7 @@ target_link_libraries(openck_script PUBLIC openck_lua openck_game)
 
 add_executable(openck_engine
     src/main.cpp
+    src/CrashHandler.cpp
     render/GlRenderer.cpp
     ${imgui_SOURCE_DIR}/imgui.cpp
     ${imgui_SOURCE_DIR}/imgui_draw.cpp
@@ -195,6 +197,8 @@ add_library(openck_world STATIC
     io/MeshReader.cpp
     io/HkxReader.cpp
     io/GameManifest.cpp
+    io/MaterialReader.cpp
+    io/BtdReader.cpp
     script/MwScript.cpp
     render/ImageLoader.cpp
     render/GameWorld.cpp
@@ -398,6 +402,32 @@ if(WIN32)
     target_link_libraries(test_engine_m40 PRIVATE psapi)
 endif()
 
+add_executable(test_engine_m45_render tests/test_engine_m45_render.cpp render/GlRenderer.cpp)
+target_include_directories(test_engine_m45_render PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(test_engine_m45_render PRIVATE SDL_MAIN_HANDLED NOMINMAX)
+target_link_libraries(test_engine_m45_render PRIVATE openck_game openck_world openck_anim openck_physics openck_security SDL2::SDL2-static OpenGL::GL)
+if(WIN32)
+    target_link_libraries(test_engine_m45_render PRIVATE psapi)
+endif()
+
+add_executable(test_engine_m46_audio tests/test_engine_m46_audio.cpp)
+target_compile_definitions(test_engine_m46_audio PRIVATE NOMINMAX)
+target_link_libraries(test_engine_m46_audio PRIVATE openck_audio openck_world openck_physics)
+if(WIN32)
+    target_link_libraries(test_engine_m46_audio PRIVATE psapi)
+endif()
+
+add_executable(test_engine_m47_fo4_sf tests/test_engine_m47_fo4_sf.cpp)
+target_compile_definitions(test_engine_m47_fo4_sf PRIVATE NOMINMAX)
+target_link_libraries(test_engine_m47_fo4_sf PRIVATE openck_world openck_physics zlibstatic)
+if(WIN32)
+    target_link_libraries(test_engine_m47_fo4_sf PRIVATE psapi)
+endif()
+
+add_executable(test_engine_m48_hkx_nif tests/test_engine_m48_hkx_nif.cpp)
+target_compile_definitions(test_engine_m48_hkx_nif PRIVATE NOMINMAX)
+target_link_libraries(test_engine_m48_hkx_nif PRIVATE openck_world openck_physics)
+
 if(BUILD_TESTS)
     add_test(NAME test_engine_m0 COMMAND test_engine_m0)
     add_test(NAME test_physics_jolt COMMAND test_physics_jolt)
@@ -430,4 +460,8 @@ if(BUILD_TESTS)
     add_test(NAME test_engine_m38 COMMAND test_engine_m38)
     add_test(NAME test_engine_m39 COMMAND test_engine_m39)
     add_test(NAME test_engine_m40 COMMAND test_engine_m40)
+    add_test(NAME test_engine_m45_render COMMAND test_engine_m45_render)
+    add_test(NAME test_engine_m46_audio COMMAND test_engine_m46_audio)
+    add_test(NAME test_engine_m47_fo4_sf COMMAND test_engine_m47_fo4_sf)
+    add_test(NAME test_engine_m48_hkx_nif COMMAND test_engine_m48_hkx_nif)
 endif()

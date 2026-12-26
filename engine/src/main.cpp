@@ -7,6 +7,7 @@
 #include "render/GlRenderer.hpp"
 #include "render/ImageLoader.hpp"
 #include "security/OwnershipGuard.hpp"
+#include "src/CrashHandler.hpp"
 
 #include <SDL.h>
 #include <SDL_opengl.h>
@@ -1175,6 +1176,7 @@ namespace {
                 break;
             }
             rendererInit = true;
+            openck::CrashHandler::SetContext(gameJson, session.World().cell.editorId, renderer.GlRendererName());
             renderer.SetViewDistanceMeters(viewDistanceMeters);
 
             if (!travelBenchmarkCells.empty()) {
@@ -3681,6 +3683,7 @@ namespace {
 } // namespace
 
 int main(int argc, char **argv) {
+    openck::CrashHandler::Install();
     std::string gamePath, headlessLoadPath, cellOverride, screenshotPath, travelBenchmarkCells;
     float startupHour = std::numeric_limits<float>::quiet_NaN();
     std::string startupWeather;

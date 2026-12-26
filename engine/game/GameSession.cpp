@@ -160,7 +160,7 @@ float AudioFileSeconds(const std::filesystem::path &path)
     file.seekg(0, std::ios::beg);
     if (!file.read(reinterpret_cast<char *>(bytes.data()), size))
         return 0.0f;
-    std::string ext = path.extension().string();
+    std::string ext = path.extension().u8string();
     for (char &ch : ext)
         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     return ext == ".mp3" ? DecodeMp3Seconds(bytes) : (ext == ".wav" ? DecodeWavSeconds(bytes) : 0.0f);

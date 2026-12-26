@@ -170,7 +170,7 @@ std::string NormalizeDir(const std::string &path)
     if (path.empty())
         return {};
     fs::path p = fs::u8path(path);
-    std::string out = p.lexically_normal().generic_string();
+    std::string out = p.lexically_normal().generic_u8string();
     while (out.size() > 1 && out.back() == '/')
         out.pop_back();
     for (char &ch : out)
@@ -434,8 +434,8 @@ std::vector<DetectedInstall> ScanSteamInstalls()
                 continue;
             const std::string game = app.game;
             const std::string dataLeaf = game == "Morrowind" ? "Data Files" : "Data";
-            const std::string programDir = fullInstall.generic_string();
-            const std::string dataPath = (fullInstall / fs::u8path(dataLeaf)).generic_string();
+            const std::string programDir = fullInstall.generic_u8string();
+            const std::string dataPath = (fullInstall / fs::u8path(dataLeaf)).generic_u8string();
             if (!HasRetailExecutable(game, programDir, dataPath) || !HasPrimaryMaster(game, dataPath))
                 continue;
             DetectedInstall inst;
@@ -468,13 +468,13 @@ void TryRegisterRegistryPath(const std::string &rawPath, const std::string &sour
         if (!parent.empty())
             root = parent;
     }
-    const std::string programDir = root.generic_string();
+    const std::string programDir = root.generic_u8string();
     static const char *kGames[] = {"Morrowind", "Oblivion", "Skyrim", "Fallout3", "FalloutNewVegas", "Fallout4",
                                    "Starfield"};
     for (const char *gamePtr : kGames) {
         const std::string game = gamePtr;
         const fs::path dataLeaf = game == "Morrowind" ? "Data Files" : "Data";
-        const std::string dataPath = (root / dataLeaf).generic_string();
+        const std::string dataPath = (root / dataLeaf).generic_u8string();
         if (!fs::is_directory(fs::u8path(dataPath), ec))
             continue;
         if (!HasRetailExecutable(game, programDir, dataPath) || !HasPrimaryMaster(game, dataPath))
@@ -506,13 +506,13 @@ void ScanXboxGamesInstalls(std::vector<DetectedInstall> &out, std::unordered_set
     auto tryCandidate = [&](const fs::path &programPath) {
         if (!fs::is_directory(programPath, ec))
             return;
-        const std::string programDir = programPath.generic_string();
+        const std::string programDir = programPath.generic_u8string();
         static const char *kGames[] = {"Morrowind", "Oblivion", "Skyrim", "Fallout3", "FalloutNewVegas", "Fallout4",
                                        "Starfield"};
         for (const char *gamePtr : kGames) {
             const std::string game = gamePtr;
             const fs::path dataLeaf = game == "Morrowind" ? "Data Files" : "Data";
-            const std::string dataPath = (programPath / dataLeaf).generic_string();
+            const std::string dataPath = (programPath / dataLeaf).generic_u8string();
             if (!fs::is_directory(fs::u8path(dataPath), ec))
                 continue;
             if (!HasRetailExecutable(game, programDir, dataPath) || !HasPrimaryMaster(game, dataPath))
@@ -565,7 +565,7 @@ void ScanRegistryInstalls(std::vector<DetectedInstall> &out, std::unordered_set<
                         value = value.substr(1, value.size() - 2);
                     const std::string lower = NormalizeBaseName(value);
                     if (lower.size() > 4 && lower.substr(lower.size() - 4) == ".exe")
-                        value = fs::u8path(value).parent_path().generic_string();
+                        value = fs::u8path(value).parent_path().generic_u8string();
                     else
                         continue;
                 }

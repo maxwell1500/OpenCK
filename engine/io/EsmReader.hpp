@@ -676,9 +676,9 @@ struct EsmPlugin {
         Fallout3,
         FalloutNewVegas,
         SkyrimLE,
-        SkyrimSE = Tes4Tes5,
         Fallout4,
-        Starfield
+        Starfield,
+        SkyrimSE = Tes4Tes5
     };
     static bool IsTes4Family(Format format)
     {

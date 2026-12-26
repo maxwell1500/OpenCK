@@ -244,13 +244,13 @@ bool LoadGameManifest(const std::string &gameJsonPath, GameManifest &out, std::s
 
     std::error_code ec;
     const std::filesystem::path manifestAbs = std::filesystem::absolute(std::filesystem::u8path(gameJsonPath), ec);
-    out.manifestPath = (ec ? std::filesystem::u8path(gameJsonPath) : manifestAbs).lexically_normal().generic_string();
-    const std::filesystem::path baseDir = std::filesystem::path(out.manifestPath).parent_path();
+    out.manifestPath = (ec ? std::filesystem::u8path(gameJsonPath) : manifestAbs).lexically_normal().generic_u8string();
+    const std::filesystem::path baseDir = std::filesystem::u8path(out.manifestPath).parent_path();
     std::filesystem::path dataDir = std::filesystem::u8path(out.dataDir);
     if (dataDir.is_relative())
         dataDir = baseDir / dataDir;
     dataDir = dataDir.lexically_normal();
-    out.dataDirPath = dataDir.generic_string();
+    out.dataDirPath = dataDir.generic_u8string();
 
     std::filesystem::path plugin = std::filesystem::u8path(out.plugin);
     std::filesystem::path resolvedPlugin;
@@ -264,7 +264,7 @@ bool LoadGameManifest(const std::string &gameJsonPath, GameManifest &out, std::s
                 resolvedPlugin = inManifest;
         }
     }
-    out.pluginPath = resolvedPlugin.lexically_normal().generic_string();
+    out.pluginPath = resolvedPlugin.lexically_normal().generic_u8string();
     return true;
 }
 

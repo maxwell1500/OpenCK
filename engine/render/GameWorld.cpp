@@ -2050,14 +2050,14 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
             if (!dirEc)
                 overrideDir = absoluteDir;
         }
-        world.manifest.dataDirPath = overrideDir.lexically_normal().generic_string();
+        world.manifest.dataDirPath = overrideDir.lexically_normal().generic_u8string();
         if (!directPlugin && !world.manifest.plugin.empty()) {
             const std::filesystem::path pluginRel = std::filesystem::u8path(world.manifest.plugin);
             if (!pluginRel.is_absolute()) {
                 std::error_code pluginEc;
                 const std::filesystem::path candidate = overrideDir / pluginRel;
                 if (std::filesystem::is_regular_file(candidate, pluginEc))
-                    world.manifest.pluginPath = candidate.lexically_normal().generic_string();
+                    world.manifest.pluginPath = candidate.lexically_normal().generic_u8string();
             }
         }
     }

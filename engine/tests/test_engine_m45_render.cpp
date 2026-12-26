@@ -292,6 +292,8 @@ void TestSyntheticGoldenFrame()
         return;
     }
 
+    openck::PhysicsWorld::InitializeJolt();
+    {
     openck::GameWorld world;
     world.cell.exterior = true;
     world.hasWater = true;
@@ -393,7 +395,9 @@ void TestSyntheticGoldenFrame()
 
     for (openck::RenderMesh &mesh : meshes)
         renderer.DestroyMesh(mesh);
+    }
     renderer.Shutdown();
+    openck::PhysicsWorld::ShutdownJolt();
 }
 
 void TestLiveRiverwoodRender()
@@ -488,6 +492,7 @@ void TestLiveRiverwoodRender()
 
 int main()
 {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     TestAcesToneMap();
     TestComputeCascadeSplits();
     TestSyntheticGoldenFrame();

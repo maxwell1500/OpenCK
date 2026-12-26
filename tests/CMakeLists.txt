@@ -762,6 +762,13 @@ target_link_libraries(test_m43_game_shells PRIVATE openck_model openck_files tes
 target_include_directories(test_m43_game_shells PRIVATE ${TEST_INCLUDE_DIRS})
 openck_add_test(test_m43_game_shells)
 
+# M47 (Track C): procedural tileable terrain DDS diffuse + Sobel normal maps
+add_executable(test_proceduraltextures test_proceduraltextures.cpp)
+target_link_libraries(test_proceduraltextures PRIVATE openck_model openck_files test_stubs Qt6::Test)
+target_include_directories(test_proceduraltextures PRIVATE ${TEST_INCLUDE_DIRS})
+target_compile_definitions(test_proceduraltextures PRIVATE NOMINMAX)
+openck_add_test(test_proceduraltextures)
+
 # M34: editor UI dialog screenshots, NavMesh overlay, isolated launch, migration QA
 add_executable(test_m34_ui_qa test_m34_ui_qa.cpp)
 target_link_libraries(test_m34_ui_qa PRIVATE openck_view openck_model openck_files test_stubs ads::qtadvanceddocking-qt6 Qt6::Test Qt6::Widgets Qt6::OpenGL OpenGL32)
@@ -1299,6 +1306,16 @@ if(WIN32)
     target_link_libraries(test_editor_engine_parity PRIVATE psapi)
 endif()
 openck_add_test(test_editor_engine_parity)
+
+# M49 (Track F): save schema v2 migration, Win32 CrashHandler, Unicode paths, Blender round-trip audit
+add_executable(test_m49_hardening test_m49_hardening.cpp ../engine/src/CrashHandler.cpp)
+target_link_libraries(test_m49_hardening PRIVATE openck_game openck_world openck_physics openck_model openck_files test_stubs Qt6::Test)
+target_include_directories(test_m49_hardening PRIVATE ${TEST_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/engine)
+target_compile_definitions(test_m49_hardening PRIVATE NOMINMAX OPENCK_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+if(WIN32)
+    target_link_libraries(test_m49_hardening PRIVATE psapi)
+endif()
+openck_add_test(test_m49_hardening)
 
 # Convenience target that builds every test executable.
 #

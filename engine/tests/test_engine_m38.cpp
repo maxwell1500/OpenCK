@@ -404,7 +404,7 @@ void TestBa2Gnrl(const std::filesystem::path &tempDir)
     }
     {
         std::vector<uint8_t> badVersion = archive;
-        PutU32(badVersion, 4, 2u);
+        PutU32(badVersion, 4, 4u);
         Ba2Reader bad;
         error.clear();
         CHECK(!bad.LoadMemory(badVersion.data(), badVersion.size(), &error));

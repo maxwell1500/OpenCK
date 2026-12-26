@@ -493,7 +493,15 @@ void TestProceduralTextures::testStarterWorldsLinkTexturesTes3()
         for (int i = 0; i < 4; ++i)
         {
             const QString ltexId = c.prefix + suffixes[i];
-            const int idx = ltexes->searchId(ltexId);
+            int idx = -1;
+            for (int j = 0; j < ltexes->size(); ++j)
+            {
+                if (ltexes->getRecord(j).get().editorId == ltexId)
+                {
+                    idx = j;
+                    break;
+                }
+            }
             QVERIFY2(idx >= 0, qPrintable(ltexId));
             const Tes3Record& rec = ltexes->getRecord(idx).get();
 

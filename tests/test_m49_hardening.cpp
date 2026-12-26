@@ -21,7 +21,7 @@
 #include <vector>
 
 #include "game/GameSession.hpp"
-#include "src/CrashHandler.hpp"
+#include "engine/src/CrashHandler.hpp"
 #include "src/model/game/gametemplate.hpp"
 
 namespace {
