@@ -10,6 +10,38 @@
 
 namespace openck {
 
+enum class HkxContainerFormat {
+    Unknown,
+    Packfile2010,
+    Tagfile2014Plus
+};
+
+struct HkxTagSection {
+    std::string fourcc;
+    uint32_t flags = 0;
+    size_t offset = 0; // payload offset from start of file (after 8-byte chunk header)
+    size_t size = 0;   // payload size in bytes (excluding 8-byte chunk header)
+};
+
+struct HkxTagItem {
+    uint32_t typeAndFlags = 0;
+    uint32_t dataOffset = 0;
+    uint32_t count = 0;
+};
+
+struct HkxTagfileInfo {
+    std::string sdkVersion;
+    std::vector<HkxTagSection> sections;
+    std::vector<std::string> typeNames;
+    std::vector<std::string> fieldNames;
+    std::vector<HkxTagItem> items;
+    bool hasData = false;
+    size_t dataOffset = 0;
+    size_t dataSize = 0;
+    bool hasType = false;
+    bool hasIndex = false;
+};
+
 struct HkxSkeletonPose {
     Vec3 translation{};
     Quat rotation{0.0f, 0.0f, 0.0f, 1.0f};
@@ -18,6 +50,7 @@ struct HkxSkeletonPose {
 
 struct HkxSkeleton {
     std::string name;
+    std::string sdkVersion;
     std::vector<std::string> bones;
     std::vector<int32_t> parents;
     std::vector<HkxSkeletonPose> referencePose;
@@ -31,6 +64,7 @@ struct HkxAnimationTrack {
 };
 
 struct HkxAnimation {
+    std::string sdkVersion;
     float duration = 0.0f;
     float blockDuration = 0.0f;
     float frameDuration = 0.0f;
@@ -45,6 +79,8 @@ struct HkxAnimation {
 
 class HkxReader {
 public:
+    static HkxContainerFormat DetectFormat(const uint8_t *data, size_t size);
+    static bool ParseTagfileInfo(const uint8_t *data, size_t size, HkxTagfileInfo &out, std::string *error = nullptr);
     static bool ParseSkeleton(const uint8_t *data, size_t size, HkxSkeleton &out, std::string *error = nullptr);
     static bool ParseAnimation(const uint8_t *data, size_t size, HkxAnimation &out, std::string *error = nullptr);
 };

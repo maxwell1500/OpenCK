@@ -733,10 +733,487 @@ bool DecompressSpline(const uint8_t *blob, size_t blobSize, int32_t numTracks, i
     return true;
 }
 
+bool ReadBeU32(const uint8_t *data, size_t size, size_t off, uint32_t &out)
+{
+    if (off > size || size - off < 4u)
+        return false;
+    out = (static_cast<uint32_t>(data[off]) << 24) | (static_cast<uint32_t>(data[off + 1]) << 16) |
+          (static_cast<uint32_t>(data[off + 2]) << 8) | static_cast<uint32_t>(data[off + 3]);
+    return true;
+}
+
+bool ReadHkVarUInt(const uint8_t *data, size_t end, size_t &pos, uint32_t &out)
+{
+    if (pos >= end)
+        return false;
+    const uint8_t b0 = data[pos++];
+    if ((b0 & 0x80u) == 0u) {
+        out = b0;
+        return true;
+    }
+    if ((b0 & 0xC0u) == 0x80u) {
+        if (pos >= end)
+            return false;
+        out = (static_cast<uint32_t>(b0 & 0x3Fu) << 8) | static_cast<uint32_t>(data[pos++]);
+        return true;
+    }
+    if ((b0 & 0xE0u) == 0xC0u) {
+        if (end - pos < 2u)
+            return false;
+        out = (static_cast<uint32_t>(b0 & 0x1Fu) << 16) | (static_cast<uint32_t>(data[pos]) << 8) |
+              static_cast<uint32_t>(data[pos + 1]);
+        pos += 2u;
+        return true;
+    }
+    if ((b0 & 0xF0u) == 0xE0u) {
+        if (end - pos < 3u)
+            return false;
+        out = (static_cast<uint32_t>(b0 & 0x0Fu) << 24) | (static_cast<uint32_t>(data[pos]) << 16) |
+              (static_cast<uint32_t>(data[pos + 1]) << 8) | static_cast<uint32_t>(data[pos + 2]);
+        pos += 3u;
+        return true;
+    }
+    if ((b0 & 0xF8u) == 0xF0u) {
+        if (end - pos < 4u)
+            return false;
+        out = (static_cast<uint32_t>(data[pos]) << 24) | (static_cast<uint32_t>(data[pos + 1]) << 16) |
+              (static_cast<uint32_t>(data[pos + 2]) << 8) | static_cast<uint32_t>(data[pos + 3]);
+        pos += 4u;
+        return true;
+    }
+    return false;
+}
+
+void SplitNullStrings(const uint8_t *data, size_t offset, size_t length, std::vector<std::string> &out)
+{
+    size_t pos = offset;
+    const size_t end = offset + length;
+    while (pos < end) {
+        const size_t start = pos;
+        while (pos < end && data[pos] != 0)
+            ++pos;
+        if (pos > start)
+            out.emplace_back(reinterpret_cast<const char *>(data + start), pos - start);
+        if (pos < end)
+            ++pos;
+    }
+}
+
+bool ParseTagTnam(const uint8_t *data, size_t offset, size_t length, const std::vector<std::string> &typeNames,
+                  std::vector<std::string> &typeTable, std::string *error)
+{
+    typeTable.clear();
+    typeTable.emplace_back(); // slot 0 is null/invalid in Havok TAG0
+    if (length == 0)
+        return true;
+    size_t pos = offset;
+    const size_t end = offset + length;
+    uint32_t typeCount = 0;
+    if (!ReadHkVarUInt(data, end, pos, typeCount))
+        return Fail(error, "TAG0 TNAM chunk is truncated");
+    if (typeCount > 100000u)
+        return Fail(error, "TAG0 TNAM type count is unreasonable");
+    if (typeCount == 0)
+        return true;
+    typeTable.reserve(typeCount);
+    for (uint32_t i = 1; i < typeCount; ++i) {
+        uint32_t nameIndex = 0;
+        uint32_t numArgs = 0;
+        if (!ReadHkVarUInt(data, end, pos, nameIndex) || !ReadHkVarUInt(data, end, pos, numArgs))
+            return Fail(error, "TAG0 TNAM type entry is truncated");
+        if (numArgs > 64u)
+            return Fail(error, "TAG0 TNAM template argument count is unreasonable");
+        for (uint32_t a = 0; a < numArgs; ++a) {
+            uint32_t argName = 0;
+            uint32_t argValue = 0;
+            if (!ReadHkVarUInt(data, end, pos, argName) || !ReadHkVarUInt(data, end, pos, argValue))
+                return Fail(error, "TAG0 TNAM template argument is truncated");
+        }
+        if (nameIndex < typeNames.size())
+            typeTable.push_back(typeNames[nameIndex]);
+        else
+            typeTable.emplace_back();
+    }
+    return true;
+}
+
+bool ParseTagfileChunkTree(const uint8_t *data, size_t fileSize, size_t start, size_t end,
+                           const std::string &parentFourcc, HkxTagfileInfo &info,
+                           std::vector<std::string> &typeTable, std::string *error)
+{
+    size_t pos = start;
+    while (pos < end) {
+        if (end - pos < 8u)
+            return Fail(error, "TAG0 " + parentFourcc + " child chunk header is truncated");
+        uint32_t sizeAndFlags = 0;
+        if (!ReadBeU32(data, fileSize, pos, sizeAndFlags))
+            return Fail(error, "TAG0 " + parentFourcc + " child chunk header is truncated");
+        const uint32_t flags = (sizeAndFlags >> 24) & 0xFFu;
+        const uint32_t chunkSize = sizeAndFlags & 0x00FFFFFFu;
+        if (chunkSize < 8u)
+            return Fail(error, "TAG0 chunk size is smaller than 8-byte header");
+        if (chunkSize > end - pos)
+            return Fail(error, "TAG0 chunk length exceeds parent bounds");
+        const std::string fourcc(reinterpret_cast<const char *>(data + pos + 4u), 4u);
+        const size_t payloadOff = pos + 8u;
+        const size_t payloadSize = chunkSize - 8u;
+        info.sections.push_back(HkxTagSection{fourcc, flags, payloadOff, payloadSize});
+
+        if (parentFourcc == "TAG0") {
+            if (fourcc == "SDKV") {
+                size_t len = payloadSize;
+                while (len > 0 && data[payloadOff + len - 1u] == 0)
+                    --len;
+                info.sdkVersion.assign(reinterpret_cast<const char *>(data + payloadOff), len);
+            } else if (fourcc == "DATA") {
+                info.hasData = true;
+                info.dataOffset = payloadOff;
+                info.dataSize = payloadSize;
+            } else if (fourcc == "TYPE") {
+                info.hasType = true;
+                if (!ParseTagfileChunkTree(data, fileSize, payloadOff, payloadOff + payloadSize, "TYPE", info,
+                                           typeTable, error))
+                    return false;
+            } else if (fourcc == "INDX") {
+                info.hasIndex = true;
+                if (!ParseTagfileChunkTree(data, fileSize, payloadOff, payloadOff + payloadSize, "INDX", info,
+                                           typeTable, error))
+                    return false;
+            }
+        } else if (parentFourcc == "TYPE") {
+            if (fourcc == "TSTR") {
+                SplitNullStrings(data, payloadOff, payloadSize, info.typeNames);
+            } else if (fourcc == "FSTR") {
+                SplitNullStrings(data, payloadOff, payloadSize, info.fieldNames);
+            } else if (fourcc == "TNAM") {
+                if (!ParseTagTnam(data, payloadOff, payloadSize, info.typeNames, typeTable, error))
+                    return false;
+            } else if (fourcc == "TPTR" || fourcc == "TBDY") {
+                // Recorded in info.sections with strict framing bounds verified above.
+            }
+        } else if (parentFourcc == "INDX") {
+            if (fourcc == "ITEM") {
+                if (payloadSize % 12u != 0u)
+                    return Fail(error, "TAG0 ITEM chunk size is not a multiple of 12 bytes");
+                const size_t itemCount = payloadSize / 12u;
+                info.items.reserve(info.items.size() + itemCount);
+                for (size_t i = 0; i < itemCount; ++i) {
+                    const size_t rec = payloadOff + i * 12u;
+                    HkxTagItem item;
+                    ReadU32(data, fileSize, rec, item.typeAndFlags);
+                    ReadU32(data, fileSize, rec + 4u, item.dataOffset);
+                    ReadU32(data, fileSize, rec + 8u, item.count);
+                    if (item.count > 10000000u)
+                        return Fail(error, "TAG0 ITEM record count is unreasonable");
+                    info.items.push_back(item);
+                }
+            } else if (fourcc == "PTCH") {
+                size_t p = payloadOff;
+                const size_t pEnd = payloadOff + payloadSize;
+                while (p < pEnd) {
+                    if (pEnd - p == 4u) {
+                        uint32_t pad = 0;
+                        ReadU32(data, fileSize, p, pad);
+                        if (pad == 0u)
+                            break;
+                    }
+                    if (pEnd - p < 8u)
+                        return Fail(error, "TAG0 PTCH chunk is truncated");
+                    uint32_t patchType = 0;
+                    uint32_t patchCount = 0;
+                    ReadU32(data, fileSize, p, patchType);
+                    ReadU32(data, fileSize, p + 4u, patchCount);
+                    (void)patchType;
+                    p += 8u;
+                    if (static_cast<size_t>(patchCount) > (pEnd - p) / 4u)
+                        return Fail(error, "TAG0 PTCH offset table is truncated");
+                    p += static_cast<size_t>(patchCount) * 4u;
+                }
+            }
+        }
+        pos += chunkSize;
+    }
+    return true;
+}
+
+bool ParseTagfileInternal(const uint8_t *data, size_t size, HkxTagfileInfo &info,
+                          std::vector<std::string> &typeTable, std::string *error)
+{
+    info = HkxTagfileInfo{};
+    typeTable.clear();
+    if (data == nullptr || size < 8u)
+        return Fail(error, "TAG0 file is truncated");
+    uint32_t rootHeader = 0;
+    if (!ReadBeU32(data, size, 0, rootHeader))
+        return Fail(error, "TAG0 root chunk header is truncated");
+    if (std::memcmp(data + 4, "TAG0", 4) != 0)
+        return Fail(error, "not a Havok TAG0 tagfile");
+    const uint32_t rootFlags = (rootHeader >> 24) & 0xFFu;
+    const uint32_t rootSize = rootHeader & 0x00FFFFFFu;
+    if (rootSize < 8u)
+        return Fail(error, "TAG0 root chunk size is smaller than 8-byte header");
+    if (rootSize > size)
+        return Fail(error, "TAG0 root chunk is truncated");
+    info.sections.push_back(HkxTagSection{"TAG0", rootFlags, 8u, static_cast<size_t>(rootSize - 8u)});
+    if (!ParseTagfileChunkTree(data, size, 8u, rootSize, "TAG0", info, typeTable, error))
+        return false;
+    return true;
+}
+
+std::string ResolveTagTypeName(const HkxTagItem &item, const std::vector<std::string> &typeTable)
+{
+    const uint32_t typeIdx = item.typeAndFlags & 0x00FFFFFFu;
+    if (typeIdx < typeTable.size())
+        return typeTable[typeIdx];
+    return {};
+}
+
+bool ParseTagfileSkeleton(const uint8_t *data, size_t size, HkxSkeleton &out, std::string *error)
+{
+    out = HkxSkeleton{};
+    HkxTagfileInfo info;
+    std::vector<std::string> typeTable;
+    if (!ParseTagfileInternal(data, size, info, typeTable, error))
+        return false;
+    out.sdkVersion = info.sdkVersion;
+    if (!info.hasData)
+        return Fail(error, "TAG0 file is missing DATA chunk");
+    if (!info.hasIndex)
+        return Fail(error, "TAG0 file is missing INDX chunk");
+
+    bool haveSkeleton = false;
+    uint32_t expectedBones = 0;
+    std::vector<std::string> charStrings;
+    for (const HkxTagItem &item : info.items) {
+        if (item.dataOffset > info.dataSize)
+            return Fail(error, "TAG0 ITEM data offset is out of bounds");
+        const std::string typeName = ResolveTagTypeName(item, typeTable);
+        if (typeName == "hkaSkeleton") {
+            haveSkeleton = true;
+        } else if (typeName == "hkaBone") {
+            if (item.count > 4096u)
+                return Fail(error, "TAG0 skeleton has too many bones");
+            if (item.count > expectedBones)
+                expectedBones = item.count;
+        } else if (typeName == "hkInt16" || typeName == "int16") {
+            if (item.count > 4096u)
+                return Fail(error, "TAG0 skeleton has too many parent indices");
+            if (static_cast<size_t>(item.count) > (info.dataSize - item.dataOffset) / 2u)
+                return Fail(error, "TAG0 parent index array is out of bounds");
+            out.parents.clear();
+            out.parents.reserve(item.count);
+            const size_t base = info.dataOffset + item.dataOffset;
+            for (uint32_t i = 0; i < item.count; ++i) {
+                uint16_t v = 0;
+                ReadU16(data, size, base + static_cast<size_t>(i) * 2u, v);
+                out.parents.push_back(static_cast<int16_t>(v));
+            }
+        } else if (typeName == "hkQsTransform") {
+            if (item.count > 4096u)
+                return Fail(error, "TAG0 skeleton has too many reference poses");
+            constexpr size_t kStride = 48u;
+            if (static_cast<size_t>(item.count) > (info.dataSize - item.dataOffset) / kStride)
+                return Fail(error, "TAG0 reference pose array is out of bounds");
+            out.referencePose.clear();
+            out.referencePose.reserve(item.count);
+            const size_t base = info.dataOffset + item.dataOffset;
+            for (uint32_t i = 0; i < item.count; ++i) {
+                const size_t p = base + static_cast<size_t>(i) * kStride;
+                HkxSkeletonPose pose;
+                if (!ReadF32(data, size, p + 0u, pose.translation.x) ||
+                    !ReadF32(data, size, p + 4u, pose.translation.y) ||
+                    !ReadF32(data, size, p + 8u, pose.translation.z) ||
+                    !ReadF32(data, size, p + 16u, pose.rotation.x) ||
+                    !ReadF32(data, size, p + 20u, pose.rotation.y) ||
+                    !ReadF32(data, size, p + 24u, pose.rotation.z) ||
+                    !ReadF32(data, size, p + 28u, pose.rotation.w) ||
+                    !ReadF32(data, size, p + 32u, pose.scale.x) ||
+                    !ReadF32(data, size, p + 36u, pose.scale.y) ||
+                    !ReadF32(data, size, p + 40u, pose.scale.z)) {
+                    return Fail(error, "TAG0 reference pose contains a non-finite value");
+                }
+                out.referencePose.push_back(pose);
+            }
+        } else if (typeName == "char") {
+            if (static_cast<size_t>(item.count) > info.dataSize - item.dataOffset)
+                return Fail(error, "TAG0 string item is out of bounds");
+            const size_t base = info.dataOffset + item.dataOffset;
+            size_t len = item.count;
+            while (len > 0 && data[base + len - 1u] == 0)
+                --len;
+            charStrings.emplace_back(reinterpret_cast<const char *>(data + base), len);
+        }
+    }
+
+    if (!haveSkeleton)
+        return Fail(error, "TAG0 file has no hkaSkeleton");
+    if (expectedBones > 0 && charStrings.size() == static_cast<size_t>(expectedBones) + 1u) {
+        out.name = charStrings[0];
+        out.bones.assign(charStrings.begin() + 1, charStrings.end());
+    } else if (expectedBones > 0 && charStrings.size() >= static_cast<size_t>(expectedBones)) {
+        out.bones.assign(charStrings.begin(),
+                         charStrings.begin() + static_cast<std::vector<std::string>::difference_type>(expectedBones));
+    } else if (expectedBones == 0 && charStrings.size() >= 2u && charStrings.size() - 1u == out.parents.size()) {
+        out.name = charStrings[0];
+        out.bones.assign(charStrings.begin() + 1, charStrings.end());
+    } else {
+        out.bones = std::move(charStrings);
+    }
+    if (out.bones.empty())
+        return Fail(error, "TAG0 hkaSkeleton contains no bones");
+    return true;
+}
+
+bool ParseTagfileAnimation(const uint8_t *data, size_t size, HkxAnimation &out, std::string *error)
+{
+    out = HkxAnimation{};
+    HkxTagfileInfo info;
+    std::vector<std::string> typeTable;
+    if (!ParseTagfileInternal(data, size, info, typeTable, error))
+        return false;
+    out.sdkVersion = info.sdkVersion;
+    if (!info.hasData)
+        return Fail(error, "TAG0 file is missing DATA chunk");
+    if (!info.hasIndex)
+        return Fail(error, "TAG0 file is missing INDX chunk");
+
+    const HkxTagItem *animItem = nullptr;
+    bool isSpline = false;
+    const HkxTagItem *bindItem = nullptr;
+    const HkxTagItem *blockOffItem = nullptr;
+    const HkxTagItem *blobItem = nullptr;
+    const HkxTagItem *trackToBoneItem = nullptr;
+
+    for (const HkxTagItem &item : info.items) {
+        if (item.dataOffset > info.dataSize)
+            return Fail(error, "TAG0 ITEM data offset is out of bounds");
+        const std::string typeName = ResolveTagTypeName(item, typeTable);
+        if (animItem == nullptr && typeName == "hkaSplineCompressedAnimation") {
+            animItem = &item;
+            isSpline = true;
+        } else if (animItem == nullptr && typeName == "hkaAnimation") {
+            animItem = &item;
+            isSpline = false;
+        } else if (bindItem == nullptr && typeName == "hkaAnimationBinding") {
+            bindItem = &item;
+        } else if (blockOffItem == nullptr && (typeName == "hkUint32" || typeName == "uint32")) {
+            blockOffItem = &item;
+        } else if (blobItem == nullptr && (typeName == "hkUint8" || typeName == "uint8")) {
+            blobItem = &item;
+        } else if (trackToBoneItem == nullptr && (typeName == "hkInt16" || typeName == "int16")) {
+            trackToBoneItem = &item;
+        }
+    }
+
+    if (animItem == nullptr)
+        return Fail(error, "TAG0 file has no hkaSplineCompressedAnimation or hkaAnimation");
+
+    const size_t animBase = info.dataOffset + animItem->dataOffset;
+    const size_t avail = info.dataSize - animItem->dataOffset;
+    if (avail < 32u)
+        return Fail(error, "TAG0 animation header is truncated");
+
+    uint32_t durationBits = 0, numTracks = 0, numFloatTracks = 0;
+    ReadU32(data, size, animBase + 20u, durationBits);
+    ReadU32(data, size, animBase + 24u, numTracks);
+    ReadU32(data, size, animBase + 28u, numFloatTracks);
+    (void)numFloatTracks;
+    std::memcpy(&out.duration, &durationBits, sizeof(out.duration));
+    if (!std::isfinite(out.duration) || out.duration < 0.0f)
+        return Fail(error, "TAG0 animation duration is invalid");
+    if (numTracks == 0u || numTracks > 4096u)
+        return Fail(error, "TAG0 animation track count is invalid");
+    out.numTracks = static_cast<int32_t>(numTracks);
+
+    uint32_t maskAndQuantSize = 0;
+    if (isSpline) {
+        if (avail < 84u)
+            return Fail(error, "TAG0 spline animation header is truncated");
+        uint32_t numFrames = 0, numBlocks = 0, maxFrames = 0;
+        uint32_t blockDurBits = 0, frameDurBits = 0;
+        ReadU32(data, size, animBase + 56u, numFrames);
+        ReadU32(data, size, animBase + 60u, numBlocks);
+        ReadU32(data, size, animBase + 64u, maxFrames);
+        ReadU32(data, size, animBase + 68u, maskAndQuantSize);
+        ReadU32(data, size, animBase + 72u, blockDurBits);
+        ReadU32(data, size, animBase + 80u, frameDurBits);
+        std::memcpy(&out.blockDuration, &blockDurBits, sizeof(out.blockDuration));
+        std::memcpy(&out.frameDuration, &frameDurBits, sizeof(out.frameDuration));
+        if (!std::isfinite(out.blockDuration) || !std::isfinite(out.frameDuration))
+            return Fail(error, "TAG0 animation contains a non-finite duration");
+        if (numFrames > 200000u || numBlocks > 10000u)
+            return Fail(error, "TAG0 animation dimensions are invalid");
+        out.numFrames = static_cast<int32_t>(numFrames);
+        out.numBlocks = static_cast<int32_t>(numBlocks);
+        out.maxFramesPerBlock = static_cast<int32_t>(maxFrames);
+
+        if (blockOffItem != nullptr && blobItem != nullptr && numFrames > 0u && numBlocks > 0u && maxFrames > 1u) {
+            if (blockOffItem->count < numBlocks)
+                return Fail(error, "TAG0 spline block offset array is too short");
+            if (static_cast<size_t>(blockOffItem->count) > (info.dataSize - blockOffItem->dataOffset) / 4u)
+                return Fail(error, "TAG0 spline block offset array is out of bounds");
+            if (static_cast<size_t>(blobItem->count) > info.dataSize - blobItem->dataOffset)
+                return Fail(error, "TAG0 spline data blob is out of bounds");
+            std::vector<uint32_t> blockOffsets(numBlocks);
+            const size_t offBase = info.dataOffset + blockOffItem->dataOffset;
+            for (uint32_t i = 0; i < numBlocks; ++i)
+                ReadU32(data, size, offBase + static_cast<size_t>(i) * 4u, blockOffsets[i]);
+            const uint8_t *blob = data + info.dataOffset + blobItem->dataOffset;
+            if (!DecompressSpline(blob, blobItem->count, out.numTracks, out.numFrames, out.numBlocks,
+                                  out.maxFramesPerBlock, static_cast<int32_t>(maskAndQuantSize), blockOffsets,
+                                  out.tracks, error)) {
+                return false;
+            }
+        }
+    }
+
+    if (trackToBoneItem != nullptr && trackToBoneItem->count > 0u) {
+        if (trackToBoneItem->count > 4096u ||
+            static_cast<size_t>(trackToBoneItem->count) > (info.dataSize - trackToBoneItem->dataOffset) / 2u) {
+            return Fail(error, "TAG0 track-to-bone mapping is out of bounds");
+        }
+        out.trackToBone.resize(trackToBoneItem->count);
+        const size_t base = info.dataOffset + trackToBoneItem->dataOffset;
+        for (uint32_t i = 0; i < trackToBoneItem->count; ++i) {
+            uint16_t v = 0;
+            ReadU16(data, size, base + static_cast<size_t>(i) * 2u, v);
+            out.trackToBone[i] = static_cast<int16_t>(v);
+        }
+    }
+    if (bindItem != nullptr && info.dataSize - bindItem->dataOffset >= 64u) {
+        uint32_t blend = 0;
+        if (ReadU32(data, size, info.dataOffset + bindItem->dataOffset + 56u, blend))
+            out.blendHint = static_cast<int32_t>(blend);
+    }
+    return true;
+}
+
 } // namespace
+
+HkxContainerFormat HkxReader::DetectFormat(const uint8_t *data, size_t size)
+{
+    if (data == nullptr || size < 8u)
+        return HkxContainerFormat::Unknown;
+    uint32_t magic0 = 0, magic1 = 0;
+    ReadU32(data, size, 0, magic0);
+    ReadU32(data, size, 4, magic1);
+    if (magic0 == kHkxMagic0 && magic1 == kHkxMagic1)
+        return HkxContainerFormat::Packfile2010;
+    if (std::memcmp(data + 4, "TAG0", 4) == 0)
+        return HkxContainerFormat::Tagfile2014Plus;
+    return HkxContainerFormat::Unknown;
+}
+
+bool HkxReader::ParseTagfileInfo(const uint8_t *data, size_t size, HkxTagfileInfo &out, std::string *error)
+{
+    std::vector<std::string> typeTable;
+    return ParseTagfileInternal(data, size, out, typeTable, error);
+}
 
 bool HkxReader::ParseSkeleton(const uint8_t *data, size_t size, HkxSkeleton &out, std::string *error)
 {
+    if (DetectFormat(data, size) == HkxContainerFormat::Tagfile2014Plus)
+        return ParseTagfileSkeleton(data, size, out, error);
     out = HkxSkeleton{};
     Packfile pf;
     if (!ParsePackfile(data, size, pf, error))
@@ -817,6 +1294,8 @@ bool HkxReader::ParseSkeleton(const uint8_t *data, size_t size, HkxSkeleton &out
 
 bool HkxReader::ParseAnimation(const uint8_t *data, size_t size, HkxAnimation &out, std::string *error)
 {
+    if (DetectFormat(data, size) == HkxContainerFormat::Tagfile2014Plus)
+        return ParseTagfileAnimation(data, size, out, error);
     out = HkxAnimation{};
     Packfile pf;
     if (!ParsePackfile(data, size, pf, error))

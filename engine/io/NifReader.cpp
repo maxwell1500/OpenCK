@@ -549,6 +549,8 @@ struct ParsedShapeData {
     std::vector<std::string> skinBoneNames; // SSE skin bones (parallel to skinBones slot indices)
     std::vector<std::array<uint16_t, 4>> skinBones;
     std::vector<std::array<float, 4>> skinWeights;
+    bool hasSkinInfo = false; // Fallout 4 (bsVersion 130) BSSkin::Instance
+    NifSkinInfo skinInfo;
 };
 
 bool ParseGeometryChannels(Cursor &c, const Header &h, ParsedShapeData &out, uint32_t &numVerticesOut,
@@ -1196,6 +1198,10 @@ bool AppendParsedShape(BuildContext &ctx, const NodeHeader &shape, const ParsedS
         skin.boneWeights = data.skinWeights;
         outShape.skinIndex = static_cast<int32_t>(ctx.model.shapeSkins.size());
         ctx.model.shapeSkins.push_back(std::move(skin));
+    }
+    if (data.hasSkinInfo) {
+        outShape.skinInfoIndex = static_cast<int32_t>(ctx.model.skinInfos.size());
+        ctx.model.skinInfos.push_back(data.skinInfo);
     }
     ctx.model.shapes.push_back(std::move(outShape));
     ctx.model.shapeCount += 1;
@@ -2047,6 +2053,36 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         }
         return true;
     }
+    if (type == "NiLODNode") {
+        NodeHeader node;
+        if (!ReadObjectPrefix(c, h, node, error))
+            return false;
+        const uint32_t numChildren = c.U32();
+        if (!c.ok || numChildren > 100000u || !c.Skip(size_t(numChildren) * 4u))
+            return Fail(error, "truncated NiLODNode children");
+        const uint32_t numEffects = c.U32();
+        if (!c.ok || numEffects > 100000u || !c.Skip(size_t(numEffects) * 4u))
+            return Fail(error, "truncated NiLODNode effects");
+        if (h.version >= kNifVersionFlagsBytes) {
+            // NiSwitchNode (flags u16 + index i32) + NiLODNode (lodLevelData ref i32).
+            if (!c.Skip(10))
+                return Fail(error, "truncated NiLODNode");
+        } else {
+            // Pre-10.1.0.0 inline LOD center + ranges.
+            if (!c.Skip(12))
+                return Fail(error, "truncated NiLODNode center");
+            const uint32_t numRanges = c.U32();
+            if (!c.ok || numRanges > 1024u || !c.Skip(size_t(numRanges) * 8u))
+                return Fail(error, "truncated NiLODNode ranges");
+        }
+        return true;
+    }
+    if (type == "bhkCollisionObject" || type == "bhkSPCollisionObject" || type == "bhkPCollisionObject") {
+        // Wrapper header: target node ref (i32) + flags (u16) + rigid body ref (i32).
+        if (!c.Skip(10))
+            return Fail(error, "truncated " + type);
+        return true;
+    }
     if (type == "NiTriShape" || type == "NiTriStrips" || type == "NiGeometry" || type == "BSLODTriShape") {
         NodeHeader node;
         if (!ReadObjectPrefix(c, h, node, error))
@@ -2243,6 +2279,96 @@ bool ParseAlphaProperty(const Header &h, int32_t alphaRef, bool &hasAlpha, uint1
     return true;
 }
 
+bool ParseFo4SkinInstance(const Header &h, int32_t skinRef, NifSkinInfo &out, std::string &error)
+{
+    out = NifSkinInfo{};
+    if (skinRef < 0 || static_cast<size_t>(skinRef) >= h.blocks.size())
+        return Fail(error, "FO4 skin reference out of range");
+    const Block &skin = h.blocks[static_cast<size_t>(skinRef)];
+    if (skin.type != "BSSkin::Instance")
+        return Fail(error, "FO4 shape references " + skin.type + " instead of BSSkin::Instance");
+    Cursor sc(skin.data, skin.size);
+    out.skeletonRoot = sc.I32();
+    out.boneDataRef = sc.I32();
+    const uint32_t numBones = sc.U32();
+    if (!sc.ok)
+        return Fail(error, "truncated BSSkin::Instance header");
+    if (numBones > 4096u || !sc.Has(size_t(numBones) * 4u))
+        return Fail(error, "BSSkin::Instance bone array is out of range");
+    out.boneRefs.resize(numBones);
+    out.boneNames.resize(numBones);
+    for (uint32_t i = 0; i < numBones; ++i) {
+        const int32_t ref = sc.I32();
+        out.boneRefs[i] = ref;
+        if (ref >= 0 && static_cast<size_t>(ref) < h.blocks.size()) {
+            const Block &nb = h.blocks[static_cast<size_t>(ref)];
+            if (IsNifNodeType(nb.type)) {
+                Cursor nc(nb.data, nb.size);
+                NodeHeader nh;
+                std::string ignored;
+                if (ReadObjectPrefix(nc, h, nh, ignored))
+                    out.boneNames[i] = nh.name;
+            }
+        }
+    }
+    if (sc.Has(4u)) {
+        const uint32_t numScales = sc.U32();
+        if (!sc.ok || numScales > 4096u)
+            return Fail(error, "BSSkin::Instance bone scale count is invalid");
+        if (numScales > 0u) {
+            if (!sc.Has(size_t(numScales) * 12u))
+                return Fail(error, "truncated BSSkin::Instance bone scales");
+            out.boneScales.resize(numScales);
+            for (uint32_t i = 0; i < numScales; ++i) {
+                const float sx = sc.F32();
+                const float sy = sc.F32();
+                const float sz = sc.F32();
+                if (!Finite(sx) || !Finite(sy) || !Finite(sz))
+                    return Fail(error, "BSSkin::Instance contains a non-finite bone scale");
+                out.boneScales[i] = Vec3{sx, sy, sz};
+            }
+        }
+    }
+    if (out.boneDataRef >= 0) {
+        if (static_cast<size_t>(out.boneDataRef) >= h.blocks.size())
+            return Fail(error, "BSSkin::BoneData reference out of range");
+        const Block &bd = h.blocks[static_cast<size_t>(out.boneDataRef)];
+        if (bd.type != "BSSkin::BoneData")
+            return Fail(error, "BSSkin::Instance references " + bd.type + " instead of BSSkin::BoneData");
+        Cursor dc(bd.data, bd.size);
+        const uint32_t dataBones = dc.U32();
+        if (!dc.ok)
+            return Fail(error, "truncated BSSkin::BoneData header");
+        if (dataBones > 4096u || !dc.Has(size_t(dataBones) * 68u))
+            return Fail(error, "truncated BSSkin::BoneData entries");
+        out.boneData.resize(dataBones);
+        for (uint32_t i = 0; i < dataBones; ++i) {
+            NifBoneTransform &bt = out.boneData[i];
+            bt.boundCenter.x = dc.F32();
+            bt.boundCenter.y = dc.F32();
+            bt.boundCenter.z = dc.F32();
+            bt.boundRadius = dc.F32();
+            for (size_t k = 0; k < 9u; ++k)
+                bt.rotation[k] = dc.F32();
+            bt.translation.x = dc.F32();
+            bt.translation.y = dc.F32();
+            bt.translation.z = dc.F32();
+            bt.scale = dc.F32();
+            if (!dc.ok || !Finite(bt.boundCenter.x) || !Finite(bt.boundCenter.y) || !Finite(bt.boundCenter.z) ||
+                !Finite(bt.boundRadius) || !Finite(bt.translation.x) || !Finite(bt.translation.y) ||
+                !Finite(bt.translation.z) || !Finite(bt.scale)) {
+                return Fail(error, "BSSkin::BoneData contains invalid or non-finite values");
+            }
+            for (float r : bt.rotation) {
+                if (!Finite(r))
+                    return Fail(error, "BSSkin::BoneData contains a non-finite rotation entry");
+            }
+        }
+        out.hasSkinData = true;
+    }
+    return true;
+}
+
 bool ParseSseTriShape(BuildContext &ctx, uint32_t blockIndex, const Xform &parent, std::string &error)
 {
     const Block &block = ctx.h.blocks[blockIndex];
@@ -2279,6 +2405,10 @@ bool ParseSseTriShape(BuildContext &ctx, uint32_t blockIndex, const Xform &paren
 
     ParsedShapeData data;
     if (dataSize == 0 && skinRef >= 0) {
+        if (ctx.h.bsVersion >= kNifBsVersionFallout4 && static_cast<size_t>(skinRef) < ctx.h.blocks.size() &&
+            ctx.h.blocks[static_cast<size_t>(skinRef)].type == "BSSkin::Instance") {
+            return Fail(error, block.type + " '" + shape.name + "': FO4 BSSkin::Instance shape has no inline vertex buffer");
+        }
         // BSDynamicTriShape / skinned shape with no inline buffer: geometry lives in NiSkinPartition.
         std::vector<float> dynamicPositions;
         if (block.type == "BSDynamicTriShape") {
@@ -2327,6 +2457,15 @@ bool ParseSseTriShape(BuildContext &ctx, uint32_t blockIndex, const Xform &paren
             if (idx >= numVertices)
                 return Fail(error, block.type + " triangle index out of range");
             data.indices[t] = idx;
+        }
+    }
+    if (ctx.h.bsVersion >= kNifBsVersionFallout4 && skinRef >= 0) {
+        if (static_cast<size_t>(skinRef) >= ctx.h.blocks.size())
+            return Fail(error, block.type + " '" + shape.name + "': FO4 skin reference out of range");
+        if (ctx.h.blocks[static_cast<size_t>(skinRef)].type == "BSSkin::Instance") {
+            if (!ParseFo4SkinInstance(ctx.h, skinRef, data.skinInfo, error))
+                return Fail(error, block.type + " '" + shape.name + "': " + error);
+            data.hasSkinInfo = true;
         }
     }
 

@@ -1,0 +1,932 @@
+// Standalone M48 test (zero Qt):
+// - Havok container format detection (hk_2010 packfile vs TAG0 tagfile vs garbage)
+// - Havok TAG0 tagfile chunk framing, SDKV/TYPE/TPTR/TSTR/TNAM/FSTR/TBDY/DATA/INDX/ITEM/PTCH
+// - TAG0 skeleton (hkaSkeleton) & animation clip (hkaSplineCompressedAnimation) extraction
+// - TAG0 truncated/malformed chunk rejection
+// - Fallout 4 (bsVersion 130) BSTriShape + BSSkin::Instance + BSSkin::BoneData parsing
+// - Oblivion (20.0.0.5, bsVersion 11) expanded sequential walker:
+//   NiLODNode, NiBillboardNode, NiStencilProperty, NiSpecularProperty,
+//   NiMaterialProperty, NiVertexColorProperty, NiTexturingProperty, bhkCollisionObject
+#include "io/HkxReader.hpp"
+#include "io/NifReader.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace openck;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(cond)                                                                                                    \
+    do {                                                                                                               \
+        ++g_checks;                                                                                                    \
+        if (!(cond)) {                                                                                                 \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                                       \
+            ++g_failures;                                                                                              \
+        }                                                                                                              \
+    } while (0)
+
+#define CHECK_NEAR(actual, expected, tol)                                                                              \
+    do {                                                                                                               \
+        ++g_checks;                                                                                                    \
+        const double a_ = double(actual);                                                                              \
+        const double e_ = double(expected);                                                                            \
+        if (!(std::fabs(a_ - e_) <= double(tol))) {                                                                    \
+            std::fprintf(stderr, "FAIL %s:%d: %s = %.5f, expected %.5f +/- %.5f\n", __FILE__, __LINE__, #actual, a_,   \
+                         e_, double(tol));                                                                             \
+            ++g_failures;                                                                                              \
+        }                                                                                                              \
+    } while (0)
+
+struct Bytes {
+    std::vector<uint8_t> b;
+
+    void U8(uint8_t v) { b.push_back(v); }
+    void U16(uint16_t v)
+    {
+        b.push_back(static_cast<uint8_t>(v & 0xffu));
+        b.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+    }
+    void U32(uint32_t v)
+    {
+        b.push_back(static_cast<uint8_t>(v & 0xffu));
+        b.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+        b.push_back(static_cast<uint8_t>((v >> 16) & 0xffu));
+        b.push_back(static_cast<uint8_t>((v >> 24) & 0xffu));
+    }
+    void BeU32(uint32_t v)
+    {
+        b.push_back(static_cast<uint8_t>((v >> 24) & 0xffu));
+        b.push_back(static_cast<uint8_t>((v >> 16) & 0xffu));
+        b.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+        b.push_back(static_cast<uint8_t>(v & 0xffu));
+    }
+    void U64(uint64_t v)
+    {
+        U32(static_cast<uint32_t>(v & 0xffffffffu));
+        U32(static_cast<uint32_t>(v >> 32));
+    }
+    void I16(int16_t v) { U16(static_cast<uint16_t>(v)); }
+    void I32(int32_t v) { U32(static_cast<uint32_t>(v)); }
+    void F32(float v)
+    {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        U32(bits);
+    }
+    void Str(const std::string &s)
+    {
+        b.insert(b.end(), s.begin(), s.end());
+    }
+    void ZStr(const std::string &s)
+    {
+        Str(s);
+        U8(0);
+    }
+    void Append(const Bytes &other)
+    {
+        b.insert(b.end(), other.b.begin(), other.b.end());
+    }
+    void Zeros(size_t n)
+    {
+        b.insert(b.end(), n, 0u);
+    }
+};
+
+Bytes MakeTagChunk(const char fourcc[4], const Bytes &payload, uint8_t flags = 0x40u)
+{
+    Bytes out;
+    const uint32_t total = static_cast<uint32_t>(8u + payload.b.size());
+    out.BeU32((static_cast<uint32_t>(flags) << 24) | (total & 0x00FFFFFFu));
+    out.Str(std::string(fourcc, 4));
+    out.Append(payload);
+    return out;
+}
+
+bool HasSection(const HkxTagfileInfo &info, const char *fourcc)
+{
+    for (const HkxTagSection &s : info.sections) {
+        if (s.fourcc == fourcc)
+            return true;
+    }
+    return false;
+}
+
+void AppendTagItem(Bytes &items, uint32_t typeAndFlags, uint32_t dataOffset, uint32_t count)
+{
+    items.U32(typeAndFlags);
+    items.U32(dataOffset);
+    items.U32(count);
+}
+
+Bytes BuildTagTypeChunk(const std::vector<std::string> &typeNames, const std::vector<std::string> &fieldNames)
+{
+    Bytes tptr;
+    tptr.Zeros(8);
+
+    Bytes tstr;
+    for (const std::string &n : typeNames)
+        tstr.ZStr(n);
+
+    Bytes tnam;
+    tnam.U8(static_cast<uint8_t>(typeNames.size() + 1u)); // slot 0 is null
+    for (size_t i = 0; i < typeNames.size(); ++i) {
+        tnam.U8(static_cast<uint8_t>(i)); // nameIndex
+        tnam.U8(0u);                      // 0 template args
+    }
+
+    Bytes fstr;
+    for (const std::string &f : fieldNames)
+        fstr.ZStr(f);
+
+    Bytes tbdy;
+    tbdy.Zeros(4);
+
+    Bytes payload;
+    payload.Append(MakeTagChunk("TPTR", tptr, 0x40u));
+    payload.Append(MakeTagChunk("TSTR", tstr, 0x40u));
+    payload.Append(MakeTagChunk("TNAM", tnam, 0x40u));
+    payload.Append(MakeTagChunk("FSTR", fstr, 0x40u));
+    payload.Append(MakeTagChunk("TBDY", tbdy, 0x40u));
+    return MakeTagChunk("TYPE", payload, 0x00u);
+}
+
+Bytes BuildSyntheticTagSkeleton()
+{
+    // 1-based type indices matching typeNames order:
+    // 1=hkaSkeleton, 2=hkaBone, 3=hkInt16, 4=hkQsTransform, 5=char
+    const std::vector<std::string> typeNames = {"hkaSkeleton", "hkaBone", "hkInt16", "hkQsTransform", "char"};
+    const std::vector<std::string> fieldNames = {"name", "parentIndices", "bones", "referencePose"};
+
+    Bytes data;
+    // Offset 0: hkaSkeleton header stub (64 bytes)
+    const uint32_t skelOff = 0u;
+    data.Zeros(64);
+    // Strings
+    const uint32_t skelNameOff = static_cast<uint32_t>(data.b.size());
+    data.ZStr("M48Skel");
+    const uint32_t skelNameLen = static_cast<uint32_t>(data.b.size()) - skelNameOff;
+    const uint32_t bone0Off = static_cast<uint32_t>(data.b.size());
+    data.ZStr("Pelvis");
+    const uint32_t bone0Len = static_cast<uint32_t>(data.b.size()) - bone0Off;
+    const uint32_t bone1Off = static_cast<uint32_t>(data.b.size());
+    data.ZStr("Spine");
+    const uint32_t bone1Len = static_cast<uint32_t>(data.b.size()) - bone1Off;
+    while (data.b.size() % 4u != 0u)
+        data.U8(0);
+    // hkaBone stubs (2 * 16 bytes)
+    const uint32_t bonesOff = static_cast<uint32_t>(data.b.size());
+    data.Zeros(32);
+    // parentIndices (2 * int16)
+    const uint32_t parentsOff = static_cast<uint32_t>(data.b.size());
+    data.I16(-1);
+    data.I16(0);
+    while (data.b.size() % 16u != 0u)
+        data.U8(0);
+    // referencePose (2 * 48 bytes hkQsTransform)
+    const uint32_t poseOff = static_cast<uint32_t>(data.b.size());
+    // Pose 0
+    data.F32(1.0f); data.F32(2.0f); data.F32(3.0f); data.F32(0.0f);
+    data.F32(0.0f); data.F32(0.0f); data.F32(0.0f); data.F32(1.0f);
+    data.F32(1.0f); data.F32(1.0f); data.F32(1.0f); data.F32(0.0f);
+    // Pose 1
+    data.F32(0.0f); data.F32(0.0f); data.F32(42.5f); data.F32(0.0f);
+    data.F32(0.0f); data.F32(0.0f); data.F32(0.70710678f); data.F32(0.70710678f);
+    data.F32(1.0f); data.F32(1.5f); data.F32(2.0f); data.F32(0.0f);
+
+    Bytes items;
+    AppendTagItem(items, 0x10000001u, skelOff, 1u);
+    AppendTagItem(items, 0x20000005u, skelNameOff, skelNameLen);
+    AppendTagItem(items, 0x20000005u, bone0Off, bone0Len);
+    AppendTagItem(items, 0x20000005u, bone1Off, bone1Len);
+    AppendTagItem(items, 0x20000002u, bonesOff, 2u);
+    AppendTagItem(items, 0x20000003u, parentsOff, 2u);
+    AppendTagItem(items, 0x20000004u, poseOff, 2u);
+
+    Bytes ptch;
+    ptch.U32(0x20000002u);
+    ptch.U32(1u);
+    ptch.U32(32u);
+
+    Bytes indxPayload;
+    indxPayload.Append(MakeTagChunk("ITEM", items, 0x40u));
+    indxPayload.Append(MakeTagChunk("PTCH", ptch, 0x40u));
+
+    Bytes sdkv;
+    sdkv.Str("20190200");
+
+    Bytes rootPayload;
+    rootPayload.Append(MakeTagChunk("SDKV", sdkv, 0x40u));
+    rootPayload.Append(MakeTagChunk("DATA", data, 0x40u));
+    rootPayload.Append(BuildTagTypeChunk(typeNames, fieldNames));
+    rootPayload.Append(MakeTagChunk("INDX", indxPayload, 0x00u));
+    return MakeTagChunk("TAG0", rootPayload, 0x00u);
+}
+
+Bytes BuildSyntheticTagAnimation()
+{
+    // 1=hkaSplineCompressedAnimation, 2=hkaAnimationBinding, 3=hkInt16
+    const std::vector<std::string> typeNames = {"hkaSplineCompressedAnimation", "hkaAnimationBinding", "hkInt16"};
+    const std::vector<std::string> fieldNames = {"duration", "numFrames", "trackToBoneIndices"};
+
+    Bytes data;
+    // hkaSplineCompressedAnimation header (96 bytes)
+    const uint32_t animOff = 0u;
+    data.Zeros(16);        // hkReferencedObject (0..15)
+    data.I32(3);           // type = HK_SPLINE_COMPRESSED_ANIMATION (16)
+    data.F32(1.5f);        // duration (20)
+    data.I32(2);           // numTracks (24)
+    data.I32(0);           // numFloatTracks (28)
+    data.U64(0);           // extractedMotion ptr (32)
+    data.U64(0); data.U32(0); data.U32(0); // annotationTracks hkArray (40..55)
+    data.I32(30);          // numFrames (56)
+    data.I32(1);           // numBlocks (60)
+    data.I32(256);         // maxFramesPerBlock (64)
+    data.I32(8);           // maskAndQuantizationSize (68)
+    data.F32(1.5f);        // blockDuration (72)
+    data.F32(1.0f / 1.5f); // blockInverseDuration (76)
+    data.F32(0.05f);       // frameDuration (80)
+    data.Zeros(12);        // pad to 96
+
+    // hkaAnimationBinding stub (64 bytes)
+    const uint32_t bindOff = static_cast<uint32_t>(data.b.size());
+    data.Zeros(56);
+    data.I32(1); // blendHint (offset 56)
+    data.Zeros(4);
+
+    // trackToBoneIndices (2 * int16)
+    const uint32_t ttbOff = static_cast<uint32_t>(data.b.size());
+    data.I16(0);
+    data.I16(1);
+
+    Bytes items;
+    AppendTagItem(items, 0x10000001u, animOff, 1u);
+    AppendTagItem(items, 0x10000002u, bindOff, 1u);
+    AppendTagItem(items, 0x20000003u, ttbOff, 2u);
+
+    Bytes indxPayload;
+    indxPayload.Append(MakeTagChunk("ITEM", items, 0x40u));
+
+    Bytes sdkv;
+    sdkv.Str("20190200");
+
+    Bytes rootPayload;
+    rootPayload.Append(MakeTagChunk("SDKV", sdkv, 0x40u));
+    rootPayload.Append(MakeTagChunk("DATA", data, 0x40u));
+    rootPayload.Append(BuildTagTypeChunk(typeNames, fieldNames));
+    rootPayload.Append(MakeTagChunk("INDX", indxPayload, 0x00u));
+    return MakeTagChunk("TAG0", rootPayload, 0x00u);
+}
+
+void TestHkxDetectFormat()
+{
+    Bytes packfile;
+    packfile.U32(0x57E0E057u);
+    packfile.U32(0x10C0C010u);
+    packfile.Zeros(56);
+    CHECK(HkxReader::DetectFormat(packfile.b.data(), packfile.b.size()) == HkxContainerFormat::Packfile2010);
+
+    const Bytes tag = BuildSyntheticTagSkeleton();
+    CHECK(HkxReader::DetectFormat(tag.b.data(), tag.b.size()) == HkxContainerFormat::Tagfile2014Plus);
+
+    const uint8_t garbage[] = {0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04};
+    CHECK(HkxReader::DetectFormat(garbage, sizeof(garbage)) == HkxContainerFormat::Unknown);
+    CHECK(HkxReader::DetectFormat(nullptr, 0) == HkxContainerFormat::Unknown);
+    CHECK(HkxReader::DetectFormat(garbage, 4) == HkxContainerFormat::Unknown);
+    std::printf("M48 HkxReader::DetectFormat: packfile + TAG0 + garbage/null=ok\n");
+}
+
+void TestHkxTag0ParsingAndErrors()
+{
+    const Bytes skelTag = BuildSyntheticTagSkeleton();
+    HkxTagfileInfo info;
+    std::string error;
+    CHECK(HkxReader::ParseTagfileInfo(skelTag.b.data(), skelTag.b.size(), info, &error));
+    CHECK(error.empty());
+    CHECK(info.sdkVersion == "20190200");
+    CHECK(info.hasData && info.hasType && info.hasIndex);
+    CHECK(HasSection(info, "TAG0"));
+    CHECK(HasSection(info, "SDKV"));
+    CHECK(HasSection(info, "DATA"));
+    CHECK(HasSection(info, "TYPE"));
+    CHECK(HasSection(info, "TPTR"));
+    CHECK(HasSection(info, "TSTR"));
+    CHECK(HasSection(info, "TNAM"));
+    CHECK(HasSection(info, "FSTR"));
+    CHECK(HasSection(info, "TBDY"));
+    CHECK(HasSection(info, "INDX"));
+    CHECK(HasSection(info, "ITEM"));
+    CHECK(HasSection(info, "PTCH"));
+    CHECK(info.typeNames.size() == 5u);
+    CHECK(info.fieldNames.size() == 4u);
+    CHECK(info.items.size() == 7u);
+
+    HkxSkeleton skel;
+    error.clear();
+    CHECK(HkxReader::ParseSkeleton(skelTag.b.data(), skelTag.b.size(), skel, &error));
+    CHECK(error.empty());
+    CHECK(skel.sdkVersion == "20190200");
+    CHECK(skel.name == "M48Skel");
+    CHECK(skel.bones.size() == 2u);
+    if (skel.bones.size() == 2u) {
+        CHECK(skel.bones[0] == "Pelvis");
+        CHECK(skel.bones[1] == "Spine");
+    }
+    CHECK(skel.parents.size() == 2u);
+    if (skel.parents.size() == 2u) {
+        CHECK(skel.parents[0] == -1);
+        CHECK(skel.parents[1] == 0);
+    }
+    CHECK(skel.referencePose.size() == 2u);
+    if (skel.referencePose.size() == 2u) {
+        CHECK_NEAR(skel.referencePose[0].translation.x, 1.0, 1e-4);
+        CHECK_NEAR(skel.referencePose[0].translation.y, 2.0, 1e-4);
+        CHECK_NEAR(skel.referencePose[0].translation.z, 3.0, 1e-4);
+        CHECK_NEAR(skel.referencePose[0].rotation.w, 1.0, 1e-4);
+        CHECK_NEAR(skel.referencePose[1].translation.z, 42.5, 1e-4);
+        CHECK_NEAR(skel.referencePose[1].rotation.z, 0.70710678, 1e-4);
+        CHECK_NEAR(skel.referencePose[1].scale.y, 1.5, 1e-4);
+        CHECK_NEAR(skel.referencePose[1].scale.z, 2.0, 1e-4);
+    }
+
+    const Bytes animTag = BuildSyntheticTagAnimation();
+    HkxAnimation anim;
+    error.clear();
+    CHECK(HkxReader::ParseAnimation(animTag.b.data(), animTag.b.size(), anim, &error));
+    CHECK(error.empty());
+    CHECK(anim.sdkVersion == "20190200");
+    CHECK_NEAR(anim.duration, 1.5, 1e-4);
+    CHECK(anim.numTracks == 2);
+    CHECK(anim.numFrames == 30);
+    CHECK(anim.numBlocks == 1);
+    CHECK(anim.maxFramesPerBlock == 256);
+    CHECK_NEAR(anim.blockDuration, 1.5, 1e-4);
+    CHECK_NEAR(anim.frameDuration, 0.05, 1e-4);
+    CHECK(anim.blendHint == 1);
+    CHECK(anim.trackToBone.size() == 2u);
+    if (anim.trackToBone.size() == 2u) {
+        CHECK(anim.trackToBone[0] == 0);
+        CHECK(anim.trackToBone[1] == 1);
+    }
+
+    // Wrong object kind requested
+    HkxSkeleton wrongSkel;
+    error.clear();
+    CHECK(!HkxReader::ParseSkeleton(animTag.b.data(), animTag.b.size(), wrongSkel, &error));
+    CHECK(!error.empty());
+
+    HkxAnimation wrongAnim;
+    error.clear();
+    CHECK(!HkxReader::ParseAnimation(skelTag.b.data(), skelTag.b.size(), wrongAnim, &error));
+    CHECK(!error.empty());
+
+    // Truncated root chunk
+    error.clear();
+    CHECK(!HkxReader::ParseTagfileInfo(skelTag.b.data(), skelTag.b.size() - 4u, info, &error));
+    CHECK(!error.empty());
+
+    // Root chunk smaller than 8 bytes
+    Bytes tinyRoot;
+    tinyRoot.BeU32(0x00000004u);
+    tinyRoot.Str("TAG0");
+    error.clear();
+    CHECK(!HkxReader::ParseTagfileInfo(tinyRoot.b.data(), tinyRoot.b.size(), info, &error));
+    CHECK(!error.empty());
+
+    // Corrupt child chunk length overflowing TAG0
+    Bytes badChildPayload;
+    badChildPayload.BeU32(0x400000FFu); // claims 255 bytes
+    badChildPayload.Str("SDKV");
+    badChildPayload.Str("20190200");
+    Bytes badChild = MakeTagChunk("TAG0", badChildPayload, 0x00u);
+    error.clear();
+    CHECK(!HkxReader::ParseTagfileInfo(badChild.b.data(), badChild.b.size(), info, &error));
+    CHECK(!error.empty());
+
+    // ITEM payload not multiple of 12 bytes
+    Bytes badItemPayload;
+    badItemPayload.Zeros(13);
+    Bytes badIndx = MakeTagChunk("INDX", MakeTagChunk("ITEM", badItemPayload, 0x40u), 0x00u);
+    Bytes badItemTag = MakeTagChunk("TAG0", badIndx, 0x00u);
+    error.clear();
+    CHECK(!HkxReader::ParseTagfileInfo(badItemTag.b.data(), badItemTag.b.size(), info, &error));
+    CHECK(!error.empty());
+
+    // Truncated PTCH offset table
+    Bytes badPtchPayload;
+    badPtchPayload.U32(0x20000001u);
+    badPtchPayload.U32(10u); // claims 40 bytes of offsets, none present
+    Bytes badPtchTag = MakeTagChunk("TAG0", MakeTagChunk("INDX", MakeTagChunk("PTCH", badPtchPayload, 0x40u), 0x00u), 0x00u);
+    error.clear();
+    CHECK(!HkxReader::ParseTagfileInfo(badPtchTag.b.data(), badPtchTag.b.size(), info, &error));
+    CHECK(!error.empty());
+
+    // Truncated TNAM varint
+    Bytes badTnamPayload;
+    badTnamPayload.U8(3u); // claims 2 entries, none present
+    Bytes badTnamTag = MakeTagChunk("TAG0", MakeTagChunk("TYPE", MakeTagChunk("TNAM", badTnamPayload, 0x40u), 0x00u), 0x00u);
+    error.clear();
+    CHECK(!HkxReader::ParseTagfileInfo(badTnamTag.b.data(), badTnamTag.b.size(), info, &error));
+    CHECK(!error.empty());
+
+    std::printf("M48 TAG0: sdk='%s' sections=12 skel=2bones anim=1.5s/30f corrupt=6 rejected\n",
+                skel.sdkVersion.c_str());
+}
+
+// ---- NIF helpers -------------------------------------------------------------
+
+void ExportString(Bytes &out, const std::string &s)
+{
+    out.U8(static_cast<uint8_t>(s.size() + 1u));
+    out.Str(s);
+    out.U8(0u);
+}
+
+void NifSizedString(Bytes &out, const std::string &s)
+{
+    out.U32(static_cast<uint32_t>(s.size()));
+    out.Str(s);
+}
+
+void AppendIdentityTransform(Bytes &out)
+{
+    out.F32(0.0f); out.F32(0.0f); out.F32(0.0f);
+    for (int i = 0; i < 9; ++i)
+        out.F32((i % 4) == 0 ? 1.0f : 0.0f);
+    out.F32(1.0f);
+}
+
+uint16_t FloatToHalf(float value)
+{
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    const uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000u);
+    int32_t exponent = static_cast<int32_t>((bits >> 23) & 0xffu) - 127 + 15;
+    uint32_t mantissa = bits & 0x7fffffu;
+    if (exponent <= 0)
+        return sign;
+    if (exponent >= 31)
+        return static_cast<uint16_t>(sign | 0x7c00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint16_t>(exponent) << 10) | (mantissa >> 13));
+}
+
+Bytes MakeFo4SkinnedNif(bool withBoneData, bool truncateBoneData)
+{
+    const std::vector<std::string> types = {
+        "BSFadeNode", "NiNode", "BSTriShape", "BSSkin::Instance", "BSSkin::BoneData"};
+    const std::vector<std::string> strings = {
+        "M48Fo4Root", "NPC_Pelvis", "NPC_Spine", "M48SkinnedShape"};
+    auto strIdx = [&](const std::string &s) -> uint32_t {
+        for (size_t i = 0; i < strings.size(); ++i)
+            if (strings[i] == s)
+                return static_cast<uint32_t>(i);
+        return 0xffffffffu;
+    };
+
+    std::vector<uint16_t> typeIndices;
+    std::vector<Bytes> payloads;
+    auto addBlock = [&](uint16_t typeIdx, const Bytes &p) {
+        typeIndices.push_back(typeIdx);
+        payloads.push_back(p);
+    };
+
+    auto appendPrefix = [&](Bytes &p, const std::string &name) {
+        p.U32(strIdx(name));
+        p.U32(0u);  // extra data
+        p.I32(-1);  // controller
+        p.U32(14u); // flags
+        AppendIdentityTransform(p);
+    };
+
+    // 0: BSFadeNode root
+    {
+        Bytes p;
+        appendPrefix(p, "M48Fo4Root");
+        p.I32(-1); // collision
+        p.U32(3u); // children: bone0, bone1, shape
+        p.I32(1);
+        p.I32(2);
+        p.I32(3);
+        addBlock(0u, p);
+    }
+    // 1: NiNode bone 0
+    {
+        Bytes p;
+        appendPrefix(p, "NPC_Pelvis");
+        p.I32(-1);
+        p.U32(0u);
+        addBlock(1u, p);
+    }
+    // 2: NiNode bone 1
+    {
+        Bytes p;
+        appendPrefix(p, "NPC_Spine");
+        p.I32(-1);
+        p.U32(0u);
+        addBlock(1u, p);
+    }
+    // 3: BSTriShape referencing BSSkin::Instance (block 4)
+    {
+        Bytes p;
+        appendPrefix(p, "M48SkinnedShape");
+        p.I32(-1); // collision
+        p.F32(0.0f); p.F32(0.0f); p.F32(0.0f); p.F32(120.0f); // bounding sphere
+        p.I32(4);  // skin -> BSSkin::Instance
+        p.I32(-1); // shader
+        p.I32(-1); // alpha
+        const uint64_t desc = uint64_t(8u) | (uint64_t(4u) << 8) | (uint64_t(5u) << 16) |
+                              (uint64_t(6u) << 24) | (uint64_t(0x42Bu) << 44);
+        p.U64(desc);
+        p.U32(1u); // num triangles (u32 for bsVersion 130)
+        p.U16(3u); // num vertices
+        const uint32_t dataSize = 3u * 32u + 3u * 2u;
+        p.U32(dataSize);
+        const float pos[3][3] = {{-50.0f, 0.0f, 0.0f}, {50.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 100.0f}};
+        for (int i = 0; i < 3; ++i) {
+            p.F32(pos[i][0]); p.F32(pos[i][1]); p.F32(pos[i][2]); p.F32(0.0f);
+            p.U16(FloatToHalf(float(i) * 0.5f)); p.U16(FloatToHalf(0.0f));
+            p.U8(0); p.U8(127); p.U8(0); p.U8(0);
+            p.U8(255); p.U8(255); p.U8(255); p.U8(255);
+            p.Zeros(4);
+        }
+        p.U16(0u); p.U16(1u); p.U16(2u);
+        addBlock(2u, p);
+    }
+    // 4: BSSkin::Instance
+    {
+        Bytes p;
+        p.I32(0); // skeletonRoot
+        p.I32(withBoneData ? 5 : -1); // boneDataRef
+        p.U32(2u); // numBones
+        p.I32(1);
+        p.I32(2);
+        p.U32(2u); // numScales
+        p.F32(1.0f); p.F32(1.0f); p.F32(1.0f);
+        p.F32(1.0f); p.F32(1.25f); p.F32(1.0f);
+        addBlock(3u, p);
+    }
+    // 5: BSSkin::BoneData (optional)
+    if (withBoneData) {
+        Bytes p;
+        p.U32(2u); // dataBones
+        // Bone 0
+        p.F32(1.0f); p.F32(2.0f); p.F32(3.0f); p.F32(15.0f); // NiBound
+        for (int i = 0; i < 9; ++i)
+            p.F32((i % 4) == 0 ? 1.0f : 0.0f);
+        p.F32(0.0f); p.F32(0.0f); p.F32(90.0f); p.F32(1.0f);
+        // Bone 1
+        p.F32(4.0f); p.F32(5.0f); p.F32(6.0f); p.F32(25.0f); // NiBound
+        for (int i = 0; i < 9; ++i)
+            p.F32((i % 4) == 0 ? 1.0f : 0.0f);
+        p.F32(0.0f); p.F32(2.0f); p.F32(120.0f); p.F32(1.5f);
+        if (truncateBoneData)
+            p.b.resize(p.b.size() - 20u);
+        addBlock(4u, p);
+    }
+
+    Bytes out;
+    out.Str("Gamebryo File Format, Version 20.2.0.7\n");
+    out.U32(0x14020007u);
+    out.U8(1u);
+    out.U32(12u);
+    out.U32(static_cast<uint32_t>(payloads.size()));
+    out.U32(130u);
+    ExportString(out, "OpenCK");
+    ExportString(out, "");
+    ExportString(out, "");
+    out.U16(static_cast<uint16_t>(types.size()));
+    for (const std::string &t : types)
+        NifSizedString(out, t);
+    for (uint16_t ti : typeIndices)
+        out.U16(ti);
+    for (const Bytes &p : payloads)
+        out.U32(static_cast<uint32_t>(p.b.size()));
+    out.U32(static_cast<uint32_t>(strings.size()));
+    uint32_t maxLen = 0;
+    for (const std::string &s : strings)
+        maxLen = (std::max)(maxLen, static_cast<uint32_t>(s.size()));
+    out.U32(maxLen);
+    for (const std::string &s : strings)
+        NifSizedString(out, s);
+    out.U32(0u); // groups
+    for (const Bytes &p : payloads)
+        out.Append(p);
+    out.U32(1u);
+    out.I32(0);
+    return out;
+}
+
+void TestFo4BsSkinParsing()
+{
+    const Bytes nif = MakeFo4SkinnedNif(true, false);
+    NifModel model;
+    std::string error;
+    CHECK(NifReader::Parse(nif.b.data(), nif.b.size(), model, error));
+    CHECK(error.empty());
+    CHECK(model.bsVersion == 130u);
+    CHECK(model.shapes.size() == 1u);
+    CHECK(model.vertexCount == 3u && model.triangleCount == 1u);
+    CHECK(model.skinInfos.size() == 1u);
+    if (model.shapes.size() == 1u && model.skinInfos.size() == 1u) {
+        CHECK(model.shapes[0].skinInfoIndex == 0);
+        const NifSkinInfo &skin = model.skinInfos[0];
+        CHECK(skin.skeletonRoot == 0);
+        CHECK(skin.boneDataRef == 5);
+        CHECK(skin.boneRefs.size() == 2u);
+        if (skin.boneRefs.size() == 2u) {
+            CHECK(skin.boneRefs[0] == 1 && skin.boneRefs[1] == 2);
+            CHECK(skin.boneNames[0] == "NPC_Pelvis");
+            CHECK(skin.boneNames[1] == "NPC_Spine");
+        }
+        CHECK(skin.boneScales.size() == 2u);
+        if (skin.boneScales.size() == 2u)
+            CHECK_NEAR(skin.boneScales[1].y, 1.25, 1e-4);
+        CHECK(skin.hasSkinData);
+        CHECK(skin.boneData.size() == 2u);
+        if (skin.boneData.size() == 2u) {
+            CHECK_NEAR(skin.boneData[0].boundCenter.x, 1.0, 1e-4);
+            CHECK_NEAR(skin.boneData[0].boundRadius, 15.0, 1e-4);
+            CHECK_NEAR(skin.boneData[0].translation.z, 90.0, 1e-4);
+            CHECK_NEAR(skin.boneData[1].boundCenter.z, 6.0, 1e-4);
+            CHECK_NEAR(skin.boneData[1].boundRadius, 25.0, 1e-4);
+            CHECK_NEAR(skin.boneData[1].translation.y, 2.0, 1e-4);
+            CHECK_NEAR(skin.boneData[1].scale, 1.5, 1e-4);
+        }
+    }
+
+    // Without BSSkin::BoneData, geometry still loads cleanly with hasSkinData == false.
+    const Bytes noData = MakeFo4SkinnedNif(false, false);
+    NifModel noDataModel;
+    error.clear();
+    CHECK(NifReader::Parse(noData.b.data(), noData.b.size(), noDataModel, error));
+    CHECK(noDataModel.skinInfos.size() == 1u);
+    if (noDataModel.skinInfos.size() == 1u) {
+        CHECK(!noDataModel.skinInfos[0].hasSkinData);
+        CHECK(noDataModel.skinInfos[0].boneRefs.size() == 2u);
+    }
+
+    // Truncated BSSkin::BoneData is explicitly rejected.
+    const Bytes bad = MakeFo4SkinnedNif(true, true);
+    NifModel badModel;
+    error.clear();
+    CHECK(!NifReader::Parse(bad.b.data(), bad.b.size(), badModel, error));
+    CHECK(!error.empty());
+
+    std::printf("M48 FO4 BSSkin: instance+boneData(2bones)+noData+truncated=ok\n");
+}
+
+Bytes MakeOblivionExpandedNif20005(bool truncateCollision = false)
+{
+    const std::vector<std::string> types = {
+        "NiNode",
+        "NiLODNode",
+        "NiBillboardNode",
+        "NiTriShape",
+        "NiTriShapeData",
+        "NiTexturingProperty",
+        "NiSourceTexture",
+        "NiMaterialProperty",
+        "NiStencilProperty",
+        "NiSpecularProperty",
+        "NiVertexColorProperty",
+        "bhkCollisionObject",
+        "NiStringExtraData",
+    };
+    auto appendObjectNet = [](Bytes &out, const std::string &name) {
+        NifSizedString(out, name);
+        out.U32(0u);
+        out.I32(-1);
+    };
+
+    std::vector<Bytes> payloads(types.size());
+    // 0: NiNode root -> child 1 (NiLODNode)
+    {
+        Bytes &p = payloads[0];
+        appendObjectNet(p, "M48OblRoot");
+        p.U16(0u);
+        AppendIdentityTransform(p);
+        p.U32(0u);
+        p.I32(-1);
+        p.U32(1u);
+        p.I32(1);
+        p.U32(0u);
+    }
+    // 1: NiLODNode -> child 2 (NiBillboardNode)
+    {
+        Bytes &p = payloads[1];
+        appendObjectNet(p, "M48Lod");
+        p.U16(0u);
+        AppendIdentityTransform(p);
+        p.U32(0u);
+        p.I32(-1);
+        p.U32(1u);
+        p.I32(2);
+        p.U32(0u);
+        p.U16(0u); // switchFlags
+        p.I32(0);  // switchIndex
+        p.I32(-1); // lodLevelData ref
+    }
+    // 2: NiBillboardNode -> child 3 (NiTriShape)
+    {
+        Bytes &p = payloads[2];
+        appendObjectNet(p, "M48Billboard");
+        p.U16(0u);
+        AppendIdentityTransform(p);
+        p.U32(0u);
+        p.I32(-1);
+        p.U32(1u);
+        p.I32(3);
+        p.U32(0u);
+        p.U16(0u); // billboardMode
+    }
+    // 3: NiTriShape with all 5 property blocks attached
+    {
+        Bytes &p = payloads[3];
+        appendObjectNet(p, "M48Quad");
+        p.U16(0u);
+        AppendIdentityTransform(p);
+        p.U32(5u);
+        p.I32(5); // NiTexturingProperty
+        p.I32(7); // NiMaterialProperty
+        p.I32(8); // NiStencilProperty
+        p.I32(9); // NiSpecularProperty
+        p.I32(10); // NiVertexColorProperty
+        p.I32(-1); // collision
+        p.I32(4);  // data
+        p.I32(-1); // skin
+        p.U8(0u);  // has_shader
+    }
+    // 4: NiTriShapeData (quad)
+    {
+        Bytes &p = payloads[4];
+        p.I32(0);
+        p.U16(4u);
+        p.U8(0u); p.U8(0u);
+        p.U8(1u);
+        const float pos[4][3] = {
+            {-50.0f, -50.0f, 0.0f}, {50.0f, -50.0f, 0.0f}, {50.0f, 50.0f, 0.0f}, {-50.0f, 50.0f, 0.0f}};
+        for (const auto &v : pos) { p.F32(v[0]); p.F32(v[1]); p.F32(v[2]); }
+        p.U16(1u); // 1 UV set
+        p.U8(1u);  // has normals
+        for (int i = 0; i < 4; ++i) { p.F32(0.0f); p.F32(0.0f); p.F32(1.0f); }
+        p.F32(0.0f); p.F32(0.0f); p.F32(0.0f); p.F32(100.0f); // bound sphere
+        p.U8(0u); // no vertex colors
+        const float uvs[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        for (const auto &uv : uvs) { p.F32(uv[0]); p.F32(uv[1]); }
+        p.U16(0u);
+        p.I32(-1);
+        p.U16(2u); p.U32(6u); p.U8(1u);
+        const uint16_t idx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+        for (uint16_t v : idx) p.U16(v);
+        p.U16(0u); // match groups
+    }
+    // 5: NiTexturingProperty
+    {
+        Bytes &p = payloads[5];
+        appendObjectNet(p, "M48TexProp");
+        p.U32(2u); p.U32(1u); p.U8(1u);
+        p.I32(6); p.U32(3u); p.U32(2u); p.U32(0u); p.U8(0u);
+        p.U32(0u);
+    }
+    // 6: NiSourceTexture
+    {
+        Bytes &p = payloads[6];
+        appendObjectNet(p, "M48TexFile");
+        p.U8(1u);
+        NifSizedString(p, "textures\\oblivion\\m48_brick.dds");
+        p.I32(-1);
+        p.Zeros(12);
+        p.U8(1u); p.U8(1u);
+    }
+    // 7: NiMaterialProperty
+    {
+        Bytes &p = payloads[7];
+        appendObjectNet(p, "M48Mat");
+        p.Zeros(48);
+        p.F32(12.0f);
+        p.F32(1.0f);
+    }
+    // 8: NiStencilProperty (20.0.0.5: enabled u8 + 7 u32 words)
+    {
+        Bytes &p = payloads[8];
+        appendObjectNet(p, "M48Stencil");
+        p.U8(1u);
+        p.Zeros(28);
+    }
+    // 9: NiSpecularProperty
+    {
+        Bytes &p = payloads[9];
+        appendObjectNet(p, "M48Specular");
+        p.U16(1u);
+    }
+    // 10: NiVertexColorProperty
+    {
+        Bytes &p = payloads[10];
+        appendObjectNet(p, "M48VertColor");
+        p.U16(0u);
+        p.U32(2u);
+        p.U32(1u);
+    }
+    // 11: bhkCollisionObject wrapper header (10 bytes)
+    {
+        Bytes &p = payloads[11];
+        p.I32(0);    // target
+        p.U16(0x80u); // flags
+        p.I32(-1);   // body ref
+        if (truncateCollision)
+            p.b.resize(6u);
+    }
+    // 12: trailing NiStringExtraData (proves zero walker drift)
+    {
+        Bytes &p = payloads[12];
+        NifSizedString(p, "M48Trail");
+        NifSizedString(p, "ok");
+    }
+
+    Bytes out;
+    out.Str("Gamebryo File Format, Version 20.0.0.5\n");
+    out.U32(0x14000005u);
+    out.U8(1u);
+    out.U32(11u);
+    out.U32(static_cast<uint32_t>(payloads.size()));
+    out.U32(11u);
+    ExportString(out, "OpenCK");
+    ExportString(out, "");
+    ExportString(out, "");
+    out.U16(static_cast<uint16_t>(types.size()));
+    for (const std::string &t : types)
+        NifSizedString(out, t);
+    for (uint32_t i = 0; i < payloads.size(); ++i)
+        out.U16(static_cast<uint16_t>(i));
+    out.U32(0u); // groups
+    for (const Bytes &p : payloads)
+        out.Append(p);
+    out.U32(1u);
+    out.I32(0);
+    return out;
+}
+
+void TestOblivion20005ExpandedWalker()
+{
+    const Bytes nif = MakeOblivionExpandedNif20005(false);
+    NifModel model;
+    std::string error;
+    CHECK(NifReader::Parse(nif.b.data(), nif.b.size(), model, error));
+    CHECK(error.empty());
+    CHECK(model.nifVersion == 0x14000005u);
+    CHECK(model.bsVersion == 11u);
+    CHECK(model.blockCount == 13u);
+    CHECK(model.rootName == "M48OblRoot");
+    CHECK(model.shapes.size() == 1u);
+    CHECK(model.vertexCount == 4u && model.triangleCount == 2u);
+    if (model.shapes.size() == 1u) {
+        CHECK(model.shapes[0].name == "M48Quad");
+        CHECK(model.shapes[0].diffuseTexture == "textures\\oblivion\\m48_brick.dds");
+    }
+
+    // Truncated bhkCollisionObject causes trailing block drift / explicit failure.
+    const Bytes truncCol = MakeOblivionExpandedNif20005(true);
+    NifModel bad;
+    error.clear();
+    CHECK(!NifReader::Parse(truncCol.b.data(), truncCol.b.size(), bad, error));
+    CHECK(!error.empty());
+
+    // Genuinely unknown block type is still explicitly rejected.
+    Bytes unknownType = nif;
+    const std::string needle = "NiStringExtraData";
+    const std::string repl = "BhkNotSupported__";
+    const auto it = std::search(unknownType.b.begin(), unknownType.b.end(), needle.begin(), needle.end());
+    CHECK(it != unknownType.b.end());
+    if (it != unknownType.b.end())
+        std::memcpy(&*it, repl.data(), repl.size());
+    error.clear();
+    CHECK(!NifReader::Parse(unknownType.b.data(), unknownType.b.size(), bad, error));
+    CHECK(error.find("unsupported") != std::string::npos || error.find("BhkNotSupported") != std::string::npos);
+
+    std::printf("M48 Oblivion 20.0.0.5: 13 blocks (NiLODNode/NiBillboardNode/Stencil/Specular/VertexColor/bhkCollisionObject)=ok\n");
+}
+
+} // namespace
+
+int main()
+{
+    TestHkxDetectFormat();
+    TestHkxTag0ParsingAndErrors();
+    TestFo4BsSkinParsing();
+    TestOblivion20005ExpandedWalker();
+
+    if (g_failures != 0) {
+        std::fprintf(stderr, "FAIL: %d/%d checks failed\n", g_failures, g_checks);
+        return 1;
+    }
+    std::printf("PASS: all %d checks passed\n", g_checks);
+    return 0;
+}

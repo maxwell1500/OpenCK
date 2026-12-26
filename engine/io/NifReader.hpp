@@ -75,6 +75,7 @@ struct NifShape {
     uint32_t firstVertex = 0;
     uint32_t vertexCount = 0;
     int32_t skinIndex = -1; // index into NifModel::shapeSkins, -1 = static
+    int32_t skinInfoIndex = -1; // index into NifModel::skinInfos (FO4 BSSkin::Instance), -1 = none
     int32_t morphIndex = -1; // index into NifModel::morphSets, -1 = none
     std::vector<std::string> nodePath; // ancestor NiNode names for NetImmerse 4 shapes
     bool alphaTest = true; // NiAlphaProperty alpha-test flag (legacy shapes keep cutout default)
@@ -103,6 +104,28 @@ struct NifVertexSkin {
     std::array<float, 4> weight = {1.0f, 0.0f, 0.0f, 0.0f};
 };
 
+// Fallout 4 (bsVersion 130) BSSkin::BoneData per-bone transform & bounding sphere.
+struct NifBoneTransform {
+    Vec3 boundCenter{};
+    float boundRadius = 0.0f;
+    std::array<float, 9> rotation{1.0f, 0.0f, 0.0f,
+                                  0.0f, 1.0f, 0.0f,
+                                  0.0f, 0.0f, 1.0f};
+    Vec3 translation{};
+    float scale = 1.0f;
+};
+
+// Fallout 4 (bsVersion 130) BSSkin::Instance + optional BSSkin::BoneData summary.
+struct NifSkinInfo {
+    int32_t skeletonRoot = -1;
+    int32_t boneDataRef = -1;
+    std::vector<int32_t> boneRefs;
+    std::vector<std::string> boneNames;
+    std::vector<Vec3> boneScales;
+    bool hasSkinData = false;
+    std::vector<NifBoneTransform> boneData;
+};
+
 struct NifModel {
     std::string rootName;
     uint32_t nifVersion = 0;
@@ -117,6 +140,7 @@ struct NifModel {
     std::vector<NifShape> shapes;
     std::vector<NifBone> skeleton;        // NetImmerse 4 NiNode hierarchy (engine space)
     std::vector<NifShapeSkin> shapeSkins; // skinned NetImmerse 4 shapes
+    std::vector<NifSkinInfo> skinInfos;   // Fallout 4 (bsVersion 130) BSSkin::Instance data
     std::vector<NifVertexSkin> vertexSkin; // assembled character skinning (parallel to vertices)
     std::vector<NifMorphSet> morphSets;    // NetImmerse 4 NiGeomMorpherController targets
     std::vector<NifKfTextKey> textKeys;    // NetImmerse 4 NiTextKeyExtraData (Talk/Blink keys)
