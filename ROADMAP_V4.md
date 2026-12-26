@@ -113,3 +113,27 @@ Context: modding existing games is secondary (the Creation Kit exists); gaps bel
 7. **Live Papyrus debugging** against `PexVm` during F5 (the current debugger parses `.psc` only).
 
 ---
+
+## 7. Tracked Open Defects & Validation Debt (post-`v4.1.0-beta`)
+
+### Rendering defects (open)
+| ID | Defect | Where seen | Suspected area | Done when |
+| :--- | :--- | :--- | :--- | :--- |
+| **R-1** | **Riverwood white spike artifact** — spiky white mesh at the right edge of the frame. | `openck_engine.exe --cell Riverwood` screenshot (`1280x720`, v4.1 visual QA). | Unknown. Candidates: a malformed or degenerate mesh, bad skin or vertex data, or an unlit or untextured fallback material. | Identify the offending REFR/NIF, fix it, and add a pixel-region or golden-frame regression check. |
+| **R-2** | **Dark NPC shadows** — NPC shadows render noticeably darker than the surrounding lit scene. | Riverwood NPCs, v4.1 visual QA. | Shadow bias/intensity or ambient term in `GlRenderer` shadow pass on skinned meshes. | Shadow intensity matches static-mesh shadows, with a before/after screenshot and a luminance assertion in `test_engine_m45_render`. |
+
+### Compatibility validation debt (synthetic only)
+These titles are verified with **byte-exact synthetic fixtures only** (M37, M38, M39, M47, M48). There has been **no live validation against a real install**, and release notes state this.
+
+| Title | Verified with | Still needed |
+| :--- | :--- | :--- |
+| Oblivion (`TES4`) | Synthetic BSA v103, NIF 20.0.0.5/bs11, 20-byte ESM header, 33x33 LAND | Live cell load, screenshots, stress cells, `model_errors=0`, leak check |
+| Fallout 3 | Synthetic 24-byte ESM, BSA v104, NIF bs34 | Same |
+| Fallout: New Vegas | Synthetic (shares the FO3 path) | Same, plus FNV-specific records |
+| Skyrim LE | Synthetic (shares the SSE path, BSA v104) | Same, plus LE vs SE differences |
+| Fallout 4 | Synthetic BA2 v1 (GNRL/DX10), NIF bs130, PEX 3.9; skinned meshes via `BSSkin::Instance` | Live cell load, hknp collision, previs/precombines, skinned NPCs |
+| Starfield | Live `CreationKit - Shaders.ba2` (v2) only; synthetic v3/LZ4, `.mesh`, `BtdReader` | Real `Starfield.esm`, `BSGeometry -> .mesh` in a full cell load, planet terrain (`.btd`), `hknp` physics |
+
+**Plan:** as installs become available, run the M40-style stress-cell suite (`model_errors=0`, `leaked=0`, 0% magenta screenshots, travel benchmark) per title and record the results in this file. Until a title has a live pass, keep its status as **Synthetic verified** in section 2 and in the release notes.
+
+---
