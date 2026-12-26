@@ -173,8 +173,8 @@
 #include "../../model/world/idcollection.hpp"
 #include "../../model/game/gameownershipguard.hpp"
 #include "../../model/game/gametemplate.hpp"
-#include "../../player/gameplayerwindow.hpp"
 #include "gameexporterdialog.hpp"
+#include <QFontDatabase>
 
 namespace
 {
@@ -203,27 +203,6 @@ QString genreFromTemplateKind(GameTemplateKind kind)
     default:
         return QStringLiteral("rpg");
     }
-}
-
-QString locateOpenCkPlayerBinary()
-{
-    const QDir appDir(QCoreApplication::applicationDirPath());
-#ifdef Q_OS_WIN
-    const QStringList candidates = {
-        appDir.filePath(QStringLiteral("openck_player.exe")),
-        appDir.filePath(QStringLiteral("openck_player"))
-    };
-#else
-    const QStringList candidates = {
-        appDir.filePath(QStringLiteral("openck_player"))
-    };
-#endif
-    for (const QString& candidate : candidates)
-    {
-        if (QFileInfo::exists(candidate) && QFileInfo(candidate).isFile())
-            return QDir::cleanPath(candidate);
-    }
-    return QString();
 }
 
 struct NavNifGeometry
@@ -1830,22 +1809,8 @@ void MainWindow::setupEditMenu()
     ui->menuTools->addAction(migrationAction);
 
     QAction* tes3To5Action = new QAction(tr("Migrate TES3 to TES5..."), this);
-    connect(tes3To5Action, &QAction::triggered, this, [this]() {
-        Tes3To5MigrateDialog dialog(this);
-        connect(&dialog, &Tes3To5MigrateDialog::openOutputRequested, this,
-                [this](const QString& pluginPath, const QString& dataDir) {
-            const QFileInfo pluginInfo(pluginPath);
-            const QString programDir = QFileInfo(dataDir).dir().absolutePath();
-            emit openStarterPluginRequested(QStringList{ pluginInfo.fileName() },
-                                            pluginInfo.absoluteFilePath(), false,
-                                            Game_Skyrim, dataDir, programDir);
-        });
-        connect(&dialog, &Tes3To5MigrateDialog::playOutputRequested, this,
-                [this](const QString& pluginPath, const QString& dataDir) {
-            playMigratedOutput(pluginPath, dataDir);
-        });
-        dialog.exec();
-    });
+    tes3To5Action->setObjectName(QStringLiteral("actionMigrateTes3To5"));
+    connect(tes3To5Action, &QAction::triggered, this, &MainWindow::on_actionMigrateTes3To5_triggered);
     ui->menuTools->addAction(tes3To5Action);
 
     // Phase 10: record diff and three-way merge for version-controlled mods.
@@ -2458,32 +2423,57 @@ void MainWindow::setupWelcomeWidget()
     vbox->addWidget(title);
 
     auto* subtitle = new QLabel(
-        tr("Open-source Creation Kit & standalone game builder for ESM/ESP/ESL plugins and NIF assets.\n"
-           "Start a new standalone game project, reopen a project.json manifest, or load a licensed retail plugin."),
+        tr("Open-source Creation Kit & zero-Qt standalone game engine for Gamebryo / Creation Engine worlds.\n"
+           "Open a mod, build a standalone RPG or shooter with procedural landscapes, or migrate TES3 plugins to TES5."),
         center);
     subtitle->setProperty("role", "muted");
     subtitle->setAlignment(Qt::AlignCenter);
     subtitle->setWordWrap(true);
     vbox->addWidget(subtitle);
 
-    // Primary actions
+    // Primary 3-button Welcome Hub (M44)
     auto* primaryRow = new QHBoxLayout();
-    primaryRow->setSpacing(10);
+    primaryRow->setSpacing(12);
     primaryRow->addStretch();
 
+    auto* openRetailBtn = new QPushButton(openck::IconHelper::icon(QStringLiteral("open")),
+                                          tr("Open Mod / Plugin…"), center);
+    openRetailBtn->setObjectName(QStringLiteral("welcomeOpenRetailBtn"));
+    openRetailBtn->setMinimumHeight(40);
+    openRetailBtn->setMinimumWidth(185);
+    openRetailBtn->setToolTip(tr("Open an ESM/ESP/ESL plugin or licensed retail master via File > Data"));
+    connect(openRetailBtn, &QPushButton::clicked, this, &MainWindow::on_actionData_triggered);
+    primaryRow->addWidget(openRetailBtn);
+
     auto* newGameBtn = new QPushButton(openck::IconHelper::icon(QStringLiteral("new")),
-                                       tr("New Game Project…"), center);
+                                       tr("New Standalone Game…"), center);
     newGameBtn->setObjectName(QStringLiteral("welcomeNewGameProjectBtn"));
     newGameBtn->setProperty("role", "primary");
-    newGameBtn->setMinimumHeight(36);
-    newGameBtn->setToolTip(tr("Create a new standalone starter game project with project.json manifest"));
+    newGameBtn->setMinimumHeight(40);
+    newGameBtn->setMinimumWidth(195);
+    newGameBtn->setToolTip(tr("Create a standalone Fantasy RPG or Sci-Fi Shooter project with procedural terrain & zero-Qt .exe export"));
     connect(newGameBtn, &QPushButton::clicked, this, &MainWindow::on_actionNewStarterGameProject_triggered);
     primaryRow->addWidget(newGameBtn);
+
+    auto* migrateTes3Btn = new QPushButton(tr("Migrate TES3 → TES5…"), center);
+    migrateTes3Btn->setObjectName(QStringLiteral("welcomeMigrateTes3Btn"));
+    migrateTes3Btn->setMinimumHeight(40);
+    migrateTes3Btn->setMinimumWidth(185);
+    migrateTes3Btn->setToolTip(tr("Convert a TES3 (Morrowind-format) plugin, terrain, AI, scripts, and custom static NIFs to TES5"));
+    connect(migrateTes3Btn, &QPushButton::clicked, this, &MainWindow::on_actionMigrateTes3To5_triggered);
+    primaryRow->addWidget(migrateTes3Btn);
+
+    primaryRow->addStretch();
+    vbox->addLayout(primaryRow);
+
+    // Secondary actions
+    auto* secondaryRow = new QHBoxLayout();
+    secondaryRow->setSpacing(10);
+    secondaryRow->addStretch();
 
     auto* openProjectBtn = new QPushButton(openck::IconHelper::icon(QStringLiteral("open")),
                                            tr("Open Project (project.json)…"), center);
     openProjectBtn->setObjectName(QStringLiteral("welcomeOpenProjectBtn"));
-    openProjectBtn->setMinimumHeight(36);
     openProjectBtn->setToolTip(tr("Open and validate an existing OpenCK project.json manifest"));
     connect(openProjectBtn, &QPushButton::clicked, this, [this]() {
         const QString path = QFileDialog::getOpenFileName(
@@ -2494,22 +2484,7 @@ void MainWindow::setupWelcomeWidget()
         if (!path.isEmpty())
             openProjectManifest(path);
     });
-    primaryRow->addWidget(openProjectBtn);
-
-    auto* openRetailBtn = new QPushButton(openck::IconHelper::icon(QStringLiteral("open")),
-                                          tr("Open Retail Plugin (Licensed)…"), center);
-    openRetailBtn->setObjectName(QStringLiteral("welcomeOpenRetailBtn"));
-    openRetailBtn->setMinimumHeight(36);
-    openRetailBtn->setToolTip(tr("Open a Bethesda ESM/ESP/ESL plugin from a licensed retail installation"));
-    connect(openRetailBtn, &QPushButton::clicked, this, &MainWindow::on_actionData_triggered);
-    primaryRow->addWidget(openRetailBtn);
-    primaryRow->addStretch();
-    vbox->addLayout(primaryRow);
-
-    // Secondary actions
-    auto* secondaryRow = new QHBoxLayout();
-    secondaryRow->setSpacing(10);
-    secondaryRow->addStretch();
+    secondaryRow->addWidget(openProjectBtn);
 
     auto* newPluginBtn = new QPushButton(tr("New Blank Plugin (Ctrl+N)"), center);
     newPluginBtn->setObjectName(QStringLiteral("welcomeNewPluginBtn"));
@@ -2577,15 +2552,14 @@ void MainWindow::setupWelcomeWidget()
     tipsLayout->addWidget(tipsTitle);
 
     auto* tipsBody = new QLabel(
-        tr("• <b>Schema Choice:</b> Use <i>Morrowind / Oblivion</i> for classic TES3/TES4 records, or "
-           "<i>Skyrim / Fallout 4 / Starfield</i> for modern Papyrus-era worlds.<br>"
-           "• <b>Live Script Execution:</b> <i>ObScript::VM</i> runs directly for Morrowind/Oblivion; "
-           "<i>Papyrus::VM</i> (with ObScript for console/conditions) powers Skyrim/FO4/Starfield. "
-           "Use the Script Editor's <i>Validate Script</i> and <i>Recipes</i> toolbar controls.<br>"
-           "• <b>Ownership Guard (GameOwnershipGuard):</b> Original standalone plugins export freely "
-           "as self-contained executables; plugins referencing retail masters require a licensed local install.<br>"
-           "• <b>Shortcuts:</b> Press <b>F5</b> to launch/restart Test Play, and <b>Ctrl+Shift+P</b> "
-           "(or <b>Ctrl+K</b>) to open the Command Palette."),
+        tr("• <b>Play in Editor (F5):</b> Press <b>F5</b> in any loaded cell to launch the zero-Qt "
+           "<i>openck_engine</i> runtime with Jolt physics, HKX animation, and camera-return on stop.<br>"
+           "• <b>Procedural Worlds:</b> Use <i>World → Generate Procedural Landscape…</i> to synthesize "
+           "eroded valleys, alpine peaks, deserts, or coastal islands with auto-roads, props, and NavMesh.<br>"
+           "• <b>3D Asset Round-Trip:</b> Bundled <b>Blender 4.2.5 LTS + NifTools</b> opens directly "
+           "from the Object Window for NIF editing.<br>"
+           "• <b>Ownership Guard:</b> Original standalone games export cleanly as zero-Qt executables; "
+           "plugins referencing retail masters require a licensed local install."),
         tipsCard);
     tipsBody->setWordWrap(true);
     tipsBody->setTextFormat(Qt::RichText);
@@ -2748,11 +2722,6 @@ void MainWindow::stopActivePreview()
 {
     if (mPieController && mPieController->isRunning())
         mPieController->stop();
-    if (mTestPlayWindow)
-    {
-        mTestPlayWindow->close();
-        mTestPlayWindow.clear();
-    }
     if (mActivePreviewProcess)
     {
         QProcess* proc = mActivePreviewProcess.data();
@@ -3523,6 +3492,7 @@ void MainWindow::on_actionTestPlay_triggered()
     mHasPieExitPose = false;
     mLastPieExitPose = PieExitPose{};
     QString error;
+    appendPieConsoleLine(tr("=== Play-in-Editor started (%1) ===").arg(startCell));
     updateStatus(tr("Starting Play-in-Editor..."));
     if (!mPieController->startFromDocument(gameManifestPath, mDocument, mData, resolveCurrentPluginPath(),
                                            dataDir, startCell, editorPos, yawRadians, pitchRadians, false,
@@ -3619,10 +3589,13 @@ bool MainWindow::canStartPlayInEditor() const
 
 void MainWindow::updatePieActionState()
 {
+    const bool running = (mPieController && mPieController->isRunning());
+    if (mPieStopBtn)
+        mPieStopBtn->setEnabled(running);
     if (!ui || !ui->actionTestPlay)
         return;
     const QString shortcut = ui->actionTestPlay->shortcut().toString(QKeySequence::NativeText);
-    if (mPieController && mPieController->isRunning())
+    if (running)
     {
         ui->actionTestPlay->setText(tr("Stop"));
         ui->actionTestPlay->setIcon(style()->standardIcon(QStyle::SP_MediaStop));
@@ -3642,23 +3615,79 @@ void MainWindow::updatePieActionState()
     ui->actionTestPlay->setEnabled(canPlay);
 }
 
+void MainWindow::ensurePieConsoleDock()
+{
+    if (!mDockManager || mPieConsoleDock)
+        return;
+    auto* container = new QWidget(this);
+    auto* vbox = new QVBoxLayout(container);
+    vbox->setContentsMargins(4, 4, 4, 4);
+    vbox->setSpacing(4);
+
+    auto* bar = new QHBoxLayout();
+    auto* titleLabel = new QLabel(tr("openck_engine Live Output"), container);
+    titleLabel->setProperty("role", "muted");
+    bar->addWidget(titleLabel);
+    bar->addStretch(1);
+
+    mPieStopBtn = new QPushButton(tr("Stop PIE"), container);
+    mPieStopBtn->setObjectName(QStringLiteral("pieConsoleStopBtn"));
+    mPieStopBtn->setEnabled(mPieController && mPieController->isRunning());
+    connect(mPieStopBtn, &QPushButton::clicked, this, [this]() {
+        if (mPieController && mPieController->isRunning())
+        {
+            appendPieConsoleLine(tr("--- Stopping Play-in-Editor gracefully... ---"));
+            mPieController->stop();
+        }
+    });
+    bar->addWidget(mPieStopBtn);
+
+    auto* clearBtn = new QPushButton(tr("Clear"), container);
+    clearBtn->setObjectName(QStringLiteral("pieConsoleClearBtn"));
+    bar->addWidget(clearBtn);
+    vbox->addLayout(bar);
+
+    mPieConsole = new QPlainTextEdit(container);
+    mPieConsole->setObjectName(QStringLiteral("pieConsoleOutput"));
+    mPieConsole->setReadOnly(true);
+    mPieConsole->setMaximumBlockCount(5000);
+    mPieConsole->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    connect(clearBtn, &QPushButton::clicked, mPieConsole, &QPlainTextEdit::clear);
+    vbox->addWidget(mPieConsole, 1);
+
+    mPieConsoleDock = new ads::CDockWidget(tr("PIE Console"));
+    mPieConsoleDock->setObjectName(QStringLiteral("pieConsoleDock"));
+    mPieConsoleDock->setWidget(container);
+    mDockManager->addDockWidget(ads::BottomDockWidgetArea, mPieConsoleDock);
+}
+
 void MainWindow::appendPieConsoleLine(const QString& line)
 {
     if (!mDockManager)
         return;
-    if (!mPieConsoleDock)
-    {
-        mPieConsole = new QPlainTextEdit(this);
-        mPieConsole->setReadOnly(true);
-        mPieConsole->setMaximumBlockCount(5000);
-        mPieConsoleDock = new ads::CDockWidget(tr("PIE Console"));
-        mPieConsoleDock->setObjectName(QStringLiteral("pieConsoleDock"));
-        mPieConsoleDock->setWidget(mPieConsole);
-        mDockManager->addDockWidget(ads::BottomDockWidgetArea, mPieConsoleDock);
-    }
-    mPieConsoleDock->toggleView(true);
+    ensurePieConsoleDock();
+    if (mPieConsoleDock)
+        mPieConsoleDock->toggleView(true);
     if (mPieConsole)
         mPieConsole->appendPlainText(line);
+}
+
+void MainWindow::on_actionMigrateTes3To5_triggered()
+{
+    Tes3To5MigrateDialog dialog(this);
+    connect(&dialog, &Tes3To5MigrateDialog::openOutputRequested, this,
+            [this](const QString& pluginPath, const QString& dataDir) {
+        const QFileInfo pluginInfo(pluginPath);
+        const QString programDir = QFileInfo(dataDir).dir().absolutePath();
+        emit openStarterPluginRequested(QStringList{ pluginInfo.fileName() },
+                                        pluginInfo.absoluteFilePath(), false,
+                                        Game_Skyrim, dataDir, programDir);
+    });
+    connect(&dialog, &Tes3To5MigrateDialog::playOutputRequested, this,
+            [this](const QString& pluginPath, const QString& dataDir) {
+        playMigratedOutput(pluginPath, dataDir);
+    });
+    dialog.exec();
 }
 
 QString MainWindow::activeCellEditorId() const

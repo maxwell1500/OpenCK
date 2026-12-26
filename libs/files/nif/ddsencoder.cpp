@@ -264,14 +264,15 @@ bool DdsEncoder::encode(const QImage& src, const QString& outPath, int dxtFormat
     int numBlocksX = paddedWidth / 4;
     int numBlocksY = paddedHeight / 4;
 
-    int blockSize = (dxtFormat == 5) ? 16 : 8;
+    const bool isDxt5 = (dxtFormat != 1);
+    int blockSize = isDxt5 ? 16 : 8;
     QByteArray data(numBlocksX * numBlocksY * blockSize, 0);
 
     const quint8* pixels = img.bits();
     for (int by = 0; by < numBlocksY; ++by) {
         for (int bx = 0; bx < numBlocksX; ++bx) {
             encodeDxtBlock(pixels, paddedWidth, by * 4, bx * 4,
-                          reinterpret_cast<quint8*>(data.data() + (by * numBlocksX + bx) * blockSize), dxtFormat == 5);
+                          reinterpret_cast<quint8*>(data.data() + (by * numBlocksX + bx) * blockSize), isDxt5);
         }
     }
 
@@ -283,7 +284,7 @@ bool DdsEncoder::encode(const QImage& src, const QString& outPath, int dxtFormat
     header.dwPitchOrLinearSize = numBlocksX * numBlocksY * blockSize;
     header.ddpfPixelFormat.dwSize = sizeof(quint32) * 8;
     header.ddpfPixelFormat.dwFlags = DDPF_FOURCC | DDPF_ALPHAPIXELS;
-    header.ddpfPixelFormat.dwFourCC = (dxtFormat == 1) ? FOURCC_DXT1 : FOURCC_DXT5;
+    header.ddpfPixelFormat.dwFourCC = isDxt5 ? FOURCC_DXT5 : FOURCC_DXT1;
     header.ddpfPixelFormat.dwRGBBitCount = 0;
     header.ddpfPixelFormat.dwRBitMask = 0;
     header.ddpfPixelFormat.dwGBitMask = 0;

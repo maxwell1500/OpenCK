@@ -1195,7 +1195,6 @@ src/view/window/scriptmanagerdialog.cpp
     src/view/window/shortcuteditordialog.cpp
     src/view/window/toolbarcustomizationdialog.cpp
     src/view/window/gameexporterdialog.cpp
-    src/player/gameplayerwindow.cpp
     ui/mainwindow.ui
 )
 
@@ -1340,7 +1339,6 @@ set(VIEW_HEADERS
     src/view/window/shortcuteditordialog.hpp
     src/view/window/toolbarcustomizationdialog.hpp
     src/view/window/gameexporterdialog.hpp
-    src/player/gameplayerwindow.hpp
 )
 
 add_library(openck_view STATIC
@@ -1482,40 +1480,7 @@ add_custom_command(
     COMMENT "Copying editor.ini, docs/, and scripts/blender/ next to openck.exe"
 )
 
-# ─── Standalone Game Player executable ──────────────────────────────────────
-add_executable(openck_player WIN32
-    src/player/main.cpp
-)
-
-if(WIN32)
-    target_compile_definitions(openck_player PRIVATE NOMINMAX)
-endif()
-
-target_include_directories(openck_player PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/libs/files
-    ${CMAKE_CURRENT_SOURCE_DIR}/libs/files/esm
-    ${CMAKE_CURRENT_SOURCE_DIR}/libs/files/data
-    ${CMAKE_CURRENT_SOURCE_DIR}/libs/files/log
-)
-
-target_link_libraries(openck_player PRIVATE
-    openck_view
-    Qt6::Widgets
-    Qt6::3DCore
-    Qt6::3DRender
-    Qt6::3DExtras
-    Qt6::3DInput
-    Qt6::OpenGLWidgets
-    Qt6::Xml
-    OpenGL32
-    ads::qtadvanceddocking-qt6
-)
-
-# Deploy Qt6 runtime DLLs to output directory (executed once on `openck` so
-# parallel `-j` builds never run overlapping windeployqt commands against the
-# shared bin/<Config> directory; openck_player lives beside openck.exe and
-# shares the identical openck_view / Qt6 runtime dependency closure).
+# Deploy Qt6 runtime DLLs for openck.exe (openck_engine.exe is strictly zero-Qt).
 if(WIN32)
     get_target_property(_qt6_loc Qt6::qmake IMPORTED_LOCATION)
     get_filename_component(QT6_INSTALL_PREFIX "${_qt6_loc}/../../.." ABSOLUTE)
@@ -1572,8 +1537,8 @@ if(WIN32)
     endif()
 endif()
 
-# Install targets for `cmake --install`
-install(TARGETS openck openck_player
+# Install targets for `cmake --install` (openck_engine installs via engine/CMakeLists.txt)
+install(TARGETS openck
     RUNTIME DESTINATION bin
     BUNDLE DESTINATION .
 )

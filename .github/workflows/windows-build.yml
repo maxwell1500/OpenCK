@@ -57,7 +57,7 @@ jobs:
       shell: pwsh
       run: |
         cd build
-        cmake --build . --config Release --target openck openck_player openck_engine --parallel
+        cmake --build . --config Release --target openck openck_engine --parallel
 
     - name: Build tests
       shell: pwsh
@@ -85,10 +85,6 @@ jobs:
       shell: pwsh
       run: |
         cmake --install build --config Release --prefix build/portable
-        if (-not (Test-Path -LiteralPath "build/portable/bin/openck_player.exe")) {
-          Write-Error "Missing build/portable/bin/openck_player.exe in staged portable bundle"
-          exit 1
-        }
         if (-not (Test-Path -LiteralPath "build/portable/bin/openck_engine.exe")) {
           Write-Error "Missing build/portable/bin/openck_engine.exe in staged portable bundle"
           exit 1

@@ -20,8 +20,43 @@
 #include <algorithm>
 #include <cmath>
 
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace
 {
+
+#ifdef Q_OS_WIN
+bool postGracefulWindowClose(qint64 pid)
+{
+    if (pid <= 0)
+        return false;
+    struct CloseCtx
+    {
+        DWORD targetPid = 0;
+        int posted = 0;
+    } ctx;
+    ctx.targetPid = static_cast<DWORD>(pid);
+    ::EnumWindows(
+        [](HWND hwnd, LPARAM lParam) -> BOOL {
+            auto* c = reinterpret_cast<CloseCtx*>(lParam);
+            DWORD winPid = 0;
+            ::GetWindowThreadProcessId(hwnd, &winPid);
+            if (winPid == c->targetPid)
+            {
+                ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                ++c->posted;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+    return ctx.posted > 0;
+}
+#endif
 
 QString formatNumber(float value)
 {
@@ -121,6 +156,9 @@ PieController::~PieController()
         proc->disconnect(this);
         if (proc->state() != QProcess::NotRunning)
         {
+#ifdef Q_OS_WIN
+            postGracefulWindowClose(proc->processId());
+#endif
             proc->terminate();
             if (!proc->waitForFinished(800))
             {
@@ -552,6 +590,9 @@ void PieController::stop(int graceMs)
     if (proc->state() == QProcess::NotRunning)
         return;
     mStopRequested = true;
+#ifdef Q_OS_WIN
+    postGracefulWindowClose(proc->processId());
+#endif
     proc->terminate();
     QPointer<QProcess> guard(proc);
     QTimer::singleShot(qMax(0, graceMs), this, [this, guard]() {

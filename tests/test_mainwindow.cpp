@@ -99,6 +99,7 @@ private slots:
     void testScriptingToLevelDesignHidesScriptEditor();
     void testPreferencesHasBlenderAndCommandPaletteListsIt();
     void testWorldMenuHasGenerateProceduralLandscape();
+    void testWelcomeHubHasThreePrimaryActions();
 };
 
 void TestMainWindow::testViewportMultiSelectionAndMarquee()
@@ -875,6 +876,17 @@ void TestMainWindow::testWorldMenuHasGenerateProceduralLandscape()
     Fixture f;
     QAction* action = f.window.findChild<QAction*>(QStringLiteral("actionGenerateProceduralLandscape"));
     QVERIFY2(action != nullptr, "World > Generate Procedural Landscape... action must exist");
+}
+
+void TestMainWindow::testWelcomeHubHasThreePrimaryActions()
+{
+    MainWindow window;
+    auto* openBtn = window.findChild<QPushButton*>(QStringLiteral("welcomeOpenRetailBtn"));
+    auto* newGameBtn = window.findChild<QPushButton*>(QStringLiteral("welcomeNewGameProjectBtn"));
+    auto* migrateBtn = window.findChild<QPushButton*>(QStringLiteral("welcomeMigrateTes3Btn"));
+    QVERIFY2(openBtn != nullptr, "Welcome Hub must expose Open Mod / Plugin button");
+    QVERIFY2(newGameBtn != nullptr, "Welcome Hub must expose New Standalone Game button");
+    QVERIFY2(migrateBtn != nullptr, "Welcome Hub must expose Migrate TES3 -> TES5 button");
 }
 
 QTEST_MAIN(TestMainWindow)

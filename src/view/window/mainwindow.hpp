@@ -45,7 +45,6 @@ class InspectorWidget;
 class WarningsDockWidget;
 class PreviewWindowDock;
 class Document;
-class GamePlayerWindow;
 struct CellRecord;
 
 namespace Ui {
@@ -151,6 +150,7 @@ private slots:
     void on_actionWorldspaces_triggered();
     void on_actionNewWorldspace_triggered();
     void on_actionGenerateProceduralLandscape_triggered();
+    void on_actionMigrateTes3To5_triggered();
     void on_actionImportHeightmap_triggered();
     void on_actionLinkDoors_triggered();
     void on_actionScatterProps_triggered();
@@ -230,6 +230,7 @@ private:
     PieController* ensurePieController();
     void playMigratedOutput(const QString& pluginPath, const QString& dataDir);
     void updatePieActionState();
+    void ensurePieConsoleDock();
     void appendPieConsoleLine(const QString& line);
     quint32 mLoadedCellFormId = 0;
     bool mNavMeshOverlayBaked = false;
@@ -243,10 +244,10 @@ private:
     bool mHasActiveProject = false;
     QString mActiveProjectPath;
     QPointer<QProcess> mActivePreviewProcess;
-    QPointer<GamePlayerWindow> mTestPlayWindow;
     PieController* mPieController = nullptr;
     QAction* mReturnCameraOnStopAction = nullptr;
     QPlainTextEdit* mPieConsole = nullptr;
+    class QPushButton* mPieStopBtn = nullptr;
     ads::CDockWidget* mPieConsoleDock = nullptr;
     PieExitPose mLastPieExitPose;
     bool mHasPieExitPose = false;

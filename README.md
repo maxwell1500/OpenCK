@@ -1,76 +1,57 @@
-# OpenCK
+# OpenCK v4.0
 
-**OpenCK** is a free, open-source alternative to Bethesda Game Studios' Creation Kit for modding **Skyrim, Fallout 4, Starfield, Oblivion and Morrowind**. It edits `.esp` / `.esm` plugin files, previews `.nif` models, and reads and writes `.bsa` / `.ba2` archives. It is written in C++ with Qt 6 and runs on Windows. It is heavily inspired by the **OpenCS** project developed by the OpenMW team for Morrowind.
+**OpenCK** is a free, open-source Creation Kit alternative **and** standalone Gamebryo/Creation-Engine game builder for Windows.
 
-**[Download the latest release](https://github.com/maxwell1500/OpenCK/releases/latest)** (Windows 10/11 x64 installer).
+It combines two tightly linked tools in one portable package:
+1. **Creation Kit Editor (`openck.exe`, Qt 6)** — Edit `.esp` / `.esm` / `.esl` plugins, sculpt & procedurally generate multi-cell worlds, migrate TES3 plugins to TES5, edit `.nif` assets in **bundled Blender 4.2.5 LTS + NifTools**, and press **`F5` (Play-in-Editor)** to jump straight into a live scene in seconds.
+2. **Zero-Qt Standalone Runtime (`openck_engine.exe`, C++17)** — Clean-room game engine with **0 Qt dependencies** (`Jolt Physics`, `SDL2`, `OpenGL 3.3`, `Dear ImGui`, `Recast/Detour`, `Lua 5.4.8`, `Papyrus PEX 3.2/3.9 VM`, clean-room `HkxReader`, dynamic `OpenAL`, `bcdec` BC1–BC7 + BC5 normal maps). Powers both Play-in-Editor (`F5`) and one-click standalone `.exe` exports for your own RPG or Shooter games.
 
-> Keywords: Creation Kit alternative, open source Creation Kit, Skyrim mod editor, Fallout 4 mod editor, Starfield mod editor, ESP ESM plugin editor, Gamebryo, NIF viewer, BA2 archive tool.
+**[Download the latest portable Windows release](https://github.com/maxwell1500/OpenCK/releases/latest)** (includes `openck.exe`, zero-Qt `openck_engine.exe`, and patched **Blender 4.2.5 LTS + `io_scene_niftools`**).
 
 ## Quick Start
 
-- **Build**: See [docs/BUILD.md](docs/BUILD.md)
-- **Usage**: See [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
-- **Architecture**: See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- **Roadmap**: See [parity.md](parity.md)
-- **Status / remaining work**: See [REMAINING.md](REMAINING.md)
-- **Changelog**: See [CHANGELOG.md](CHANGELOG.md)
+- **Build**: [docs/BUILD.md](docs/BUILD.md)
+- **Usage**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+- **Architecture**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **v4.0 Unified Roadmap**: [ROADMAP_V4.md](ROADMAP_V4.md)
+- **Third-Party Licenses**: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)
+- **Changelog**: [CHANGELOG.md](CHANGELOG.md)
 
-## Supported Games
+## Supported Game Formats
 
-- Skyrim (Legendary / Special / Anniversary Edition)
-- Oblivion
-- Morrowind
-- Fallout 3
-- Fallout: New Vegas
-- Fallout 4
-- Starfield
+| Game / Format | Status | Notes |
+| :--- | :--- | :--- |
+| **Standalone Creator Games (TES3 / TES5)** | **Verified end-to-end** | Fantasy RPG & Sci-Fi Shooter starter shells, procedural landscapes, zero-Qt `.exe` export, zero retail assets required. |
+| **Morrowind (`TES3`)** | **Live verified** | Exterior/interior streaming, `LAND`/`LTEX`/`VTEX`, `BODY`/`ARMO`/`CLOT`, `.kf`, `DIAL`/`INFO`/`SCVR`, `MWScript`, `REGN` weather, audio. |
+| **Skyrim SE (`TES5`)** | **Live verified** | Zlib ESM streaming, lazy LZ4 BSAs, `bsVersion 100` `BSTriShape`, 33×33 `LAND`, FaceGen/hair tint, GPU BC1–BC7 + BC5 normal maps, HKX animation + 99-bone Jolt ragdolls, `PACK`/`XESP` AI, Papyrus PEX 3.2 VM. |
+| **Oblivion (`TES4`), FO3, FNV, Skyrim LE** | **Format verified (synthetic)** | `BSA v103`, `NIF 20.0.0.5/bs11` & `20.2.0.7/bs34/bs83`, 20B/24B ESM headers; real retail installs were not present on the release machine. |
+| **Fallout 4 (`FO4`)** | **Format verified (synthetic)** | Lazy `BA2 v1` (`GNRL`/`DX10`), `NIF bsVersion 130`, `PEX 3.9` structs. |
+| **Starfield (`SF`)** | **Partial live + synthetic** | Live `BA2 v2` extraction (`CreationKit - Shaders.ba2`), synthetic `v3` raw LZ4, CE2 `.mesh` reader & `hknp` collision translation. |
 
-End-to-end fixture coverage on the release machine is Skyrim SE, Fallout 4,
-Oblivion Remastered, Morrowind, and Starfield. Fallout 3, Fallout: New Vegas,
-and Skyrim LE share the Gamebryo reader path but were not installed for this
-release's fixture matrix; treat them as format-supported, not
-release-verified.
+*Retail plugins remain protected by the zero-Qt `OwnershipGuard` — retail masters require a licensed local install and cannot be redistributed in standalone exports.*
 
-## Features
+## Key Features
 
-### Editors & UI
-- Object Window with 3-level hierarchical tree, filtering, and generic copy/paste for all record types
-- Search dialog with multi-criteria find and generic record editing
-- Cell View 2D map canvas with pan/zoom/select/marquee
-- Render Window with gizmo transform tools (translate/rotate/scale)
-- Landscape editor with texture layers, heightmap import/export, autopaint
-- NavMesh editor with mesh check, cleaning, vertex welding, and T-junction removal
-- Archive Browser for BSA and BA2 (both general and DX10 texture) archives with previews
-- Data-driven record editing via the component/property architecture (`QtFormDialog`)
+### World Building & Creator Loop
+- **3-Button Welcome Hub:** *Open Mod / Plugin*, *New Standalone Game*, and *Migrate TES3 → TES5* + Recent Projects list.
+- **Procedural Landscape Generator (`World → Generate Procedural Landscape…`):** 4 biome presets (*Temperate Valley*, *Alpine Peaks*, *Desert / Ashland*, *Coastal Island*), seeded fBm + ridged noise, hydraulic-lite & thermal erosion, river/coast carving, biome `VCLR` vertex colors, slope/elevation textures, auto-POIs + flattened roads, filtered prop scattering, instant NavMesh bake, and atomic undo/redo on both TES5 (`33×33`) and TES3 (`65×65`).
+- **Clean RPG & Shooter Starter Shells:** Ready-to-play Fantasy RPG (*Sunforge Vale*) and Sci-Fi Shooter (*Orbital Rim*) templates with procedural outdoor landscapes, clean procedural `.nif` asset packs, quests, dialogue, weapons, and polished gold-RPG / cyan-Shooter engine HUDs.
+- **Play-in-Editor (`F5`) & PIE Console:** One-key live testing in `openck_engine.exe` with camera-return on graceful exit, live stdout/stderr console dock, and live view-distance / LOD / fog sliders.
+- **Standalone Game Exporter:** One-click zero-Qt `.exe` export audited to contain zero Qt DLLs and zero retail assets.
 
-### File Formats
-- ESM/ESP binary reader and writer (Morrowind through Starfield)
-- BA2 archive reader/writer: general (GNRL) and DX10 texture archives, zlib and Starfield v3 LZ4
-- BSA archive reader/writer (SSE v0x69)
-- NIF loading/preview via bundled NifTools
-- Papyrus scripting: prevalidator, type checker, language server, remote debugger
-
-### Data & Tooling
-- Plugin load order and active-plugin management
-- ESL / light-master authoring with form-ID renumbering (`FormIdCompactor`, `PluginCompactor`)
-- Bashed patch generation, asset validation, dependency scanning
-- Version control integration (Git / Perforce)
-- Batch rename, asset conversion, LOD generation, report export
+### Modding, Migration & Asset Tooling
+- **TES3 → TES5 Migration Wizard (`Tools → Migrate TES3 to TES5…`):** Splits `65×65` TES3 terrain into `2×2` TES5 `33×33` cells, migrates objects, `XTEL` doors, `PACK`/`PKID` AI, `QUST`/`DIAL`/`INFO`/`CTDA`, `MWScript → .psc`, and static NetImmerse `4.0.0.2` NIFs to `20.2.0.7`.
+- **Bundled Patched Blender 4.2.5 LTS + NifTools:** Pre-configured for one-click NIF round-trip editing.
+- **Full Creation Kit Suite:** Object Window, Cell View, Render Window with gizmos, Landscape Sculpting + PNG/RAW16 heightmap import, Road Painter, Foliage Scatter, Bi-Directional Door Linker, NavMesh overlay, Archive Browser (`BSA`/`BA2`), Papyrus/ObScript editors, and ESL FormID compactor.
 
 ## Build & Test
 
-The registered CTest suite covers record formats,
-components, archive readers/writers, undo, viewport rendering, and tooling.
-Run it from the build directory:
-
 ```powershell
-ctest --output-on-failure
+cmake -S openck -B build -G "Visual Studio 17 2022" -A x64 -DOPENCK_BUNDLE_BLENDER=ON
+cmake --build build --config RelWithDebInfo --target openck openck_engine all_tests -- /m
+ctest --test-dir build -C RelWithDebInfo --output-on-failure
 ```
-
-`openck --cli selftest` runs every QTest executable and skips the three
-standalone diagnostics that require explicit arguments
-(`test_fullscale_roundtrip`, `test_meshresolve`, `test_subrecord_diff`).
 
 ## License
 
-GNU General Public License v3.0 — See [LICENSE](LICENSE) for details.
+GNU General Public License v3.0 — See [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for full details.

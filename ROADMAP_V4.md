@@ -1,6 +1,6 @@
 # OpenCK v4.0 Unified Roadmap & Gap Audit
 
-**Baseline:** `v3.10.0-alpha` (`3e1a0e5`)  
+**Status:** `v4.0.0-beta` (`M40–M44` Complete)  
 **Updated:** 2026-12-26
 
 ---
@@ -67,14 +67,14 @@ Validating compatibility across real Gamebryo/CE2 files directly hardens the exa
 
 ---
 
-## 4. Proposed Roadmap (`M40–M44`)
+## 4. Roadmap (`M40–M44`) — Status
 
-| Milestone | Theme | Key Deliverables |
-| :--- | :--- | :--- |
-| **M40** | **Stress-Test, Asset Rendering & PIE Soak** | • Audit **10+ real stress cells**: Skyrim SE (Dwemer ruin, Nordic tomb, Falkreath/Riften heavy foliage, interior combat) + Morrowind (Vivec cantons, Red Mountain/Ghostgate ashstorm, Daedric shrine).<br>• Fix rendering/alpha/collision bugs uncovered.<br>• Automate **live dying SSE guard ragdoll** + **10× repeated PIE open/close soak test** (zero leaks/crashes).<br>• Re-run **full unfiltered CTest** suite. |
-| **M41** | **Visual Leap, Licenses & Portable Release** | • Wire **BC5 normal maps (`_n.dds`)** + basic specular into `GlRenderer` (huge upgrade for both Skyrim SE & creator games).<br>• Add deterministic **golden-image visual regression test**.<br>• Add **`THIRD_PARTY_LICENSES.md`**.<br>• Build & publish a **real downloadable Windows portable `.zip`** on GitHub verified under isolated `PATH=C:\Windows\System32`. |
-| **M42** | **Procedural Landscape Generator** | • One-click **Generate Worldspace** mode in `openck.exe`: biome presets (temperate valley, alpine peaks, desert/ashland, coastal island), seeded fBm/ridged noise, hydraulic-lite erosion, auto-river/coast flattening, auto-road between POIs, auto-scattered rocks/trees/grass, and instant NavMesh bake.<br>• Full undo/redo + `F5` PIE verification on both `TES5` and `TES3` formats. |
-| **M43** | **Clean Built-In RPG & Shooter Game Shells** | • Polished, clean-room starter game templates (zero retail assets):<br>  - **RPG Shell:** HP/MP/Stamina/XP/level-up HUD, clean inventory/equip/barter/journal/dialogue UI, melee + spellcasting, starter quest + NPCs.<br>  - **Shooter Shell:** crosshair/hit-marker/ammo/reload HUD, hitscan/projectile weapons, cover/patrol AI, pickups/health.<br>• Clean procedural/starter asset pack so exported games look playable right out of the wizard. |
-| **M44** | **First-Run Hub, Retire `openck_player` & `v4.0.0-beta`** | • Clean **3-button Welcome Hub** (*Open Mod*, *New Standalone Game*, *Migrate TES3 → TES5*).<br>• Dedicated **PIE Console tab** + graceful Windows shutdown.<br>• Retire/remove stale `openck_player` runtime paths so `openck_engine.exe` is the single engine.<br>• Final creator acceptance test: *"shell of an RPG in an hour, playable in an afternoon"* + publish **`v4.0.0-beta`**. |
+| Milestone | Theme | Status | Key Deliverables |
+| :--- | :--- | :--- | :--- |
+| **M40** | **Stress-Test, Asset Rendering & PIE Soak** | **Done (`601ad25`)** | • 10/10 real Skyrim SE & Morrowind stress cells (`model_errors=0`, `leaked=0`), 7/7 real `1280×720` GL screenshots (`0.00%` magenta).<br>• Fixed Skyrim SE unarmed combat bug (`rpgRules` gate).<br>• Automated live dying SSE 99-bone ragdoll (`GuardRiverwoodImperialRef2`) + 10× PIE soak (`test_engine_m40`). |
+| **M41** | **Visual Leap, Licenses & Portable Release** | **Done (`10ebe2f`)** | • BC5 normal maps (`_n.dds`) + screen-space TBN & Blinn-Phong specular in `GlRenderer` (`318` compressed GPU textures on Riverwood, `194.8 fps`).<br>• Added `THIRD_PARTY_LICENSES.md`.<br>• Shipped `v3.11.0-alpha` portable Windows `.zip` with patched **Blender 4.2.5 LTS + NifTools** verified under isolated `PATH`. |
+| **M42** | **Procedural Landscape Generator** | **Done (`516d3d0`)** | • `World → Generate Procedural Landscape…`: 4 biome presets (`TemperateValley`, `AlpinePeaks`, `DesertAshland`, `CoastalIsland`), seeded fBm + ridged noise, hydraulic-lite + thermal erosion, river/coast shaping, biome `VCLR` + `ATXT`/`VTEX`, auto-POIs + road, filtered scatter, instant NavMesh bake, atomic undo/redo on TES5 & TES3 (`test_procedurallandscape`). |
+| **M43** | **Clean Built-In RPG & Shooter Game Shells** | **Done (`cb40abb`)** | • Added 6 clean outdoor procedural NIFs (`pine_tree`, `boulder`, `lantern_post`, `cover_barrier`, `rock_spire`, `sci_pylon`) and wired procedural landscapes into Fantasy RPG & Sci-Fi Shooter templates (TES5 & TES3).<br>• Polished RPG (gold) & Shooter (cyan) engine HUDs with 8-way compass, clock, active objective banner, color-coded vitals, and ammo/reload readout.<br>• Caught & fixed `LandRecord::load/save` `VHGT` `×8`/`÷8` height-offset bug via visual QA (`test_m43_game_shells`). |
+| **M44** | **First-Run Hub, Retire `openck_player` & `v4.0.0-beta`** | **Done** | • 3-button Welcome Hub (*Open Mod / Plugin*, *New Standalone Game*, *Migrate TES3 → TES5*).<br>• PIE Console toolbar (`Clear` / `Stop PIE`, monospace output) + graceful Windows `WM_CLOSE` stop in `PieController`.<br>• Retired legacy `openck_player.exe` target & `GamePlayerWindow` hooks — zero-Qt `openck_engine.exe` is the single runtime.<br>• Full unfiltered CTest pass + `v4.0.0-beta` portable release with bundled Blender 4.2.5 LTS. |
 
 *(Backlog after `v4.0.0-beta`: `.xwm`/`.fuz` Skyrim audio decoders, Starfield `BSGeometry → .mesh` full cell loading, multi-mod `.esp`/`.esl` load-order UI, save-schema migration, and real-asset validation of Oblivion/FO3/FNV/FO4/Starfield once installs are available.)*
