@@ -31,6 +31,9 @@ bool DecodeAudioMemory(const uint8_t *data, size_t size, PcmClip &out, std::stri
 bool LoadAudioFile(const std::string &path, PcmClip &out, std::string &error);
 // RMS loudness (0..1) of a PCM clip window around timeSeconds; used to drive speech lip morphs.
 float ComputeClipLoudness(const PcmClip &clip, float timeSeconds, float windowSeconds = 0.015f);
+// Built-in deterministic procedural SFX synthesizer (mono 16-bit PCM, zero external assets).
+std::vector<std::string> BuiltinSfxIds();
+bool SynthesizeBuiltinSfx(const std::string &id, PcmClip &out);
 
 class AudioEngine {
 public:

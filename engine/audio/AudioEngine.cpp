@@ -1,6 +1,8 @@
 #include "audio/AudioEngine.hpp"
+#include "audio/FuzXwmDecoder.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -55,6 +57,326 @@ bool SetError(std::string *error, const std::string &message)
     if (error != nullptr)
         *error = message;
     return false;
+}
+
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kTwoPi = 6.28318530717958647692f;
+constexpr int kSynthSampleRate = 44100;
+
+struct XorShift32 {
+    uint32_t state;
+    explicit XorShift32(uint32_t seed) : state(seed != 0 ? seed : 0x6D2B79F5u) {}
+    uint32_t NextU32()
+    {
+        uint32_t x = state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        state = x;
+        return x;
+    }
+    // Uniform float in [-1, 1].
+    float NextSigned()
+    {
+        return (static_cast<float>(NextU32() & 0x00FFFFFFu) / static_cast<float>(0x00800000u)) - 1.0f;
+    }
+};
+
+std::string LowerAscii(const std::string &s)
+{
+    std::string out = s;
+    for (char &c : out)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+std::string NormalizeSfxToken(const std::string &raw)
+{
+    std::string s = LowerAscii(raw);
+    for (char &c : s) {
+        if (c == '\\')
+            c = '/';
+    }
+    const size_t slash = s.find_last_of('/');
+    if (slash != std::string::npos)
+        s = s.substr(slash + 1);
+
+    const char *exts[] = {".wav", ".ogg", ".mp3", ".xwm", ".fuz"};
+    for (const char *ext : exts) {
+        const size_t extLen = std::strlen(ext);
+        if (s.size() > extLen && s.compare(s.size() - extLen, extLen, ext) == 0) {
+            s.resize(s.size() - extLen);
+            break;
+        }
+    }
+
+    for (char &c : s) {
+        if (c == '-' || c == ' ')
+            c = '_';
+    }
+    while (!s.empty() && s.front() == '_')
+        s.erase(s.begin());
+    while (!s.empty() && s.back() == '_')
+        s.pop_back();
+    return s;
+}
+
+std::string StripUnderscores(const std::string &s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c != '_')
+            out.push_back(c);
+    }
+    return out;
+}
+
+std::string CanonicalBuiltinSfxId(const std::string &rawId)
+{
+    const std::string token = NormalizeSfxToken(rawId);
+    if (token.empty())
+        return {};
+
+    static const char *const kCanonical[] = {
+        "footstep",     "blade_swing", "hit_impact", "blaster_fire",
+        "reload_click", "door_creak",  "spell_cast", "ui_click",
+    };
+    const std::string compact = StripUnderscores(token);
+    for (const char *id : kCanonical) {
+        if (token == id || compact == StripUnderscores(id))
+            return id;
+    }
+
+    struct AliasEntry {
+        const char *alias;
+        const char *canonical;
+    };
+    static const AliasEntry kAliases[] = {
+        {"step", "footstep"},         {"steps", "footstep"},        {"footsteps", "footstep"},
+        {"walk", "footstep"},         {"walk_step", "footstep"},    {"run_step", "footstep"},
+        {"swing", "blade_swing"},     {"sword_swing", "blade_swing"},
+        {"melee_swing", "blade_swing"}, {"slash", "blade_swing"},   {"whoosh", "blade_swing"},
+        {"hit", "hit_impact"},        {"impact", "hit_impact"},     {"punch", "hit_impact"},
+        {"melee_hit", "hit_impact"},  {"strike", "hit_impact"},     {"thud", "hit_impact"},
+        {"blaster", "blaster_fire"},  {"laser", "blaster_fire"},    {"plasma", "blaster_fire"},
+        {"fire", "blaster_fire"},     {"shot", "blaster_fire"},     {"gunshot", "blaster_fire"},
+        {"shoot", "blaster_fire"},    {"pew", "blaster_fire"},
+        {"reload", "reload_click"},   {"cock", "reload_click"},     {"chamber", "reload_click"},
+        {"clip_in", "reload_click"},  {"mag_load", "reload_click"},
+        {"door", "door_creak"},       {"door_open", "door_creak"},  {"door_close", "door_creak"},
+        {"creak", "door_creak"},      {"latch", "door_creak"},
+        {"spell", "spell_cast"},      {"cast", "spell_cast"},       {"magic", "spell_cast"},
+        {"magic_cast", "spell_cast"}, {"fireball", "spell_cast"},   {"heal", "spell_cast"},
+        {"ui", "ui_click"},           {"click", "ui_click"},        {"button", "ui_click"},
+        {"select", "ui_click"},       {"menu_click", "ui_click"},   {"tick", "ui_click"},
+    };
+    for (const AliasEntry &entry : kAliases) {
+        if (token == entry.alias)
+            return entry.canonical;
+    }
+    return {};
+}
+
+void FinalizeSynthClip(const std::vector<float> &buffer, int sampleRate, float targetPeak, PcmClip &out)
+{
+    out = PcmClip{};
+    if (buffer.empty() || sampleRate <= 0)
+        return;
+
+    float peak = 0.0f;
+    for (float s : buffer) {
+        if (std::isfinite(s))
+            peak = (std::max)(peak, std::fabs(s));
+    }
+    // Soft-normalize quiet signals up to targetPeak while preventing clipping on loud ones.
+    const float scale = peak > 1.0e-6f ? (targetPeak / peak) : 0.0f;
+
+    out.sampleRate = sampleRate;
+    out.channels = 1;
+    out.samples.resize(buffer.size());
+    for (size_t i = 0; i < buffer.size(); ++i) {
+        const float v = std::isfinite(buffer[i]) ? buffer[i] * scale : 0.0f;
+        const float clamped = (std::max)(-0.98f, (std::min)(0.98f, v));
+        out.samples[i] = static_cast<int16_t>(clamped * 32767.0f);
+    }
+}
+
+void SynthFootstep(std::vector<float> &buf)
+{
+    constexpr int kSamples = static_cast<int>(kSynthSampleRate * 0.14f);
+    buf.assign(kSamples, 0.0f);
+    XorShift32 rng(0xF00757E1u);
+    float lpNoise = 0.0f;
+    float phase = 0.0f;
+    for (int i = 0; i < kSamples; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(kSynthSampleRate);
+        const float freq = 115.0f * std::exp(-t * 28.0f) + 38.0f;
+        phase += kTwoPi * freq / static_cast<float>(kSynthSampleRate);
+        const float thud = std::sin(phase) * std::exp(-t * 36.0f);
+
+        const float rawNoise = rng.NextSigned();
+        const float alpha = 0.18f + 0.15f * std::exp(-t * 20.0f);
+        lpNoise += alpha * (rawNoise - lpNoise);
+        const float gritEnv = (t < 0.01f ? t / 0.01f : 1.0f) * std::exp(-t * 24.0f);
+        buf[static_cast<size_t>(i)] = thud * 0.85f + lpNoise * gritEnv * 0.55f;
+    }
+}
+
+void SynthBladeSwing(std::vector<float> &buf)
+{
+    constexpr int kSamples = static_cast<int>(kSynthSampleRate * 0.24f);
+    buf.assign(kSamples, 0.0f);
+    XorShift32 rng(0xB1ADE501u);
+    float lp = 0.0f;
+    float bpPrev = 0.0f;
+    for (int i = 0; i < kSamples; ++i) {
+        const float u = static_cast<float>(i) / static_cast<float>(kSamples);
+        const float env = std::pow(std::sin(kPi * u), 1.6f);
+        // Sweep filter cutoff up then down for a crisp whoosh arc.
+        const float cutoff = 0.08f + 0.38f * std::sin(kPi * u);
+        const float n = rng.NextSigned();
+        lp += cutoff * (n - lp);
+        const float hp = n - lp;
+        const float band = (lp * (1.0f - u * 0.5f)) + (hp * 0.35f * env);
+        bpPrev += 0.3f * (band - bpPrev);
+        buf[static_cast<size_t>(i)] = bpPrev * env;
+    }
+}
+
+void SynthHitImpact(std::vector<float> &buf)
+{
+    constexpr int kSamples = static_cast<int>(kSynthSampleRate * 0.22f);
+    buf.assign(kSamples, 0.0f);
+    XorShift32 rng(0x4171A103u);
+    float phase = 0.0f;
+    float lp = 0.0f;
+    for (int i = 0; i < kSamples; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(kSynthSampleRate);
+        const float freq = 180.0f * std::exp(-t * 24.0f) + 46.0f;
+        phase += kTwoPi * freq / static_cast<float>(kSynthSampleRate);
+        const float body = std::sin(phase) * std::exp(-t * 18.0f);
+        const float click = (t < 0.012f ? (1.0f - t / 0.012f) : 0.0f) *
+                            (rng.NextSigned() * 0.8f + std::sin(kTwoPi * 1450.0f * t) * 0.4f);
+        lp += 0.25f * (rng.NextSigned() - lp);
+        const float crunch = lp * std::exp(-t * 32.0f) * 0.55f;
+        buf[static_cast<size_t>(i)] = body * 0.85f + click * 0.7f + crunch;
+    }
+}
+
+void SynthBlasterFire(std::vector<float> &buf)
+{
+    constexpr int kSamples = static_cast<int>(kSynthSampleRate * 0.20f);
+    buf.assign(kSamples, 0.0f);
+    XorShift32 rng(0xB1A57E12u);
+    float phase = 0.0f;
+    float subPhase = 0.0f;
+    for (int i = 0; i < kSamples; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(kSynthSampleRate);
+        const float freq = 1650.0f * std::exp(-t * 22.0f) + 140.0f;
+        phase += kTwoPi * freq / static_cast<float>(kSynthSampleRate);
+        subPhase += kTwoPi * (freq * 0.5f) / static_cast<float>(kSynthSampleRate);
+        const float chirp = (std::sin(phase) * 0.7f + std::sin(subPhase) * 0.3f) * std::exp(-t * 13.0f);
+        const float transient = rng.NextSigned() * std::exp(-t * 110.0f) * 0.65f;
+        const float drive = std::tanh((chirp + transient) * 1.4f);
+        buf[static_cast<size_t>(i)] = drive;
+    }
+}
+
+void SynthReloadClick(std::vector<float> &buf)
+{
+    constexpr int kSamples = static_cast<int>(kSynthSampleRate * 0.26f);
+    buf.assign(kSamples, 0.0f);
+    XorShift32 rng(0xAE10AD05u);
+    auto snapAt = [&](float t, float offset, float baseFreq, float decay) -> float {
+        const float dt = t - offset;
+        if (dt < 0.0f)
+            return 0.0f;
+        const float env = std::exp(-dt * decay);
+        const float metallic = std::sin(kTwoPi * baseFreq * dt) * 0.55f +
+                               std::sin(kTwoPi * (baseFreq * 1.63f) * dt) * 0.35f +
+                               std::sin(kTwoPi * (baseFreq * 2.41f) * dt) * 0.2f;
+        const float burr = rng.NextSigned() * std::exp(-dt * (decay * 1.8f)) * 0.5f;
+        return (metallic + burr) * env;
+    };
+    for (int i = 0; i < kSamples; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(kSynthSampleRate);
+        buf[static_cast<size_t>(i)] = snapAt(t, 0.005f, 1850.0f, 85.0f) * 0.85f +
+                                      snapAt(t, 0.115f, 1320.0f, 68.0f) * 1.0f;
+    }
+}
+
+void SynthDoorCreak(std::vector<float> &buf)
+{
+    constexpr int kSamples = static_cast<int>(kSynthSampleRate * 0.55f);
+    buf.assign(kSamples, 0.0f);
+    XorShift32 rng(0xD00AC3E4u);
+    float phase = 0.0f;
+    float latchPhase = 0.0f;
+    for (int i = 0; i < kSamples; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(kSynthSampleRate);
+        // Modulated stick-slip harmonic groan.
+        const float wobble = 1.0f + 0.14f * std::sin(kTwoPi * 7.5f * t) + 0.05f * std::sin(kTwoPi * 23.0f * t);
+        const float f0 = (165.0f - 42.0f * t) * wobble;
+        phase += kTwoPi * f0 / static_cast<float>(kSynthSampleRate);
+        const float creakEnv =
+            (t < 0.04f ? t / 0.04f : 1.0f) * (t > 0.36f ? (std::max)(0.0f, 1.0f - (t - 0.36f) / 0.16f) : 1.0f);
+        const float grain = 0.65f + 0.35f * std::sin(kTwoPi * 31.0f * t);
+        const float groan = (std::sin(phase) * 0.45f + std::sin(phase * 2.02f) * 0.3f +
+                             std::sin(phase * 3.11f) * 0.2f + rng.NextSigned() * 0.08f) *
+                            creakEnv * grain;
+        // Wooden latch thud near the end.
+        float latch = 0.0f;
+        const float lt = t - 0.44f;
+        if (lt >= 0.0f) {
+            latchPhase += kTwoPi * (140.0f * std::exp(-lt * 30.0f) + 52.0f) / static_cast<float>(kSynthSampleRate);
+            latch = (std::sin(latchPhase) * 0.9f + rng.NextSigned() * 0.35f * std::exp(-lt * 80.0f)) *
+                    std::exp(-lt * 28.0f);
+        }
+        buf[static_cast<size_t>(i)] = groan * 0.72f + latch * 0.85f;
+    }
+}
+
+void SynthSpellCast(std::vector<float> &buf)
+{
+    constexpr int kSamples = static_cast<int>(kSynthSampleRate * 0.60f);
+    buf.assign(kSamples, 0.0f);
+    XorShift32 rng(0x59E11CA5u);
+    static const float kChordHz[4] = {329.63f, 440.0f, 554.37f, 659.25f}; // A major shimmer arpeggio
+    static const float kOnset[4] = {0.00f, 0.06f, 0.12f, 0.18f};
+    float lpAir = 0.0f;
+    for (int i = 0; i < kSamples; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(kSynthSampleRate);
+        float tone = 0.0f;
+        for (int v = 0; v < 4; ++v) {
+            const float dt = t - kOnset[v];
+            if (dt < 0.0f)
+                continue;
+            const float env = (dt < 0.05f ? dt / 0.05f : 1.0f) * std::exp(-dt * 4.8f);
+            const float vib = 1.0f + 0.008f * std::sin(kTwoPi * (5.5f + static_cast<float>(v) * 0.6f) * dt);
+            const float f = kChordHz[v] * vib;
+            tone += (std::sin(kTwoPi * f * dt) * 0.65f + std::sin(kTwoPi * f * 2.0f * dt) * 0.25f) * env;
+        }
+        const float u = static_cast<float>(i) / static_cast<float>(kSamples);
+        const float airEnv = std::pow(std::sin(kPi * u), 1.3f) * std::exp(-u * 1.4f);
+        const float n = rng.NextSigned();
+        lpAir += (0.06f + 0.20f * u) * (n - lpAir);
+        const float air = (n - lpAir) * airEnv * 0.28f;
+        buf[static_cast<size_t>(i)] = tone * 0.35f + air;
+    }
+}
+
+void SynthUiClick(std::vector<float> &buf)
+{
+    constexpr int kSamples = static_cast<int>(kSynthSampleRate * 0.045f);
+    buf.assign(kSamples, 0.0f);
+    for (int i = 0; i < kSamples; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(kSynthSampleRate);
+        const float attack = t < 0.002f ? t / 0.002f : 1.0f;
+        const float env = attack * std::exp(-t * 145.0f);
+        buf[static_cast<size_t>(i)] =
+            (std::sin(kTwoPi * 2100.0f * t) * 0.72f + std::sin(kTwoPi * 4200.0f * t) * 0.28f) * env;
+    }
 }
 
 
@@ -404,6 +726,18 @@ bool DecodeAudioMemory(const uint8_t *data, size_t size, PcmClip &out, std::stri
     error.clear();
     if (data == nullptr || size < 4)
         return SetError(&error, "empty or truncated audio data");
+    if (IsFuzData(data, size)) {
+        std::vector<uint8_t> audioBytes;
+        std::vector<uint8_t> lipBytes;
+        if (!ExtractFuzPayload(data, size, audioBytes, lipBytes, error))
+            return false;
+        // Guard against pathological nested FUZE payloads.
+        if (IsFuzData(audioBytes.data(), audioBytes.size()))
+            return SetError(&error, "nested FUZE container is not allowed");
+        return DecodeAudioMemory(audioBytes.data(), audioBytes.size(), out, error);
+    }
+    if (IsXwmData(data, size))
+        return DecodeXwm(data, size, out, error);
     if (size >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WAVE", 4) == 0)
         return DecodeWav(data, size, out, error);
     if (std::memcmp(data, "OggS", 4) == 0)
@@ -411,7 +745,7 @@ bool DecodeAudioMemory(const uint8_t *data, size_t size, PcmClip &out, std::stri
     if ((size >= 3 && std::memcmp(data, "ID3", 3) == 0) ||
         (data[0] == 0xff && (data[1] & 0xe0) == 0xe0))
         return DecodeMp3(data, size, out, error);
-    return SetError(&error, "unsupported audio format (expected WAV RIFF/WAVE, OggS or MP3)");
+    return SetError(&error, "unsupported audio format (expected WAV RIFF/WAVE, XWMA, FUZE, OggS or MP3)");
 }
 
 bool LoadAudioFile(const std::string &path, PcmClip &out, std::string &error)
@@ -486,6 +820,34 @@ struct AudioEngine::Impl {
         if (!hasDevice || !voice.active || voice.source == 0)
             return;
         al.alSourcef(voice.source, AL_GAIN, voice.volume * masterVolume);
+    }
+
+    SoundHandle RegisterClip(PcmClip clip, std::string *error)
+    {
+        ALuint buffer = 0;
+        if (hasDevice) {
+            al.alGetError();
+            al.alGenBuffers(1, &buffer);
+            if (buffer == 0 || al.alGetError() != AL_NO_ERROR)
+                return SetError(error, "OpenAL alGenBuffers failed"), 0;
+            const ALenum format = clip.channels == 1 ? AL_FORMAT_MONO16 : AL_FORMAT_STEREO16;
+            const size_t byteCount = clip.samples.size() * sizeof(int16_t);
+            if (byteCount > size_t(std::numeric_limits<ALsizei>::max())) {
+                al.alDeleteBuffers(1, &buffer);
+                return SetError(error, "decoded audio is too large for OpenAL"), 0;
+            }
+            al.alBufferData(buffer, format, clip.samples.data(), static_cast<ALsizei>(byteCount),
+                            clip.sampleRate);
+            if (al.alGetError() != AL_NO_ERROR) {
+                al.alDeleteBuffers(1, &buffer);
+                return SetError(error, "OpenAL alBufferData failed"), 0;
+            }
+        }
+        Sound sound;
+        sound.clip = std::move(clip);
+        sound.buffer = buffer;
+        sounds.push_back(std::move(sound));
+        return static_cast<SoundHandle>(sounds.size());
     }
 };
 
@@ -624,29 +986,7 @@ AudioEngine::SoundHandle AudioEngine::LoadSoundFromMemory(const std::vector<uint
     std::string decodeError;
     if (!DecodeAudioMemory(bytes.data(), bytes.size(), clip, decodeError))
         return SetError(error, decodeError), 0;
-    ALuint buffer = 0;
-    if (mImpl->hasDevice) {
-        mImpl->al.alGetError();
-        mImpl->al.alGenBuffers(1, &buffer);
-        if (buffer == 0 || mImpl->al.alGetError() != AL_NO_ERROR)
-            return SetError(error, "OpenAL alGenBuffers failed"), 0;
-        const ALenum format = clip.channels == 1 ? AL_FORMAT_MONO16 : AL_FORMAT_STEREO16;
-        const size_t byteCount = clip.samples.size() * sizeof(int16_t);
-        if (byteCount > size_t(std::numeric_limits<ALsizei>::max())) {
-            mImpl->al.alDeleteBuffers(1, &buffer);
-            return SetError(error, "decoded audio is too large for OpenAL"), 0;
-        }
-        mImpl->al.alBufferData(buffer, format, clip.samples.data(), static_cast<ALsizei>(byteCount), clip.sampleRate);
-        if (mImpl->al.alGetError() != AL_NO_ERROR) {
-            mImpl->al.alDeleteBuffers(1, &buffer);
-            return SetError(error, "OpenAL alBufferData failed"), 0;
-        }
-    }
-    Impl::Sound sound;
-    sound.clip = std::move(clip);
-    sound.buffer = buffer;
-    mImpl->sounds.push_back(std::move(sound));
-    return static_cast<SoundHandle>(mImpl->sounds.size());
+    return mImpl->RegisterClip(std::move(clip), error);
 }
 
 AudioEngine::SoundHandle AudioEngine::LoadSoundFile(const std::string &path, std::string *error)
@@ -838,22 +1178,44 @@ bool AudioEngine::TriggerSfx(const std::string &basePath, Vec3 position, float v
             break;
         }
     }
-    if (found.empty()) {
-        ++mImpl->sfxMissing;
-        return false;
-    }
     SoundHandle handle = 0;
-    const auto cacheIt = mImpl->sfxCache.find(found);
-    if (cacheIt != mImpl->sfxCache.end()) {
-        handle = cacheIt->second;
-    } else {
-        std::string error;
-        handle = LoadSoundFile(found, &error);
-        if (handle == 0) {
+    if (found.empty()) {
+        const std::string builtinId = CanonicalBuiltinSfxId(basePath);
+        if (builtinId.empty()) {
             ++mImpl->sfxMissing;
             return false;
         }
-        mImpl->sfxCache[found] = handle;
+        const std::string cacheKey = "builtin:" + builtinId;
+        const auto cacheIt = mImpl->sfxCache.find(cacheKey);
+        if (cacheIt != mImpl->sfxCache.end()) {
+            handle = cacheIt->second;
+        } else {
+            PcmClip clip;
+            std::string error;
+            if (!SynthesizeBuiltinSfx(builtinId, clip)) {
+                ++mImpl->sfxMissing;
+                return false;
+            }
+            handle = mImpl->RegisterClip(std::move(clip), &error);
+            if (handle == 0) {
+                ++mImpl->sfxMissing;
+                return false;
+            }
+            mImpl->sfxCache[cacheKey] = handle;
+        }
+    } else {
+        const auto cacheIt = mImpl->sfxCache.find(found);
+        if (cacheIt != mImpl->sfxCache.end()) {
+            handle = cacheIt->second;
+        } else {
+            std::string error;
+            handle = LoadSoundFile(found, &error);
+            if (handle == 0) {
+                ++mImpl->sfxMissing;
+                return false;
+            }
+            mImpl->sfxCache[found] = handle;
+        }
     }
     const AudioEngine::VoiceHandle played = Play(handle, position, volume, false, relative);
     if (played == 0) {
@@ -918,6 +1280,55 @@ float AudioEngine::VoiceLoudness() const
         loudest = std::max(loudest, ComputeClipLoudness(clip, t));
     }
     return std::clamp(loudest, 0.0f, 1.0f);
+}
+
+std::vector<std::string> BuiltinSfxIds()
+{
+    return {
+        "footstep",     "blade_swing", "hit_impact", "blaster_fire",
+        "reload_click", "door_creak",  "spell_cast", "ui_click",
+    };
+}
+
+bool SynthesizeBuiltinSfx(const std::string &id, PcmClip &out)
+{
+    out = PcmClip{};
+    const std::string canonical = CanonicalBuiltinSfxId(id);
+    if (canonical.empty())
+        return false;
+
+    std::vector<float> buf;
+    float targetPeak = 0.85f;
+    if (canonical == "footstep") {
+        SynthFootstep(buf);
+        targetPeak = 0.72f;
+    } else if (canonical == "blade_swing") {
+        SynthBladeSwing(buf);
+        targetPeak = 0.78f;
+    } else if (canonical == "hit_impact") {
+        SynthHitImpact(buf);
+        targetPeak = 0.88f;
+    } else if (canonical == "blaster_fire") {
+        SynthBlasterFire(buf);
+        targetPeak = 0.85f;
+    } else if (canonical == "reload_click") {
+        SynthReloadClick(buf);
+        targetPeak = 0.80f;
+    } else if (canonical == "door_creak") {
+        SynthDoorCreak(buf);
+        targetPeak = 0.75f;
+    } else if (canonical == "spell_cast") {
+        SynthSpellCast(buf);
+        targetPeak = 0.82f;
+    } else if (canonical == "ui_click") {
+        SynthUiClick(buf);
+        targetPeak = 0.65f;
+    } else {
+        return false;
+    }
+
+    FinalizeSynthClip(buf, kSynthSampleRate, targetPeak, out);
+    return !out.samples.empty();
 }
 
 int AudioEngine::SfxTriggerCount() const { return mImpl->sfxTriggers; }

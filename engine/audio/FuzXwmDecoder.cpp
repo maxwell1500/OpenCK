@@ -1,0 +1,944 @@
+#include "audio/FuzXwmDecoder.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <objbase.h>
+#include <objidl.h>
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mfobjects.h>
+#include <mfreadwrite.h>
+#include <mftransform.h>
+#endif
+
+namespace openck {
+namespace {
+
+bool SetError(std::string *error, const std::string &message)
+{
+    if (error != nullptr)
+        *error = message;
+    return false;
+}
+
+uint16_t LeU16(const uint8_t *p)
+{
+    return static_cast<uint16_t>(p[0]) | static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8);
+}
+
+uint32_t LeU32(const uint8_t *p)
+{
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+struct XwmaInfo {
+    const uint8_t *fmtData = nullptr;
+    size_t fmtSize = 0;
+    const uint8_t *audioData = nullptr;
+    size_t audioSize = 0;
+    const uint8_t *dpdsData = nullptr;
+    size_t dpdsSize = 0;
+    uint16_t formatTag = 0;
+    uint16_t channels = 0;
+    uint32_t sampleRate = 0;
+    uint32_t avgBytesPerSec = 0;
+    uint16_t blockAlign = 0;
+    uint16_t bitsPerSample = 0;
+};
+
+bool ParseXwmaContainer(const uint8_t *data, size_t size, XwmaInfo &info, std::string &error)
+{
+    info = XwmaInfo{};
+    if (!IsXwmData(data, size))
+        return SetError(&error, "not a RIFF/XWMA stream");
+
+    size_t pos = 12;
+    while (pos + 8 <= size) {
+        const uint8_t *tag = data + pos;
+        const uint32_t chunkSize = LeU32(data + pos + 4);
+        const size_t chunkData = pos + 8;
+        if (chunkSize > size - chunkData)
+            return SetError(&error, "truncated XWMA chunk");
+
+        if (std::memcmp(tag, "fmt ", 4) == 0) {
+            info.fmtData = data + chunkData;
+            info.fmtSize = chunkSize;
+        } else if (std::memcmp(tag, "data", 4) == 0) {
+            info.audioData = data + chunkData;
+            info.audioSize = chunkSize;
+        } else if (std::memcmp(tag, "dpds", 4) == 0) {
+            info.dpdsData = data + chunkData;
+            info.dpdsSize = chunkSize;
+        }
+
+        const size_t paddedSize = static_cast<size_t>(chunkSize) + (chunkSize & 1u);
+        if (paddedSize > size - chunkData)
+            break;
+        pos = chunkData + paddedSize;
+    }
+
+    if (info.fmtData == nullptr || info.fmtSize < 16)
+        return SetError(&error, "XWMA is missing a valid fmt chunk");
+    if (info.audioData == nullptr || info.audioSize == 0)
+        return SetError(&error, "XWMA has no audio data chunk");
+
+    info.formatTag = LeU16(info.fmtData);
+    info.channels = LeU16(info.fmtData + 2);
+    info.sampleRate = LeU32(info.fmtData + 4);
+    info.avgBytesPerSec = LeU32(info.fmtData + 8);
+    info.blockAlign = LeU16(info.fmtData + 12);
+    info.bitsPerSample = LeU16(info.fmtData + 14);
+
+    if (info.formatTag != 0x0161u && info.formatTag != 0x0162u)
+        return SetError(&error, "unsupported XWMA format tag " + std::to_string(info.formatTag) +
+                                    " (expected 0x0161 WMAv2 or 0x0162 WMA Pro)");
+    if (info.channels < 1 || info.channels > 2)
+        return SetError(&error, "unsupported XWMA channel count " + std::to_string(info.channels));
+    if (info.sampleRate < 8000 || info.sampleRate > 192000)
+        return SetError(&error, "XWMA sample rate out of range: " + std::to_string(info.sampleRate));
+    if (info.blockAlign == 0)
+        return SetError(&error, "XWMA blockAlign is zero");
+
+    return true;
+}
+
+#if defined(_WIN32)
+
+// Inline GUID definitions avoid any static link dependency on mfuuid.lib / uuid.lib.
+bool GuidEquals(const GUID &a, const GUID &b) { return std::memcmp(&a, &b, sizeof(GUID)) == 0; }
+
+constexpr GUID kIidIUnknown = {
+    0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+constexpr GUID kIidISequentialStream = {
+    0x0C733A30, 0x2A1C, 0x11CE, {0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D}};
+constexpr GUID kIidIStream = {
+    0x0000000C, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+constexpr GUID kIidIMFTransform = {
+    0xBF94C121, 0x5B05, 0x4E6F, {0x80, 0x00, 0xBA, 0x59, 0x89, 0x61, 0x41, 0x4D}};
+constexpr GUID kClsidCWMADecMediaObject = {
+    0x2EEB4ADF, 0x4578, 0x4D10, {0xBC, 0xA7, 0xBB, 0x95, 0x5F, 0x56, 0x32, 0x0A}};
+
+constexpr GUID kMfMtMajorType = {
+    0x48EBA18E, 0xF8C9, 0x4687, {0xBF, 0x11, 0x0A, 0x74, 0xC9, 0xF9, 0x6A, 0x8F}};
+constexpr GUID kMfMtSubtype = {
+    0xF7E34C9A, 0x42E8, 0x4714, {0xB7, 0x4B, 0xCB, 0x29, 0xD7, 0x2C, 0x35, 0xE5}};
+constexpr GUID kMfMtAudioNumChannels = {
+    0x37E48BF5, 0x645E, 0x4C5B, {0x89, 0xDE, 0xAD, 0xA9, 0xE2, 0x9B, 0x69, 0x6A}};
+constexpr GUID kMfMtAudioSamplesPerSecond = {
+    0x5FAEEAE7, 0x0290, 0x4C31, {0x9E, 0x8A, 0xC5, 0x34, 0xF6, 0x8D, 0x9D, 0xBA}};
+constexpr GUID kMfMtAudioAvgBytesPerSecond = {
+    0x1AAB75C8, 0xCFEF, 0x451C, {0xAB, 0x95, 0xAC, 0x03, 0x4B, 0x8E, 0x17, 0x31}};
+constexpr GUID kMfMtAudioBlockAlignment = {
+    0x322DE230, 0x9EEB, 0x43BD, {0xAB, 0x7A, 0xFF, 0x41, 0x22, 0x51, 0x54, 0x1D}};
+constexpr GUID kMfMtAudioBitsPerSample = {
+    0xF2DEB57F, 0x40FA, 0x4764, {0xAA, 0x33, 0xED, 0x4F, 0x2D, 0x1F, 0xF6, 0x69}};
+constexpr GUID kMfMtUserData = {
+    0xB6BC765F, 0x4C3B, 0x40A4, {0xBD, 0x51, 0x25, 0x35, 0xB6, 0x6F, 0xE0, 0x9D}};
+
+constexpr GUID kMfMediaTypeAudio = {
+    0x73647561, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+constexpr GUID kMfAudioFormatPcm = {
+    0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+constexpr GUID kMfAudioFormatWmaV8 = {
+    0x00000161, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+constexpr GUID kMfAudioFormatWmaV9 = {
+    0x00000162, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+
+// Minimal RAII COM pointer (avoids WRL header dependency).
+template <typename T>
+class ComRef {
+public:
+    ComRef() = default;
+    explicit ComRef(T *ptr) : mPtr(ptr) {}
+    ~ComRef() { Reset(); }
+    ComRef(const ComRef &) = delete;
+    ComRef &operator=(const ComRef &) = delete;
+
+    T *Get() const { return mPtr; }
+    T **Put()
+    {
+        Reset();
+        return &mPtr;
+    }
+    T *operator->() const { return mPtr; }
+    explicit operator bool() const { return mPtr != nullptr; }
+
+    void Reset(T *next = nullptr)
+    {
+        if (mPtr != nullptr)
+            mPtr->Release();
+        mPtr = next;
+    }
+
+private:
+    T *mPtr = nullptr;
+};
+
+// Minimal zero-dependency read-only IStream over an in-memory buffer.
+class MemoryReadStream final : public IStream {
+public:
+    MemoryReadStream(const uint8_t *data, size_t size, uint64_t initialPos = 0)
+        : mRefCount(1), mData(data), mSize(static_cast<uint64_t>(size)), mPos(initialPos)
+    {
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObject) override
+    {
+        if (ppvObject == nullptr)
+            return E_POINTER;
+        *ppvObject = nullptr;
+        if (GuidEquals(riid, kIidIUnknown) || GuidEquals(riid, kIidISequentialStream) ||
+            GuidEquals(riid, kIidIStream)) {
+            *ppvObject = static_cast<IStream *>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override
+    {
+        return static_cast<ULONG>(InterlockedIncrement(&mRefCount));
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const LONG remaining = InterlockedDecrement(&mRefCount);
+        if (remaining == 0)
+            delete this;
+        return static_cast<ULONG>(remaining);
+    }
+
+    HRESULT STDMETHODCALLTYPE Read(void *pv, ULONG cb, ULONG *pcbRead) override
+    {
+        if (pv == nullptr)
+            return E_POINTER;
+        if (pcbRead != nullptr)
+            *pcbRead = 0;
+        if (cb == 0)
+            return S_OK;
+        if (mPos >= mSize)
+            return S_FALSE;
+        const uint64_t remaining = mSize - mPos;
+        const ULONG toRead = static_cast<ULONG>((std::min)(static_cast<uint64_t>(cb), remaining));
+        std::memcpy(pv, mData + static_cast<size_t>(mPos), static_cast<size_t>(toRead));
+        mPos += toRead;
+        if (pcbRead != nullptr)
+            *pcbRead = toRead;
+        return toRead == cb ? S_OK : S_FALSE;
+    }
+
+    HRESULT STDMETHODCALLTYPE Write(const void *, ULONG, ULONG *pcbWritten) override
+    {
+        if (pcbWritten != nullptr)
+            *pcbWritten = 0;
+        return STG_E_ACCESSDENIED;
+    }
+
+    HRESULT STDMETHODCALLTYPE Seek(LARGE_INTEGER dlibMove, DWORD dwOrigin,
+                                   ULARGE_INTEGER *plibNewPosition) override
+    {
+        int64_t base = 0;
+        switch (dwOrigin) {
+        case STREAM_SEEK_SET:
+            base = 0;
+            break;
+        case STREAM_SEEK_CUR:
+            base = static_cast<int64_t>(mPos);
+            break;
+        case STREAM_SEEK_END:
+            base = static_cast<int64_t>(mSize);
+            break;
+        default:
+            return STG_E_INVALIDFUNCTION;
+        }
+        const int64_t delta = static_cast<int64_t>(dlibMove.QuadPart);
+        if (delta < 0 && base < -delta)
+            return STG_E_INVALIDFUNCTION;
+        if (delta > 0 && base > (std::numeric_limits<int64_t>::max)() - delta)
+            return STG_E_INVALIDFUNCTION;
+        mPos = static_cast<uint64_t>(base + delta);
+        if (plibNewPosition != nullptr)
+            plibNewPosition->QuadPart = mPos;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetSize(ULARGE_INTEGER) override { return E_NOTIMPL; }
+
+    HRESULT STDMETHODCALLTYPE CopyTo(IStream *pstm, ULARGE_INTEGER cb, ULARGE_INTEGER *pcbRead,
+                                     ULARGE_INTEGER *pcbWritten) override
+    {
+        if (pstm == nullptr)
+            return E_POINTER;
+        const uint64_t remaining = mPos < mSize ? mSize - mPos : 0;
+        const uint64_t toCopy = (std::min)(static_cast<uint64_t>(cb.QuadPart), remaining);
+        uint64_t totalRead = 0;
+        uint64_t totalWritten = 0;
+        while (totalRead < toCopy) {
+            const ULONG chunk =
+                static_cast<ULONG>((std::min)(toCopy - totalRead, uint64_t(65536)));
+            ULONG written = 0;
+            const HRESULT hr = pstm->Write(mData + static_cast<size_t>(mPos), chunk, &written);
+            totalRead += chunk;
+            totalWritten += written;
+            mPos += chunk;
+            if (FAILED(hr)) {
+                if (pcbRead != nullptr)
+                    pcbRead->QuadPart = totalRead;
+                if (pcbWritten != nullptr)
+                    pcbWritten->QuadPart = totalWritten;
+                return hr;
+            }
+        }
+        if (pcbRead != nullptr)
+            pcbRead->QuadPart = totalRead;
+        if (pcbWritten != nullptr)
+            pcbWritten->QuadPart = totalWritten;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Commit(DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE Revert() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE LockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override
+    {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE UnlockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override
+    {
+        return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE Stat(STATSTG *pstatstg, DWORD) override
+    {
+        if (pstatstg == nullptr)
+            return E_POINTER;
+        std::memset(pstatstg, 0, sizeof(STATSTG));
+        pstatstg->type = STGTY_STREAM;
+        pstatstg->cbSize.QuadPart = mSize;
+        pstatstg->grfMode = STGM_READ;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Clone(IStream **ppstm) override
+    {
+        if (ppstm == nullptr)
+            return E_POINTER;
+        *ppstm = new MemoryReadStream(mData, static_cast<size_t>(mSize), mPos);
+        return S_OK;
+    }
+
+private:
+    LONG mRefCount;
+    const uint8_t *mData;
+    uint64_t mSize;
+    uint64_t mPos;
+};
+
+struct MfDynamicApi {
+    HMODULE ole32 = nullptr;
+    HMODULE mfplat = nullptr;
+    HMODULE mfreadwrite = nullptr;
+
+    HRESULT(WINAPI *coInitializeEx)(LPVOID, DWORD) = nullptr;
+    void(WINAPI *coUninitialize)(void) = nullptr;
+    HRESULT(WINAPI *coCreateInstance)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID *) = nullptr;
+
+    HRESULT(STDAPICALLTYPE *mfStartup)(ULONG, DWORD) = nullptr;
+    HRESULT(STDAPICALLTYPE *mfShutdown)(void) = nullptr;
+    HRESULT(STDAPICALLTYPE *mfCreateMediaType)(IMFMediaType **) = nullptr;
+    HRESULT(STDAPICALLTYPE *mfCreateSample)(IMFSample **) = nullptr;
+    HRESULT(STDAPICALLTYPE *mfCreateMemoryBuffer)(DWORD, IMFMediaBuffer **) = nullptr;
+    HRESULT(STDAPICALLTYPE *mfCreateMFByteStreamOnStream)(IStream *, IMFByteStream **) = nullptr;
+    HRESULT(STDAPICALLTYPE *mfCreateSourceReaderFromByteStream)(IMFByteStream *, IMFAttributes *,
+                                                                IMFSourceReader **) = nullptr;
+
+    bool Load(std::string &error)
+    {
+        Unload();
+        ole32 = LoadLibraryA("ole32.dll");
+        mfplat = LoadLibraryA("mfplat.dll");
+        mfreadwrite = LoadLibraryA("mfreadwrite.dll");
+        if (ole32 == nullptr || mfplat == nullptr || mfreadwrite == nullptr) {
+            error = "Media Foundation DLLs unavailable (ole32.dll, mfplat.dll, mfreadwrite.dll)";
+            Unload();
+            return false;
+        }
+#define LOAD_PROC(mod, field, sym)                                                                 \
+    field = reinterpret_cast<decltype(field)>(GetProcAddress(mod, sym));                           \
+    if (field == nullptr) {                                                                        \
+        error = std::string("Media Foundation missing export ") + sym;                             \
+        Unload();                                                                                  \
+        return false;                                                                              \
+    }
+        LOAD_PROC(ole32, coInitializeEx, "CoInitializeEx");
+        LOAD_PROC(ole32, coUninitialize, "CoUninitialize");
+        LOAD_PROC(ole32, coCreateInstance, "CoCreateInstance");
+        LOAD_PROC(mfplat, mfStartup, "MFStartup");
+        LOAD_PROC(mfplat, mfShutdown, "MFShutdown");
+        LOAD_PROC(mfplat, mfCreateMediaType, "MFCreateMediaType");
+        LOAD_PROC(mfplat, mfCreateSample, "MFCreateSample");
+        LOAD_PROC(mfplat, mfCreateMemoryBuffer, "MFCreateMemoryBuffer");
+        LOAD_PROC(mfplat, mfCreateMFByteStreamOnStream, "MFCreateMFByteStreamOnStream");
+        LOAD_PROC(mfreadwrite, mfCreateSourceReaderFromByteStream,
+                  "MFCreateSourceReaderFromByteStream");
+#undef LOAD_PROC
+        return true;
+    }
+
+    void Unload()
+    {
+        if (mfreadwrite != nullptr) {
+            FreeLibrary(mfreadwrite);
+            mfreadwrite = nullptr;
+        }
+        if (mfplat != nullptr) {
+            FreeLibrary(mfplat);
+            mfplat = nullptr;
+        }
+        if (ole32 != nullptr) {
+            FreeLibrary(ole32);
+            ole32 = nullptr;
+        }
+        coInitializeEx = nullptr;
+        coUninitialize = nullptr;
+        coCreateInstance = nullptr;
+        mfStartup = nullptr;
+        mfShutdown = nullptr;
+        mfCreateMediaType = nullptr;
+        mfCreateSample = nullptr;
+        mfCreateMemoryBuffer = nullptr;
+        mfCreateMFByteStreamOnStream = nullptr;
+        mfCreateSourceReaderFromByteStream = nullptr;
+    }
+
+    ~MfDynamicApi() { Unload(); }
+};
+
+void AppendPcm16Bytes(const uint8_t *bytes, DWORD len, std::vector<int16_t> &outSamples)
+{
+    const size_t sampleCount = static_cast<size_t>(len) / sizeof(int16_t);
+    if (sampleCount == 0)
+        return;
+    const size_t oldSize = outSamples.size();
+    outSamples.resize(oldSize + sampleCount);
+    std::memcpy(outSamples.data() + oldSize, bytes, sampleCount * sizeof(int16_t));
+}
+
+std::string HexHr(HRESULT hr)
+{
+    static const char kDigits[] = "0123456789abcdef";
+    const uint32_t v = static_cast<uint32_t>(hr);
+    std::string out = "0x00000000";
+    for (int i = 0; i < 8; ++i)
+        out[static_cast<size_t>(9 - i)] = kDigits[(v >> (i * 4)) & 0xFu];
+    return out;
+}
+
+bool TryDecodeViaSourceReader(const MfDynamicApi &api, const uint8_t *data, size_t size,
+                              PcmClip &out, std::string &error)
+{
+    ComRef<IStream> memStream(new MemoryReadStream(data, size));
+    ComRef<IMFByteStream> byteStream;
+    HRESULT hr = api.mfCreateMFByteStreamOnStream(memStream.Get(), byteStream.Put());
+    if (FAILED(hr) || !byteStream) {
+        error = "MFCreateMFByteStreamOnStream failed: " + HexHr(hr);
+        return false;
+    }
+
+    ComRef<IMFSourceReader> reader;
+    hr = api.mfCreateSourceReaderFromByteStream(byteStream.Get(), nullptr, reader.Put());
+    if (FAILED(hr) || !reader) {
+        error = "MFCreateSourceReaderFromByteStream failed: " + HexHr(hr);
+        return false;
+    }
+
+    reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+    hr = reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), TRUE);
+    if (FAILED(hr)) {
+        error = "SourceReader SetStreamSelection failed: " + HexHr(hr);
+        return false;
+    }
+
+    ComRef<IMFMediaType> requestedType;
+    hr = api.mfCreateMediaType(requestedType.Put());
+    if (SUCCEEDED(hr))
+        hr = requestedType->SetGUID(kMfMtMajorType, kMfMediaTypeAudio);
+    if (SUCCEEDED(hr))
+        hr = requestedType->SetGUID(kMfMtSubtype, kMfAudioFormatPcm);
+    if (SUCCEEDED(hr))
+        hr = requestedType->SetUINT32(kMfMtAudioBitsPerSample, 16);
+    if (SUCCEEDED(hr))
+        hr = reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM),
+                                         nullptr, requestedType.Get());
+    if (FAILED(hr)) {
+        error = "SourceReader SetCurrentMediaType(PCM16) failed: " + HexHr(hr);
+        return false;
+    }
+
+    ComRef<IMFMediaType> actualType;
+    hr = reader->GetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM),
+                                     actualType.Put());
+    if (FAILED(hr) || !actualType) {
+        error = "SourceReader GetCurrentMediaType failed: " + HexHr(hr);
+        return false;
+    }
+
+    UINT32 sampleRate = 0;
+    UINT32 channels = 0;
+    UINT32 bits = 0;
+    actualType->GetUINT32(kMfMtAudioSamplesPerSecond, &sampleRate);
+    actualType->GetUINT32(kMfMtAudioNumChannels, &channels);
+    actualType->GetUINT32(kMfMtAudioBitsPerSample, &bits);
+    if (sampleRate == 0 || channels == 0 || bits != 16) {
+        error = "SourceReader returned unsupported PCM format";
+        return false;
+    }
+
+    std::vector<int16_t> samples;
+    for (;;) {
+        DWORD flags = 0;
+        ComRef<IMFSample> sample;
+        hr = reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr,
+                                &flags, nullptr, sample.Put());
+        if (FAILED(hr)) {
+            error = "SourceReader ReadSample failed: " + HexHr(hr);
+            return false;
+        }
+        if ((flags & MF_SOURCE_READERF_ERROR) != 0) {
+            error = "SourceReader reported stream error";
+            return false;
+        }
+        if (sample) {
+            ComRef<IMFMediaBuffer> buffer;
+            hr = sample->ConvertToContiguousBuffer(buffer.Put());
+            if (SUCCEEDED(hr) && buffer) {
+                BYTE *raw = nullptr;
+                DWORD rawLen = 0;
+                if (SUCCEEDED(buffer->Lock(&raw, nullptr, &rawLen)) && raw != nullptr) {
+                    AppendPcm16Bytes(raw, rawLen, samples);
+                    buffer->Unlock();
+                }
+            }
+        }
+        if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0)
+            break;
+    }
+
+    if (samples.empty()) {
+        error = "SourceReader produced no PCM samples";
+        return false;
+    }
+
+    out.sampleRate = static_cast<int>(sampleRate);
+    out.channels = static_cast<int>(channels);
+    out.samples = std::move(samples);
+    return true;
+}
+
+bool SelectPcm16OutputType(const MfDynamicApi &api, IMFTransform *decoder, const XwmaInfo &info,
+                           UINT32 &outRate, UINT32 &outChannels, std::string &error)
+{
+    ComRef<IMFMediaType> chosen;
+    for (DWORD idx = 0; idx < 64; ++idx) {
+        ComRef<IMFMediaType> candidate;
+        const HRESULT hr = decoder->GetOutputAvailableType(0, idx, candidate.Put());
+        if (FAILED(hr))
+            break;
+        GUID subtype{};
+        UINT32 bits = 0;
+        if (SUCCEEDED(candidate->GetGUID(kMfMtSubtype, &subtype)) &&
+            GuidEquals(subtype, kMfAudioFormatPcm) &&
+            SUCCEEDED(candidate->GetUINT32(kMfMtAudioBitsPerSample, &bits)) && bits == 16) {
+            chosen.Reset(candidate.Get());
+            chosen->AddRef();
+            break;
+        }
+    }
+    if (!chosen) {
+        HRESULT hr = api.mfCreateMediaType(chosen.Put());
+        if (SUCCEEDED(hr))
+            hr = chosen->SetGUID(kMfMtMajorType, kMfMediaTypeAudio);
+        if (SUCCEEDED(hr))
+            hr = chosen->SetGUID(kMfMtSubtype, kMfAudioFormatPcm);
+        if (SUCCEEDED(hr))
+            hr = chosen->SetUINT32(kMfMtAudioBitsPerSample, 16);
+        if (SUCCEEDED(hr))
+            hr = chosen->SetUINT32(kMfMtAudioNumChannels, info.channels);
+        if (SUCCEEDED(hr))
+            hr = chosen->SetUINT32(kMfMtAudioSamplesPerSecond, info.sampleRate);
+        if (FAILED(hr)) {
+            error = "MFT failed to build PCM16 output type: " + HexHr(hr);
+            return false;
+        }
+    }
+
+    const HRESULT hr = decoder->SetOutputType(0, chosen.Get(), 0);
+    if (FAILED(hr)) {
+        error = "MFT SetOutputType(PCM16) failed: " + HexHr(hr);
+        return false;
+    }
+
+    outRate = info.sampleRate;
+    outChannels = info.channels;
+    chosen->GetUINT32(kMfMtAudioSamplesPerSecond, &outRate);
+    chosen->GetUINT32(kMfMtAudioNumChannels, &outChannels);
+    if (outRate == 0)
+        outRate = info.sampleRate;
+    if (outChannels == 0)
+        outChannels = info.channels;
+    return true;
+}
+
+bool TryDecodeViaWmaMft(const MfDynamicApi &api, const XwmaInfo &info, PcmClip &out,
+                        std::string &error)
+{
+    ComRef<IMFTransform> decoder;
+    HRESULT hr = api.coCreateInstance(kClsidCWMADecMediaObject, nullptr, CLSCTX_INPROC_SERVER,
+                                      kIidIMFTransform, reinterpret_cast<void **>(decoder.Put()));
+    if (FAILED(hr) || !decoder) {
+        error = "CoCreateInstance(CWMADecMediaObject) failed: " + HexHr(hr);
+        return false;
+    }
+
+    const GUID &wmaSubtype =
+        (info.formatTag == 0x0162u) ? kMfAudioFormatWmaV9 : kMfAudioFormatWmaV8;
+
+    // Build candidate MF_MT_USER_DATA blobs:
+    // 1) Embedded extra bytes after WAVEFORMATEX if present in fmt chunk.
+    // 2) Standard 6-byte WMAv2 private data synthesized for headerless xWMA.
+    // 3) 10-byte WMAv2 private data (extra zeroed super-block align field).
+    // 4) Full WAVEFORMATEX + 6-byte private data (legacy DMO fallback).
+    std::vector<std::vector<uint8_t>> userDataCandidates;
+    if (info.fmtSize > 18) {
+        const uint16_t cbSize = LeU16(info.fmtData + 16);
+        if (cbSize > 0 && static_cast<size_t>(18) + cbSize <= info.fmtSize) {
+            userDataCandidates.emplace_back(info.fmtData + 18, info.fmtData + 18 + cbSize);
+        }
+    }
+    static const uint8_t kWmaV2Blob6[6] = {0x00, 0x00, 0x00, 0x00, 0x1F, 0x00};
+    static const uint8_t kWmaV2Blob10[10] = {0x00, 0x00, 0x00, 0x00, 0x1F,
+                                             0x00, 0x00, 0x00, 0x00, 0x00};
+    userDataCandidates.emplace_back(kWmaV2Blob6, kWmaV2Blob6 + sizeof(kWmaV2Blob6));
+    userDataCandidates.emplace_back(kWmaV2Blob10, kWmaV2Blob10 + sizeof(kWmaV2Blob10));
+    {
+        std::vector<uint8_t> wfxBlob(info.fmtData, info.fmtData + info.fmtSize);
+        if (wfxBlob.size() < 18)
+            wfxBlob.resize(18, 0);
+        wfxBlob[16] = static_cast<uint8_t>(sizeof(kWmaV2Blob6));
+        wfxBlob[17] = 0;
+        wfxBlob.insert(wfxBlob.end(), kWmaV2Blob6, kWmaV2Blob6 + sizeof(kWmaV2Blob6));
+        userDataCandidates.push_back(std::move(wfxBlob));
+    }
+
+    bool inputAccepted = false;
+    HRESULT lastInputHr = E_FAIL;
+    for (const std::vector<uint8_t> &userData : userDataCandidates) {
+        ComRef<IMFMediaType> inputType;
+        hr = api.mfCreateMediaType(inputType.Put());
+        if (SUCCEEDED(hr))
+            hr = inputType->SetGUID(kMfMtMajorType, kMfMediaTypeAudio);
+        if (SUCCEEDED(hr))
+            hr = inputType->SetGUID(kMfMtSubtype, wmaSubtype);
+        if (SUCCEEDED(hr))
+            hr = inputType->SetUINT32(kMfMtAudioNumChannels, info.channels);
+        if (SUCCEEDED(hr))
+            hr = inputType->SetUINT32(kMfMtAudioSamplesPerSecond, info.sampleRate);
+        if (SUCCEEDED(hr))
+            hr = inputType->SetUINT32(kMfMtAudioBitsPerSample, 16);
+        if (SUCCEEDED(hr))
+            hr = inputType->SetUINT32(kMfMtAudioBlockAlignment, info.blockAlign);
+        if (SUCCEEDED(hr) && info.avgBytesPerSec > 0)
+            hr = inputType->SetUINT32(kMfMtAudioAvgBytesPerSecond, info.avgBytesPerSec);
+        if (SUCCEEDED(hr) && !userData.empty())
+            hr = inputType->SetBlob(kMfMtUserData, userData.data(),
+                                    static_cast<UINT32>(userData.size()));
+        if (SUCCEEDED(hr))
+            hr = decoder->SetInputType(0, inputType.Get(), 0);
+        if (SUCCEEDED(hr)) {
+            inputAccepted = true;
+            break;
+        }
+        lastInputHr = hr;
+    }
+    if (!inputAccepted) {
+        error = "MFT SetInputType(WMA) failed: " + HexHr(lastInputHr);
+        return false;
+    }
+
+    UINT32 outRate = info.sampleRate;
+    UINT32 outChannels = info.channels;
+    if (!SelectPcm16OutputType(api, decoder.Get(), info, outRate, outChannels, error))
+        return false;
+
+    MFT_OUTPUT_STREAM_INFO outInfo{};
+    decoder->GetOutputStreamInfo(0, &outInfo);
+
+    std::vector<int16_t> samples;
+    const size_t dpdsCount = info.dpdsSize / 4u;
+
+    auto pullOutput = [&]() -> bool {
+        for (int iter = 0; iter < 200000; ++iter) {
+            const bool mftProvides =
+                (outInfo.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
+            ComRef<IMFSample> outSample;
+            if (!mftProvides) {
+                if (FAILED(api.mfCreateSample(outSample.Put())))
+                    return false;
+                const DWORD allocSize =
+                    outInfo.cbSize > 0 ? outInfo.cbSize : static_cast<DWORD>(65536);
+                ComRef<IMFMediaBuffer> outBuffer;
+                if (FAILED(api.mfCreateMemoryBuffer(allocSize, outBuffer.Put())))
+                    return false;
+                if (FAILED(outSample->AddBuffer(outBuffer.Get())))
+                    return false;
+            }
+
+            MFT_OUTPUT_DATA_BUFFER outputData{};
+            outputData.dwStreamID = 0;
+            outputData.pSample = mftProvides ? nullptr : outSample.Get();
+            DWORD status = 0;
+            const HRESULT outHr = decoder->ProcessOutput(0, 1, &outputData, &status);
+            if (outputData.pEvents != nullptr)
+                outputData.pEvents->Release();
+            if (mftProvides && outputData.pSample != nullptr)
+                outSample.Reset(outputData.pSample);
+
+            if (outHr == MF_E_TRANSFORM_NEED_MORE_INPUT)
+                return true;
+            if (outHr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                std::string dummyErr;
+                if (!SelectPcm16OutputType(api, decoder.Get(), info, outRate, outChannels,
+                                           dummyErr))
+                    return false;
+                decoder->GetOutputStreamInfo(0, &outInfo);
+                continue;
+            }
+            if (FAILED(outHr)) {
+                error = "MFT ProcessOutput failed: " + HexHr(outHr);
+                return false;
+            }
+
+            if (outSample) {
+                ComRef<IMFMediaBuffer> gotBuffer;
+                if (SUCCEEDED(outSample->ConvertToContiguousBuffer(gotBuffer.Put())) && gotBuffer) {
+                    BYTE *raw = nullptr;
+                    DWORD rawLen = 0;
+                    if (SUCCEEDED(gotBuffer->Lock(&raw, nullptr, &rawLen)) && raw != nullptr) {
+                        AppendPcm16Bytes(raw, rawLen, samples);
+                        gotBuffer->Unlock();
+                    }
+                }
+            }
+        }
+        return true;
+    };
+
+    decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+    decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+
+    const size_t packetSize = static_cast<size_t>(info.blockAlign);
+    LONGLONG sampleTime100ns = 0;
+    size_t packetIndex = 0;
+    size_t offset = 0;
+    uint32_t prevCumulativeBytes = 0;
+    const double bytesPerSecPcm =
+        static_cast<double>(info.sampleRate) * static_cast<double>(info.channels) * 2.0;
+
+    while (offset < info.audioSize) {
+        const size_t chunk = (std::min)(packetSize, info.audioSize - offset);
+        ComRef<IMFSample> inSample;
+        ComRef<IMFMediaBuffer> inBuffer;
+        hr = api.mfCreateSample(inSample.Put());
+        if (SUCCEEDED(hr))
+            hr = api.mfCreateMemoryBuffer(static_cast<DWORD>(chunk), inBuffer.Put());
+        if (SUCCEEDED(hr))
+            hr = inSample->AddBuffer(inBuffer.Get());
+        if (SUCCEEDED(hr)) {
+            BYTE *dst = nullptr;
+            hr = inBuffer->Lock(&dst, nullptr, nullptr);
+            if (SUCCEEDED(hr) && dst != nullptr) {
+                std::memcpy(dst, info.audioData + offset, chunk);
+                inBuffer->Unlock();
+                hr = inBuffer->SetCurrentLength(static_cast<DWORD>(chunk));
+            }
+        }
+        if (FAILED(hr)) {
+            error = "MFT failed to build input sample: " + HexHr(hr);
+            return false;
+        }
+
+        LONGLONG duration100ns = 0;
+        if (packetIndex < dpdsCount && bytesPerSecPcm > 0.0) {
+            const uint32_t cumulative = LeU32(info.dpdsData + packetIndex * 4u);
+            const uint32_t deltaBytes =
+                cumulative > prevCumulativeBytes ? (cumulative - prevCumulativeBytes) : 0u;
+            prevCumulativeBytes = cumulative;
+            duration100ns = static_cast<LONGLONG>(
+                (static_cast<double>(deltaBytes) / bytesPerSecPcm) * 10000000.0);
+        } else if (info.avgBytesPerSec > 0) {
+            duration100ns = static_cast<LONGLONG>(
+                (static_cast<double>(chunk) / static_cast<double>(info.avgBytesPerSec)) *
+                10000000.0);
+        }
+        inSample->SetSampleTime(sampleTime100ns);
+        if (duration100ns > 0)
+            inSample->SetSampleDuration(duration100ns);
+
+        hr = decoder->ProcessInput(0, inSample.Get(), 0);
+        if (hr == MF_E_NOTACCEPTING) {
+            if (!pullOutput())
+                return false;
+            continue;
+        }
+        if (FAILED(hr)) {
+            error = "MFT ProcessInput failed: " + HexHr(hr);
+            return false;
+        }
+
+        sampleTime100ns += duration100ns;
+        offset += chunk;
+        ++packetIndex;
+        if (!pullOutput())
+            return false;
+    }
+
+    decoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+    decoder->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+    if (!pullOutput())
+        return false;
+
+    if (samples.empty()) {
+        error = "MFT decoder produced no PCM samples";
+        return false;
+    }
+
+    out.sampleRate = static_cast<int>(outRate);
+    out.channels = static_cast<int>(outChannels);
+    out.samples = std::move(samples);
+    return true;
+}
+
+#endif // _WIN32
+
+} // namespace
+
+bool IsFuzData(const uint8_t *data, size_t size)
+{
+    return data != nullptr && size >= 4 && std::memcmp(data, "FUZE", 4) == 0;
+}
+
+bool IsXwmData(const uint8_t *data, size_t size)
+{
+    return data != nullptr && size >= 12 && std::memcmp(data, "RIFF", 4) == 0 &&
+           std::memcmp(data + 8, "XWMA", 4) == 0;
+}
+
+bool ExtractFuzPayload(const uint8_t *data, size_t size, std::vector<uint8_t> &outXwmBytes,
+                       std::vector<uint8_t> &outLipBytes, std::string &error)
+{
+    outXwmBytes.clear();
+    outLipBytes.clear();
+    error.clear();
+
+    if (data == nullptr || size < 12)
+        return SetError(&error, "FUZE data is null or truncated (expected at least 12 bytes)");
+    if (std::memcmp(data, "FUZE", 4) != 0)
+        return SetError(&error, "not a FUZE container (missing FUZE magic)");
+
+    const uint32_t version = LeU32(data + 4);
+    if (version != 1u)
+        return SetError(&error, "unsupported FUZE version " + std::to_string(version) +
+                                    " (expected 1)");
+
+    const uint32_t lipSize = LeU32(data + 8);
+    constexpr size_t kHeaderSize = 12u;
+    if (static_cast<size_t>(lipSize) > size - kHeaderSize)
+        return SetError(&error, "FUZE lip data exceeds container size");
+
+    const size_t audioOffset = kHeaderSize + static_cast<size_t>(lipSize);
+    if (audioOffset >= size)
+        return SetError(&error, "FUZE container has no audio payload after lip data");
+
+    if (lipSize > 0)
+        outLipBytes.assign(data + kHeaderSize, data + audioOffset);
+    outXwmBytes.assign(data + audioOffset, data + size);
+    return true;
+}
+
+bool DecodeXwm(const uint8_t *data, size_t size, PcmClip &out, std::string &error)
+{
+    out = PcmClip{};
+    error.clear();
+
+    XwmaInfo info{};
+    if (!ParseXwmaContainer(data, size, info, error))
+        return false;
+
+#if defined(_WIN32)
+    MfDynamicApi api;
+    if (!api.Load(error))
+        return false;
+
+    const HRESULT coHr = api.coInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool needCoUninit = (coHr == S_OK || coHr == S_FALSE);
+    if (!needCoUninit && coHr != RPC_E_CHANGED_MODE) {
+        return SetError(&error, "CoInitializeEx failed: " + HexHr(coHr));
+    }
+
+    struct CoUninitGuard {
+        void(WINAPI *fn)(void);
+        bool active;
+        ~CoUninitGuard()
+        {
+            if (active && fn != nullptr)
+                fn();
+        }
+    } coGuard{api.coUninitialize, needCoUninit};
+
+    const HRESULT mfHr = api.mfStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    if (FAILED(mfHr))
+        return SetError(&error, "MFStartup failed: " + HexHr(mfHr));
+
+    struct MfShutdownGuard {
+        HRESULT(STDAPICALLTYPE *fn)(void);
+        ~MfShutdownGuard()
+        {
+            if (fn != nullptr)
+                fn();
+        }
+    } mfGuard{api.mfShutdown};
+
+    std::string srError;
+    if (TryDecodeViaSourceReader(api, data, size, out, srError))
+        return true;
+
+    std::string mftError;
+    if (TryDecodeViaWmaMft(api, info, out, mftError))
+        return true;
+
+    return SetError(&error, "XWMA decode failed (SourceReader: " + srError +
+                                "; WMA MFT: " + mftError + ")");
+#else
+    (void)info;
+    return SetError(&error,
+                    "XWMA decoding requires Windows Media Foundation (unavailable on this platform)");
+#endif
+}
+
+} // namespace openck
