@@ -98,6 +98,7 @@ private slots:
     void testNavMeshOverlayBakeToggle();
     void testScriptingToLevelDesignHidesScriptEditor();
     void testPreferencesHasBlenderAndCommandPaletteListsIt();
+    void testWorldMenuHasGenerateProceduralLandscape();
 };
 
 void TestMainWindow::testViewportMultiSelectionAndMarquee()
@@ -867,6 +868,13 @@ void TestMainWindow::testPreferencesHasBlenderAndCommandPaletteListsIt()
     QVERIFY(search && list);
     search->setText(QStringLiteral("blender"));
     QVERIFY2(list->count() >= 1, "CommandPalette should list Tools > Blender actions");
+}
+
+void TestMainWindow::testWorldMenuHasGenerateProceduralLandscape()
+{
+    Fixture f;
+    QAction* action = f.window.findChild<QAction*>(QStringLiteral("actionGenerateProceduralLandscape"));
+    QVERIFY2(action != nullptr, "World > Generate Procedural Landscape... action must exist");
 }
 
 QTEST_MAIN(TestMainWindow)

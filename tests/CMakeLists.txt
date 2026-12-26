@@ -750,6 +750,12 @@ target_link_libraries(test_worldauthoring PRIVATE openck_model test_stubs Qt6::T
 target_include_directories(test_worldauthoring PRIVATE ${TEST_INCLUDE_DIRS})
 openck_add_test(test_worldauthoring)
 
+# M42: procedural landscape generator (biomes, erosion, river/coast, auto-road, scatter, NavMesh, undo/redo)
+add_executable(test_procedurallandscape test_procedurallandscape.cpp)
+target_link_libraries(test_procedurallandscape PRIVATE openck_model test_stubs Qt6::Test)
+target_include_directories(test_procedurallandscape PRIVATE ${TEST_INCLUDE_DIRS})
+openck_add_test(test_procedurallandscape)
+
 # M34: editor UI dialog screenshots, NavMesh overlay, isolated launch, migration QA
 add_executable(test_m34_ui_qa test_m34_ui_qa.cpp)
 target_link_libraries(test_m34_ui_qa PRIVATE openck_view openck_model openck_files test_stubs ads::qtadvanceddocking-qt6 Qt6::Test Qt6::Widgets Qt6::OpenGL OpenGL32)

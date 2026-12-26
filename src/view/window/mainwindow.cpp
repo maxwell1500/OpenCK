@@ -81,7 +81,9 @@
 #include "../../model/tools/formcomponentsresolver.hpp"
 #include "../../model/tools/worldspacebuilder.hpp"
 #include "../../model/tools/worldauthoring.hpp"
+#include "../../model/tools/procedurallandscape.hpp"
 #include "../../model/tools/terrainedit.hpp"
+#include <QRandomGenerator>
 #include "../../model/tools/navmeshgenerator.hpp"
 #include "../../../libs/files/esm/achrrecord.hpp"
 #include "../../../libs/files/esm/landrecord.hpp"
@@ -2120,18 +2122,28 @@ void MainWindow::setupTerrainMenu()
     // File / World -> New Worldspace... (TES5/Skyrim SE or TES3/Morrowind)
     QAction* newWorldAction = new QAction(tr("New Worldspace..."), this);
     connect(newWorldAction, &QAction::triggered, this, &MainWindow::on_actionNewWorldspace_triggered);
+
+    QAction* procLandscapeAction = new QAction(tr("Generate Procedural Landscape..."), this);
+    procLandscapeAction->setObjectName(QStringLiteral("actionGenerateProceduralLandscape"));
+    procLandscapeAction->setToolTip(tr("Generate a biome-based procedural worldspace with erosion, river/coast, auto-road, scatter, and instant NavMesh"));
+    connect(procLandscapeAction, &QAction::triggered, this, &MainWindow::on_actionGenerateProceduralLandscape_triggered);
+
     if (ui->menuWorld)
     {
         if (ui->actionWorldspaces)
         {
             ui->menuWorld->insertAction(ui->actionWorldspaces, newWorldAction);
+            ui->menuWorld->insertAction(ui->actionWorldspaces, procLandscapeAction);
             ui->menuWorld->insertSeparator(ui->actionWorldspaces);
         }
         else
         {
             ui->menuWorld->addAction(newWorldAction);
+            ui->menuWorld->addAction(procLandscapeAction);
         }
     }
+    if (ui->menuTerrain)
+        ui->menuTerrain->addAction(procLandscapeAction);
     if (ui->menuFile)
     {
         if (ui->actionNewStarterGameProject)
@@ -4332,6 +4344,193 @@ void MainWindow::on_actionNewWorldspace_triggered()
                  .arg(options.editorId).arg(options.gridSize)
                  .arg(options.format == WorldspaceFormat::Tes5SkyrimSe ? QStringLiteral("TES5")
                                                                        : QStringLiteral("TES3")));
+}
+
+void MainWindow::on_actionGenerateProceduralLandscape_triggered()
+{
+    if (!mData)
+    {
+        QMessageBox::information(this, tr("Generate Procedural Landscape"),
+            tr("No document is currently loaded.\n\nOpen or create a plugin first."));
+        return;
+    }
+
+    QDialog dialog(this);
+    dialog.setWindowTitle(tr("Generate Procedural Landscape"));
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* form = new QFormLayout();
+
+    auto* editorIdEdit = new QLineEdit(&dialog);
+    editorIdEdit->setText(QStringLiteral("ProcWorld"));
+    form->addRow(tr("Worldspace Editor ID:"), editorIdEdit);
+
+    auto* displayNameEdit = new QLineEdit(&dialog);
+    displayNameEdit->setPlaceholderText(tr("Display Name (optional)"));
+    form->addRow(tr("Display Name:"), displayNameEdit);
+
+    auto* formatCombo = new QComboBox(&dialog);
+    formatCombo->addItem(tr("TES5 / Skyrim SE (33x33 LAND, 4096-unit cells)"),
+                         static_cast<int>(WorldspaceFormat::Tes5SkyrimSe));
+    formatCombo->addItem(tr("TES3 / Morrowind (65x65 LAND, 8192-unit cells)"),
+                         static_cast<int>(WorldspaceFormat::Tes3Morrowind));
+    if (mData->currentGame() == GameFormat::Game::Morrowind)
+        formatCombo->setCurrentIndex(1);
+    form->addRow(tr("Target Format:"), formatCombo);
+
+    auto* biomeCombo = new QComboBox(&dialog);
+    biomeCombo->addItem(tr("Temperate Valley (hills + meandering river)"),
+                        static_cast<int>(ProceduralBiome::TemperateValley));
+    biomeCombo->addItem(tr("Alpine Peaks (ridged mountains + snow + valley pass)"),
+                        static_cast<int>(ProceduralBiome::AlpinePeaks));
+    biomeCombo->addItem(tr("Desert / Ashland (dunes + terraced mesas + arroyo)"),
+                        static_cast<int>(ProceduralBiome::DesertAshland));
+    biomeCombo->addItem(tr("Coastal Island (beaches + interior hills + ocean drop)"),
+                        static_cast<int>(ProceduralBiome::CoastalIsland));
+    form->addRow(tr("Biome Preset:"), biomeCombo);
+
+    auto* seedRow = new QHBoxLayout();
+    auto* seedSpin = new QSpinBox(&dialog);
+    seedSpin->setRange(1, 9999999);
+    seedSpin->setValue(42);
+    auto* randomBtn = new QPushButton(tr("Randomize"), &dialog);
+    connect(randomBtn, &QPushButton::clicked, &dialog, [seedSpin]() {
+        seedSpin->setValue(static_cast<int>(QRandomGenerator::global()->bounded(1, 9999999)));
+    });
+    seedRow->addWidget(seedSpin, 1);
+    seedRow->addWidget(randomBtn);
+    form->addRow(tr("Seed:"), seedRow);
+
+    auto* gridSpin = new QSpinBox(&dialog);
+    gridSpin->setRange(1, 5);
+    gridSpin->setValue(3);
+    form->addRow(tr("Grid Size (N x N):"), gridSpin);
+
+    auto* baseHeightSpin = new QDoubleSpinBox(&dialog);
+    baseHeightSpin->setRange(-20000.0, 20000.0);
+    baseHeightSpin->setDecimals(1);
+    baseHeightSpin->setValue(160.0);
+    baseHeightSpin->setSuffix(tr(" u"));
+    form->addRow(tr("Base Ground Height:"), baseHeightSpin);
+
+    auto* waterHeightSpin = new QDoubleSpinBox(&dialog);
+    waterHeightSpin->setRange(-20000.0, 20000.0);
+    waterHeightSpin->setDecimals(1);
+    waterHeightSpin->setValue(0.0);
+    waterHeightSpin->setSuffix(tr(" u"));
+    form->addRow(tr("Water Height:"), waterHeightSpin);
+
+    auto* elevScaleSpin = new QDoubleSpinBox(&dialog);
+    elevScaleSpin->setRange(0.25, 2.50);
+    elevScaleSpin->setSingleStep(0.1);
+    elevScaleSpin->setDecimals(2);
+    elevScaleSpin->setValue(1.00);
+    elevScaleSpin->setSuffix(tr("x"));
+    form->addRow(tr("Elevation Scale:"), elevScaleSpin);
+
+    auto* erosionSpin = new QSpinBox(&dialog);
+    erosionSpin->setRange(0, 24);
+    erosionSpin->setValue(6);
+    form->addRow(tr("Erosion Passes:"), erosionSpin);
+
+    auto* riverCheck = new QCheckBox(tr("Carve river channel / coastal island drop-off"), &dialog);
+    riverCheck->setChecked(true);
+    form->addRow(QString(), riverCheck);
+
+    auto* roadCheck = new QCheckBox(tr("Pick POIs and flatten auto-road between clearings"), &dialog);
+    roadCheck->setChecked(true);
+    form->addRow(QString(), roadCheck);
+
+    auto* navMeshCheck = new QCheckBox(tr("Bake instant walkable NavMesh after generation"), &dialog);
+    navMeshCheck->setChecked(true);
+    form->addRow(QString(), navMeshCheck);
+
+    auto* groundLtexEdit = new QLineEdit(&dialog);
+    groundLtexEdit->setPlaceholderText(tr("Optional base LTEX (Editor ID or TES3 index)"));
+    form->addRow(tr("Base Ground LTEX:"), groundLtexEdit);
+
+    auto* roadLtexEdit = new QLineEdit(&dialog);
+    roadLtexEdit->setPlaceholderText(tr("Optional road LTEX"));
+    form->addRow(tr("Road LTEX:"), roadLtexEdit);
+
+    auto* cliffLtexEdit = new QLineEdit(&dialog);
+    cliffLtexEdit->setPlaceholderText(tr("Optional steep-cliff LTEX"));
+    form->addRow(tr("Cliff LTEX:"), cliffLtexEdit);
+
+    auto* accentLtexEdit = new QLineEdit(&dialog);
+    accentLtexEdit->setPlaceholderText(tr("Optional peak-snow / shore-sand LTEX"));
+    form->addRow(tr("Accent LTEX:"), accentLtexEdit);
+
+    auto* scatterPropsEdit = new QLineEdit(&dialog);
+    scatterPropsEdit->setPlaceholderText(tr("Optional comma-separated base Editor IDs (rocks, trees, grass)"));
+    form->addRow(tr("Scatter Props:"), scatterPropsEdit);
+
+    auto* scatterCountSpin = new QSpinBox(&dialog);
+    scatterCountSpin->setRange(0, 500);
+    scatterCountSpin->setValue(36);
+    form->addRow(tr("Scatter Count:"), scatterCountSpin);
+
+    layout->addLayout(form);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+
+    ProceduralLandscapeOptions options;
+    options.worldspaceEditorId = editorIdEdit->text().trimmed();
+    options.displayName = displayNameEdit->text().trimmed();
+    options.format = static_cast<WorldspaceFormat>(formatCombo->currentData().toInt());
+    options.biome = static_cast<ProceduralBiome>(biomeCombo->currentData().toInt());
+    options.seed = static_cast<quint64>(seedSpin->value());
+    options.gridSize = gridSpin->value();
+    options.baseGroundHeight = static_cast<float>(baseHeightSpin->value());
+    options.waterHeight = static_cast<float>(waterHeightSpin->value());
+    options.elevationScale = static_cast<float>(elevScaleSpin->value());
+    options.erosionIterations = erosionSpin->value();
+    options.carveRiverOrCoast = riverCheck->isChecked();
+    options.generateRoad = roadCheck->isChecked();
+    options.bakeNavMesh = navMeshCheck->isChecked();
+    options.defaultGroundLtex = groundLtexEdit->text().trimmed();
+    options.roadLtex = roadLtexEdit->text().trimmed();
+    options.cliffLtex = cliffLtexEdit->text().trimmed();
+    options.accentLtex = accentLtexEdit->text().trimmed();
+    options.scatterCount = scatterCountSpin->value();
+    options.scatterFoliage = options.scatterCount > 0;
+
+    const QStringList propTokens = scatterPropsEdit->text().split(QLatin1Char(','), Qt::SkipEmptyParts);
+    for (const QString& token : propTokens)
+    {
+        const QString trimmed = token.trimmed();
+        if (!trimmed.isEmpty())
+            options.scatterProps.append(BaseObjectRef{0, trimmed});
+    }
+
+    ProceduralLandscapeResult result;
+    if (!ProceduralLandscapeGenerator::generate(*mData, options, mData->getUndoStack(), &result))
+    {
+        QMessageBox::warning(this, tr("Generate Procedural Landscape"),
+            result.error.isEmpty() ? tr("Failed to generate procedural landscape.") : result.error);
+        return;
+    }
+
+    updateUndoRedoActions();
+    if (!result.cellFormIds.isEmpty())
+        loadCellIntoViewport(result.cellFormIds.first());
+
+    const QString summary = tr("Generated %1 '%2' (%3 cells, seed %4, heights %5..%6 u, %7 POIs, %8 props, %9 NavMesh tris)")
+                                .arg(ProceduralLandscapeGenerator::biomeName(options.biome))
+                                .arg(options.worldspaceEditorId)
+                                .arg(result.cellsModified)
+                                .arg(options.seed)
+                                .arg(result.minHeight, 0, 'f', 0)
+                                .arg(result.maxHeight, 0, 'f', 0)
+                                .arg(result.poiLocations.size())
+                                .arg(result.scatteredPropCount)
+                                .arg(result.navMeshTriangleCount);
+    updateStatus(summary);
+    LOG_INFO(summary);
 }
 
 void MainWindow::on_actionImportHeightmap_triggered()

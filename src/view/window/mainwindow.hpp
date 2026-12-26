@@ -150,6 +150,7 @@ private slots:
     void openSpellWizard();
     void on_actionWorldspaces_triggered();
     void on_actionNewWorldspace_triggered();
+    void on_actionGenerateProceduralLandscape_triggered();
     void on_actionImportHeightmap_triggered();
     void on_actionLinkDoors_triggered();
     void on_actionScatterProps_triggered();
