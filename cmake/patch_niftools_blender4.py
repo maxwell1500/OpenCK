@@ -167,6 +167,37 @@ def patch_addon(addon_dir):
                 f.write(src)
             changed += 1
 
+    # 4. modules/nif_import/collision/__init__.py
+    # Blender 4.0 removed the positional context-override dict for bpy.ops
+    # (ValueError: 1-2 args execution context is supported). Use
+    # bpy.context.temp_override() when available so collision shapes
+    # (bhkBoxShape etc.) import on Blender 4.x.
+    collision_init = os.path.join(addon_dir, "modules", "nif_import", "collision", "__init__.py")
+    if os.path.isfile(collision_init):
+        with open(collision_init, "r", encoding="utf-8", newline="") as f:
+            src = f.read()
+        eol = "\r\n" if "\r\n" in src else "\n"
+        src = src.replace("\r\n", "\n")
+        old_override = (
+            "        override = bpy.context.copy()\n"
+            "        override['selected_objects'] = b_obj\n"
+            "        bpy.ops.rigidbody.object_add(override)\n"
+        )
+        new_override = (
+            "        if hasattr(bpy.context, 'temp_override'):\n"
+            "            with bpy.context.temp_override(active_object=b_obj, object=b_obj, selected_objects=[b_obj]):\n"
+            "                bpy.ops.rigidbody.object_add()\n"
+            "        else:\n"
+            "            override = bpy.context.copy()\n"
+            "            override['selected_objects'] = b_obj\n"
+            "            bpy.ops.rigidbody.object_add(override)\n"
+        )
+        src, did = _replace_once(src, old_override, new_override, collision_init)
+        if did:
+            with open(collision_init, "w", encoding="utf-8", newline="") as f:
+                f.write(src.replace("\n", eol))
+            changed += 1
+
     return changed
 
 

@@ -546,6 +546,15 @@ void TestM49Hardening::testBlenderRoundTripAudit()
                              .arg(obj.value(QStringLiteral("mesh_count")).toInt())
                              .arg(obj.value(QStringLiteral("vertex_count")).toInt())
                              .arg(obj.value(QStringLiteral("errors")).toArray().size());
+    qInfo().noquote() << "Blender audit nif:" << nifPath;
+    for (const QJsonValue &e : obj.value(QStringLiteral("errors")).toArray())
+        qInfo().noquote() << "Blender audit error:" << e.toString();
+    for (const QJsonValue &w : obj.value(QStringLiteral("warnings")).toArray())
+        qInfo().noquote() << "Blender audit warning:" << w.toString();
+    if (obj.value(QStringLiteral("niftools_present")).toBool()) {
+        QVERIFY2(obj.value(QStringLiteral("import_ok")).toBool(), "NifTools import failed on starter NIF");
+        QVERIFY2(obj.value(QStringLiteral("export_ok")).toBool(), "NifTools export failed on starter NIF");
+    }
 }
 
 QTEST_MAIN(TestM49Hardening)

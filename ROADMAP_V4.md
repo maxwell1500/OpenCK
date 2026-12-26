@@ -78,3 +78,38 @@ Validating compatibility across real Gamebryo/CE2 files directly hardens the exa
 | **M44** | **First-Run Hub, Retire `openck_player` & `v4.0.0-beta`** | **Done** | • 3-button Welcome Hub (*Open Mod / Plugin*, *New Standalone Game*, *Migrate TES3 → TES5*).<br>• PIE Console toolbar (`Clear` / `Stop PIE`, monospace output) + graceful Windows `WM_CLOSE` stop in `PieController`.<br>• Retired legacy `openck_player.exe` target & `GamePlayerWindow` hooks — zero-Qt `openck_engine.exe` is the single runtime.<br>• Full unfiltered CTest pass + `v4.0.0-beta` portable release with bundled Blender 4.2.5 LTS. |
 
 *(Backlog after `v4.0.0-beta`: `.xwm`/`.fuz` Skyrim audio decoders, Starfield `BSGeometry → .mesh` full cell loading, multi-mod `.esp`/`.esl` load-order UI, save-schema migration, and real-asset validation of Oblivion/FO3/FNV/FO4/Starfield once installs are available.)*
+
+---
+
+## 5. Roadmap (`M45–M49`) — `v4.1` Status
+
+| Milestone | Theme | Status | Key Deliverables |
+| :--- | :--- | :--- | :--- |
+| **M45** | **Engine Visuals** (Track A) | **Done (`0c7f062`)** | Procedural sky/haze/ACES tonemap, NPC texture fixes, synthetic golden-frame regression test (`test_engine_m45_render`, 96 checks; live Riverwood ~800 fps). |
+| **M46** | **Audio** (Track B) | **Done (`7f815d7`)** | Zero-Qt `.fuz` / `.xwm` decoder, procedural SFX synthesizer (`test_engine_m46_audio`, 134 checks, incl. live Skyrim `.fuz` decode). |
+| **M47** | **Procedural Textures + FO4/Starfield readers** (Tracks C, D) | **Done (`4aa9429`, `090460c`)** | Tileable terrain diffuse + normal DDS for starter worlds (`test_proceduraltextures`); `MaterialReader`, `BtdReader`, Starfield `.mesh` bridge, multi-mod `LoadWithOverlays` (`test_engine_m47_fo4_sf`, 102 checks). |
+| **M48** | **Havok TAG0 + Legacy NIF** (Track E) | **Done (`6d7bf1d`)** | Havok TAG0 tagfile parser, FO4 `BSSkin::Instance`, expanded Oblivion NIF walker (`test_engine_m48_hkx_nif`, 118 checks). |
+| **M49** | **Hardening** (Track F) | **Done (`540f5f5`, `77a9a91`)** | Save schema v2 migration, Win32 crash handler, Unicode path audit (UTF-8 fixes), Blender round-trip audit (`test_m49_hardening`). |
+| **v4.1 integration** | CMake wiring + fixes | **Done (`77a9a91`)** | Fixed `EsmPlugin::Format` enum collision (`Fallout4`==`Oblivion`, `Starfield`==`Fallout3`), UTF-8 path crash, Jolt init in golden-frame test. 16-test gate 16/16. |
+
+### Known open items from v4.1 QA
+- **Blender round-trip audit** reports `import_ok=0 export_ok=0` on starter NIFs (error string being captured).
+- **Riverwood:** spiky white mesh artifact at the right edge; NPC shadows slightly dark.
+- **Pre-existing warnings:** `GameSession.cpp` C4458/C4457/C4996 (`_wgetenv`).
+- **Real-asset validation** still missing for Oblivion, FO3, FNV, Skyrim LE, FO4 and base Starfield (synthetic only).
+
+---
+
+## 6. Creation Kit Feature Gap List (candidates for `M50+`)
+
+Context: modding existing games is secondary (the Creation Kit exists); gaps below matter mostly where they help creators build their own RPG/shooter scenes and where they give OpenCK a compelling reason to be used.
+
+1. **`SCEN` scene editor** — phase/actor timeline editor. `PHDA` layout is unverified, so scenes are currently a read-only raw viewer (`objectwindowdialog.cpp` ~L587–611). Playing scenes in the engine is a key validation target.
+2. **Specialized record editors** — `EFSH`/`IMGS` use a raw hex widget; `WEAP`/`ARMO`/`ALCH`/`SPEL`/`MGEF`/`ENCH`/`PERK`/`SHOU`/`LVLI`/`LVLN`/`CONT`/`LIGH`/`FURN`/`DOOR`/`LGTM`/`IMAD`/`CLMT`/`CAMS` use the generic form dialog.
+3. **Weather/lighting preview** — `WeatherLightEditor` edits `GMST`/`GLOB`, not live `WTHR`/`LGTM` preview.
+4. **Render-window gaps** — Havok "Run Sim" using Jolt, direct 3D navmesh vertex editing (navmesh editor is table-based), room bounds/portals/occlusion planes, FO4/Starfield precombine/previs.
+5. **NPC FaceGen export** (CK Ctrl+F4).
+6. **FO4/Starfield authoring** — world builder and procedural landscape currently target TES3/TES5 only.
+7. **Live Papyrus debugging** against `PexVm` during F5 (the current debugger parses `.psc` only).
+
+---
