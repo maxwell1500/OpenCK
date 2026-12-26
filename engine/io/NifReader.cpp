@@ -4201,8 +4201,8 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
     if (out.shapes.empty() || out.vertices.empty() || out.indices.empty())
         return Fail(error, "NIF contains no supported geometry");
 
-    // Fallout 4 bhkNPCollisionObject/bhkPhysicsSystem carry hknp binary payloads that
-    // the bhk translator does not decode; geometry still loads without collision.
+    // Fallout 4 / Starfield bhkNPCollisionObject/bhkPhysicsSystem carry hknp binary payloads.
+    // Route supported TAG0 hknp payloads through TranslateHknpPhysicsSystem; skip unsupported cleanly.
     if (ctx.collisionRef >= 0 && h.bsVersion < kNifBsVersionFallout4) {
         if (static_cast<size_t>(ctx.collisionRef) >= h.blocks.size()) {
             if (h.bsVersion < kNifBsVersionSkyrimSe)
@@ -4222,6 +4222,23 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
                 out.hasCollision = true;
             } else if (h.bsVersion < kNifBsVersionSkyrimSe) {
                 return Fail(error, "bhk collision translation failed: " + bhkError);
+            }
+        }
+    } else if (h.bsVersion >= kNifBsVersionFallout4) {
+        for (const Block &b : h.blocks) {
+            if (b.type == "bhkPhysicsSystem" && b.data != nullptr && b.size >= 8) {
+                BhkShapeDesc hknpShape;
+                std::string hknpError;
+                if (TranslateHknpPhysicsSystem(b.data, b.size, hknpShape, hknpError)) {
+                    BhkBodyDesc body;
+                    body.shape = std::move(hknpShape);
+                    body.dynamic = false;
+                    ConvertBhkToEngine(body);
+                    ApplyCollisionOwnerXform(ctx.collisionXform, body);
+                    out.collision = std::move(body);
+                    out.hasCollision = true;
+                    break;
+                }
             }
         }
     }

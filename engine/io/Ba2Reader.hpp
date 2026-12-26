@@ -1,4 +1,5 @@
-// OpenCK v3.0: lazy file-backed reader for Fallout 4 BA2 (BTDX v1) GNRL and DX10 archives.
+// OpenCK v3.0: lazy file-backed reader for Fallout 4 (v1) and Starfield (v2/v3 zlib/LZ4)
+// BA2 (BTDX) GNRL and DX10 archives.
 #pragma once
 
 #include <cstddef>
@@ -53,6 +54,8 @@ public:
     bool IsLoaded() const { return mLoaded; }
     bool IsFileBacked() const { return mFileBacked; }
     bool IsTextureArchive() const { return mVersion != 0 && mFormat == 0x30315844u; }
+    uint32_t Version() const { return mVersion; }
+    bool UsesLz4() const { return mUseLz4; }
     const std::string &Path() const { return mPath; }
     size_t EntryCount() const { return mEntries.size(); }
     const std::vector<std::string> &EntryNames() const { return mNames; }
@@ -70,6 +73,7 @@ private:
     bool mLoaded = false;
     uint32_t mVersion = 0;
     uint32_t mFormat = 0;
+    bool mUseLz4 = false;
 };
 
 } // namespace openck

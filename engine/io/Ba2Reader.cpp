@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include <lz4.h>
 #include <zlib.h>
 
 namespace openck {
@@ -201,25 +202,69 @@ bool Inflate(const uint8_t *body, size_t bodySize, uint32_t expected, std::vecto
     return true;
 }
 
-bool ParseArchive(Source &source, uint32_t &version, uint32_t &format, std::vector<Ba2Reader::Entry> &entries,
-                  std::string &error)
+bool InflateLz4(const uint8_t *body, size_t bodySize, uint32_t expected, std::vector<uint8_t> &out, std::string &error)
 {
-    uint8_t header[24];
-    if (!source.ReadAt(0, header, sizeof(header), error))
+    if (expected > kMaxUncompressedBytes)
+        return Fail(error, "BA2 uncompressed size is implausible");
+    if (expected == 0) {
+        out.clear();
+        return true;
+    }
+    if (bodySize > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+        expected > static_cast<uint32_t>(std::numeric_limits<int>::max()))
+        return Fail(error, "BA2 LZ4 block exceeds codec size limit");
+    out.assign(expected, 0);
+    const int decoded = LZ4_decompress_safe(reinterpret_cast<const char *>(body),
+                                            reinterpret_cast<char *>(out.data()),
+                                            static_cast<int>(bodySize),
+                                            static_cast<int>(expected));
+    if (decoded < 0 || static_cast<uint32_t>(decoded) != expected)
+        return Fail(error, "invalid LZ4 BA2 block");
+    return true;
+}
+
+bool DecompressBa2Payload(const uint8_t *body, size_t bodySize, uint32_t expected, bool useLz4,
+                          std::vector<uint8_t> &out, std::string &error)
+{
+    return useLz4 ? InflateLz4(body, bodySize, expected, out, error)
+                  : Inflate(body, bodySize, expected, out, error);
+}
+
+bool ParseArchive(Source &source, uint32_t &version, uint32_t &format, bool &useLz4,
+                  std::vector<Ba2Reader::Entry> &entries, std::string &error)
+{
+    uint8_t header[36]{};
+    if (!source.ReadAt(0, header, 24u, error))
         return Fail(error, "BA2 input is truncated");
     if (LeU32(header) != kBa2Magic)
         return Fail(error, "not a BA2 (BTDX) archive");
     version = LeU32(header + 4);
     format = LeU32(header + 8);
-    if (version != 1u)
-        return Fail(error, "unsupported BA2 version " + std::to_string(version) + " (expected 1)");
+    if (version != 1u && version != 2u && version != 3u)
+        return Fail(error, "unsupported BA2 version " + std::to_string(version) + " (expected 1, 2, or 3)");
     if (format != kTypeGnrl && format != kTypeDx10)
         return Fail(error, "unsupported BA2 archive type (expected GNRL or DX10)");
+    uint64_t hdrSize = 24u;
+    useLz4 = false;
+    if (version == 2u) {
+        hdrSize = 32u;
+        if (!source.ReadAt(24u, header + 24u, 8u, error))
+            return Fail(error, "BA2 v2 header is truncated");
+    } else if (version == 3u) {
+        hdrSize = 36u;
+        if (!source.ReadAt(24u, header + 24u, 12u, error))
+            return Fail(error, "BA2 v3 header is truncated");
+        const uint32_t method = LeU32(header + 32u);
+        if (method == 3u)
+            useLz4 = true;
+        else if (method != 0u)
+            return Fail(error, "unsupported BA2 v3 compression method " + std::to_string(method));
+    }
     const uint32_t fileCount = LeU32(header + 12);
     const uint64_t nameTableOffset = LeU64(header + 16);
     if (fileCount == 0 || fileCount > kMaxEntries)
         return Fail(error, "invalid BA2 file count");
-    if (nameTableOffset < 24u || nameTableOffset > source.size)
+    if (nameTableOffset < hdrSize || nameTableOffset > source.size)
         return Fail(error, "BA2 name table offset is out of range");
 
     // Name table: u16 length (including trailing NUL) followed by UTF-8 bytes.
@@ -252,10 +297,10 @@ bool ParseArchive(Source &source, uint32_t &version, uint32_t &format, std::vect
     entries.reserve(fileCount);
     if (format == kTypeGnrl) {
         const uint64_t tableBytes = uint64_t(fileCount) * 36u;
-        if (tableBytes > kMaxMetadataBytes || 24ull + tableBytes > source.size)
+        if (tableBytes > kMaxMetadataBytes || hdrSize + tableBytes > source.size)
             return Fail(error, "BA2 GNRL file table extends past input");
         std::vector<uint8_t> table;
-        if (!source.ReadVector(24u, static_cast<size_t>(tableBytes), table, error))
+        if (!source.ReadVector(hdrSize, static_cast<size_t>(tableBytes), table, error))
             return false;
         for (uint32_t i = 0; i < fileCount; ++i) {
             const uint8_t *p = table.data() + size_t(i) * 36u;
@@ -275,7 +320,7 @@ bool ParseArchive(Source &source, uint32_t &version, uint32_t &format, std::vect
             entries.push_back(std::move(entry));
         }
     } else {
-        uint64_t rec = 24u;
+        uint64_t rec = hdrSize;
         for (uint32_t i = 0; i < fileCount; ++i) {
             if (rec + 24u > source.size)
                 return Fail(error, "BA2 DX10 file table extends past input");
@@ -357,6 +402,7 @@ void Ba2Reader::Clear()
     mLoaded = false;
     mVersion = 0;
     mFormat = 0;
+    mUseLz4 = false;
 }
 
 bool Ba2Reader::LoadFile(const std::string &path, std::string *error)
@@ -380,13 +426,15 @@ bool Ba2Reader::LoadFile(const std::string &path, std::string *error)
     source.size = static_cast<uint64_t>(length);
     std::vector<Entry> entries;
     uint32_t version = 0, format = 0;
-    if (!ParseArchive(source, version, format, entries, err))
+    bool useLz4 = false;
+    if (!ParseArchive(source, version, format, useLz4, entries, err))
         return false;
     mPath = path;
     mFileSize = source.size;
     mFileBacked = true;
     mVersion = version;
     mFormat = format;
+    mUseLz4 = useLz4;
     SetEntries(std::move(entries));
     mLoaded = true;
     return true;
@@ -407,12 +455,14 @@ bool Ba2Reader::LoadMemory(const uint8_t *data, size_t size, std::string *error)
     source.size = size;
     std::vector<Entry> entries;
     uint32_t version = 0, format = 0;
-    if (!ParseArchive(source, version, format, entries, err))
+    bool useLz4 = false;
+    if (!ParseArchive(source, version, format, useLz4, entries, err))
         return false;
     mData.assign(data, data + size);
     mFileSize = size;
     mVersion = version;
     mFormat = format;
+    mUseLz4 = useLz4;
     SetEntries(std::move(entries));
     mLoaded = true;
     return true;
@@ -472,7 +522,7 @@ bool Ba2Reader::Extract(const std::string &relativePath, std::vector<uint8_t> &o
             out = std::move(raw);
             return true;
         }
-        return Inflate(raw.data(), raw.size(), entry.realSize, out, err);
+        return DecompressBa2Payload(raw.data(), raw.size(), entry.realSize, mUseLz4, out, err);
     }
 
     if (entry.tileMode != 8u)
@@ -500,7 +550,7 @@ bool Ba2Reader::Extract(const std::string &relativePath, std::vector<uint8_t> &o
             out.insert(out.end(), raw.begin(), raw.end());
         } else {
             std::vector<uint8_t> decoded;
-            if (!Inflate(raw.data(), raw.size(), chunk.unpackedSize, decoded, err))
+            if (!DecompressBa2Payload(raw.data(), raw.size(), chunk.unpackedSize, mUseLz4, decoded, err))
                 return false;
             out.insert(out.end(), decoded.begin(), decoded.end());
         }
