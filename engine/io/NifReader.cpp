@@ -22,6 +22,7 @@ constexpr uint32_t kNifBsVersionFallout3 = 34u;
 constexpr uint32_t kNifUserVersionSkyrim = 12u;
 constexpr uint32_t kNifBsVersionSkyrim = 83u;
 constexpr uint32_t kNifBsVersionSkyrimSe = 100u;
+constexpr uint32_t kNifBsVersionFallout4 = 130u;
 // Header layout thresholds from the NIF format definition (nifgen Header).
 constexpr uint32_t kNifVersionStringTable = 0x14010001u;    // 20.1.0.1
 constexpr uint32_t kNifVersionIndexedStrings = 0x14010003u; // 20.1.0.3
@@ -244,16 +245,17 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
                                    " (expected 10 or 11 for 20.0.0.x)");
     } else {
         const bool supported = (h.bsVersion == kNifBsVersionFallout3 && h.userVersion == 11u) ||
-                               ((h.bsVersion == kNifBsVersionSkyrim || h.bsVersion == kNifBsVersionSkyrimSe) &&
+                               ((h.bsVersion == kNifBsVersionSkyrim || h.bsVersion == kNifBsVersionSkyrimSe ||
+                                 h.bsVersion == kNifBsVersionFallout4) &&
                                 h.userVersion == kNifUserVersionSkyrim);
         if (!supported) {
             if (h.bsVersion != kNifBsVersionFallout3 && h.bsVersion != kNifBsVersionSkyrim &&
-                h.bsVersion != kNifBsVersionSkyrimSe)
+                h.bsVersion != kNifBsVersionSkyrimSe && h.bsVersion != kNifBsVersionFallout4)
                 return Fail(error, "unsupported NIF bsVersion " + std::to_string(h.bsVersion) +
-                                       " (expected 34, 83 or 100)");
+                                       " (expected 34, 83, 100 or 130)");
             if (h.userVersion != 11u && h.userVersion != kNifUserVersionSkyrim)
                 return Fail(error, "unsupported NIF user version " + std::to_string(h.userVersion) +
-                                       " (expected 11 for bsVersion 34, 12 for 83/100)");
+                                       " (expected 11 for bsVersion 34, 12 for 83/100/130)");
             return Fail(error, "unsupported NIF bsVersion " + std::to_string(h.bsVersion) +
                                    " for user version " + std::to_string(h.userVersion));
         }
@@ -775,9 +777,12 @@ bool ParseTriStripsData(const Block &block, const Header &h, ParsedShapeData &ou
     return ParseTriStripsDataFromCursor(c, h, out, error);
 }
 
-bool ParseShaderTexturePath(const Header &h, int32_t shaderRef, std::string &outTexture, std::string &error)
+bool ParseShaderTexturePath(const Header &h, int32_t shaderRef, std::string &outTexture, std::string *outMaterial,
+                            std::string &error)
 {
     outTexture.clear();
+    if (outMaterial != nullptr)
+        outMaterial->clear();
     if (shaderRef < 0)
         return true;
     if (static_cast<size_t>(shaderRef) >= h.blocks.size()) {
@@ -786,6 +791,49 @@ bool ParseShaderTexturePath(const Header &h, int32_t shaderRef, std::string &out
         return Fail(error, "shader property reference out of range");
     }
     const Block &shader = h.blocks[static_cast<size_t>(shaderRef)];
+    if (h.bsVersion >= kNifBsVersionFallout4) {
+        if (shader.type != "BSLightingShaderProperty")
+            return true;
+        Cursor fc(shader.data, shader.size);
+        if (!SkipObjectNetPrefix(fc, h, error))
+            return true;
+        fc.U32(); // shader flags 1
+        fc.U32(); // shader flags 2
+        if (!fc.ok)
+            return true;
+        fc.Skip(16); // UV offset/scale
+        const int32_t textureSetRef = fc.I32();
+        fc.Skip(16); // emissive color + multiple
+        std::string rootMaterial;
+        if (!ReadIndexedString(fc, h, rootMaterial, error)) {
+            error.clear();
+            return true;
+        }
+        if (outMaterial != nullptr)
+            *outMaterial = rootMaterial;
+        if (!fc.ok || textureSetRef < 0 || static_cast<size_t>(textureSetRef) >= h.blocks.size())
+            return true;
+        const Block &texSet = h.blocks[static_cast<size_t>(textureSetRef)];
+        if (texSet.type != "BSShaderTextureSet")
+            return true;
+        Cursor tc(texSet.data, texSet.size);
+        const uint32_t numTextures = tc.U32();
+        if (!tc.ok || numTextures > 64u)
+            return true;
+        for (uint32_t i = 0; i < numTextures; ++i) {
+            std::string slot;
+            if (!ReadSizedString(tc, slot, 1024u, error)) {
+                error.clear();
+                return true;
+            }
+            const size_t nul = slot.find('\0');
+            if (nul != std::string::npos)
+                slot.resize(nul);
+            if (i == 0)
+                outTexture = slot;
+        }
+        return true;
+    }
     if (shader.type == "BSEffectShaderProperty") {
         // BSEffectShaderProperty has no texture-set block; its diffuse path is an inline string.
         Cursor c(shader.data, shader.size);
@@ -1037,7 +1085,8 @@ struct BuildContext {
 };
 
 bool AppendParsedShape(BuildContext &ctx, const NodeHeader &shape, const ParsedShapeData &data,
-                       const std::string &diffuse, const Xform &parent, std::string &error)
+                       const std::string &diffuse, const std::string *materialPath, const Xform &parent,
+                       std::string &error)
 {
     const Xform world =
         data.preSkinned ? Xform{} : (data.hasBindXform ? data.bindXform : MulXform(parent, LocalXform(shape)));
@@ -1118,6 +1167,8 @@ bool AppendParsedShape(BuildContext &ctx, const NodeHeader &shape, const ParsedS
     NifShape outShape;
     outShape.name = shape.name;
     outShape.diffuseTexture = diffuse;
+    if (materialPath != nullptr)
+        outShape.materialPath = *materialPath;
     outShape.alphaTest = shape.alphaTest;
     outShape.alphaThreshold = shape.alphaThreshold;
     outShape.firstVertex = baseVertex;
@@ -1155,9 +1206,10 @@ bool AppendParsedShape(BuildContext &ctx, const NodeHeader &shape, const ParsedS
 
 bool ParseSseVertexData(const uint8_t *buffer, size_t bufferSize, uint64_t desc, uint32_t stride,
                         uint32_t numVertices, ParsedShapeData &data, const char *what, std::string &error,
-                        const std::vector<float> *dynamicPositions = nullptr)
+                        uint32_t bsVersion, const std::vector<float> *dynamicPositions = nullptr)
 {
-    if (stride < 16u)
+    const bool fo4 = bsVersion >= kNifBsVersionFallout4;
+    if (stride < (fo4 ? 8u : 16u))
         return Fail(error, std::string(what) + " vertex stride is too small");
     const uint32_t attrs = uint32_t((desc >> 44) & 0xFFFu);
     const bool hasVertex = (attrs & 0x1u) != 0;
@@ -1184,12 +1236,23 @@ bool ParseSseVertexData(const uint8_t *buffer, size_t bufferSize, uint64_t desc,
     for (uint32_t i = 0; i < numVertices; ++i) {
         const uint8_t *v = buffer + size_t(i) * stride;
         // bsVersion 100 stores full-precision float positions; UVs are half floats.
+        // Fallout 4 (bsVersion 130) uses half-float positions unless Full_Precision is set.
         float px = 0.0f, py = 0.0f, pz = 0.0f;
         if (dynamicPositions != nullptr) {
             px = (*dynamicPositions)[size_t(i) * 4u];
             py = (*dynamicPositions)[size_t(i) * 4u + 1u];
             pz = (*dynamicPositions)[size_t(i) * 4u + 2u];
+        } else if (fo4 && (attrs & 0x400u) == 0) {
+            uint16_t hx = 0, hy = 0, hz = 0;
+            std::memcpy(&hx, v, 2);
+            std::memcpy(&hy, v + 2, 2);
+            std::memcpy(&hz, v + 4, 2);
+            px = HalfToFloat(hx);
+            py = HalfToFloat(hy);
+            pz = HalfToFloat(hz);
         } else {
+            if (fo4 && stride < 12u)
+                return Fail(error, std::string(what) + " full-precision vertex stride is too small");
             std::memcpy(&px, v, 4);
             std::memcpy(&py, v + 4, 4);
             std::memcpy(&pz, v + 8, 4);
@@ -1438,7 +1501,7 @@ bool ParseSseSkinPartition(BuildContext &ctx, int32_t skinRef, ParsedShapeData &
         return Fail(error, "invalid NiSkinPartition vertex count");
     ParsedShapeData data;
     if (!ParseSseVertexData(partitionBlock.data + pc.pos, dataSize, vertexDesc, vertexSize, vertexCount, data,
-                            "NiSkinPartition", error, dynamicPositions))
+                            "NiSkinPartition", error, ctx.h.bsVersion, dynamicPositions))
         return false;
     pc.pos += dataSize;
 
@@ -2193,7 +2256,11 @@ bool ParseSseTriShape(BuildContext &ctx, uint32_t blockIndex, const Xform &paren
     const int32_t shaderRef = c.I32();
     const int32_t alphaRef = c.I32();
     const uint64_t desc = c.U64();
-    const uint16_t numTriangles = c.U16();
+    uint32_t numTriangles = 0;
+    if (ctx.h.bsVersion >= kNifBsVersionFallout4)
+        numTriangles = c.U32();
+    else
+        numTriangles = c.U16();
     const uint16_t numVertices = c.U16();
     const uint32_t dataSize = c.U32();
     if (!c.ok)
@@ -2249,7 +2316,7 @@ bool ParseSseTriShape(BuildContext &ctx, uint32_t blockIndex, const Xform &paren
         if (uint64_t(dataSize) < vertexBytes + indexBytes)
             return Fail(error, block.type + " data size is smaller than vertex/index data");
         if (!ParseSseVertexData(block.data + c.pos, size_t(vertexBytes), desc, stride, numVertices, data, block.type.c_str(),
-                                error))
+                                error, ctx.h.bsVersion))
             return false;
         const uint8_t *indexBase = block.data + c.pos + vertexBytes;
         data.triangleCount = numTriangles;
@@ -2264,13 +2331,14 @@ bool ParseSseTriShape(BuildContext &ctx, uint32_t blockIndex, const Xform &paren
     }
 
     std::string diffuse;
-    if (!ParseShaderTexturePath(ctx.h, shaderRef, diffuse, error))
+    std::string materialPath;
+    if (!ParseShaderTexturePath(ctx.h, shaderRef, diffuse, &materialPath, error))
         return Fail(error, block.type + " '" + shape.name + "': " + error);
     if (shape.collisionObject >= 0 && ctx.collisionRef < 0) {
         ctx.collisionRef = shape.collisionObject;
         ctx.collisionXform = MulXform(parent, LocalXform(shape));
     }
-    if (!AppendParsedShape(ctx, shape, data, diffuse, parent, error))
+    if (!AppendParsedShape(ctx, shape, data, diffuse, &materialPath, parent, error))
         return false;
     ctx.state[blockIndex] = 2;
     return true;
@@ -2303,11 +2371,13 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
         children.reserve(numChildren);
         for (uint32_t i = 0; i < numChildren; ++i)
             children.push_back(c.I32());
-        const uint32_t numEffects = c.U32();
-        if (!c.ok || numEffects > 100000u)
-            return Fail(error, "invalid NiNode effect count");
-        if (!c.Skip(size_t(numEffects) * 4u))
-            return Fail(error, "truncated NiNode effects");
+        if (ctx.h.bsVersion < kNifBsVersionFallout4) {
+            const uint32_t numEffects = c.U32();
+            if (!c.ok || numEffects > 100000u)
+                return Fail(error, "invalid NiNode effect count");
+            if (!c.Skip(size_t(numEffects) * 4u))
+                return Fail(error, "truncated NiNode effects");
+        }
         if (ctx.model.rootName.empty())
             ctx.model.rootName = node.name;
         const Xform world = MulXform(parent, LocalXform(node));
@@ -2373,14 +2443,14 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
 
         std::string diffuse;
         if (ctx.h.bsVersion > kNifBsVersionFallout3) {
-            if (!ParseShaderTexturePath(ctx.h, shaderRef, diffuse, error))
+            if (!ParseShaderTexturePath(ctx.h, shaderRef, diffuse, nullptr, error))
                 return Fail(error, block.type + " '" + shape.name + "': " + error);
         } else {
             if (!ResolveLegacyShapeAppearance(ctx.h, shape, diffuse, error))
                 return Fail(error, block.type + " '" + shape.name + "': " + error);
         }
 
-        if (!AppendParsedShape(ctx, shape, data, diffuse, parent, error))
+        if (!AppendParsedShape(ctx, shape, data, diffuse, nullptr, parent, error))
             return false;
         ctx.state[blockIndex] = 2;
         return true;
@@ -4131,7 +4201,9 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
     if (out.shapes.empty() || out.vertices.empty() || out.indices.empty())
         return Fail(error, "NIF contains no supported geometry");
 
-    if (ctx.collisionRef >= 0) {
+    // Fallout 4 bhkNPCollisionObject/bhkPhysicsSystem carry hknp binary payloads that
+    // the bhk translator does not decode; geometry still loads without collision.
+    if (ctx.collisionRef >= 0 && h.bsVersion < kNifBsVersionFallout4) {
         if (static_cast<size_t>(ctx.collisionRef) >= h.blocks.size()) {
             if (h.bsVersion < kNifBsVersionSkyrimSe)
                 return Fail(error, "collision object reference out of range");

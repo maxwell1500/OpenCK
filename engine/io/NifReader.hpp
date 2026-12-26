@@ -1,4 +1,5 @@
-// OpenCK v3.0: zero-Qt Gamebryo 20.2.0.7 (Skyrim bsVersion 83/100) and NetImmerse 4.0.0.2 NIF reader.
+// OpenCK v3.0: zero-Qt Gamebryo 20.2.0.7 (Skyrim bsVersion 83/100, Fallout 4 bsVersion 130)
+// and NetImmerse 4.0.0.2 NIF reader.
 // Only real Gamebryo/NetImmerse containers are accepted; custom NNIF files are rejected.
 #pragma once
 
@@ -67,6 +68,7 @@ struct NifShapePart {
 struct NifShape {
     std::string name;
     std::string diffuseTexture;
+    std::string materialPath; // FO4 BSLightingShaderProperty root material (.bgsm/.bgem), recorded only
     uint32_t firstIndex = 0;
     uint32_t indexCount = 0;
     uint32_t firstVertex = 0;

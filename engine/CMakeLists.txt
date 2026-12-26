@@ -191,6 +191,7 @@ add_library(openck_world STATIC
     io/NifReader.cpp
     io/EsmReader.cpp
     io/BsaReader.cpp
+    io/Ba2Reader.cpp
     io/HkxReader.cpp
     io/GameManifest.cpp
     script/MwScript.cpp
@@ -375,6 +376,13 @@ if(WIN32)
     target_link_libraries(test_engine_m37 PRIVATE psapi)
 endif()
 
+add_executable(test_engine_m38 tests/test_engine_m38.cpp)
+target_compile_definitions(test_engine_m38 PRIVATE NOMINMAX)
+target_link_libraries(test_engine_m38 PRIVATE openck_game openck_world openck_physics openck_security zlibstatic)
+if(WIN32)
+    target_link_libraries(test_engine_m38 PRIVATE psapi)
+endif()
+
 if(BUILD_TESTS)
     add_test(NAME test_engine_m0 COMMAND test_engine_m0)
     add_test(NAME test_physics_jolt COMMAND test_physics_jolt)
@@ -404,4 +412,5 @@ if(BUILD_TESTS)
     add_test(NAME test_engine_m30 COMMAND test_engine_m30)
     add_test(NAME test_engine_m34 COMMAND test_engine_m34)
     add_test(NAME test_engine_m37 COMMAND test_engine_m37)
+    add_test(NAME test_engine_m38 COMMAND test_engine_m38)
 endif()

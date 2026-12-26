@@ -19,7 +19,6 @@ namespace {
 
 constexpr uint32_t kPexMagic = 0xFA57C0DEu;
 constexpr uint8_t kPexMajor = 3;
-constexpr uint8_t kPexMaxMinor = 2;
 
 std::string LowerAscii(const std::string &text)
 {
@@ -49,7 +48,10 @@ const char *const kOpcodeNames[] = {
 
 class ByteReader {
 public:
-    ByteReader(const uint8_t *data, size_t size, std::string &error) : mData(data), mSize(size), mError(error) {}
+    ByteReader(const uint8_t *data, size_t size, std::string &error, bool littleEndian = false)
+        : mData(data), mSize(size), mError(error), mLittleEndian(littleEndian)
+    {
+    }
 
     size_t Pos() const { return mPos; }
     size_t Remaining() const { return mPos <= mSize ? mSize - mPos : 0; }
@@ -66,7 +68,10 @@ public:
     {
         if (!Require(2))
             return false;
-        out = static_cast<uint16_t>((uint16_t(mData[mPos]) << 8) | mData[mPos + 1]);
+        if (mLittleEndian)
+            out = static_cast<uint16_t>(mData[mPos] | (uint16_t(mData[mPos + 1]) << 8));
+        else
+            out = static_cast<uint16_t>((uint16_t(mData[mPos]) << 8) | mData[mPos + 1]);
         mPos += 2;
         return true;
     }
@@ -74,8 +79,12 @@ public:
     {
         if (!Require(4))
             return false;
-        out = (uint32_t(mData[mPos]) << 24) | (uint32_t(mData[mPos + 1]) << 16) | (uint32_t(mData[mPos + 2]) << 8) |
-              uint32_t(mData[mPos + 3]);
+        if (mLittleEndian)
+            out = uint32_t(mData[mPos]) | (uint32_t(mData[mPos + 1]) << 8) | (uint32_t(mData[mPos + 2]) << 16) |
+                  (uint32_t(mData[mPos + 3]) << 24);
+        else
+            out = (uint32_t(mData[mPos]) << 24) | (uint32_t(mData[mPos + 1]) << 16) |
+                  (uint32_t(mData[mPos + 2]) << 8) | uint32_t(mData[mPos + 3]);
         mPos += 4;
         return true;
     }
@@ -89,6 +98,13 @@ public:
     }
     bool U64(uint64_t &out)
     {
+        if (mLittleEndian) {
+            uint32_t lo = 0, hi = 0;
+            if (!U32(lo) || !U32(hi))
+                return false;
+            out = (uint64_t(hi) << 32) | uint64_t(lo);
+            return true;
+        }
         uint32_t hi = 0, lo = 0;
         if (!U32(hi) || !U32(lo))
             return false;
@@ -184,6 +200,7 @@ private:
     size_t mSize = 0;
     size_t mPos = 0;
     std::string &mError;
+    bool mLittleEndian = false;
     bool mOk = true;
 };
 
@@ -314,7 +331,8 @@ bool ParseFunctionBody(ByteReader &reader, const std::vector<std::string> &strin
     return true;
 }
 
-bool ParseDebugInfo(ByteReader &reader, const std::vector<std::string> &strings, PexScript &out, std::string &error)
+bool ParseDebugInfo(ByteReader &reader, const std::vector<std::string> &strings, PexScript &out, std::string &error,
+                    bool fo4)
 {
     uint8_t hasDebug = 0;
     if (!reader.U8(hasDebug))
@@ -348,11 +366,44 @@ bool ParseDebugInfo(ByteReader &reader, const std::vector<std::string> &strings,
         }
         out.debugFunctions.push_back(std::move(debug));
     }
+    if (fo4) {
+        // FO4 debug blocks carry property groups and struct orders before user flags.
+        uint16_t groupCount = 0;
+        if (!reader.U16(groupCount) || groupCount > reader.Remaining() / 12u)
+            return Fail(error, "truncated PEX debug property groups");
+        for (uint16_t g = 0; g < groupCount; ++g) {
+            uint16_t ignored = 0;
+            if (!reader.U16(ignored) || !reader.U16(ignored) || !reader.U16(ignored))
+                return false;
+            uint32_t flags = 0;
+            uint16_t nameCount = 0;
+            if (!reader.U32(flags) || !reader.U16(nameCount) || nameCount > reader.Remaining() / 2u)
+                return Fail(error, "truncated PEX debug property group");
+            for (uint16_t n = 0; n < nameCount; ++n) {
+                if (!reader.U16(ignored))
+                    return false;
+            }
+        }
+        uint16_t orderCount = 0;
+        if (!reader.U16(orderCount) || orderCount > reader.Remaining() / 6u)
+            return Fail(error, "truncated PEX debug struct orders");
+        for (uint16_t o = 0; o < orderCount; ++o) {
+            uint16_t ignored = 0;
+            uint16_t nameCount = 0;
+            if (!reader.U16(ignored) || !reader.U16(ignored) || !reader.U16(nameCount) ||
+                nameCount > reader.Remaining() / 2u)
+                return Fail(error, "truncated PEX debug struct order");
+            for (uint16_t n = 0; n < nameCount; ++n) {
+                if (!reader.U16(ignored))
+                    return false;
+            }
+        }
+    }
     return true;
 }
 
 bool ParseObject(ByteReader &reader, const std::vector<std::string> &strings, PexObject &object, PexScript &script,
-                 std::string &error)
+                 std::string &error, bool fo4)
 {
     std::string name;
     if (!ReadStringIndex(reader, strings, name, error, "object name"))
@@ -369,8 +420,15 @@ bool ParseObject(ByteReader &reader, const std::vector<std::string> &strings, Pe
     const size_t end = reader.Pos() + dataSize;
 
     if (!ReadStringIndex(reader, strings, object.parentClassName, error, "parent class") ||
-        !ReadStringIndex(reader, strings, object.docString, error, "object doc") || !reader.U32(object.userFlags) ||
-        !ReadStringIndex(reader, strings, object.autoStateName, error, "auto state"))
+        !ReadStringIndex(reader, strings, object.docString, error, "object doc"))
+        return false;
+    if (fo4) {
+        uint8_t constFlag = 0;
+        if (!reader.U8(constFlag))
+            return false;
+        object.constFlag = constFlag != 0;
+    }
+    if (!reader.U32(object.userFlags) || !ReadStringIndex(reader, strings, object.autoStateName, error, "auto state"))
         return false;
     auto overrun = [&]() {
         if (reader.Pos() <= end)
@@ -380,6 +438,43 @@ bool ParseObject(ByteReader &reader, const std::vector<std::string> &strings, Pe
     };
     if (overrun())
         return false;
+
+    if (fo4) {
+        uint16_t numStructs = 0;
+        if (!reader.U16(numStructs))
+            return false;
+        if (overrun())
+            return false;
+        if (numStructs > (end - reader.Pos()) / 6u)
+            return Fail(error, "truncated PEX struct table");
+        for (uint16_t i = 0; i < numStructs; ++i) {
+            PexStructInfo info;
+            if (!ReadStringIndex(reader, strings, info.name, error, "struct name"))
+                return false;
+            uint16_t numMembers = 0;
+            if (!reader.U16(numMembers))
+                return false;
+            if (overrun())
+                return false;
+            if (numMembers > (end - reader.Pos()) / 15u)
+                return Fail(error, "truncated PEX struct member table");
+            for (uint16_t m = 0; m < numMembers; ++m) {
+                PexStructMember member;
+                uint8_t constFlag = 0;
+                if (!ReadStringIndex(reader, strings, member.name, error, "struct member name") ||
+                    !ReadStringIndex(reader, strings, member.typeName, error, "struct member type") ||
+                    !reader.U32(member.userFlags) || !reader.Value(strings, member.initialValue) ||
+                    !reader.U8(constFlag) ||
+                    !ReadStringIndex(reader, strings, member.docString, error, "struct member doc"))
+                    return false;
+                member.constFlag = constFlag != 0;
+                info.members.push_back(std::move(member));
+            }
+            object.structs.push_back(std::move(info));
+        }
+        if (overrun())
+            return false;
+    }
 
     uint16_t numVariables = 0;
     if (!reader.U16(numVariables))
@@ -394,6 +489,12 @@ bool ParseObject(ByteReader &reader, const std::vector<std::string> &strings, Pe
             !ReadStringIndex(reader, strings, variable.typeName, error, "variable type") ||
             !reader.U32(variable.userFlags) || !reader.Value(strings, variable.initialValue))
             return false;
+        if (fo4) {
+            uint8_t constFlag = 0;
+            if (!reader.U8(constFlag))
+                return false;
+            variable.constFlag = constFlag != 0;
+        }
         object.variables.push_back(std::move(variable));
     }
     if (overrun())
@@ -688,14 +789,26 @@ bool PexVm::Parse(const uint8_t *data, size_t size, PexScript &out, std::string 
     error.clear();
     if (data == nullptr || size < 20)
         return Fail(error, "truncated PEX header");
-    ByteReader reader(data, size, error);
+    const uint32_t magicLe =
+        uint32_t(data[0]) | (uint32_t(data[1]) << 8) | (uint32_t(data[2]) << 16) | (uint32_t(data[3]) << 24);
+    const uint32_t magicBe = (uint32_t(data[0]) << 24) | (uint32_t(data[1]) << 16) | (uint32_t(data[2]) << 8) |
+                             uint32_t(data[3]);
+    bool littleEndian = false;
+    if (magicLe == kPexMagic && magicBe != kPexMagic)
+        littleEndian = true;
+    else if (magicBe != kPexMagic)
+        return Fail(error, "invalid PEX magic");
+    ByteReader reader(data, size, error, littleEndian);
     if (!reader.U32(out.magic) || out.magic != kPexMagic)
         return Fail(error, "invalid PEX magic");
     if (!reader.U8(out.majorVersion) || !reader.U8(out.minorVersion))
         return Fail(error, "truncated PEX version");
-    if (out.majorVersion != kPexMajor || out.minorVersion > kPexMaxMinor)
+    if (out.majorVersion != kPexMajor || (out.minorVersion != 2 && out.minorVersion != 9))
         return Fail(error, "unsupported PEX version " + std::to_string(out.majorVersion) + "." +
                               std::to_string(out.minorVersion));
+    if (out.minorVersion == 9 && !littleEndian)
+        return Fail(error, "PEX 3.9 must be little-endian");
+    const bool fo4 = littleEndian;
     if (!reader.U16(out.gameId) || !reader.U64(out.compilationTime))
         return Fail(error, "truncated PEX header fields");
     if (!reader.String(out.sourceFileName) || !reader.String(out.userName) || !reader.String(out.machineName))
@@ -710,7 +823,7 @@ bool PexVm::Parse(const uint8_t *data, size_t size, PexScript &out, std::string 
             return false;
         out.strings.push_back(std::move(text));
     }
-    if (!ParseDebugInfo(reader, out.strings, out, error))
+    if (!ParseDebugInfo(reader, out.strings, out, error, fo4))
         return false;
     uint16_t userFlagCount = 0;
     if (!reader.U16(userFlagCount) || userFlagCount > reader.Remaining() / 3u)
@@ -728,7 +841,7 @@ bool PexVm::Parse(const uint8_t *data, size_t size, PexScript &out, std::string 
     out.objects.reserve(objectCount);
     for (uint16_t i = 0; i < objectCount; ++i) {
         PexObject object;
-        if (!ParseObject(reader, out.strings, object, out, error))
+        if (!ParseObject(reader, out.strings, object, out, error, fo4))
             return false;
         out.objects.push_back(std::move(object));
     }

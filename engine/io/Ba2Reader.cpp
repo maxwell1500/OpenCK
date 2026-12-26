@@ -1,0 +1,511 @@
+#include "io/Ba2Reader.hpp"
+
+#include "io/BsaReader.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include <zlib.h>
+
+namespace openck {
+namespace {
+
+constexpr uint32_t kBa2Magic = 0x58445442u; // "BTDX"
+constexpr uint32_t kTypeGnrl = 0x4C524E47u; // "GNRL"
+constexpr uint32_t kTypeDx10 = 0x30315844u; // "DX10"
+constexpr uint32_t kMaxEntries = 1000000u;
+constexpr uint64_t kMaxMetadataBytes = 256ull * 1024ull * 1024ull;
+constexpr uint32_t kMaxUncompressedBytes = 512u * 1024u * 1024u;
+constexpr size_t kDdsHeaderBytes = 148u;
+
+bool Fail(std::string &error, const std::string &message)
+{
+    error = message;
+    return false;
+}
+
+uint32_t LeU32(const uint8_t *p)
+{
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+uint64_t LeU64(const uint8_t *p)
+{
+    return uint64_t(LeU32(p)) | (uint64_t(LeU32(p + 4)) << 32);
+}
+
+void PutU32(std::vector<uint8_t> &out, uint32_t v)
+{
+    out.push_back(static_cast<uint8_t>(v & 0xffu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xffu));
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xffu));
+}
+
+std::string Lower(std::string value)
+{
+    for (char &ch : value)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return value;
+}
+
+std::string LookupKey(const std::string &path)
+{
+    return Lower(BsaReader::NormalizePath(path));
+}
+
+bool SafeRelativePath(const std::string &normalized, std::string &error)
+{
+    if (normalized.empty())
+        return Fail(error, "BA2 contains an empty entry name");
+    if (normalized.front() == '/')
+        return Fail(error, "BA2 entry path is absolute: '" + normalized + "'");
+    if (normalized.find(':') != std::string::npos)
+        return Fail(error, "BA2 entry path contains a drive or stream separator: '" + normalized + "'");
+    size_t start = 0;
+    while (start <= normalized.size()) {
+        const size_t slash = normalized.find('/', start);
+        const std::string part = normalized.substr(start, slash == std::string::npos ? std::string::npos : slash - start);
+        if (part == "..")
+            return Fail(error, "BA2 entry path traverses a parent directory: '" + normalized + "'");
+        if (slash == std::string::npos)
+            break;
+        start = slash + 1;
+    }
+    return true;
+}
+
+struct Source {
+    std::ifstream file;
+    const uint8_t *memory = nullptr;
+    uint64_t size = 0;
+    bool isMemory = true;
+
+    bool ReadAt(uint64_t offset, void *out, size_t count, std::string &error)
+    {
+        if (offset > size || uint64_t(count) > size - offset)
+            return Fail(error, "BA2 data extends past input");
+        if (count == 0)
+            return true;
+        if (isMemory) {
+            std::memcpy(out, memory + offset, count);
+            return true;
+        }
+        file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+        if (!file)
+            return Fail(error, "BA2 seek failed");
+        if (!file.read(reinterpret_cast<char *>(out), static_cast<std::streamsize>(count)))
+            return Fail(error, "BA2 read failed");
+        return true;
+    }
+
+    bool ReadVector(uint64_t offset, size_t count, std::vector<uint8_t> &out, std::string &error)
+    {
+        if (offset > size || uint64_t(count) > size - offset)
+            return Fail(error, "BA2 data extends past input");
+        out.resize(count);
+        return ReadAt(offset, out.data(), count, error);
+    }
+};
+
+uint32_t BlockBytes(uint32_t dxgi)
+{
+    if ((dxgi >= 70 && dxgi <= 72) || (dxgi >= 79 && dxgi <= 81))
+        return 8;
+    if ((dxgi >= 73 && dxgi <= 78) || (dxgi >= 82 && dxgi <= 84) || (dxgi >= 94 && dxgi <= 99))
+        return 16;
+    return 0;
+}
+
+uint32_t BitsPerPixel(uint32_t dxgi)
+{
+    if ((dxgi >= 23 && dxgi <= 38) || (dxgi >= 87 && dxgi <= 93))
+        return 32;
+    if ((dxgi >= 48 && dxgi <= 59) || dxgi == 85 || dxgi == 86)
+        return 16;
+    if (dxgi >= 60 && dxgi <= 65)
+        return 8;
+    return 0;
+}
+
+std::vector<uint8_t> BuildDdsHeader(uint32_t width, uint32_t height, uint32_t mips, uint32_t dxgi, bool cubemap)
+{
+    const uint32_t mipCount = std::max(mips, 1u);
+    uint32_t pitchOrLinear = 0;
+    uint32_t sizeFlag = 0;
+    if (const uint32_t block = BlockBytes(dxgi); block != 0) {
+        const uint64_t bw = (uint64_t(width) + 3u) / 4u;
+        const uint64_t bh = (uint64_t(height) + 3u) / 4u;
+        pitchOrLinear = static_cast<uint32_t>(bw * bh * block);
+        sizeFlag = 0x80000u; // DDSD_LINEARSIZE
+    } else if (const uint32_t bits = BitsPerPixel(dxgi); bits != 0) {
+        pitchOrLinear = (width * bits + 7u) / 8u;
+        sizeFlag = 0x8u; // DDSD_PITCH
+    }
+    uint32_t flags = 0x1u | 0x2u | 0x4u | 0x1000u | sizeFlag;
+    if (mipCount > 1)
+        flags |= 0x20000u;
+    uint32_t caps = 0x1000u;
+    if (mipCount > 1)
+        caps |= 0x8u | 0x400000u;
+    if (cubemap)
+        caps |= 0x8u;
+    const uint32_t caps2 = cubemap ? 0xFE00u : 0u;
+    const uint32_t miscFlag = cubemap ? 0x4u : 0u;
+
+    std::vector<uint8_t> h;
+    h.reserve(kDdsHeaderBytes);
+    PutU32(h, 0x20534444u); // "DDS "
+    PutU32(h, 124u);
+    PutU32(h, flags);
+    PutU32(h, height);
+    PutU32(h, width);
+    PutU32(h, pitchOrLinear);
+    PutU32(h, 0u);
+    PutU32(h, mipCount);
+    for (int i = 0; i < 11; ++i)
+        PutU32(h, 0u);
+    PutU32(h, 32u);
+    PutU32(h, 0x4u); // DDPF_FOURCC
+    PutU32(h, 0x30315844u); // "DX10"
+    for (int i = 0; i < 5; ++i)
+        PutU32(h, 0u);
+    PutU32(h, caps);
+    PutU32(h, caps2);
+    for (int i = 0; i < 3; ++i)
+        PutU32(h, 0u);
+    PutU32(h, dxgi);
+    PutU32(h, 3u); // TEXTURE2D
+    PutU32(h, miscFlag);
+    PutU32(h, 1u);
+    PutU32(h, 0u);
+    return h;
+}
+
+bool Inflate(const uint8_t *body, size_t bodySize, uint32_t expected, std::vector<uint8_t> &out, std::string &error)
+{
+    if (expected > kMaxUncompressedBytes)
+        return Fail(error, "BA2 uncompressed size is implausible");
+    out.assign(expected > 0 ? expected : 1u, 0);
+    uLongf destination = expected;
+    const int rc = uncompress(reinterpret_cast<Bytef *>(out.data()), &destination,
+                              reinterpret_cast<const Bytef *>(body), static_cast<uLong>(bodySize));
+    if (rc != Z_OK || destination != expected)
+        return Fail(error, "invalid zlib BA2 stream");
+    out.resize(expected);
+    return true;
+}
+
+bool ParseArchive(Source &source, uint32_t &version, uint32_t &format, std::vector<Ba2Reader::Entry> &entries,
+                  std::string &error)
+{
+    uint8_t header[24];
+    if (!source.ReadAt(0, header, sizeof(header), error))
+        return Fail(error, "BA2 input is truncated");
+    if (LeU32(header) != kBa2Magic)
+        return Fail(error, "not a BA2 (BTDX) archive");
+    version = LeU32(header + 4);
+    format = LeU32(header + 8);
+    if (version != 1u)
+        return Fail(error, "unsupported BA2 version " + std::to_string(version) + " (expected 1)");
+    if (format != kTypeGnrl && format != kTypeDx10)
+        return Fail(error, "unsupported BA2 archive type (expected GNRL or DX10)");
+    const uint32_t fileCount = LeU32(header + 12);
+    const uint64_t nameTableOffset = LeU64(header + 16);
+    if (fileCount == 0 || fileCount > kMaxEntries)
+        return Fail(error, "invalid BA2 file count");
+    if (nameTableOffset < 24u || nameTableOffset > source.size)
+        return Fail(error, "BA2 name table offset is out of range");
+
+    // Name table: u16 length (including trailing NUL) followed by UTF-8 bytes.
+    std::vector<std::string> names;
+    names.reserve(fileCount);
+    uint64_t pos = nameTableOffset;
+    for (uint32_t i = 0; i < fileCount; ++i) {
+        if (pos + 2u > source.size)
+            return Fail(error, "BA2 name table is truncated");
+        uint8_t lenBytes[2];
+        if (!source.ReadAt(pos, lenBytes, 2, error))
+            return false;
+        pos += 2u;
+        const uint16_t len = static_cast<uint16_t>(lenBytes[0] | (uint16_t(lenBytes[1]) << 8));
+        if (len == 0 || len > 1024u || pos + len > source.size)
+            return Fail(error, "BA2 entry name is truncated");
+        std::string raw(static_cast<size_t>(len), '\0');
+        if (!source.ReadAt(pos, raw.data(), len, error))
+            return false;
+        pos += len;
+        while (!raw.empty() && raw.back() == '\0')
+            raw.pop_back();
+        const std::string normalized = BsaReader::NormalizePath(raw);
+        if (!SafeRelativePath(normalized, error))
+            return false;
+        names.push_back(normalized);
+    }
+
+    entries.clear();
+    entries.reserve(fileCount);
+    if (format == kTypeGnrl) {
+        const uint64_t tableBytes = uint64_t(fileCount) * 36u;
+        if (tableBytes > kMaxMetadataBytes || 24ull + tableBytes > source.size)
+            return Fail(error, "BA2 GNRL file table extends past input");
+        std::vector<uint8_t> table;
+        if (!source.ReadVector(24u, static_cast<size_t>(tableBytes), table, error))
+            return false;
+        for (uint32_t i = 0; i < fileCount; ++i) {
+            const uint8_t *p = table.data() + size_t(i) * 36u;
+            Ba2Reader::Entry entry;
+            entry.name = names[i];
+            entry.normalized = names[i];
+            entry.hash = LeU32(p);
+            entry.offset = LeU64(p + 16);
+            entry.packedSize = LeU32(p + 24);
+            entry.realSize = LeU32(p + 28);
+            entry.compressed = entry.packedSize != 0;
+            const uint64_t stored = entry.compressed ? entry.packedSize : entry.realSize;
+            if (entry.offset > source.size || stored > source.size - entry.offset)
+                return Fail(error, "BA2 GNRL entry payload extends past input");
+            if (entry.realSize > kMaxUncompressedBytes)
+                return Fail(error, "BA2 GNRL entry is too large");
+            entries.push_back(std::move(entry));
+        }
+    } else {
+        uint64_t rec = 24u;
+        for (uint32_t i = 0; i < fileCount; ++i) {
+            if (rec + 24u > source.size)
+                return Fail(error, "BA2 DX10 file table extends past input");
+            uint8_t r[24];
+            if (!source.ReadAt(rec, r, sizeof(r), error))
+                return false;
+            rec += 24u;
+            const uint8_t numChunks = r[13];
+            const uint16_t chunkHdrLen = static_cast<uint16_t>(r[14] | (uint16_t(r[15]) << 8));
+            if (numChunks == 0 || chunkHdrLen < 20u || chunkHdrLen > 256u)
+                return Fail(error, "BA2 DX10 texture record has an invalid chunk table");
+            Ba2Reader::Entry entry;
+            entry.name = names[i];
+            entry.normalized = names[i];
+            entry.texture = true;
+            entry.height = static_cast<uint16_t>(r[16] | (uint16_t(r[17]) << 8));
+            entry.width = static_cast<uint16_t>(r[18] | (uint16_t(r[19]) << 8));
+            entry.numMips = r[20];
+            entry.dxgiFormat = r[21];
+            entry.flags = r[22];
+            entry.tileMode = r[23];
+            if (entry.width == 0 || entry.height == 0 || entry.numMips == 0)
+                return Fail(error, "BA2 DX10 texture has invalid dimensions or mip count");
+            if (uint64_t(numChunks) * chunkHdrLen > kMaxMetadataBytes)
+                return Fail(error, "BA2 DX10 chunk table is too large");
+            entry.chunks.reserve(numChunks);
+            for (uint32_t c = 0; c < numChunks; ++c) {
+                if (rec + chunkHdrLen > source.size)
+                    return Fail(error, "BA2 DX10 chunk table extends past input");
+                uint8_t ch[20];
+                if (!source.ReadAt(rec, ch, sizeof(ch), error))
+                    return false;
+                rec += chunkHdrLen;
+                Ba2Reader::Chunk chunk;
+                chunk.offset = LeU64(ch);
+                chunk.packedSize = LeU32(ch + 8);
+                chunk.unpackedSize = LeU32(ch + 12);
+                chunk.startMip = static_cast<uint16_t>(ch[16] | (uint16_t(ch[17]) << 8));
+                chunk.endMip = static_cast<uint16_t>(ch[18] | (uint16_t(ch[19]) << 8));
+                if (chunk.unpackedSize > kMaxUncompressedBytes)
+                    return Fail(error, "BA2 DX10 chunk is too large");
+                const uint64_t stored = chunk.packedSize != 0 ? chunk.packedSize : chunk.unpackedSize;
+                if (chunk.offset > source.size || stored > source.size - chunk.offset)
+                    return Fail(error, "BA2 DX10 chunk payload extends past input");
+                entry.chunks.push_back(chunk);
+            }
+            entries.push_back(std::move(entry));
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+void Ba2Reader::SetEntries(std::vector<Entry> entries)
+{
+    mEntries = std::move(entries);
+    mNames.clear();
+    mLookup.clear();
+    mNames.reserve(mEntries.size());
+    mLookup.reserve(mEntries.size());
+    for (size_t i = 0; i < mEntries.size(); ++i) {
+        mNames.push_back(mEntries[i].name);
+        const std::string key = LookupKey(mEntries[i].normalized);
+        if (mLookup.find(key) == mLookup.end())
+            mLookup.emplace(key, i);
+    }
+}
+
+void Ba2Reader::Clear()
+{
+    mData.clear();
+    mPath.clear();
+    mFileSize = 0;
+    mFileBacked = false;
+    mEntries.clear();
+    mNames.clear();
+    mLookup.clear();
+    mLoaded = false;
+    mVersion = 0;
+    mFormat = 0;
+}
+
+bool Ba2Reader::LoadFile(const std::string &path, std::string *error)
+{
+    Clear();
+    if (error != nullptr)
+        error->clear();
+    std::string localError;
+    std::string &err = error != nullptr ? *error : localError;
+    std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
+    if (!file)
+        return Fail(err, "cannot open BA2 '" + path + "'");
+    file.seekg(0, std::ios::end);
+    const std::streamoff length = file.tellg();
+    if (length <= 0)
+        return Fail(err, "BA2 is empty");
+    file.seekg(0, std::ios::beg);
+    Source source;
+    source.file = std::move(file);
+    source.isMemory = false;
+    source.size = static_cast<uint64_t>(length);
+    std::vector<Entry> entries;
+    uint32_t version = 0, format = 0;
+    if (!ParseArchive(source, version, format, entries, err))
+        return false;
+    mPath = path;
+    mFileSize = source.size;
+    mFileBacked = true;
+    mVersion = version;
+    mFormat = format;
+    SetEntries(std::move(entries));
+    mLoaded = true;
+    return true;
+}
+
+bool Ba2Reader::LoadMemory(const uint8_t *data, size_t size, std::string *error)
+{
+    Clear();
+    if (error != nullptr)
+        error->clear();
+    std::string localError;
+    std::string &err = error != nullptr ? *error : localError;
+    if (data == nullptr || size < 24)
+        return Fail(err, "BA2 input is empty or truncated");
+    Source source;
+    source.isMemory = true;
+    source.memory = data;
+    source.size = size;
+    std::vector<Entry> entries;
+    uint32_t version = 0, format = 0;
+    if (!ParseArchive(source, version, format, entries, err))
+        return false;
+    mData.assign(data, data + size);
+    mFileSize = size;
+    mVersion = version;
+    mFormat = format;
+    SetEntries(std::move(entries));
+    mLoaded = true;
+    return true;
+}
+
+bool Ba2Reader::Contains(const std::string &relativePath) const
+{
+    if (!mLoaded)
+        return false;
+    return mLookup.find(LookupKey(relativePath)) != mLookup.end();
+}
+
+bool Ba2Reader::Extract(const std::string &relativePath, std::vector<uint8_t> &out, std::string *error) const
+{
+    out.clear();
+    if (error != nullptr)
+        error->clear();
+    std::string localError;
+    std::string &err = error != nullptr ? *error : localError;
+    if (!mLoaded)
+        return Fail(err, "BA2 is not loaded");
+    const auto it = mLookup.find(LookupKey(relativePath));
+    if (it == mLookup.end())
+        return Fail(err, "BA2 entry not found: '" + relativePath + "'");
+    const Entry &entry = mEntries[it->second];
+
+    std::ifstream file;
+    if (mFileBacked) {
+        file.open(std::filesystem::u8path(mPath), std::ios::binary);
+        if (!file)
+            return Fail(err, "cannot reopen BA2 '" + mPath + "'");
+    }
+    auto readStored = [&](uint64_t offset, uint64_t size, std::vector<uint8_t> &dst) -> bool {
+        if (offset > mFileSize || size > mFileSize - offset)
+            return Fail(err, "BA2 entry payload is out of range");
+        dst.resize(static_cast<size_t>(size));
+        if (size == 0)
+            return true;
+        if (mFileBacked) {
+            file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            if (!file || !file.read(reinterpret_cast<char *>(dst.data()), static_cast<std::streamsize>(size)))
+                return Fail(err, "failed to read BA2 entry data");
+            return true;
+        }
+        if (offset + size > mData.size())
+            return Fail(err, "BA2 entry payload is out of range");
+        std::memcpy(dst.data(), mData.data() + offset, static_cast<size_t>(size));
+        return true;
+    };
+
+    if (!entry.texture) {
+        const uint64_t stored = entry.compressed ? entry.packedSize : entry.realSize;
+        std::vector<uint8_t> raw;
+        if (!readStored(entry.offset, stored, raw))
+            return false;
+        if (!entry.compressed) {
+            out = std::move(raw);
+            return true;
+        }
+        return Inflate(raw.data(), raw.size(), entry.realSize, out, err);
+    }
+
+    if (entry.tileMode != 8u)
+        return Fail(err, "BA2 DX10 texture uses unsupported tile mode " + std::to_string(entry.tileMode));
+    if (entry.chunks.empty())
+        return Fail(err, "BA2 DX10 texture has no chunks");
+    uint64_t totalPayload = 0;
+    for (const Chunk &chunk : entry.chunks) {
+        if (chunk.unpackedSize > kMaxUncompressedBytes ||
+            totalPayload + chunk.unpackedSize > kMaxUncompressedBytes)
+            return Fail(err, "BA2 DX10 texture is too large");
+        totalPayload += chunk.unpackedSize;
+    }
+    const bool cubemap = (entry.flags & 0x1u) != 0;
+    out = BuildDdsHeader(entry.width, entry.height, entry.numMips, entry.dxgiFormat, cubemap);
+    out.reserve(kDdsHeaderBytes + static_cast<size_t>(totalPayload));
+    for (const Chunk &chunk : entry.chunks) {
+        const uint64_t stored = chunk.packedSize != 0 ? chunk.packedSize : chunk.unpackedSize;
+        std::vector<uint8_t> raw;
+        if (!readStored(chunk.offset, stored, raw))
+            return false;
+        if (chunk.packedSize == 0) {
+            if (raw.size() != chunk.unpackedSize)
+                return Fail(err, "BA2 DX10 stored chunk size mismatch");
+            out.insert(out.end(), raw.begin(), raw.end());
+        } else {
+            std::vector<uint8_t> decoded;
+            if (!Inflate(raw.data(), raw.size(), chunk.unpackedSize, decoded, err))
+                return false;
+            out.insert(out.end(), decoded.begin(), decoded.end());
+        }
+    }
+    return true;
+}
+
+} // namespace openck

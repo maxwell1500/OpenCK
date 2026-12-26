@@ -1,4 +1,4 @@
-// OpenCK v3.0: zero-Qt Papyrus PEX 3.2 reader, disassembler and bytecode VM.
+// OpenCK v3.0: zero-Qt Papyrus PEX 3.2 (Skyrim) / 3.9 (Fallout 4) reader, disassembler and bytecode VM.
 #pragma once
 
 #include <cstddef>
@@ -49,6 +49,21 @@ struct PexVariable {
     std::string typeName;
     uint32_t userFlags = 0;
     PexValue initialValue;
+    bool constFlag = false; // FO4 (PEX 3.9)
+};
+
+struct PexStructMember {
+    std::string name;
+    std::string typeName;
+    uint32_t userFlags = 0;
+    PexValue initialValue;
+    bool constFlag = false; // FO4 (PEX 3.9)
+    std::string docString;
+};
+
+struct PexStructInfo {
+    std::string name;
+    std::vector<PexStructMember> members;
 };
 
 struct PexProperty {
@@ -75,6 +90,8 @@ struct PexObject {
     std::string docString;
     std::string autoStateName;
     uint32_t userFlags = 0;
+    bool constFlag = false; // FO4 (PEX 3.9)
+    std::vector<PexStructInfo> structs; // FO4 (PEX 3.9) per-object struct definitions
     std::vector<PexVariable> variables;
     std::vector<PexProperty> properties;
     std::vector<PexState> states;

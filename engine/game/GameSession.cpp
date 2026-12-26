@@ -9846,7 +9846,19 @@ bool GameSession::LoadPexScript(const std::string &scriptName, PexScript &out, s
         }
         return true;
     }
-    return Fail(error, "PEX script '" + scriptName + "' not found in loose Scripts or BSA archives");
+    for (const Ba2Reader &archive : mImpl->world->ba2Archives) {
+        std::vector<uint8_t> bytes;
+        if (!archive.Extract(archivePath, bytes, nullptr))
+            continue;
+        std::string parseError;
+        if (!PexVm::Parse(bytes.data(), bytes.size(), out, parseError)) {
+            if (error != nullptr)
+                *error = archive.Path() + ":" + archivePath + ": " + parseError;
+            return false;
+        }
+        return true;
+    }
+    return Fail(error, "PEX script '" + scriptName + "' not found in loose Scripts or BSA/BA2 archives");
 }
 
 bool GameSession::ExecutePexScript(const std::string &scriptName, const std::string &functionName,
