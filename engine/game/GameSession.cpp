@@ -2607,7 +2607,9 @@ void GameSession::Impl::SyncDerivedStats(bool refill)
 void GameSession::Impl::InitRpgForWorld()
 {
     rpg = RpgCharacter{};
-    rpgRules = world && RpgSystem::WorldHasRpgData(world->esm);
+    // TES3 RPG rules (WPDT weapons, fatigue-only unarmed KO) apply only to Morrowind TES3 plugins.
+    // TES4/TES5 plugins use standard melee/combat health damage until full TES5 combat math is wired.
+    rpgRules = world && world->esm.format == EsmPlugin::Tes3 && RpgSystem::WorldHasRpgData(world->esm);
     RefreshTimeScale();
     if (rpgRules) {
         RpgSystem::InitCharacter(rpg, world->esm, rpg.raceId, rpg.classId, rpg.female);
