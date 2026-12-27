@@ -1,4 +1,5 @@
 #include "papyrusdebugger.hpp"
+#include "../../model/tools/papyrusremotedebugger.hpp"
 #include "../../model/world/data.hpp"
 #include "papyruscompiler.hpp"
 #include "logger.hpp"
@@ -138,7 +139,31 @@ void PapyrusDebugger::setupUI()
     connect(stepIntoButton, &QPushButton::clicked, this, &PapyrusDebugger::stepInto);
     connect(stepOutButton, &QPushButton::clicked, this, &PapyrusDebugger::stepOut);
 
+    mAttachButton = new QPushButton("Attach PIE (20548)");
+    mAttachButton->setObjectName(QStringLiteral("attachPieButton"));
+    mAttachButton->setToolTip(tr("Attach live to a running openck_engine F5 PIE session over TCP port 20548"));
+    connect(mAttachButton, &QPushButton::clicked, this, &PapyrusDebugger::togglePieAttach);
+
+    mRemote = new PapyrusRemoteDebugger(this);
+    connect(mRemote, &PapyrusRemoteDebugger::connected, this, [this]() {
+        mStatusLabel->setText(tr("Attached to PIE on port %1").arg(PapyrusRemoteDebugger::kDefaultPort));
+        if (mAttachButton)
+            mAttachButton->setText(tr("Detach PIE"));
+        for (int bp : mBreakpoints)
+            mRemote->setBreakpoint(mCurrentScript, bp);
+    });
+    connect(mRemote, &PapyrusRemoteDebugger::disconnected, this, [this]() {
+        mStatusLabel->setText(tr("Detached from PIE"));
+        if (mAttachButton)
+            mAttachButton->setText(tr("Attach PIE (20548)"));
+    });
+    connect(mRemote, &PapyrusRemoteDebugger::responseReceived, this, &PapyrusDebugger::onRemoteResponse);
+    connect(mRemote, &PapyrusRemoteDebugger::socketError, this, [this](const QString& err) {
+        mStatusLabel->setText(tr("PIE attach error: %1").arg(err));
+    });
+
     QHBoxLayout* buttonLayout = new QHBoxLayout();
+    buttonLayout->addWidget(mAttachButton);
     buttonLayout->addWidget(runButton);
     buttonLayout->addWidget(stopButton);
     buttonLayout->addWidget(stepOverButton);
@@ -147,6 +172,59 @@ void PapyrusDebugger::setupUI()
     statusLayout->addLayout(buttonLayout);
 
     mainLayout->addLayout(statusLayout);
+}
+
+void PapyrusDebugger::togglePieAttach()
+{
+    if (!mRemote)
+        return;
+    if (mRemote->isConnected())
+        mRemote->disconnectFromHost();
+    else
+        mRemote->connectToHost(QStringLiteral("localhost"), PapyrusRemoteDebugger::kDefaultPort);
+}
+
+void PapyrusDebugger::onRemoteResponse(const QVariantMap& response)
+{
+    const QString event = response.value(QStringLiteral("event")).toString();
+    if (event == QLatin1String("paused") || event == QLatin1String("breakpoint"))
+    {
+        mState = DebugState::Paused;
+        const int line = response.value(QStringLiteral("line")).toInt();
+        if (line > 0)
+        {
+            mCurrentLine = line;
+            highlightCurrentLine(line);
+        }
+        mStatusLabel->setText(tr("Paused at line %1").arg(line));
+        mRemote->requestLocals();
+        mRemote->requestStack();
+    }
+    const QVariantMap locals = response.value(QStringLiteral("locals")).toMap();
+    if (!locals.isEmpty())
+    {
+        mVariableList->clear();
+        for (auto it = locals.constBegin(); it != locals.constEnd(); ++it)
+        {
+            auto* item = new QTreeWidgetItem(mVariableList);
+            item->setText(0, it.key());
+            item->setText(1, it.value().typeName());
+            item->setText(2, it.value().toString());
+        }
+    }
+    const QVariantList stack = response.value(QStringLiteral("stack")).toList();
+    if (!stack.isEmpty())
+    {
+        mCallStackList->clear();
+        for (const QVariant& entry : stack)
+        {
+            const QVariantMap frame = entry.toMap();
+            auto* item = new QTreeWidgetItem(mCallStackList);
+            item->setText(0, frame.value(QStringLiteral("function")).toString());
+            item->setText(1, frame.value(QStringLiteral("file")).toString());
+            item->setText(2, QString::number(frame.value(QStringLiteral("line")).toInt()));
+        }
+    }
 }
 
 void PapyrusDebugger::loadScripts()

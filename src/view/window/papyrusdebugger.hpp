@@ -15,6 +15,7 @@
 #include <QTextCharFormat>
 
 class Data;
+class PapyrusRemoteDebugger;
 
 struct FunctionInfo
 {
@@ -59,6 +60,8 @@ private slots:
     void toggleBreakpoint();
     void updateVariables();
     void updateCallStack();
+    void togglePieAttach();
+    void onRemoteResponse(const QVariantMap& response);
 
 private:
     void setupUI();
@@ -92,6 +95,8 @@ private:
 
     // Status
     QLabel* mStatusLabel;
+    QPushButton* mAttachButton = nullptr;
+    PapyrusRemoteDebugger* mRemote = nullptr;
 
     // Debug state
     DebugState mState;

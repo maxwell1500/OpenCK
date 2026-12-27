@@ -154,6 +154,7 @@ struct PexHost {
 struct PexExecutionResult {
     bool ok = false;
     bool watchdogTripped = false;
+    bool stoppedByDebugger = false;
     PexValue returnValue;
     uint64_t instructionsExecuted = 0;
     uint64_t instructionLimit = 0;
@@ -161,6 +162,23 @@ struct PexExecutionResult {
     uint64_t unknownNativeCalls = 0;
     std::vector<std::string> logs;
     std::string error;
+};
+
+enum class PexDebugAction {
+    Continue = 0,
+    Step,
+    StepOver,
+    StepOut,
+    Stop,
+};
+
+struct PexDebugFrame {
+    std::string objectName;
+    std::string stateName;
+    std::string functionName;
+    uint32_t sourceLine = 0;
+    size_t pc = 0;
+    std::map<std::string, std::string> locals;
 };
 
 class PexVm {
@@ -194,6 +212,15 @@ public:
     void SetVariable(const std::string &name, const PexValue &value);
     PexValue GetVariable(const std::string &name) const;
 
+    // Live debugging hooks (zero-Qt): breakpoints, stepping, and local inspection.
+    using DebugCallback = std::function<PexDebugAction(const PexDebugFrame &)>;
+    void SetDebugCallback(DebugCallback callback);
+    void AddBreakpoint(const std::string &scriptName, uint32_t line);
+    void RemoveBreakpoint(const std::string &scriptName, uint32_t line);
+    void ClearBreakpoints();
+    bool HasBreakpoint(const std::string &scriptName, uint32_t line) const;
+    void RequestStep();
+
     std::string Disassemble() const { return DisassembleScript(mScript); }
 
 private:
@@ -202,6 +229,9 @@ private:
     PexScript mScript;
     PexHost mHost;
     uint64_t mInstructionLimit = 100000;
+    DebugCallback mDebugCallback;
+    std::map<std::string, std::vector<uint32_t>> mBreakpoints;
+    bool mStepping = false;
 };
 
 // Connects PEX host natives to GameSession quest stages, inventory, messages and actor values.

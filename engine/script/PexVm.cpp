@@ -1225,6 +1225,34 @@ PexExecutionResult PexVm::Execute(const std::string &functionName, const std::st
             break;
         }
         const PexInstruction &instruction = instructions[pc];
+        if (mDebugCallback) {
+            const uint32_t srcLine = instruction.sourceLine != 0
+                                         ? instruction.sourceLine
+                                         : (pc < function->lineNumbers.size() ? function->lineNumbers[pc] : 0u);
+            const bool bpHit = srcLine != 0 && (HasBreakpoint(object.name, srcLine) ||
+                                                HasBreakpoint(mScript.sourceFileName, srcLine));
+            if (mStepping || bpHit) {
+                PexDebugFrame frame;
+                frame.objectName = object.name;
+                frame.stateName = stateName;
+                frame.functionName = function->name;
+                frame.sourceLine = srcLine;
+                frame.pc = pc;
+                for (const auto &kv : vars)
+                    frame.locals[kv.first] = ToString(kv.second);
+                const PexDebugAction action = mDebugCallback(frame);
+                if (action == PexDebugAction::Stop) {
+                    result.stoppedByDebugger = true;
+                    result.error = "Stopped by debugger";
+                    mStepping = false;
+                    break;
+                } else if (action == PexDebugAction::Step || action == PexDebugAction::StepOver) {
+                    mStepping = true;
+                } else {
+                    mStepping = false;
+                }
+            }
+        }
         ++result.instructionsExecuted;
         const uint8_t op = instruction.opcode;
         const std::vector<PexValue> &a = instruction.args;
@@ -1576,6 +1604,53 @@ PexExecutionResult PexVm::Execute(const std::string &functionName, const std::st
 
     result.ok = result.error.empty();
     return result;
+}
+
+void PexVm::SetDebugCallback(DebugCallback callback)
+{
+    mDebugCallback = std::move(callback);
+}
+
+void PexVm::AddBreakpoint(const std::string &scriptName, uint32_t line)
+{
+    if (line == 0)
+        return;
+    const std::string key = LowerAscii(scriptName);
+    std::vector<uint32_t> &lines = mBreakpoints[key];
+    if (std::find(lines.begin(), lines.end(), line) == lines.end())
+        lines.push_back(line);
+}
+
+void PexVm::RemoveBreakpoint(const std::string &scriptName, uint32_t line)
+{
+    const std::string key = LowerAscii(scriptName);
+    auto it = mBreakpoints.find(key);
+    if (it == mBreakpoints.end())
+        return;
+    it->second.erase(std::remove(it->second.begin(), it->second.end(), line), it->second.end());
+    if (it->second.empty())
+        mBreakpoints.erase(it);
+}
+
+void PexVm::ClearBreakpoints()
+{
+    mBreakpoints.clear();
+    mStepping = false;
+}
+
+bool PexVm::HasBreakpoint(const std::string &scriptName, uint32_t line) const
+{
+    if (scriptName.empty() || line == 0)
+        return false;
+    const auto it = mBreakpoints.find(LowerAscii(scriptName));
+    if (it == mBreakpoints.end())
+        return false;
+    return std::find(it->second.begin(), it->second.end(), line) != it->second.end();
+}
+
+void PexVm::RequestStep()
+{
+    mStepping = true;
 }
 
 PexHost MakeGameSessionPexHost(GameSession &session)
