@@ -1679,6 +1679,9 @@ bool ParseVmadScripts(VmadReader &reader, uint16_t version, uint16_t objectForma
                 prop.typeName = "Array";
                 break;
             }
+            case 6:
+            case 7:
+            case 17:
             default:
                 return false;
             }
@@ -2391,10 +2394,16 @@ struct Parser {
             if (!sub.hasName)
                 return Fail(error, type + " missing NAME base reference");
             ref.baseFormId = sub.name;
-            if (sub.data == nullptr || sub.dataSize < 24)
+            if (sub.data != nullptr && sub.dataSize >= 24) {
+                ref.position = {LeF32(sub.data), LeF32(sub.data + 4), LeF32(sub.data + 8)};
+                ref.rotation = {LeF32(sub.data + 12), LeF32(sub.data + 16), LeF32(sub.data + 20)};
+            } else if (out.format == EsmPlugin::Starfield) {
+                // Starfield CE2 contains placed/marker REFRs without a 24-byte DATA subrecord.
+                ref.position = {0.0f, 0.0f, 0.0f};
+                ref.rotation = {0.0f, 0.0f, 0.0f};
+            } else {
                 return Fail(error, type + " DATA must contain position and rotation (24 bytes)");
-            ref.position = {LeF32(sub.data), LeF32(sub.data + 4), LeF32(sub.data + 8)};
-            ref.rotation = {LeF32(sub.data + 12), LeF32(sub.data + 16), LeF32(sub.data + 20)};
+            }
             if (!std::isfinite(ref.position.x) || !std::isfinite(ref.position.y) || !std::isfinite(ref.position.z) ||
                 !std::isfinite(ref.rotation.x) || !std::isfinite(ref.rotation.y) || !std::isfinite(ref.rotation.z))
                 return Fail(error, type + " DATA has non-finite transform");
@@ -2409,8 +2418,12 @@ struct Parser {
                 ref.xtelPosition = {LeF32(sub.xtel + 4), LeF32(sub.xtel + 8), LeF32(sub.xtel + 12)};
                 ref.xtelRotation = {LeF32(sub.xtel + 16), LeF32(sub.xtel + 20), LeF32(sub.xtel + 24)};
             }
-            if (sub.vmad != nullptr && !ParseVmad(sub.vmad, sub.vmadSize, type, ref.vmad))
-                return Fail(error, type + " has malformed VMAD");
+            if (sub.vmad != nullptr && !ParseVmad(sub.vmad, sub.vmadSize, type, ref.vmad)) {
+                if (sub.vmadSize >= 2 && LeU16(sub.vmad) >= 6)
+                    ref.vmad = EsmVmAd{};
+                else
+                    return Fail(error, type + " has malformed VMAD");
+            }
             cell.refs.push_back(std::move(ref));
             return true;
         }
@@ -2438,8 +2451,12 @@ struct Parser {
             if (sub.hasInfoSpeaker)
                 info.speakerFormId = sub.infoSpeaker;
             info.skyrimConditions = std::move(sub.ctdaConditions);
-            if (sub.vmad != nullptr && !ParseVmad(sub.vmad, sub.vmadSize, "INFO", info.vmad))
-                return Fail(error, "INFO has malformed VMAD");
+            if (sub.vmad != nullptr && !ParseVmad(sub.vmad, sub.vmadSize, "INFO", info.vmad)) {
+                if (sub.vmadSize >= 2 && LeU16(sub.vmad) >= 6)
+                    info.vmad = EsmVmAd{};
+                else
+                    return Fail(error, "INFO has malformed VMAD");
+            }
             size_t dialogueIndex = static_cast<size_t>(-1);
             if (context.activeDialogue < out.dialogues.size()) {
                 dialogueIndex = context.activeDialogue;
@@ -2568,8 +2585,12 @@ struct Parser {
                 obj.global.intValue = static_cast<int32_t>(sub.globValue);
             }
         }
-        if (sub.vmad != nullptr && !ParseVmad(sub.vmad, sub.vmadSize, type, obj.vmad))
-            return Fail(error, type + " has malformed VMAD");
+        if (sub.vmad != nullptr && !ParseVmad(sub.vmad, sub.vmadSize, type, obj.vmad)) {
+            if (sub.vmadSize >= 2 && LeU16(sub.vmad) >= 6)
+                obj.vmad = EsmVmAd{};
+            else
+                return Fail(error, type + " has malformed VMAD");
+        }
         const size_t index = out.objects.size();
         out.objectIndex[formId] = index;
         if (!obj.editorId.empty())

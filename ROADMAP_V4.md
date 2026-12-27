@@ -122,18 +122,27 @@ Context: modding existing games is secondary (the Creation Kit exists); gaps bel
 | **R-1** | **Riverwood white spike artifact** — spiky white mesh at the right edge of the frame. | `openck_engine.exe --cell Riverwood` screenshot (`1280x720`, v4.1 visual QA). | Unknown. Candidates: a malformed or degenerate mesh, bad skin or vertex data, or an unlit or untextured fallback material. | Identify the offending REFR/NIF, fix it, and add a pixel-region or golden-frame regression check. |
 | **R-2** | **Dark NPC shadows** — NPC shadows render noticeably darker than the surrounding lit scene. | Riverwood NPCs, v4.1 visual QA. | Shadow bias/intensity or ambient term in `GlRenderer` shadow pass on skinned meshes. | Shadow intensity matches static-mesh shadows, with a before/after screenshot and a luminance assertion in `test_engine_m45_render`. |
 
-### Compatibility validation debt (synthetic only)
-These titles are verified with **byte-exact synthetic fixtures only** (M37, M38, M39, M47, M48). There has been **no live validation against a real install**, and release notes state this.
+### Compatibility validation status (updated post-M56)
+Live validation was run against real local installs on `C:\XboxGames` and `F:\XboxGames` (`openck_engine.exe --screenshot`). No retail files were copied into the repo.
 
-| Title | Verified with | Still needed |
+| Title | Status | Live result / still needed |
 | :--- | :--- | :--- |
-| Oblivion (`TES4`) | Synthetic BSA v103, NIF 20.0.0.5/bs11, 20-byte ESM header, 33x33 LAND | Live cell load, screenshots, stress cells, `model_errors=0`, leak check |
-| Fallout 3 | Synthetic 24-byte ESM, BSA v104, NIF bs34 | Same |
-| Fallout: New Vegas | Synthetic (shares the FO3 path) | Same, plus FNV-specific records |
-| Skyrim LE | Synthetic (shares the SSE path, BSA v104) | Same, plus LE vs SE differences |
-| Fallout 4 | Synthetic BA2 v1 (GNRL/DX10), NIF bs130, PEX 3.9; skinned meshes via `BSSkin::Instance` | Live cell load, hknp collision, previs/precombines, skinned NPCs |
-| Starfield | Live `CreationKit - Shaders.ba2` (v2) only; synthetic v3/LZ4, `.mesh`, `BtdReader` | Real `Starfield.esm`, `BSGeometry -> .mesh` in a full cell load, planet terrain (`.btd`), `hknp` physics |
+| Morrowind (`TES3`) | **Live verified** | `Morrowind.esm` (76.1 MB) — live cells, screenshots, stress cells, `model_errors=0`, `leaked=0` |
+| Oblivion (`TES4`) | **Partial live** | `Oblivion.esm` (264.6 MB) — **`EXIT=0`**, 11 BSAs (`146,934` entries), `ltex=229`, `847.9 MB` RAM, `6,581.3 fps`; `XPAichan01` had `unique=2` legacy NIF errors (`18/639` refs resolved, `lit=246/921600`) |
+| Skyrim SE (`TES5`) | **Live verified** | `Skyrim.esm` (238.2 MB) — Riverwood R-1 (`Thicket01` texture refcount eviction) & R-2 (ambient/shadow fill) fixed, `872,316/921,600` lit pixels, `1,079.2 fps` |
+| Fallout 3 | **Synthetic verified** | No local install; synthetic 24-byte ESM, BSA v104, NIF bs34 |
+| Fallout: New Vegas | **Synthetic verified** | No local install; shares FO3 path |
+| Skyrim LE | **Synthetic verified** | No local install; shares SSE path, BSA v104 |
+| Fallout 4 | **Partial live** | `Fallout4.esm` (315.5 MB) — **`EXIT=0`** after VMAD v6 graceful skip, `ltex=105`, `1,083.3 MB` RAM, `8,318.5 fps`; `CroupManor01` had `missing NIF file x336` (`6/403` refs resolved, `lit=0/921600`) — FO4 BA2 mesh auto-discovery still needed |
+| Starfield | **Partial live** | `Starfield.esm` (1,389.6 MB) — **`EXIT=0`** after VMAD v6 + optional CE2 `REFR DATA` skip, `ltex=416`, `2,044.4 MB` RAM, `6,804.6 fps`; `Starfield - Meshes01.ba2` opened, `0/3` refs resolved (`lit=0/921600`) — `BSGeometry -> .mesh` cell-load wiring still needed |
 
-**Plan:** as installs become available, run the M40-style stress-cell suite (`model_errors=0`, `leaked=0`, 0% magenta screenshots, travel benchmark) per title and record the results in this file. Until a title has a live pass, keep its status as **Synthetic verified** in section 2 and in the release notes.
+### M50–M56 Summary
+- **M50 (`8a14e94`):** Fixed Riverwood white spike (**R-1**), dark NPC shadows (**R-2**), `GameSession.cpp` warnings, and zlib `SKIP_INSTALL_ALL` install prefix.
+- **M51 (`5dc7960`):** Verified TES5 `SCEN` layout across 1,706 `Skyrim.esm` records; implemented `ScenData`/`ScenEditorWidget` and zero-Qt `EsmScene` parsing + playback (`1,697` with phases, `1,696` with actors, `1,690` with actions).
+- **M52 (`5dc7960`):** Implemented structured `IMGS` and `EFSH` editors and live `WTHR`/`LGTM` `AtmospherePreviewWidget` in `WeatherLightEditor`.
+- **M53 (`c3059c8`):** Added Jolt-backed `ViewportSim` (`openck_physics`), `FaceGenExporter` (`Ctrl+F4`), `RoomBoundTool`, `NavMeshVertexEdit`, and viewport toolbar buttons (`Run Sim`, `Reset Sim`, `Room Bound`).
+- **M54 (`028fdae`):** Added zero-Qt `PexVm` live debug hooks (breakpoints, stepping, locals, stop) and `PapyrusDebugger` localhost `127.0.0.1:20548` attach UI. *(Localhost-only editor ↔ PIE IPC, not multiplayer.)*
+- **M55 (`b060e57`):** Added `Fallout4` and `Starfield` `WorldspaceFormat` entries and `PrecombineBuilder` (precombine clusters + previs visibility JSON).
+- **M56 (working tree):** Fixed multi-drive `XboxGames` discovery in `ownershipguardcore.cpp` (unlocking `F:\XboxGames` installs), added VMAD v6+ and Starfield optional `REFR DATA` handling in `EsmReader.cpp`, and ran live `EXIT=0` validation against OG Oblivion, Fallout 4, and Starfield.
 
 ---

@@ -494,16 +494,8 @@ void TryRegisterRegistryPath(const std::string &rawPath, const std::string &sour
 
 void ScanXboxGamesInstalls(std::vector<DetectedInstall> &out, std::unordered_set<std::string> &seenData)
 {
-    wchar_t systemDrive[MAX_PATH] = {};
-    const DWORD length = GetEnvironmentVariableW(L"SystemDrive", systemDrive, MAX_PATH);
-    std::wstring root = length > 0 ? std::wstring(systemDrive, length) : std::wstring(L"C:");
-    root += L"\\XboxGames";
-    std::error_code ec;
-    const fs::path xboxRoot(root);
-    if (!fs::is_directory(xboxRoot, ec))
-        return;
-
     auto tryCandidate = [&](const fs::path &programPath) {
+        std::error_code ec;
         if (!fs::is_directory(programPath, ec))
             return;
         const std::string programDir = programPath.generic_u8string();
@@ -530,18 +522,33 @@ void ScanXboxGamesInstalls(std::vector<DetectedInstall> &out, std::unordered_set
         }
     };
 
-    for (fs::directory_iterator gameIt(xboxRoot, ec), end; !ec && gameIt != end; gameIt.increment(ec)) {
-        if (!gameIt->is_directory(ec))
+    const DWORD drives = GetLogicalDrives();
+    for (wchar_t letter = L'A'; letter <= L'Z'; ++letter) {
+        if ((drives & (1u << (letter - L'A'))) == 0)
             continue;
-        const fs::path content = gameIt->path() / "Content";
-        if (!fs::is_directory(content, ec))
+        wchar_t driveRoot[4] = {letter, L':', L'\\', L'\0'};
+        if (GetDriveTypeW(driveRoot) != DRIVE_FIXED)
             continue;
-        tryCandidate(content);
-        std::error_code childEc;
-        for (fs::directory_iterator variantIt(content, childEc), childEnd; !childEc && variantIt != childEnd;
-             variantIt.increment(childEc)) {
-            if (variantIt->is_directory(childEc))
-                tryCandidate(variantIt->path());
+        std::wstring root;
+        root.push_back(letter);
+        root += L":\\XboxGames";
+        std::error_code ec;
+        const fs::path xboxRoot(root);
+        if (!fs::is_directory(xboxRoot, ec))
+            continue;
+        for (fs::directory_iterator gameIt(xboxRoot, ec), end; !ec && gameIt != end; gameIt.increment(ec)) {
+            if (!gameIt->is_directory(ec))
+                continue;
+            const fs::path content = gameIt->path() / "Content";
+            if (!fs::is_directory(content, ec))
+                continue;
+            tryCandidate(content);
+            std::error_code childEc;
+            for (fs::directory_iterator variantIt(content, childEc), childEnd; !childEc && variantIt != childEnd;
+                 variantIt.increment(childEc)) {
+                if (variantIt->is_directory(childEc))
+                    tryCandidate(variantIt->path());
+            }
         }
     }
 }
