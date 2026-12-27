@@ -58,8 +58,10 @@ FetchContent_Declare(zlib
     GIT_SHALLOW TRUE
 )
 # zlib's example/minigzip binaries are unused and their CTest entry cannot find
-# the globally placed executable; keep only the static library and headers.
+# the globally placed executable; skip its install rules too so portable staging
+# never tries to write into Program Files.
 set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(zlib)
 FetchContent_Declare(lz4
     GIT_REPOSITORY https://github.com/lz4/lz4.git

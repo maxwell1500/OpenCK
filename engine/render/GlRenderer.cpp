@@ -437,8 +437,9 @@ void main() {
     }
     vec3 albedoLin = toLinear(base.rgb);
     vec3 fogLin = toLinear(uFogColor);
-    vec3 hemi = mix(vec3(0.45, 0.47, 0.54), vec3(1.0, 1.0, 1.0), N.y * 0.5 + 0.5);
-    vec3 light = uAmbient * hemi + uSunColor * ndl * shadow;
+    vec3 hemi = mix(vec3(0.68, 0.70, 0.76), vec3(1.0, 1.0, 1.0), N.y * 0.5 + 0.5);
+    float shadowFill = mix(0.25, 1.0, shadow);
+    vec3 light = uAmbient * hemi * 1.45 + uSunColor * ndl * shadowFill;
     vec3 color = albedoLin * light;
     if (uHasNormalMap != 0 && ndl > 0.0) {
         vec3 toCam = uCameraPos - vWorldPos;
@@ -1634,8 +1635,10 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
     mImpl->gl.glBindBuffer(GL_ARRAY_BUFFER, 0);
     mImpl->gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 
+    const bool hasDetailShape = std::any_of(model.shapes.begin(), model.shapes.end(),
+                                            [](const NifShape &shape) { return !shape.isLod && shape.indexCount != 0; });
     for (const NifShape &shape : model.shapes) {
-        if (shape.indexCount == 0)
+        if (shape.indexCount == 0 || (hasDetailShape && shape.isLod))
             continue;
         RenderMesh::Range range;
         range.firstIndex = shape.firstIndex;
@@ -1644,6 +1647,10 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
         if (range.firstIndex >= model.indices.size())
             continue;
         range.texture = mImpl->ResolveTexture(shape.diffuseTexture, dataDir, bsaArchives);
+        // Pin the diffuse texture before resolving the normal map so EnforceTextureBudget
+        // cannot evict (and recycle the GL handle of) range.texture during the second load.
+        if (range.texture != 0)
+            ++mImpl->textureRefs[range.texture];
         std::string normalPath = shape.normalTexture;
         if (normalPath.empty() && !shape.diffuseTexture.empty()) {
             const size_t dot = shape.diffuseTexture.find_last_of('.');
@@ -1654,13 +1661,11 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
             }
         }
         range.normalTexture = normalPath.empty() ? 0u : mImpl->ResolveTexture(normalPath, dataDir, bsaArchives);
+        if (range.normalTexture != 0)
+            ++mImpl->textureRefs[range.normalTexture];
         range.alphaTest = shape.name.rfind("terrain_", 0) == 0 ? false : shape.alphaTest;
         range.alphaCutoff = shape.alphaThreshold;
         range.alphaBlend = shape.alphaBlend;
-        if (range.texture != 0)
-            ++mImpl->textureRefs[range.texture];
-        if (range.normalTexture != 0)
-            ++mImpl->textureRefs[range.normalTexture];
         out.ranges.push_back(range);
     }
     if (out.ranges.empty()) {

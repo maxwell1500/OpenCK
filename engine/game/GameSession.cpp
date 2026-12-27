@@ -7409,9 +7409,9 @@ bool GameSession::Impl::ExecuteScriptCommand(const std::string &selfRef, const s
         if (npc != nullptr && world != nullptr && npc->instanceIndex < world->cell.instances.size()) {
             const float fx = static_cast<float>(argFloat(0, 0.0));
             const float fy = static_cast<float>(argFloat(1, 0.0));
-            const float yaw = std::atan2(fx, fy);
+            const float faceYaw = std::atan2(fx, fy);
             world->cell.instances[npc->instanceIndex].rotation =
-                Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, yaw - 1.5707963f);
+                Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, faceYaw - 1.5707963f);
         }
         return true;
     }
@@ -7506,19 +7506,19 @@ bool GameSession::Impl::ExecuteScriptCommand(const std::string &selfRef, const s
         if (command == "positioncell" && args.size() >= 5)
             targetCellName = argStr(4);
         if (!targetCellName.empty() && !CellNameMatches(targetCellName)) {
-            const EsmCell *target = nullptr;
+            const EsmCell *destCell = nullptr;
             const std::string wanted = LowerAscii(targetCellName);
             if (world != nullptr) {
                 for (const EsmCell &cell : world->esm.cells) {
                     if (LowerAscii(cell.editorId) == wanted || LowerAscii(cell.fullName) == wanted) {
-                        target = &cell;
+                        destCell = &cell;
                         break;
                     }
                 }
             }
-            if (target == nullptr)
+            if (destCell == nullptr)
                 return false;
-            const std::string canonicalCell = !target->editorId.empty() ? target->editorId : targetCellName;
+            const std::string canonicalCell = !destCell->editorId.empty() ? destCell->editorId : targetCellName;
             if (playerTarget) {
                 // Deferred to ProcessPendingCellTravel at the end of Update so the running
                 // interpreter never keeps pointers into a world that LoadCell replaces.
@@ -15718,10 +15718,22 @@ bool GameSession::Load(const std::string &path, std::string *error)
 std::string GameSession::SaveDirectory()
 {
 #ifdef _WIN32
-    if (const wchar_t *overrideDir = _wgetenv(L"OPENCK_SAVE_DIR"); overrideDir != nullptr && *overrideDir != L'\0')
-        return std::filesystem::path(overrideDir).u8string();
-    if (const wchar_t *local = _wgetenv(L"LOCALAPPDATA"); local != nullptr && *local != L'\0')
-        return (std::filesystem::path(local) / "OpenCK" / "saves").u8string();
+    auto getWideEnv = [](const wchar_t *name) -> std::filesystem::path {
+        wchar_t *value = nullptr;
+        size_t len = 0;
+        if (_wdupenv_s(&value, &len, name) == 0 && value != nullptr) {
+            std::filesystem::path out;
+            if (*value != L'\0')
+                out = std::filesystem::path(value);
+            std::free(value);
+            return out;
+        }
+        return {};
+    };
+    if (const std::filesystem::path overrideDir = getWideEnv(L"OPENCK_SAVE_DIR"); !overrideDir.empty())
+        return overrideDir.u8string();
+    if (const std::filesystem::path local = getWideEnv(L"LOCALAPPDATA"); !local.empty())
+        return (local / "OpenCK" / "saves").u8string();
 #else
     if (const char *overrideDir = std::getenv("OPENCK_SAVE_DIR"); overrideDir != nullptr && *overrideDir != '\0')
         return overrideDir;
