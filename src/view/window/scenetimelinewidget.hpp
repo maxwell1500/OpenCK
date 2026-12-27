@@ -4,7 +4,7 @@
 #include <QWidget>
 #include <QVector>
 
-#include "../../../model/tools/scenephasemodel.hpp"
+#include "../../model/tools/scenephasemodel.hpp"
 
 class QPainter;
 class QMouseEvent;

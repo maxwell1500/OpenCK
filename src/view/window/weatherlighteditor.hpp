@@ -10,9 +10,11 @@
 #include <QGroupBox>
 #include <functional>
 
+class QComboBox;
 class Data;
 struct GameSetting;
 struct GlobalVariable;
+class AtmospherePreviewWidget;
 
 class WeatherLightEditor : public QDialog
 {
@@ -34,12 +36,15 @@ private:
     void setupUI();
     void loadSettings();
     void refreshTree();
+    void updateAtmospherePreview();
     void showSettingDetails(const QString& name, const QString& value);
 
     Data* mData;
     std::function<bool()> mSaveCallback;
     QTreeWidget* mTree;
     QTextEdit* mDetailEdit;
+    AtmospherePreviewWidget* mPreviewWidget = nullptr;
+    QComboBox* mTimeOfDayCombo = nullptr;
     QPushButton* mAddSettingButton;
     QPushButton* mEditButton;
     QPushButton* mDeleteButton;

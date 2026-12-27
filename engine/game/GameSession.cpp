@@ -1563,6 +1563,22 @@ struct GameSession::Impl {
     float recoilOffset = 0.0f;
     float hitMarkerTimer = 0.0f;
     float meleeCooldown = 0.0f;
+
+    struct ActiveSceneActionState {
+        size_t actionIndex = 0;
+        bool started = false;
+        bool completed = false;
+        float remainingSeconds = 0.0f;
+    };
+    struct ActiveSceneState {
+        bool active = false;
+        EsmScene scene;
+        uint32_t currentPhase = 0;
+        size_t actionsCompleted = 0;
+        std::vector<ActiveSceneActionState> actionStates;
+        std::vector<std::string> log;
+    };
+    ActiveSceneState activeScene;
     bool swimming = false;
 
     void RefreshItemTypes();
@@ -7405,6 +7421,38 @@ bool GameSession::Impl::ExecuteScriptCommand(const std::string &selfRef, const s
         moonRed = false;
         return true;
     }
+    if (command == "startscene") {
+        const std::string id = argStr(0);
+        if (id.empty() || world == nullptr)
+            return false;
+        const EsmScene *found = world->esm.FindScene(id);
+        if (found == nullptr) {
+            char *end = nullptr;
+            const unsigned long fid = std::strtoul(id.c_str(), &end, 16);
+            if (end != id.c_str() && *end == '\0' && fid != 0)
+                found = world->esm.FindSceneByFormId(static_cast<uint32_t>(fid));
+        }
+        if (found == nullptr)
+            return false;
+        activeScene = ActiveSceneState{};
+        activeScene.active = true;
+        activeScene.scene = *found;
+        activeScene.actionStates.resize(found->actions.size());
+        for (size_t i = 0; i < found->actions.size(); ++i)
+            activeScene.actionStates[i].actionIndex = i;
+        activeScene.log.push_back("[SCEN:" + found->editorId + "] Scene started");
+        return true;
+    }
+    if (command == "stopscene") {
+        if (!activeScene.active)
+            return false;
+        const std::string id = argStr(0);
+        if (!id.empty() && LowerAscii(id) != LowerAscii(activeScene.scene.editorId))
+            return false;
+        activeScene.log.push_back("[SCEN:" + activeScene.scene.editorId + "] Scene stopped");
+        activeScene.active = false;
+        return true;
+    }
     if (command == "face") {
         if (npc != nullptr && world != nullptr && npc->instanceIndex < world->cell.instances.size()) {
             const float fx = static_cast<float>(argFloat(0, 0.0));
@@ -11726,6 +11774,59 @@ void GameSession::Update(float deltaSeconds)
     mImpl->recoilOffset = std::max(0.0f, mImpl->recoilOffset - 0.18f * deltaSeconds);
     mImpl->hitMarkerTimer = std::max(0.0f, mImpl->hitMarkerTimer - deltaSeconds);
     mImpl->meleeCooldown = std::max(0.0f, mImpl->meleeCooldown - deltaSeconds);
+    if (mImpl->activeScene.active) {
+        auto &sc = mImpl->activeScene;
+        const uint32_t totalPhases =
+            sc.scene.phases.empty() ? 1u : static_cast<uint32_t>(sc.scene.phases.size());
+        bool phaseComplete = true;
+        for (size_t i = 0; i < sc.scene.actions.size() && i < sc.actionStates.size(); ++i) {
+            const EsmSceneAction &act = sc.scene.actions[i];
+            auto &st = sc.actionStates[i];
+            if (st.completed)
+                continue;
+            const bool inPhase = (sc.currentPhase >= act.startPhase && sc.currentPhase <= act.endPhase) ||
+                                 (act.startPhase == 0 && act.endPhase == 0 && sc.currentPhase == 0);
+            if (!inPhase)
+                continue;
+            if (!st.started) {
+                st.started = true;
+                if (act.type == EsmSceneAction::Timer) {
+                    st.remainingSeconds = std::max(0.0f, act.timerSeconds);
+                    sc.log.push_back("[SCEN:" + sc.scene.editorId + "] Timer '" + act.name + "' started");
+                } else if (act.type == EsmSceneAction::Dialogue) {
+                    sc.log.push_back("[SCEN:" + sc.scene.editorId + "] Dialogue '" + act.name +
+                                     "' actor=" + std::to_string(act.actorAliasId));
+                    st.completed = true;
+                    ++sc.actionsCompleted;
+                    continue;
+                } else if (act.type == EsmSceneAction::Package) {
+                    sc.log.push_back("[SCEN:" + sc.scene.editorId + "] Package '" + act.name +
+                                     "' actor=" + std::to_string(act.actorAliasId));
+                    st.completed = true;
+                    ++sc.actionsCompleted;
+                    continue;
+                }
+            }
+            if (act.type == EsmSceneAction::Timer) {
+                st.remainingSeconds -= deltaSeconds;
+                if (st.remainingSeconds <= 0.0f) {
+                    st.remainingSeconds = 0.0f;
+                    st.completed = true;
+                    ++sc.actionsCompleted;
+                    sc.log.push_back("[SCEN:" + sc.scene.editorId + "] Timer '" + act.name + "' finished");
+                } else {
+                    phaseComplete = false;
+                }
+            }
+        }
+        if (phaseComplete) {
+            ++sc.currentPhase;
+            if (sc.currentPhase >= totalPhases) {
+                sc.log.push_back("[SCEN:" + sc.scene.editorId + "] Scene completed");
+                sc.active = false;
+            }
+        }
+    }
     mImpl->blockTimer = std::max(0.0f, mImpl->blockTimer - deltaSeconds);
     mImpl->blockCooldown = std::max(0.0f, mImpl->blockCooldown - deltaSeconds);
     mImpl->sayRemaining = std::max(0.0f, mImpl->sayRemaining - deltaSeconds * (mImpl->fastScriptTimers ? 30.0f : 1.0f));
@@ -15713,6 +15814,47 @@ bool GameSession::Load(const std::string &path, std::string *error)
     mImpl->lastLoadedSaveSchemaVersion = schemaVersion;
     ShowMessage("Loaded save");
     return true;
+}
+
+bool GameSession::StartScene(const std::string &editorIdOrFormId)
+{
+    if (!IsInitialized() || mImpl->world == nullptr || editorIdOrFormId.empty())
+        return false;
+    return mImpl->ExecuteScriptCommand(std::string(), std::string(), "startscene", {editorIdOrFormId});
+}
+
+bool GameSession::StopScene(const std::string &editorIdOrFormId)
+{
+    if (!IsInitialized())
+        return false;
+    if (editorIdOrFormId.empty())
+        return mImpl->ExecuteScriptCommand(std::string(), std::string(), "stopscene", {});
+    return mImpl->ExecuteScriptCommand(std::string(), std::string(), "stopscene", {editorIdOrFormId});
+}
+
+bool GameSession::IsSceneActive() const
+{
+    return IsInitialized() && mImpl->activeScene.active;
+}
+
+std::string GameSession::ActiveSceneId() const
+{
+    return IsInitialized() ? mImpl->activeScene.scene.editorId : std::string();
+}
+
+uint32_t GameSession::ActiveScenePhase() const
+{
+    return IsInitialized() ? mImpl->activeScene.currentPhase : 0u;
+}
+
+size_t GameSession::SceneActionsCompleted() const
+{
+    return IsInitialized() ? mImpl->activeScene.actionsCompleted : 0u;
+}
+
+std::vector<std::string> GameSession::SceneLog() const
+{
+    return IsInitialized() ? mImpl->activeScene.log : std::vector<std::string>{};
 }
 
 std::string GameSession::SaveDirectory()

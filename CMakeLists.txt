@@ -1136,6 +1136,9 @@ src/view/window/referencebatchdialog.cpp
     src/view/window/textureeditordialog.cpp
     src/view/window/soundeditor.cpp
     src/view/window/waveformwidget.cpp
+    src/view/window/efsheditorwidget.cpp
+    src/view/window/imgseditorwidget.cpp
+    src/view/window/sceneditorwidget.cpp
     src/view/window/scenetimelinewidget.cpp
     src/view/window/nodegraphwidget.cpp
     src/view/window/waveplayer.cpp
@@ -1274,6 +1277,9 @@ set(VIEW_HEADERS
     src/view/window/textureeditordialog.hpp
     src/view/window/soundeditor.hpp
     src/view/window/waveformwidget.hpp
+    src/view/window/efsheditorwidget.hpp
+    src/view/window/imgseditorwidget.hpp
+    src/view/window/sceneditorwidget.hpp
     src/view/window/scenetimelinewidget.hpp
     src/view/window/nodegraphwidget.hpp
     src/view/window/animationeditor.hpp

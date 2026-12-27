@@ -420,6 +420,15 @@ public:
     bool Interact();
     bool TeleportThroughDoor(const std::string &doorRefEditorId, std::string *error = nullptr);
 
+    // TES5 SCEN playback state machine (HNAM phases + ANAM Dialogue/Package/Timer actions).
+    bool StartScene(const std::string &editorIdOrFormId);
+    bool StopScene(const std::string &editorIdOrFormId = std::string());
+    bool IsSceneActive() const;
+    std::string ActiveSceneId() const;
+    uint32_t ActiveScenePhase() const;
+    size_t SceneActionsCompleted() const;
+    std::vector<std::string> SceneLog() const;
+
     bool Save(const std::string &path, std::string *error = nullptr);
     bool Load(const std::string &path, std::string *error = nullptr);
     bool QuickSave(std::string *error = nullptr);

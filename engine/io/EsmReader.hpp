@@ -665,6 +665,50 @@ struct EsmLandRef {
     uint32_t flags = 0;            // TES4/TES5 record flags (0x40000 = compressed)
 };
 
+struct EsmScenePhase {
+    std::string name;
+    uint32_t width = 200; // WNAM
+};
+
+struct EsmSceneActor {
+    uint32_t aliasId = 0;       // ALID
+    uint32_t flags = 0;         // LNAM
+    uint32_t behaviorFlags = 0; // DNAM
+};
+
+struct EsmSceneAction {
+    enum Type : uint16_t {
+        Dialogue = 0,
+        Package = 1,
+        Timer = 2,
+    };
+    uint16_t type = Dialogue;
+    std::string name;              // NAM0
+    uint32_t actorAliasId = 0;     // ALID
+    uint32_t index = 0;            // INAM
+    uint32_t startPhase = 0;       // SNAM
+    uint32_t endPhase = 0;         // ENAM
+    uint32_t topicFormId = 0;      // DATA (Dialogue)
+    uint32_t packageFormId = 0;    // PNAM (Package)
+    float timerSeconds = 1.0f;     // SNAM float (Timer)
+    uint32_t headtrackAliasId = 0xFFFFFFFFu; // HTID
+    float dmax = 10.0f;            // DMAX
+    float dmin = 1.0f;             // DMIN
+    uint32_t emotion = 0;          // DEMO
+    uint32_t emotionValue = 0;     // DEVA
+};
+
+struct EsmScene {
+    std::string editorId;
+    uint32_t formId = 0;
+    uint32_t flags = 0;            // FNAM
+    uint32_t questFormId = 0;      // PNAM
+    uint32_t lastActionIndex = 0;  // INAM
+    std::vector<EsmScenePhase> phases;
+    std::vector<EsmSceneActor> actors;
+    std::vector<EsmSceneAction> actions;
+};
+
 struct EsmPlugin {
     // Tes4Tes5 is kept as the legacy name for the Skyrim SE (formVersion 44)
     // family; every TES4-family game is also recognized distinctly.
@@ -715,6 +759,9 @@ struct EsmPlugin {
     std::vector<EsmDialogue> dialogues;
     std::unordered_map<std::string, size_t> dialogueIndex; // lowercase topic id
     std::unordered_map<uint32_t, size_t> dialogueFormIndex; // TES5 DIAL formId -> index
+    std::vector<EsmScene> scenes;
+    std::unordered_map<std::string, size_t> sceneIndex; // lowercase editor id
+    std::unordered_map<uint32_t, size_t> sceneFormIndex; // TES5 SCEN formId -> index
     std::unordered_map<std::string, std::vector<size_t>> pathgridIndex; // lowercase cell/region name -> PGRD objects
     std::string sourcePath; // set by LoadFile() for lazy LAND/INFO reads
     std::vector<std::string> masterNames; // MAST entries resolved by LoadWithOverlay()
@@ -730,6 +777,8 @@ struct EsmPlugin {
     bool IsRefInitiallyEnabled(const EsmRef &ref) const;
     const EsmBodyPart *FindBodyPart(const std::string &editorId) const;
     const EsmDialogue *FindDialogue(const std::string &editorId) const;
+    const EsmScene *FindScene(const std::string &editorId) const;
+    const EsmScene *FindSceneByFormId(uint32_t formId) const;
     const EsmCell *FindCell(const std::string &editorId) const;
     const EsmCell *FindExteriorCell(int32_t gridX, int32_t gridY) const;
     const EsmCell *FindExteriorCell(uint32_t worldspaceFormId, int32_t gridX, int32_t gridY) const;

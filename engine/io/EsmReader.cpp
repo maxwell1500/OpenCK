@@ -2149,11 +2149,12 @@ struct Parser {
         const bool isWorldspace = type == "WRLD";
         const bool isDial = type == "DIAL";
         const bool isInfo = type == "INFO";
+        const bool isScene = type == "SCEN";
         const bool isObject =
-            !isCell && !isRefr && !isWorldspace && !isDial && !isInfo && IsTes4ObjectType(type);
+            !isCell && !isRefr && !isWorldspace && !isDial && !isInfo && !isScene && IsTes4ObjectType(type);
         const bool isLtex = type == "LTEX";
         const bool isTxst = type == "TXST";
-        if (!isCell && !isRefr && !isWorldspace && !isObject && !isLtex && !isTxst && !isDial && !isInfo) {
+        if (!isCell && !isRefr && !isWorldspace && !isObject && !isLtex && !isTxst && !isDial && !isInfo && !isScene) {
             ++out.unknownRecordCount;
             out.unknownRecordTypes.insert(type);
             return true;
@@ -2167,6 +2168,126 @@ struct Parser {
                 return false;
             recordPayload = inflated.data();
             recordPayloadSize = inflated.size();
+        }
+
+        if (isScene) {
+            struct RawSub {
+                char tag[4];
+                const uint8_t *data;
+                uint32_t size;
+            };
+            std::vector<RawSub> subs;
+            size_t sp = 0;
+            uint32_t nextLongSize = 0;
+            bool hasLongSize = false;
+            while (sp + 6 <= recordPayloadSize) {
+                char tag[4];
+                std::memcpy(tag, recordPayload + sp, 4);
+                uint32_t sz = LeU16(recordPayload + sp + 4);
+                sp += 6;
+                if (std::memcmp(tag, "XXXX", 4) == 0 && sz == 4 && sp + 4 <= recordPayloadSize) {
+                    nextLongSize = LeU32(recordPayload + sp);
+                    hasLongSize = true;
+                    sp += 4;
+                    continue;
+                }
+                if (hasLongSize) {
+                    sz = nextLongSize;
+                    hasLongSize = false;
+                }
+                if (sp + sz > recordPayloadSize)
+                    return Fail(error, "SCEN subrecord extends past record payload");
+                subs.push_back({{tag[0], tag[1], tag[2], tag[3]}, recordPayload + sp, sz});
+                sp += sz;
+            }
+            EsmScene scene;
+            scene.formId = formId;
+            auto isTag = [](const RawSub &s, const char *t) { return std::memcmp(s.tag, t, 4) == 0; };
+            size_t i = 0;
+            const size_t n = subs.size();
+            while (i < n && !isTag(subs[i], "HNAM") && !isTag(subs[i], "ALID") && !isTag(subs[i], "ANAM")) {
+                if (isTag(subs[i], "EDID"))
+                    scene.editorId = ZString(subs[i].data, subs[i].size);
+                else if (isTag(subs[i], "FNAM") && subs[i].size == 4)
+                    scene.flags = LeU32(subs[i].data);
+                ++i;
+            }
+            while (i < n && isTag(subs[i], "HNAM") && subs[i].size == 0) {
+                ++i;
+                EsmScenePhase phase;
+                while (i < n && !(isTag(subs[i], "HNAM") && subs[i].size == 0)) {
+                    if (isTag(subs[i], "NAM0"))
+                        phase.name = ZString(subs[i].data, subs[i].size);
+                    else if (isTag(subs[i], "WNAM") && subs[i].size == 4)
+                        phase.width = LeU32(subs[i].data);
+                    ++i;
+                }
+                if (i < n && isTag(subs[i], "HNAM"))
+                    ++i;
+                scene.phases.push_back(std::move(phase));
+            }
+            while (i < n && isTag(subs[i], "ALID") && subs[i].size == 4) {
+                EsmSceneActor actor;
+                actor.aliasId = LeU32(subs[i++].data);
+                if (i < n && isTag(subs[i], "LNAM") && subs[i].size == 4)
+                    actor.flags = LeU32(subs[i++].data);
+                if (i < n && isTag(subs[i], "DNAM") && subs[i].size == 4)
+                    actor.behaviorFlags = LeU32(subs[i++].data);
+                scene.actors.push_back(actor);
+            }
+            while (i < n && isTag(subs[i], "ANAM") && subs[i].size >= 2) {
+                EsmSceneAction action;
+                action.type = LeU16(subs[i++].data);
+                bool sawEndPhase = false;
+                while (i < n && !(isTag(subs[i], "ANAM") && subs[i].size == 0)) {
+                    const RawSub &sr = subs[i++];
+                    if (isTag(sr, "NAM0"))
+                        action.name = ZString(sr.data, sr.size);
+                    else if (isTag(sr, "ALID") && sr.size == 4)
+                        action.actorAliasId = LeU32(sr.data);
+                    else if (isTag(sr, "INAM") && sr.size == 4)
+                        action.index = LeU32(sr.data);
+                    else if (isTag(sr, "SNAM") && sr.size == 4) {
+                        if (!sawEndPhase)
+                            action.startPhase = LeU32(sr.data);
+                        else if (action.type == EsmSceneAction::Timer)
+                            std::memcpy(&action.timerSeconds, sr.data, sizeof(float));
+                    } else if (isTag(sr, "ENAM") && sr.size == 4) {
+                        action.endPhase = LeU32(sr.data);
+                        sawEndPhase = true;
+                    } else if (isTag(sr, "DATA") && sr.size == 4 && action.type == EsmSceneAction::Dialogue)
+                        action.topicFormId = LeU32(sr.data);
+                    else if (isTag(sr, "PNAM") && sr.size == 4 && action.type == EsmSceneAction::Package)
+                        action.packageFormId = LeU32(sr.data);
+                    else if (isTag(sr, "HTID") && sr.size == 4)
+                        action.headtrackAliasId = LeU32(sr.data);
+                    else if (isTag(sr, "DMAX") && sr.size == 4)
+                        std::memcpy(&action.dmax, sr.data, sizeof(float));
+                    else if (isTag(sr, "DMIN") && sr.size == 4)
+                        std::memcpy(&action.dmin, sr.data, sizeof(float));
+                    else if (isTag(sr, "DEMO") && sr.size == 4)
+                        action.emotion = LeU32(sr.data);
+                    else if (isTag(sr, "DEVA") && sr.size == 4)
+                        action.emotionValue = LeU32(sr.data);
+                }
+                if (i < n && isTag(subs[i], "ANAM"))
+                    ++i;
+                scene.actions.push_back(std::move(action));
+            }
+            while (i < n) {
+                if (isTag(subs[i], "PNAM") && subs[i].size == 4)
+                    scene.questFormId = LeU32(subs[i].data);
+                else if (isTag(subs[i], "INAM") && subs[i].size == 4)
+                    scene.lastActionIndex = LeU32(subs[i].data);
+                ++i;
+            }
+            const size_t sidx = out.scenes.size();
+            if (scene.formId != 0)
+                out.sceneFormIndex[scene.formId] = sidx;
+            if (!scene.editorId.empty())
+                out.sceneIndex[LowerAscii(scene.editorId)] = sidx;
+            out.scenes.push_back(std::move(scene));
+            return true;
         }
 
         ParsedSubrecords sub;
@@ -3182,6 +3303,29 @@ const EsmDialogue *EsmPlugin::FindDialogue(const std::string &editorId) const
         if (LowerAscii(dialogue.editorId) == key)
             return &dialogue;
     }
+    return nullptr;
+}
+
+const EsmScene *EsmPlugin::FindScene(const std::string &editorId) const
+{
+    const std::string key = LowerAscii(editorId);
+    const auto it = sceneIndex.find(key);
+    if (it != sceneIndex.end() && it->second < scenes.size())
+        return &scenes[it->second];
+    for (const EsmScene &scene : scenes) {
+        if (LowerAscii(scene.editorId) == key)
+            return &scene;
+    }
+    return nullptr;
+}
+
+const EsmScene *EsmPlugin::FindSceneByFormId(uint32_t formId) const
+{
+    if (formId == 0)
+        return nullptr;
+    const auto it = sceneFormIndex.find(formId);
+    if (it != sceneFormIndex.end() && it->second < scenes.size())
+        return &scenes[it->second];
     return nullptr;
 }
 

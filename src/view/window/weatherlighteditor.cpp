@@ -14,8 +14,14 @@
 #include "../../../libs/files/esm/glob.hpp"
 #include "../../../libs/files/esm/esmwriter.hpp"
 #include "../../../libs/files/esm/wthrrecord.hpp"
+#include "../../../libs/files/esm/lgtmrecord.hpp"
 #include "../../../libs/files/esm/lighrecord.hpp"
 #include "../../../libs/files/esm/gameformat.hpp"
+
+#include <QComboBox>
+#include <QLinearGradient>
+#include <QPainter>
+#include <cstring>
 
 #include <QMessageBox>
 #include <QFileDialog>
@@ -79,6 +85,123 @@ void initializeSettingValue(GameSetting& setting, const QString& raw)
     }
     setting.value.setString(v);
 }
+
+QColor readRgbaAt(const QByteArray& bytes, int offset, const QColor& fallback)
+{
+    if (offset < 0 || offset + 4 > bytes.size()) return fallback;
+    return QColor(static_cast<unsigned char>(bytes[offset]),
+                  static_cast<unsigned char>(bytes[offset + 1]),
+                  static_cast<unsigned char>(bytes[offset + 2]));
+}
+
+float readFloatAt(const QByteArray& bytes, int offset, float fallback = 0.0f)
+{
+    if (offset < 0 || offset + 4 > bytes.size()) return fallback;
+    float v = fallback;
+    std::memcpy(&v, bytes.constData() + offset, 4);
+    return v;
+}
+
+const RawSubRecord* findRawSub(const QVector<RawSubRecord>& subs, NAME tag)
+{
+    for (const auto& s : subs)
+        if (s.name == tag)
+            return &s;
+    return nullptr;
+}
+
+} // namespace
+
+// Live sky/horizon/fog/ambient preview driven directly by WTHR (NAM0/FNAM) or LGTM (DATA).
+class AtmospherePreviewWidget : public QWidget
+{
+public:
+    explicit AtmospherePreviewWidget(QWidget* parent = nullptr) : QWidget(parent)
+    {
+        setMinimumHeight(140);
+        setMaximumHeight(200);
+    }
+
+    void setState(const QString& label, const QColor& skyUpper, const QColor& horizon,
+                  const QColor& fog, const QColor& ambient, const QColor& sun,
+                  float fogNear, float fogFar)
+    {
+        mLabel = label;
+        mSkyUpper = skyUpper;
+        mHorizon = horizon;
+        mFog = fog;
+        mAmbient = ambient;
+        mSun = sun;
+        mFogNear = fogNear;
+        mFogFar = fogFar;
+        update();
+    }
+
+    QString label() const { return mLabel; }
+    QColor skyUpper() const { return mSkyUpper; }
+    QColor fogColor() const { return mFog; }
+
+protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const QRect r = rect();
+        const int horizonY = r.height() * 62 / 100;
+
+        QLinearGradient sky(0, 0, 0, horizonY);
+        sky.setColorAt(0.0, mSkyUpper);
+        sky.setColorAt(1.0, mHorizon);
+        p.fillRect(QRect(0, 0, r.width(), horizonY), sky);
+
+        // Sun disk
+        const QPointF sunPos(r.width() * 0.72, horizonY * 0.45);
+        p.setPen(Qt::NoPen);
+        p.setBrush(mSun);
+        p.drawEllipse(sunPos, 14.0, 14.0);
+
+        // Ground / fog band
+        QLinearGradient ground(0, horizonY, 0, r.height());
+        ground.setColorAt(0.0, mFog);
+        ground.setColorAt(1.0, mAmbient.darker(150));
+        p.fillRect(QRect(0, horizonY, r.width(), r.height() - horizonY), ground);
+
+        // Swatch strip
+        const int sw = 18;
+        const QColor swatches[4] = {mSkyUpper, mHorizon, mFog, mAmbient};
+        const char* names[4] = {"Sky", "Horizon", "Fog", "Ambient"};
+        p.setFont(QFont(p.font().family(), 8));
+        for (int i = 0; i < 4; ++i)
+        {
+            const int x = 8 + i * 76;
+            const int y = r.height() - sw - 6;
+            p.setBrush(swatches[i]);
+            p.setPen(Qt::black);
+            p.drawRect(x, y, sw, sw);
+            p.setPen(Qt::white);
+            p.drawText(x + sw + 4, y + 13, QString::fromLatin1(names[i]));
+        }
+
+        p.setPen(Qt::white);
+        const QString info = QStringLiteral("%1  |  Fog: %2 .. %3")
+            .arg(mLabel)
+            .arg(mFogNear, 0, 'f', 0)
+            .arg(mFogFar, 0, 'f', 0);
+        p.drawText(8, 16, info);
+    }
+
+private:
+    QString mLabel = QStringLiteral("No WTHR/LGTM selected");
+    QColor mSkyUpper = QColor(58, 92, 140);
+    QColor mHorizon = QColor(168, 190, 212);
+    QColor mFog = QColor(150, 164, 178);
+    QColor mAmbient = QColor(72, 78, 90);
+    QColor mSun = QColor(255, 240, 200);
+    float mFogNear = 0.0f;
+    float mFogFar = 20000.0f;
+};
+
+namespace {
 
 } // namespace
 
@@ -262,6 +385,20 @@ void WeatherLightEditor::setupUI()
     auto* rightLayout = new QVBoxLayout(rightPanel);
     rightLayout->setContentsMargins(0, 0, 0, 0);
 
+    auto* previewGroup = new QGroupBox("Live Atmosphere Preview (WTHR / LGTM)");
+    auto* previewLayout = new QVBoxLayout(previewGroup);
+    auto* todRow = new QHBoxLayout();
+    todRow->addWidget(new QLabel("Time of Day:"));
+    mTimeOfDayCombo = new QComboBox();
+    mTimeOfDayCombo->addItems({"Sunrise", "Day", "Sunset", "Night"});
+    mTimeOfDayCombo->setCurrentIndex(1); // Day
+    todRow->addWidget(mTimeOfDayCombo);
+    todRow->addStretch();
+    previewLayout->addLayout(todRow);
+    mPreviewWidget = new AtmospherePreviewWidget();
+    previewLayout->addWidget(mPreviewWidget);
+    rightLayout->addWidget(previewGroup);
+
     auto* detailsGroup = new QGroupBox("GMST Details");
     auto* detailsLayout = new QVBoxLayout(detailsGroup);
     mDetailEdit = new QTextEdit();
@@ -300,6 +437,8 @@ void WeatherLightEditor::setupUI()
     mStatusLabel = new QLabel("Ready");
     mainLayout->addWidget(mStatusLabel);
 
+    connect(mTimeOfDayCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int) { updateAtmospherePreview(); });
     connect(mTree, &QTreeWidget::itemClicked, this, &WeatherLightEditor::onNodeSelected);
     connect(mAddSettingButton, &QPushButton::clicked, this, &WeatherLightEditor::onAddSetting);
     connect(mEditButton, &QPushButton::clicked, this, &WeatherLightEditor::onEditSetting);
@@ -355,6 +494,25 @@ void WeatherLightEditor::loadSettings()
         item->setData(0, Qt::UserRole, QStringLiteral("LIGH"));
         item->setData(0, Qt::UserRole + 1, ligh.editorId);
         item->setData(0, Qt::UserRole + 2, ligh.formId);
+    }
+
+    // 2b. Lighting Templates (LGTM)
+    auto& lgtmCollection = mData->getLgtmCollection();
+    auto lgtmRecords = lgtmCollection.getRecords();
+    QTreeWidgetItem* lgtmGroup = new QTreeWidgetItem(mTree);
+    lgtmGroup->setText(0, "Lighting Templates (LGTM)");
+    lgtmGroup->setText(1, "GROUP");
+    lgtmGroup->setText(2, QString("%1 templates").arg(lgtmRecords.size()));
+    for (const auto& record : lgtmRecords) {
+        if (record.state == State_Erased) continue;
+        const LgtmRecord& lgtm = record.get();
+        QTreeWidgetItem* item = new QTreeWidgetItem(lgtmGroup);
+        item->setText(0, lgtm.editorId.isEmpty() ? QString("LGTM_%1").arg(lgtm.formId, 8, 16, QChar('0')).toUpper() : lgtm.editorId);
+        item->setText(1, "LGTM");
+        item->setText(2, QString("0x%1").arg(lgtm.formId, 8, 16, QChar('0')).toUpper());
+        item->setData(0, Qt::UserRole, QStringLiteral("LGTM"));
+        item->setData(0, Qt::UserRole + 1, lgtm.editorId);
+        item->setData(0, Qt::UserRole + 2, lgtm.formId);
     }
 
     // 3. Game Settings (GMST) - Weather
@@ -468,6 +626,23 @@ void WeatherLightEditor::onNodeSelected(QTreeWidgetItem* item, int column)
             text += "<hr><p><b>Type:</b> Weather Record (WTHR)</p>";
             mDetailEdit->setHtml(text);
         }
+        updateAtmospherePreview();
+    }
+    else if (type == QLatin1String("LGTM"))
+    {
+        mSelectedFormId = item->data(0, Qt::UserRole + 2).toUInt();
+        auto& coll = mData->getLgtmCollection();
+        int idx = coll.searchId(mSelectedName);
+        if (idx >= 0)
+        {
+            const auto& lgtm = coll.getRecord(idx).get();
+            QString text;
+            text += QString("<h2>Lighting Template: %1</h2>").arg(lgtm.editorId);
+            text += QString("<p><b>FormID:</b> 0x%1</p>").arg(lgtm.formId, 8, 16, QChar('0')).toUpper();
+            text += "<hr><p><b>Type:</b> Lighting Template (LGTM)</p>";
+            mDetailEdit->setHtml(text);
+        }
+        updateAtmospherePreview();
     }
     else if (type == QLatin1String("LIGH"))
     {
@@ -496,6 +671,55 @@ void WeatherLightEditor::onNodeSelected(QTreeWidgetItem* item, int column)
         mSelectedValue = item->data(0, Qt::UserRole + 2).toString();
         mSelectedFormId = 0;
         showSettingDetails(mSelectedName, mSelectedValue);
+    }
+}
+
+void WeatherLightEditor::updateAtmospherePreview()
+{
+    if (!mPreviewWidget || !mData) return;
+    const int tod = mTimeOfDayCombo ? qBound(0, mTimeOfDayCombo->currentIndex(), 3) : 1;
+
+    if (mSelectedType == QLatin1String("WTHR"))
+    {
+        auto& coll = mData->getWthrCollection();
+        const int idx = coll.searchId(mSelectedName);
+        if (idx >= 0)
+        {
+            const WthrRecord& wthr = coll.getRecord(idx).get();
+            const RawSubRecord* nam0 = findRawSub(wthr.rawSubRecords, 'NAM0');
+            const RawSubRecord* fnam = findRawSub(wthr.rawSubRecords, 'FNAM');
+            auto colorOf = [&](int typeIdx, const QColor& fb) {
+                return nam0 ? readRgbaAt(nam0->data, (typeIdx * 4 + tod) * 4, fb) : fb;
+            };
+            const QColor sky = colorOf(0, QColor(58, 92, 140));
+            const QColor fog = colorOf(1, QColor(150, 164, 178));
+            const QColor ambient = colorOf(3, QColor(72, 78, 90));
+            const QColor sun = colorOf(5, QColor(255, 240, 200));
+            const QColor horizon = colorOf(8, fog.lighter(115));
+            const float fogNear = fnam ? readFloatAt(fnam->data, tod == 3 ? 8 : 0, 0.0f) : 0.0f;
+            const float fogFar = fnam ? readFloatAt(fnam->data, tod == 3 ? 12 : 4, 20000.0f) : 20000.0f;
+            mPreviewWidget->setState(QStringLiteral("WTHR: %1").arg(wthr.editorId),
+                                     sky, horizon, fog, ambient, sun, fogNear, fogFar);
+            return;
+        }
+    }
+    if (mSelectedType == QLatin1String("LGTM"))
+    {
+        auto& coll = mData->getLgtmCollection();
+        const int idx = coll.searchId(mSelectedName);
+        if (idx >= 0)
+        {
+            const LgtmRecord& lgtm = coll.getRecord(idx).get();
+            const RawSubRecord* data = findRawSub(lgtm.rawSubRecords, 'DATA');
+            const QColor ambient = data ? readRgbaAt(data->data, 0x00, QColor(60, 64, 72)) : QColor(60, 64, 72);
+            const QColor dir = data ? readRgbaAt(data->data, 0x04, QColor(200, 190, 170)) : QColor(200, 190, 170);
+            const QColor fog = data ? readRgbaAt(data->data, 0x08, QColor(120, 128, 140)) : QColor(120, 128, 140);
+            const float fogNear = data ? readFloatAt(data->data, 0x0C, 0.0f) : 0.0f;
+            const float fogFar = data ? readFloatAt(data->data, 0x10, 4000.0f) : 4000.0f;
+            mPreviewWidget->setState(QStringLiteral("LGTM: %1").arg(lgtm.editorId),
+                                     ambient.darker(115), fog.lighter(110), fog, ambient, dir, fogNear, fogFar);
+            return;
+        }
     }
 }
 

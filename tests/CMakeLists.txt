@@ -1317,6 +1317,27 @@ if(WIN32)
 endif()
 openck_add_test(test_m49_hardening)
 
+add_executable(test_scen_editor test_scen_editor.cpp
+    ../src/view/window/sceneditorwidget.cpp
+    ../src/view/window/scenetimelinewidget.cpp
+    ../src/view/window/rawsubrecordwidget.cpp
+    ../src/model/tools/scenephasemodel.cpp
+)
+target_link_libraries(test_scen_editor PRIVATE openck_files test_stubs Qt6::Widgets Qt6::Test)
+target_include_directories(test_scen_editor PRIVATE ${TEST_INCLUDE_DIRS})
+target_compile_definitions(test_scen_editor PRIVATE NOMINMAX)
+openck_add_test(test_scen_editor)
+
+add_executable(test_m52_editors test_m52_editors.cpp
+    ../src/view/window/imgseditorwidget.cpp
+    ../src/view/window/efsheditorwidget.cpp
+    ../src/view/window/rawsubrecordwidget.cpp
+)
+target_link_libraries(test_m52_editors PRIVATE openck_files test_stubs Qt6::Widgets Qt6::Test)
+target_include_directories(test_m52_editors PRIVATE ${TEST_INCLUDE_DIRS})
+target_compile_definitions(test_m52_editors PRIVATE NOMINMAX)
+openck_add_test(test_m52_editors)
+
 # Convenience target that builds every test executable.
 #
 # The list of dependencies is derived from the tests CTest will actually run

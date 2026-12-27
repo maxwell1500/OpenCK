@@ -430,6 +430,15 @@ add_executable(test_engine_m48_hkx_nif tests/test_engine_m48_hkx_nif.cpp)
 target_compile_definitions(test_engine_m48_hkx_nif PRIVATE NOMINMAX)
 target_link_libraries(test_engine_m48_hkx_nif PRIVATE openck_world openck_physics)
 
+add_executable(test_engine_m51_scene tests/test_engine_m51_scene.cpp)
+target_include_directories(test_engine_m51_scene PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/io
+    ${CMAKE_CURRENT_SOURCE_DIR}/game
+    ${CMAKE_CURRENT_SOURCE_DIR}/render
+    ${CMAKE_CURRENT_SOURCE_DIR}/physics)
+target_compile_definitions(test_engine_m51_scene PRIVATE NOMINMAX)
+target_link_libraries(test_engine_m51_scene PRIVATE openck_game openck_world openck_physics openck_audio openck_script openck_lua openck_anim openck_ai)
+
 if(BUILD_TESTS)
     add_test(NAME test_engine_m0 COMMAND test_engine_m0)
     add_test(NAME test_physics_jolt COMMAND test_physics_jolt)
@@ -466,4 +475,5 @@ if(BUILD_TESTS)
     add_test(NAME test_engine_m46_audio COMMAND test_engine_m46_audio)
     add_test(NAME test_engine_m47_fo4_sf COMMAND test_engine_m47_fo4_sf)
     add_test(NAME test_engine_m48_hkx_nif COMMAND test_engine_m48_hkx_nif)
+    add_test(NAME test_engine_m51_scene COMMAND test_engine_m51_scene)
 endif()
