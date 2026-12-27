@@ -18,6 +18,8 @@ enum class WorldspaceFormat
 {
     Tes5SkyrimSe,
     Tes3Morrowind,
+    Fallout4,   // 33x33 LAND, 4096-unit exterior cells (FO4 WRLD/CELL)
+    Starfield,  // 4096-unit exterior cell grid (CE2 worldspace authoring)
 };
 
 enum class StarterHeightProfile

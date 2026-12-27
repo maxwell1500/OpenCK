@@ -1379,7 +1379,7 @@ bool ProceduralLandscapeGenerator::generate(Data& data, const ProceduralLandscap
     if (isTes3 && data.currentGame() != GameFormat::Game::Morrowind)
         return fail(QStringLiteral("TES3 procedural landscape requires an active Morrowind plugin"));
     if (!isTes3 && data.currentGame() == GameFormat::Game::Morrowind)
-        return fail(QStringLiteral("TES5 procedural landscape requires an active TES4/TES5 plugin"));
+        return fail(QStringLiteral("TES5/FO4/Starfield procedural landscape requires a non-Morrowind plugin"));
 
     // Resolve scatter props up front before mutating anything.
     QVector<ResolvedBaseProp> resolvedProps;

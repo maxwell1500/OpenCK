@@ -742,6 +742,7 @@ set(MODEL_SOURCES
     src/model/tools/worldauthoring.cpp
     src/model/tools/facegenexporter.cpp
     src/model/tools/navmeshvertexedit.cpp
+    src/model/tools/precombinebuilder.cpp
     src/model/tools/procedurallandscape.cpp
     src/model/tools/roomboundtool.cpp
     src/model/tools/viewportsim.cpp
@@ -901,6 +902,7 @@ set(MODEL_HEADERS
     src/model/tools/worldauthoring.hpp
     src/model/tools/facegenexporter.hpp
     src/model/tools/navmeshvertexedit.hpp
+    src/model/tools/precombinebuilder.hpp
     src/model/tools/procedurallandscape.hpp
     src/model/tools/roomboundtool.hpp
     src/model/tools/viewportsim.hpp

@@ -604,7 +604,10 @@ bool WorldspaceBuilder::createWorldspace(Data& data, const NewWorldspaceOptions&
 
     const CellOrder order = buildCellOrder(gridSize);
 
-    if (options.format == WorldspaceFormat::Tes5SkyrimSe) {
+    const bool isTes4FamilyWorldspace = (options.format == WorldspaceFormat::Tes5SkyrimSe ||
+                                         options.format == WorldspaceFormat::Fallout4 ||
+                                         options.format == WorldspaceFormat::Starfield);
+    if (isTes4FamilyWorldspace) {
         const IdCollection<WorldspaceRecord>& worlds = data.getWorldspaceCollection();
         for (int i = 0; i < worlds.size(); ++i) {
             if (worlds.getRecord(i).get().editorId.compare(editorId, Qt::CaseInsensitive) == 0)
