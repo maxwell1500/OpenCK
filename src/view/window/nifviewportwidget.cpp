@@ -29,6 +29,8 @@
 
 #include "../../model/tools/assetresolver.hpp"
 #include "../../model/tools/assetversionstore.hpp"
+#include "../../model/tools/roomboundtool.hpp"
+#include "../../model/tools/viewportsim.hpp"
 #include <QOpenGLShaderProgram>
 #include <QOpenGLBuffer>
 #include <QOpenGLVertexArrayObject>
@@ -973,6 +975,87 @@ NifViewportWidget::NifViewportWidget(QWidget* parent) :
     meshMenu->addAction(shapeAct);
     meshBtn->setMenu(meshMenu);
     m_meshMenuAction = toolbar->addWidget(meshBtn);
+
+    // M53 authoring toolbar controls: Jolt Run Sim / Reset Sim and Room Bound fit.
+    auto* runSimBtn = new QToolButton(toolbar);
+    runSimBtn->setObjectName(QStringLiteral("viewportRunSimBtn"));
+    runSimBtn->setText(tr("Run Sim"));
+    runSimBtn->setToolTip(tr("Drop and settle placed cell references using Jolt Physics"));
+    auto* resetSimBtn = new QToolButton(toolbar);
+    resetSimBtn->setObjectName(QStringLiteral("viewportResetSimBtn"));
+    resetSimBtn->setText(tr("Reset Sim"));
+    resetSimBtn->setToolTip(tr("Restore cell references to the pre-simulation snapshot"));
+    resetSimBtn->setEnabled(false);
+    auto* roomBoundBtn = new QToolButton(toolbar);
+    roomBoundBtn->setObjectName(QStringLiteral("viewportRoomBoundBtn"));
+    roomBoundBtn->setText(tr("Room Bound"));
+    roomBoundBtn->setToolTip(tr("Fit a Room Bound AABB around current cell references"));
+
+    auto viewportSim = std::make_shared<ViewportSim>();
+    connect(runSimBtn, &QToolButton::clicked, this, [this, viewportSim, resetSimBtn]() {
+        if (cellReferences.isEmpty())
+        {
+            if (m_coordLabel)
+                m_coordLabel->setText(tr("Run Sim: no cell references"));
+            return;
+        }
+        QVector<SimBody> bodies;
+        bodies.reserve(cellReferences.size());
+        for (int i = 0; i < cellReferences.size(); ++i)
+        {
+            SimBody b;
+            b.refIndex = i;
+            b.position = cellReferences[i].position;
+            b.halfExtent = 0.5f * qMax(0.1f, cellReferences[i].scale);
+            b.halfHeight = 0.5f * qMax(0.1f, cellReferences[i].scale);
+            bodies.append(b);
+        }
+        viewportSim->captureSnapshot(bodies);
+        viewportSim->runToSettle(240, 1.0f / 60.0f, 0.0f, -9.81f);
+        QVector<ViewportCellRef> updated = cellReferences;
+        for (const SimBody& b : viewportSim->bodies())
+        {
+            if (b.refIndex >= 0 && b.refIndex < updated.size())
+                updated[b.refIndex].position = b.position;
+        }
+        setCellReferences(updated);
+        resetSimBtn->setEnabled(true);
+        if (m_coordLabel)
+            m_coordLabel->setText(viewportSim->usesJoltPhysics()
+                ? tr("Jolt Sim: settled %1 ref(s)").arg(bodies.size())
+                : tr("Sim: settled %1 ref(s)").arg(bodies.size()));
+    });
+    connect(resetSimBtn, &QToolButton::clicked, this, [this, viewportSim, resetSimBtn]() {
+        viewportSim->resetToSnapshot();
+        QVector<ViewportCellRef> updated = cellReferences;
+        for (const SimBody& b : viewportSim->bodies())
+        {
+            if (b.refIndex >= 0 && b.refIndex < updated.size())
+                updated[b.refIndex].position = b.position;
+        }
+        setCellReferences(updated);
+        resetSimBtn->setEnabled(false);
+        if (m_coordLabel)
+            m_coordLabel->setText(tr("Sim reset to snapshot"));
+    });
+    connect(roomBoundBtn, &QToolButton::clicked, this, [this]() {
+        QVector<QVector3D> pts;
+        pts.reserve(cellReferences.size());
+        for (const auto& r : cellReferences)
+            pts.append(r.position);
+        const RoomBoundBox box = RoomBoundTool::fitAroundPoints(pts, 32.0f);
+        if (m_coordLabel)
+            m_coordLabel->setText(tr("RoomBound c=(%1,%2,%3) h=(%4,%5,%6)")
+                .arg(box.center.x(), 0, 'f', 1)
+                .arg(box.center.y(), 0, 'f', 1)
+                .arg(box.center.z(), 0, 'f', 1)
+                .arg(box.halfExtents.x(), 0, 'f', 1)
+                .arg(box.halfExtents.y(), 0, 'f', 1)
+                .arg(box.halfExtents.z(), 0, 'f', 1));
+    });
+    toolbar->addWidget(runSimBtn);
+    toolbar->addWidget(resetSimBtn);
+    toolbar->addWidget(roomBoundBtn);
 
     // Right-aligned coordinate readout
     auto* spacer = new QWidget(toolbar);

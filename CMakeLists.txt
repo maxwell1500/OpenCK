@@ -740,7 +740,11 @@ set(MODEL_SOURCES
     src/model/tools/tes3to5migrator.cpp
     src/model/tools/worldspacebuilder.cpp
     src/model/tools/worldauthoring.cpp
+    src/model/tools/facegenexporter.cpp
+    src/model/tools/navmeshvertexedit.cpp
     src/model/tools/procedurallandscape.cpp
+    src/model/tools/roomboundtool.cpp
+    src/model/tools/viewportsim.cpp
     src/model/tools/proceduraltextures.cpp
     src/model/tools/iconrenderer.cpp
     src/model/tools/plugincompactor.cpp
@@ -895,7 +899,11 @@ set(MODEL_HEADERS
     src/model/tools/tes3to5migrator.hpp
     src/model/tools/worldspacebuilder.hpp
     src/model/tools/worldauthoring.hpp
+    src/model/tools/facegenexporter.hpp
+    src/model/tools/navmeshvertexedit.hpp
     src/model/tools/procedurallandscape.hpp
+    src/model/tools/roomboundtool.hpp
+    src/model/tools/viewportsim.hpp
     src/model/tools/proceduraltextures.hpp
     src/model/tools/deleterecordcommandbase.hpp
     src/model/tools/navmeshgenerator.hpp
@@ -1665,6 +1673,9 @@ endif()
 option(OPENCK_BUILD_ENGINE "Build clean-room non-Qt v3.0 engine runtime" ON)
 if(OPENCK_BUILD_ENGINE)
     add_subdirectory(engine)
+    target_link_libraries(openck_model PUBLIC openck_physics)
+    target_include_directories(openck_model PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/engine/physics)
+    target_compile_definitions(openck_model PRIVATE OPENCK_HAS_JOLT_PHYSICS)
 endif()
 
 # Localization: lupdate/lrelease .ts -> .qm build steps (optional)

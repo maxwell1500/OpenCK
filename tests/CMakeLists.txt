@@ -1338,6 +1338,12 @@ target_include_directories(test_m52_editors PRIVATE ${TEST_INCLUDE_DIRS})
 target_compile_definitions(test_m52_editors PRIVATE NOMINMAX)
 openck_add_test(test_m52_editors)
 
+add_executable(test_m53_authoring test_m53_authoring.cpp)
+target_link_libraries(test_m53_authoring PRIVATE openck_model openck_files test_stubs Qt6::Gui Qt6::Test)
+target_include_directories(test_m53_authoring PRIVATE ${TEST_INCLUDE_DIRS})
+target_compile_definitions(test_m53_authoring PRIVATE NOMINMAX)
+openck_add_test(test_m53_authoring)
+
 # Convenience target that builds every test executable.
 #
 # The list of dependencies is derived from the tests CTest will actually run

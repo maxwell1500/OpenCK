@@ -99,6 +99,7 @@
 #include "bashedpatchdialog.hpp"
 #include "modmanagerdialog.hpp"
 #include "migrationdialog.hpp"
+#include "../../model/tools/facegenexporter.hpp"
 #include "tes3to5migratedialog.hpp"
 #include "recorddiffdialog.hpp"
 #include "pluginmergedialog.hpp"
@@ -1812,6 +1813,63 @@ void MainWindow::setupEditMenu()
     tes3To5Action->setObjectName(QStringLiteral("actionMigrateTes3To5"));
     connect(tes3To5Action, &QAction::triggered, this, &MainWindow::on_actionMigrateTes3To5_triggered);
     ui->menuTools->addAction(tes3To5Action);
+
+    // M53: Export NPC FaceGen (Creation Kit Ctrl+F4 equivalent).
+    QAction* faceGenAction = new QAction(tr("Export NPC FaceGen (Ctrl+F4)..."), this);
+    faceGenAction->setObjectName(QStringLiteral("actionExportNpcFaceGen"));
+    faceGenAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_F4));
+    connect(faceGenAction, &QAction::triggered, this, [this]() {
+        if (!mDocument)
+        {
+            QMessageBox::information(this, tr("Export NPC FaceGen"),
+                                     tr("Open a plugin before exporting NPC FaceGen."));
+            return;
+        }
+        const QString outDir = QFileDialog::getExistingDirectory(
+            this, tr("Select Output Data Directory for FaceGen"));
+        if (outDir.isEmpty())
+            return;
+        if (FaceGenExporter::isUnsafeRetailDirectory(outDir))
+        {
+            QMessageBox::warning(this, tr("Export NPC FaceGen"),
+                                 tr("Refusing to write FaceGen directly into a retail game directory."));
+            return;
+        }
+        const QString pluginFile = QFileInfo(mDocument->getSavePath()).fileName();
+        const QString effectivePlugin = pluginFile.isEmpty() ? QStringLiteral("OpenCK.esp") : pluginFile;
+        const auto& npcs = mDocument->getData().getNpcCollection();
+        int exported = 0;
+        int failed = 0;
+        QString lastErr;
+        for (int i = 0; i < npcs.size(); ++i)
+        {
+            const auto& rec = npcs.getRecord(i);
+            if (rec.state == State_Erased)
+                continue;
+            const auto& npc = rec.get();
+            FaceGenRequest req;
+            req.outputDataDir = outDir;
+            req.pluginFilename = effectivePlugin;
+            req.npcFormId = npc.formId;
+            req.npcEditorId = npc.editorId;
+            const FaceGenResult res = FaceGenExporter::exportNpc(req);
+            if (res.ok)
+                ++exported;
+            else
+            {
+                ++failed;
+                lastErr = res.error;
+            }
+        }
+        QMessageBox::information(
+            this, tr("Export NPC FaceGen"),
+            tr("Exported %1 NPC FaceGen file pair(s) to %2 (failed: %3)%4")
+                .arg(exported)
+                .arg(outDir)
+                .arg(failed)
+                .arg(lastErr.isEmpty() ? QString() : QStringLiteral("\nLast error: ") + lastErr));
+    });
+    ui->menuTools->addAction(faceGenAction);
 
     // Phase 10: record diff and three-way merge for version-controlled mods.
     QAction* diffAction = new QAction(tr("Record Diff..."), this);
