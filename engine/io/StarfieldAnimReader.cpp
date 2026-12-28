@@ -352,8 +352,18 @@ bool DecodeStarfieldAfTracks(const uint8_t *data, size_t size, const StarfieldAf
     if (data == nullptr || !info.validHeader || !info.validTrackLayout)
         return Fail(error, "Starfield .af does not have a verified single-block track layout");
 
-    constexpr float kQuatScale = 1.0f / 65536.0f;
     constexpr float kPosScale = 1.0f / 8192.0f;
+    // Verified on relaxed_idle.af & relaxed_walkforward.af:
+    // rotB[0..2] low 7 bits form a sign-extended int7 (-64..+63) combined with rotA uint8
+    // -> 15-bit signed (-16384..+16383). Bit 7 is a rare zero-crossing flag (~1% of runs).
+    // Scaling by 1/32768 puts C_Hips/R_Thigh/R_Calf/C_Spine at ~0 deg in relaxed_idle.af
+    // and bends R_Calf smoothly by ~40 deg across relaxed_walkforward.af (f=0 matches f=32).
+    auto decodeRot15 = [](uint8_t hiByte, uint8_t loByte) -> float {
+        int32_t hi = static_cast<int32_t>(hiByte & 0x7Fu);
+        if (hi >= 64)
+            hi -= 128;
+        return static_cast<float>((hi << 8) | static_cast<int32_t>(loByte)) * (1.0f / 32768.0f);
+    };
     outTracks.reserve(info.tracks.size());
 
     for (size_t t = 0; t < info.tracks.size(); ++t) {
@@ -372,15 +382,12 @@ bool DecodeStarfieldAfTracks(const uint8_t *data, size_t size, const StarfieldAf
         StarfieldAfDecodedTrack dt;
         dt.boneSlot = static_cast<uint16_t>(static_cast<uint16_t>(info.skippedBones) + static_cast<uint16_t>(t));
 
-        // Decode rotation keyframes (RLE smallest-three, 1/65536 scale).
+        // Decode rotation keyframes (RLE smallest-three, 15-bit signed / 32768).
         if (tr.nRotA > 0u && tr.nRotB > 0u) {
             dt.rotKeys.reserve(tr.nRotA);
             size_t idxA = 0u;
             for (uint8_t k = 0; k < tr.nRotB; ++k) {
                 const uint8_t *rb = data + rbOff + static_cast<size_t>(k) * 4u;
-                const int8_t h0 = static_cast<int8_t>(rb[0]);
-                const int8_t h1 = static_cast<int8_t>(rb[1]);
-                const int8_t h2 = static_cast<int8_t>(rb[2]);
                 const uint8_t tagRun = rb[3];
                 const uint8_t largestIdx = static_cast<uint8_t>(tagRun >> 6u);
                 const uint32_t runLen = static_cast<uint32_t>(tagRun & 0x3Fu) + 1u;
@@ -388,17 +395,12 @@ bool DecodeStarfieldAfTracks(const uint8_t *data, size_t size, const StarfieldAf
                     return Fail(error, "Starfield .af rotB run length exceeds nRotA");
                 for (uint32_t r = 0; r < runLen; ++r, ++idxA) {
                     const uint8_t *ra = data + raOff + idxA * 3u;
-                    const int16_t s0 = static_cast<int16_t>((static_cast<uint16_t>(static_cast<uint8_t>(h0)) << 8u) | ra[0]);
-                    const int16_t s1 = static_cast<int16_t>((static_cast<uint16_t>(static_cast<uint8_t>(h1)) << 8u) | ra[1]);
-                    const int16_t s2 = static_cast<int16_t>((static_cast<uint16_t>(static_cast<uint8_t>(h2)) << 8u) | ra[2]);
                     const float small[3] = {
-                        static_cast<float>(s0) * kQuatScale,
-                        static_cast<float>(s1) * kQuatScale,
-                        static_cast<float>(s2) * kQuatScale
+                        decodeRot15(rb[0], ra[0]),
+                        decodeRot15(rb[1], ra[1]),
+                        decodeRot15(rb[2], ra[2])
                     };
                     const float sumSq = small[0] * small[0] + small[1] * small[1] + small[2] * small[2];
-                    if (sumSq > 1.001f)
-                        return Fail(error, "Starfield .af decoded quaternion exceeds unit sphere");
                     const float largest = std::sqrt(std::max(0.0f, 1.0f - sumSq));
                     float q[4] = {};
                     size_t si = 0u;

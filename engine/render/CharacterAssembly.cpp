@@ -1922,7 +1922,9 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
                 const std::vector<float> tIdle{0.0f, 0.6f, 1.2f, 1.8f, 2.4f};
                 float idleDur = 2.4f;
                 float walkDur = 1.0f;
-                // Probe Starfield - Animations.ba2 for native .rig/.af/.afx metadata on this skeleton.
+                bool decodedIdle = false;
+                bool decodedWalk = false;
+                // Load native Starfield .rig v5 bone table + verified single-block .af v5 keyframes.
                 {
                     std::string skelRel = LowerAscii(NormalizeRel(kind.substr(7)));
                     const size_t caPos = skelRel.find("/characterassets/");
@@ -1936,47 +1938,117 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
                         StarfieldAfxInfo afxInfo;
                         if (LoadBytesFromWorld(world, actorRoot + "/animations/chargen/idle_body.afx", idleAfxBytes, tmpErr))
                             ParseStarfieldAfx(idleAfxBytes.data(), idleAfxBytes.size(), afxInfo, nullptr);
-                        StarfieldAfInfo afIdle;
-                        if (LoadBytesFromWorld(world, actorRoot + "/animations/chargen/idle_body.af", idleAfBytes, tmpErr) &&
-                            ParseStarfieldAf(idleAfBytes.data(), idleAfBytes.size(), afIdle, nullptr) &&
-                            afIdle.duration >= 0.25f && afIdle.duration <= 15.0f) {
-                            idleDur = afIdle.duration;
+
+                        auto tryBuildFromAf = [&](const std::string &clipRel, const char *clipName,
+                                                  anim::AnimationClip &outClip, float &outDur) -> bool {
+                            std::vector<uint8_t> afBytes;
+                            std::string err;
+                            if (!LoadBytesFromWorld(world, clipRel, afBytes, err))
+                                return false;
+                            StarfieldAfInfo afInfo;
+                            if (!ParseStarfieldAf(afBytes.data(), afBytes.size(), afInfo, nullptr))
+                                return false;
+                            if (afInfo.duration >= 0.25f && afInfo.duration <= 15.0f)
+                                outDur = afInfo.duration;
+                            if (!afInfo.validTrackLayout || rigInfo.bones.empty() ||
+                                rigInfo.animatedBones != afInfo.numBones ||
+                                rigInfo.bones.size() < afInfo.numBones) {
+                                return false;
+                            }
+                            std::vector<StarfieldAfDecodedTrack> decoded;
+                            if (!DecodeStarfieldAfTracks(afBytes.data(), afBytes.size(), afInfo, decoded, nullptr))
+                                return false;
+                            outClip = anim::AnimationClip{};
+                            outClip.name = clipName;
+                            outClip.loop = true;
+                            outClip.duration = outDur;
+                            for (const StarfieldAfDecodedTrack &dt : decoded) {
+                                if (dt.boneSlot >= rigInfo.bones.size())
+                                    continue;
+                                const std::string &boneName = rigInfo.bones[dt.boneSlot].name;
+                                // Skip root/anim-object translation so NPC stays locked to its physics capsule.
+                                if (boneName == "Root" || boneName.rfind("AnimObject", 0) == 0)
+                                    continue;
+                                const int32_t bi = FindBoneIndexCI(set.skeleton, boneName);
+                                if (bi < 0)
+                                    continue;
+                                const anim::Transform &bind = set.skeleton.bones[static_cast<size_t>(bi)].localBindPose;
+                                anim::BoneTrack track;
+                                track.boneIndex = bi;
+                                for (const StarfieldAfRotKey &rk : dt.rotKeys) {
+                                    const float t = static_cast<float>(rk.frame) / 30.0f;
+                                    const Quat dq{rk.qx, rk.qy, rk.qz, rk.qw};
+                                    track.rotation.push_back({t, mulQuat(bind.rotation, dq)});
+                                }
+                                // Keep verified local bone position deltas on non-COM/pelvis bones subtle;
+                                // convert game Z-up (x, y, z) -> engine Y-up (x, z, -y) for COM height bob.
+                                for (const StarfieldAfPosKey &pk : dt.posKeys) {
+                                    const float t = static_cast<float>(pk.frame) / 30.0f;
+                                    const Vec3 dp = (boneName == "COM")
+                                                        ? Vec3{pk.x, pk.z, -pk.y}
+                                                        : Vec3{pk.x, pk.y, pk.z};
+                                    track.translation.push_back(
+                                        {t, {bind.translation.x + dp.x, bind.translation.y + dp.y, bind.translation.z + dp.z}});
+                                }
+                                if (!track.rotation.empty() || !track.translation.empty())
+                                    outClip.tracks.push_back(std::move(track));
+                            }
+                            if (outClip.tracks.empty())
+                                return false;
+                            std::fprintf(stderr, "openck_engine: sf_anim decoded '%s': tracks=%zu duration=%.2fs\n",
+                                         clipRel.c_str(), outClip.tracks.size(), outClip.duration);
+                            return true;
+                        };
+
+                        decodedIdle = tryBuildFromAf(
+                            actorRoot + "/animations/melee/unarmed/charactergen/relaxed_idle.af",
+                            anim::AnimStateMachine::Idle, set.idle, idleDur);
+                        if (!decodedIdle) {
+                            decodedIdle = tryBuildFromAf(
+                                actorRoot + "/animations/chargen/idle_body.af",
+                                anim::AnimStateMachine::Idle, set.idle, idleDur);
                         }
-                        StarfieldAfInfo afWalk;
-                        if (LoadBytesFromWorld(world, actorRoot + "/animations/chargen/walkforward_body.af", walkAfBytes, tmpErr) &&
-                            ParseStarfieldAf(walkAfBytes.data(), walkAfBytes.size(), afWalk, nullptr) &&
-                            afWalk.duration >= 0.25f && afWalk.duration <= 10.0f) {
-                            walkDur = afWalk.duration;
+                        decodedWalk = tryBuildFromAf(
+                            actorRoot + "/animations/melee/unarmed/relaxed_walkforward.af",
+                            anim::AnimStateMachine::Walk, set.walk, walkDur);
+                        if (!decodedWalk) {
+                            decodedWalk = tryBuildFromAf(
+                                actorRoot + "/animations/chargen/walkforward_body.af",
+                                anim::AnimStateMachine::Walk, set.walk, walkDur);
                         }
                     }
                 }
-                const float idleScale = idleDur / 2.4f;
-                const std::vector<float> tIdleScaled{0.0f, 0.6f * idleScale, 1.2f * idleScale, 1.8f * idleScale, idleDur};
-                set.idle.name = anim::AnimStateMachine::Idle;
-                set.idle.loop = true;
-                set.idle.duration = idleDur;
-                addBobTrack(set.idle, "C_Hips", tIdleScaled, {0.0f, 0.012f, 0.0f, -0.008f, 0.0f});
-                addRotTrack(set.idle, "C_Spine", tIdleScaled, {0.0f, 0.025f, 0.0f, -0.015f, 0.0f}, 1.0f, 0.0f, 0.0f);
-                addRotTrack(set.idle, "C_Head", tIdleScaled, {0.0f, 0.04f, 0.0f, -0.04f, 0.0f}, 0.0f, 1.0f, 0.0f);
-                if (set.idle.tracks.empty())
-                    addBobTrack(set.idle, set.skeleton.bones[0].name.c_str(), tIdleScaled,
-                                {0.0f, 0.015f, 0.0f, -0.01f, 0.0f});
+                if (!decodedIdle) {
+                    const float idleScale = idleDur / 2.4f;
+                    const std::vector<float> tIdleScaled{0.0f, 0.6f * idleScale, 1.2f * idleScale, 1.8f * idleScale, idleDur};
+                    set.idle.name = anim::AnimStateMachine::Idle;
+                    set.idle.loop = true;
+                    set.idle.duration = idleDur;
+                    addBobTrack(set.idle, "C_Hips", tIdleScaled, {0.0f, 0.012f, 0.0f, -0.008f, 0.0f});
+                    addRotTrack(set.idle, "C_Spine", tIdleScaled, {0.0f, 0.025f, 0.0f, -0.015f, 0.0f}, 1.0f, 0.0f, 0.0f);
+                    addRotTrack(set.idle, "C_Head", tIdleScaled, {0.0f, 0.04f, 0.0f, -0.04f, 0.0f}, 0.0f, 1.0f, 0.0f);
+                    if (set.idle.tracks.empty())
+                        addBobTrack(set.idle, set.skeleton.bones[0].name.c_str(), tIdleScaled,
+                                    {0.0f, 0.015f, 0.0f, -0.01f, 0.0f});
+                }
                 set.hasIdle = !set.idle.tracks.empty();
 
-                const std::vector<float> tWalk{0.0f, 0.25f * walkDur, 0.5f * walkDur, 0.75f * walkDur, walkDur};
-                set.walk.name = anim::AnimStateMachine::Walk;
-                set.walk.loop = true;
-                set.walk.duration = walkDur;
-                addBobTrack(set.walk, "C_Hips", tWalk, {0.0f, 0.03f, 0.0f, 0.03f, 0.0f});
-                addRotTrack(set.walk, "L_Thigh", tWalk, {0.42f, 0.0f, -0.42f, 0.0f, 0.42f}, 1.0f, 0.0f, 0.0f);
-                addRotTrack(set.walk, "R_Thigh", tWalk, {-0.42f, 0.0f, 0.42f, 0.0f, -0.42f}, 1.0f, 0.0f, 0.0f);
-                addRotTrack(set.walk, "L_Calf", tWalk, {0.0f, 0.35f, 0.05f, 0.1f, 0.0f}, 1.0f, 0.0f, 0.0f);
-                addRotTrack(set.walk, "R_Calf", tWalk, {0.05f, 0.1f, 0.0f, 0.35f, 0.05f}, 1.0f, 0.0f, 0.0f);
-                addRotTrack(set.walk, "L_Forearm", tWalk, {-0.28f, 0.0f, 0.28f, 0.0f, -0.28f}, 1.0f, 0.0f, 0.0f);
-                addRotTrack(set.walk, "R_Forearm", tWalk, {0.28f, 0.0f, -0.28f, 0.0f, 0.28f}, 1.0f, 0.0f, 0.0f);
-                if (set.walk.tracks.empty())
-                    addBobTrack(set.walk, set.skeleton.bones[0].name.c_str(), tWalk,
-                                {0.0f, 0.03f, 0.0f, 0.03f, 0.0f});
+                if (!decodedWalk) {
+                    const std::vector<float> tWalk{0.0f, 0.25f * walkDur, 0.5f * walkDur, 0.75f * walkDur, walkDur};
+                    set.walk.name = anim::AnimStateMachine::Walk;
+                    set.walk.loop = true;
+                    set.walk.duration = walkDur;
+                    addBobTrack(set.walk, "C_Hips", tWalk, {0.0f, 0.03f, 0.0f, 0.03f, 0.0f});
+                    addRotTrack(set.walk, "L_Thigh", tWalk, {0.42f, 0.0f, -0.42f, 0.0f, 0.42f}, 1.0f, 0.0f, 0.0f);
+                    addRotTrack(set.walk, "R_Thigh", tWalk, {-0.42f, 0.0f, 0.42f, 0.0f, -0.42f}, 1.0f, 0.0f, 0.0f);
+                    addRotTrack(set.walk, "L_Calf", tWalk, {0.0f, 0.35f, 0.05f, 0.1f, 0.0f}, 1.0f, 0.0f, 0.0f);
+                    addRotTrack(set.walk, "R_Calf", tWalk, {0.05f, 0.1f, 0.0f, 0.35f, 0.05f}, 1.0f, 0.0f, 0.0f);
+                    addRotTrack(set.walk, "L_Forearm", tWalk, {-0.28f, 0.0f, 0.28f, 0.0f, -0.28f}, 1.0f, 0.0f, 0.0f);
+                    addRotTrack(set.walk, "R_Forearm", tWalk, {0.28f, 0.0f, -0.28f, 0.0f, 0.28f}, 1.0f, 0.0f, 0.0f);
+                    if (set.walk.tracks.empty())
+                        addBobTrack(set.walk, set.skeleton.bones[0].name.c_str(), tWalk,
+                                    {0.0f, 0.03f, 0.0f, 0.03f, 0.0f});
+                }
                 set.hasWalk = !set.walk.tracks.empty();
 
                 const std::vector<float> tAtk{0.0f, 0.2f, 0.4f, 0.65f};
