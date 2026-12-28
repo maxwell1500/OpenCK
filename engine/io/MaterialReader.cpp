@@ -961,8 +961,14 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
             const uint32_t cur = queue[qi];
             const auto texIt = mOidTextures.find(cur);
             if (texIt != mOidTextures.end()) {
-                if (out.diffuseTexture.empty() && !texIt->second.colorDds.empty())
+                if (out.diffuseTexture.empty() && !texIt->second.colorDds.empty()) {
                     out.diffuseTexture = texIt->second.colorDds;
+                    if (!out.hasUvScale && texIt->second.hasUvScale) {
+                        out.hasUvScale = true;
+                        out.uvScale[0] = texIt->second.uvScaleU;
+                        out.uvScale[1] = texIt->second.uvScaleV;
+                    }
+                }
                 if (out.normalTexture.empty() && !texIt->second.normalDds.empty())
                     out.normalTexture = texIt->second.normalDds;
                 if (out.roughnessTexture.empty() && !texIt->second.roughDds.empty())
@@ -981,11 +987,8 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
                     out.baseTint[1] = texIt->second.colorG;
                     out.baseTint[2] = texIt->second.colorB;
                 }
-                if (!out.hasUvScale && texIt->second.hasUvScale) {
-                    out.hasUvScale = true;
-                    out.uvScale[0] = texIt->second.uvScaleU;
-                    out.uvScale[1] = texIt->second.uvScaleV;
-                }
+                // Only apply uvScale from the exact node that owns diffuseTexture (handled above),
+                // never from unrelated detail/weave/layer nodes in the CDB BFS walk.
                 if (!out.diffuseTexture.empty() && !out.normalTexture.empty() &&
                     !out.roughnessTexture.empty())
                     return;

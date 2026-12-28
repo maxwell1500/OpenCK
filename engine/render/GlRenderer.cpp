@@ -2730,7 +2730,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                 glDepthMask(GL_FALSE);
                 // Bias alpha-blended overlays/decals slightly toward the camera to prevent Z-fighting.
                 glEnable(GL_POLYGON_OFFSET_FILL);
-                glPolygonOffset(-1.0f, -2.0f);
+                glPolygonOffset(-3.0f, -6.0f);
             } else {
                 glDisable(GL_BLEND);
                 glDepthMask(GL_TRUE);

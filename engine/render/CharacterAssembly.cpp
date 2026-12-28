@@ -1077,6 +1077,15 @@ void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape 
             for (float &w : vs.weight)
                 w /= totalWeight;
         } else {
+            if (shape.hasLocalTransform) {
+                NifVertex &v = cm.mesh.vertices.back();
+                const Vec3 p = anim::Mat4::FromTRS(shape.localTranslation, shape.localRotation,
+                                                   {shape.localScale, shape.localScale, shape.localScale})
+                                   .TransformPoint({v.px, v.py, v.pz});
+                v.px = p.x;
+                v.py = p.y;
+                v.pz = p.z;
+            }
             vs.bone = {static_cast<uint32_t>(rootBone), 0, 0, 0};
             vs.weight = {1.0f, 0.0f, 0.0f, 0.0f};
         }

@@ -2350,7 +2350,7 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                         model.vertices[vi].b *= matInfo.baseTint[2];
                     }
                 }
-                if (matInfo.hasUvScale && world.esm.format == EsmPlugin::Starfield) {
+                if (matInfo.hasUvScale && world.esm.format == EsmPlugin::Starfield && shape.skinIndex < 0) {
                     const uint32_t vStart = shape.firstVertex;
                     const uint32_t vEnd = std::min<uint32_t>(
                         static_cast<uint32_t>(model.vertices.size()), vStart + shape.vertexCount);
