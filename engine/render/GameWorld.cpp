@@ -2505,7 +2505,8 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         ci.anim = CreateCharacterAnimator(world, cm);
         world.playerAvatarInstance = static_cast<int>(world.characterInstances.size());
         world.characterInstances.push_back(std::move(ci));
-        world.cell.instances.push_back(std::move(inst));
+        // Keep the player avatar rigged in characterInstances without rendering it directly
+        // inside the first-person camera at spawnPosition (prevents head/floor clipping).
         std::fprintf(stderr, "openck_engine: player_avatar: spawned=1 skeleton=%s bones=%zu idle=%d walk=%d\n",
                      cm.skeletonKind.c_str(), boneCount, hasIdle, hasWalk);
     }

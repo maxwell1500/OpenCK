@@ -271,10 +271,13 @@ bool MeshReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::str
             uint8_t c[4];
             if (!r.ReadBytes(c, 4))
                 return Fail(error, "CE2 .mesh color buffer is truncated");
-            vertices[i].r = static_cast<float>(c[0]) / 255.0f;
-            vertices[i].g = static_cast<float>(c[1]) / 255.0f;
-            vertices[i].b = static_cast<float>(c[2]) / 255.0f;
-            vertices[i].a = static_cast<float>(c[3]) / 255.0f;
+            // Starfield CE2 .mesh vertex colors encode layered-material blend masks (e.g. (0,0,0),
+            // (0,0,1), (0,1,0)), NOT albedo tint. Keep RGB neutral white so PBR diffuse textures
+            // aren't crushed to black or dyed neon blue/green.
+            vertices[i].r = 1.0f;
+            vertices[i].g = 1.0f;
+            vertices[i].b = 1.0f;
+            vertices[i].a = 1.0f;
         }
     }
 
