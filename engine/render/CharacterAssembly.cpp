@@ -1631,6 +1631,25 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
             *error = "Skyrim character assembly produced no geometry for '" + npcBase.editorId + "'";
         return -1;
     }
+    if (world.esm.format == EsmPlugin::Starfield) {
+        float minY = cm.mesh.vertices[0].py;
+        float maxY = minY;
+        for (const NifVertex &v : cm.mesh.vertices) {
+            minY = std::min(minY, v.py);
+            maxY = std::max(maxY, v.py);
+        }
+        static int logged = 0;
+        if (logged < 3) {
+            std::fprintf(stderr, "openck_engine: sf_char bounds '%s': minY=%.3f maxY=%.3f\n",
+                         cm.baseEditorId.c_str(), minY, maxY);
+            ++logged;
+        }
+        if (std::isfinite(minY) && minY < -0.05f && minY > -3.0f) {
+            const float lift = -minY;
+            for (NifVertex &v : cm.mesh.vertices)
+                v.py += lift;
+        }
+    }
     cm.mesh.vertexCount = static_cast<uint32_t>(cm.mesh.vertices.size());
     cm.mesh.triangleCount = static_cast<uint32_t>(cm.mesh.indices.size() / 3u);
     cm.mesh.shapeCount = static_cast<uint32_t>(cm.mesh.shapes.size());
@@ -2093,6 +2112,25 @@ long long EnsureCreatureModel(GameWorld &world, const EsmObject &creaBase, std::
             *error = "creature assembly produced no geometry";
         return -1;
     }
+    if (world.esm.format == EsmPlugin::Starfield) {
+        float minY = cm.mesh.vertices[0].py;
+        float maxY = minY;
+        for (const NifVertex &v : cm.mesh.vertices) {
+            minY = std::min(minY, v.py);
+            maxY = std::max(maxY, v.py);
+        }
+        static int logged = 0;
+        if (logged < 3) {
+            std::fprintf(stderr, "openck_engine: sf_char bounds '%s': minY=%.3f maxY=%.3f\n",
+                         cm.baseEditorId.c_str(), minY, maxY);
+            ++logged;
+        }
+        if (std::isfinite(minY) && minY < -0.05f && minY > -3.0f) {
+            const float lift = -minY;
+            for (NifVertex &v : cm.mesh.vertices)
+                v.py += lift;
+        }
+    }
     cm.mesh.vertexCount = static_cast<uint32_t>(cm.mesh.vertices.size());
     cm.mesh.triangleCount = static_cast<uint32_t>(cm.mesh.indices.size() / 3u);
     cm.mesh.shapeCount = static_cast<uint32_t>(cm.mesh.shapes.size());
@@ -2149,6 +2187,25 @@ long long EnsureWerewolfModel(GameWorld &world, bool firstPerson, std::string *e
         if (error != nullptr)
             *error = "werewolf assembly produced no geometry";
         return -1;
+    }
+    if (world.esm.format == EsmPlugin::Starfield) {
+        float minY = cm.mesh.vertices[0].py;
+        float maxY = minY;
+        for (const NifVertex &v : cm.mesh.vertices) {
+            minY = std::min(minY, v.py);
+            maxY = std::max(maxY, v.py);
+        }
+        static int logged = 0;
+        if (logged < 3) {
+            std::fprintf(stderr, "openck_engine: sf_char bounds '%s': minY=%.3f maxY=%.3f\n",
+                         cm.baseEditorId.c_str(), minY, maxY);
+            ++logged;
+        }
+        if (std::isfinite(minY) && minY < -0.05f && minY > -3.0f) {
+            const float lift = -minY;
+            for (NifVertex &v : cm.mesh.vertices)
+                v.py += lift;
+        }
     }
     cm.mesh.vertexCount = static_cast<uint32_t>(cm.mesh.vertices.size());
     cm.mesh.triangleCount = static_cast<uint32_t>(cm.mesh.indices.size() / 3u);
@@ -2334,6 +2391,25 @@ long long EnsureCharacterModel(GameWorld &world, const EsmObject &npcBase, std::
         if (error != nullptr)
             *error = "character assembly produced no geometry";
         return -1;
+    }
+    if (world.esm.format == EsmPlugin::Starfield) {
+        float minY = cm.mesh.vertices[0].py;
+        float maxY = minY;
+        for (const NifVertex &v : cm.mesh.vertices) {
+            minY = std::min(minY, v.py);
+            maxY = std::max(maxY, v.py);
+        }
+        static int logged = 0;
+        if (logged < 3) {
+            std::fprintf(stderr, "openck_engine: sf_char bounds '%s': minY=%.3f maxY=%.3f\n",
+                         cm.baseEditorId.c_str(), minY, maxY);
+            ++logged;
+        }
+        if (std::isfinite(minY) && minY < -0.05f && minY > -3.0f) {
+            const float lift = -minY;
+            for (NifVertex &v : cm.mesh.vertices)
+                v.py += lift;
+        }
     }
     cm.mesh.vertexCount = static_cast<uint32_t>(cm.mesh.vertices.size());
     cm.mesh.triangleCount = static_cast<uint32_t>(cm.mesh.indices.size() / 3u);
