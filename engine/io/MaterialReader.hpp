@@ -25,6 +25,8 @@ struct MaterialInfo {
     bool isGlow = false;
     bool hasBaseTint = false;
     float baseTint[3] = {1.0f, 1.0f, 1.0f};
+    bool hasUvScale = false;
+    float uvScale[2] = {1.0f, 1.0f};
 };
 
 // Lightweight zero-Qt index for Starfield's compiled material database (materialsbeta.cdb).
@@ -55,6 +57,9 @@ private:
         float colorR = 1.0f;
         float colorG = 1.0f;
         float colorB = 1.0f;
+        bool hasUvScale = false;
+        float uvScaleU = 1.0f;
+        float uvScaleV = 1.0f;
     };
     bool mLoaded = false;
     std::unordered_map<uint64_t, ObjEntry> mObjects;

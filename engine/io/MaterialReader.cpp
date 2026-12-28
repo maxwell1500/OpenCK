@@ -847,6 +847,32 @@ bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
                         }
                     }
                 }
+            } else if (isDiff && sz == 22u && std::memcmp(hdr + 8, "\x7d\x02\x00\x00", 4) == 0) {
+                const uint8_t *ch = hdr + 8;
+                const uint16_t t0 = static_cast<uint16_t>(ch[6] | (uint16_t(ch[7]) << 8));
+                const uint16_t t1 = static_cast<uint16_t>(ch[12] | (uint16_t(ch[13]) << 8));
+                if (t0 == 0u && t1 == 1u && ch[18] == 0xFFu && ch[19] == 0xFFu &&
+                    ch[20] == 0xFFu && ch[21] == 0xFFu) {
+                    auto rdF32 = [](const uint8_t *p) {
+                        const uint32_t raw = CdbU32(p);
+                        float v = 0.0f;
+                        std::memcpy(&v, &raw, sizeof(v));
+                        return v;
+                    };
+                    const float su = rdF32(ch + 8);
+                    const float sv = rdF32(ch + 14);
+                    if (std::isfinite(su) && std::isfinite(sv) &&
+                        std::fabs(su) >= 0.01f && std::fabs(su) <= 256.0f &&
+                        std::fabs(sv) >= 0.01f && std::fabs(sv) <= 256.0f) {
+                        const uint32_t oid = CdbU32(data + compOff + compIdx * 8u);
+                        OidTextures &slot = mOidTextures[oid];
+                        if (!slot.hasUvScale) {
+                            slot.hasUvScale = true;
+                            slot.uvScaleU = su;
+                            slot.uvScaleV = sv;
+                        }
+                    }
+                }
             } else if (isDiff && sz >= 18) {
                 const uint32_t oid = CdbU32(data + compOff + compIdx * 8u);
                 std::string dds = FindDdsInChunk(hdr + 8, sz);
@@ -954,6 +980,11 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
                     out.baseTint[0] = texIt->second.colorR;
                     out.baseTint[1] = texIt->second.colorG;
                     out.baseTint[2] = texIt->second.colorB;
+                }
+                if (!out.hasUvScale && texIt->second.hasUvScale) {
+                    out.hasUvScale = true;
+                    out.uvScale[0] = texIt->second.uvScaleU;
+                    out.uvScale[1] = texIt->second.uvScaleV;
                 }
                 if (!out.diffuseTexture.empty() && !out.normalTexture.empty() &&
                     !out.roughnessTexture.empty())

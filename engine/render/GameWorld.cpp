@@ -2273,6 +2273,15 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                         model.vertices[vi].b *= matInfo.baseTint[2];
                     }
                 }
+                if (matInfo.hasUvScale && world.esm.format == EsmPlugin::Starfield) {
+                    const uint32_t vStart = shape.firstVertex;
+                    const uint32_t vEnd = std::min<uint32_t>(
+                        static_cast<uint32_t>(model.vertices.size()), vStart + shape.vertexCount);
+                    for (uint32_t vi = vStart; vi < vEnd; ++vi) {
+                        model.vertices[vi].u *= matInfo.uvScale[0];
+                        model.vertices[vi].v *= matInfo.uvScale[1];
+                    }
+                }
             }
         }
     }
