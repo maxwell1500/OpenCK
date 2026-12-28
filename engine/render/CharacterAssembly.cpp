@@ -1019,8 +1019,81 @@ void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape 
     int32_t rootBone = FindBoneIndexCI(skeleton, "NPC Root [Root]");
     if (rootBone < 0)
         rootBone = 0;
+    // Systemic fallback bone for vertices weighted to missing physics/strand/twist bones:
+    // find the most common valid skeleton bone referenced by this shape (e.g. C_Head for hair,
+    // instead of snapping unmatched hair/cloth vertices straight down to rootBone at y=0).
+    int32_t shapeFallbackBone = rootBone;
+    if (shapeSkin != nullptr) {
+        std::unordered_map<int32_t, uint32_t> boneCounts;
+        for (uint32_t vi = 0; vi < shape.vertexCount && vi < shapeSkin->boneIndices.size(); ++vi) {
+            for (int k = 0; k < 4; ++k) {
+                const float w = (vi < shapeSkin->boneWeights.size()) ? shapeSkin->boneWeights[vi][static_cast<size_t>(k)] : 0.0f;
+                if (!(w > 0.0f) || !std::isfinite(w))
+                    continue;
+                const uint32_t lb = shapeSkin->boneIndices[vi][static_cast<size_t>(k)];
+                std::string bn;
+                if (lb < shapeSkin->boneNames.size())
+                    bn = shapeSkin->boneNames[lb];
+                else if (lb < shapeSkin->bones.size()) {
+                    const uint32_t sb = shapeSkin->bones[lb].skeletonBone;
+                    if (sb < part.skeleton.size())
+                        bn = part.skeleton[sb].name;
+                }
+                if (bn.empty())
+                    continue;
+                const int32_t bi = FindBoneIndexCI(skeleton, bn);
+                if (bi >= 0)
+                    boneCounts[bi] += 1u;
+            }
+        }
+        uint32_t bestCount = 0;
+        for (const auto &entry : boneCounts) {
+            if (entry.second > bestCount) {
+                bestCount = entry.second;
+                shapeFallbackBone = entry.first;
+            }
+        }
+    }
+    // Check if this shape is a single-bone head/visor attachment stored in head-local coordinates
+    // (e.g. UC Police Visor: y=[-0.09, 0.17], single bone = C_Head/Head) and lift it into head bind space.
+    Vec3 headLocalOffset{};
+    if (shapeSkin != nullptr && shapeSkin->boneNames.size() == 1u) {
+        const std::string onlyBone = LowerAscii(shapeSkin->boneNames[0]);
+        if (onlyBone.find("head") != std::string::npos) {
+            float minY = 1e9f, maxY = -1e9f;
+            for (uint32_t vi = 0; vi < shape.vertexCount; ++vi) {
+                const float vy = part.vertices[shape.firstVertex + vi].py;
+                minY = std::min(minY, vy);
+                maxY = std::max(maxY, vy);
+            }
+            if (maxY < 0.6f && minY > -0.6f) {
+                const int32_t headIdx = FindBoneIndexCI(skeleton, shapeSkin->boneNames[0]);
+                if (headIdx >= 0) {
+                    anim::Mat4 headWorld = anim::Mat4::Identity();
+                    std::vector<int32_t> chain;
+                    for (int32_t cur = headIdx; cur >= 0 && static_cast<size_t>(cur) < skeleton.bones.size();
+                         cur = skeleton.bones[static_cast<size_t>(cur)].parentIndex) {
+                        chain.push_back(cur);
+                        if (chain.size() > skeleton.bones.size())
+                            break;
+                    }
+                    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+                        const auto &bp = skeleton.bones[static_cast<size_t>(*it)].localBindPose;
+                        headWorld = headWorld * anim::Mat4::FromTRS(bp.translation, bp.rotation, bp.scale);
+                    }
+                    headLocalOffset = headWorld.TransformPoint({0.0f, 0.0f, 0.0f});
+                }
+            }
+        }
+    }
     for (uint32_t vi = 0; vi < shape.vertexCount; ++vi) {
         cm.mesh.vertices.push_back(part.vertices[shape.firstVertex + vi]);
+        if (headLocalOffset.x != 0.0f || headLocalOffset.y != 0.0f || headLocalOffset.z != 0.0f) {
+            NifVertex &v = cm.mesh.vertices.back();
+            v.px += headLocalOffset.x;
+            v.py += headLocalOffset.y;
+            v.pz += headLocalOffset.z;
+        }
         if (tintRgb != nullptr) {
             NifVertex &v = cm.mesh.vertices.back();
             v.r *= tintRgb[0];
@@ -1077,16 +1150,7 @@ void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape 
             for (float &w : vs.weight)
                 w /= totalWeight;
         } else {
-            if (shape.hasLocalTransform) {
-                NifVertex &v = cm.mesh.vertices.back();
-                const Vec3 p = anim::Mat4::FromTRS(shape.localTranslation, shape.localRotation,
-                                                   {shape.localScale, shape.localScale, shape.localScale})
-                                   .TransformPoint({v.px, v.py, v.pz});
-                v.px = p.x;
-                v.py = p.y;
-                v.pz = p.z;
-            }
-            vs.bone = {static_cast<uint32_t>(rootBone), 0, 0, 0};
+            vs.bone = {static_cast<uint32_t>(shapeFallbackBone), 0, 0, 0};
             vs.weight = {1.0f, 0.0f, 0.0f, 0.0f};
         }
         cm.mesh.vertexSkin.push_back(vs);

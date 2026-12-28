@@ -2291,6 +2291,7 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                 shape.vertexCount = static_cast<uint32_t>(externalMesh.vertices.size());
                 shape.firstIndex = baseIndex;
                 shape.indexCount = static_cast<uint32_t>(externalMesh.indices.size());
+                shape.hasLocalTransform = false;
                 if (!externalMesh.shapeSkins.empty() &&
                     !externalMesh.shapeSkins[0].boneIndices.empty() &&
                     externalMesh.shapeSkins[0].boneIndices.size() == externalMesh.vertices.size()) {
@@ -2332,8 +2333,33 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                 if (shape.emissiveTexture.empty() && !matInfo.emissiveTexture.empty())
                     shape.emissiveTexture = matInfo.emissiveTexture;
                 if (shape.opacityTexture.empty() && !matInfo.opacityTexture.empty()) {
-                    shape.opacityTexture = matInfo.opacityTexture;
-                    shape.alphaBlend = true;
+                    // Only honor _opacity.dds when the asset actually exists in the loaded archives/Data dir.
+                    // Starfield CDB templates frequently inherit nonexistent *_opacity.dds strings; setting
+                    // alphaBlend=true on solid jackets/pants/suits disables depth writes (glDepthMask FALSE)
+                    // and turns every character inside-out and blotchy.
+                    std::vector<uint8_t> opProbe;
+                    std::string opSrc;
+                    if (TryLoadAssetBytes(matInfo.opacityTexture, "textures", dataDir, world, opProbe, opSrc)) {
+                        shape.opacityTexture = matInfo.opacityTexture;
+                        const std::string lowMat = LowerAscii(shape.materialPath);
+                        const bool isCutout = lowMat.find("hair") != std::string::npos ||
+                                              lowMat.find("beard") != std::string::npos ||
+                                              lowMat.find("eyebrow") != std::string::npos ||
+                                              lowMat.find("eyelash") != std::string::npos ||
+                                              lowMat.find("foliage") != std::string::npos ||
+                                              lowMat.find("tree") != std::string::npos ||
+                                              lowMat.find("bush") != std::string::npos ||
+                                              lowMat.find("grass") != std::string::npos ||
+                                              lowMat.find("leaf") != std::string::npos;
+                        if (isCutout) {
+                            shape.alphaTest = true;
+                            shape.alphaBlend = false;
+                            if (shape.alphaThreshold <= 0.0f)
+                                shape.alphaThreshold = 0.35f;
+                        } else {
+                            shape.alphaBlend = true;
+                        }
+                    }
                 }
                 if (matInfo.alphaTest) {
                     shape.alphaTest = true;
