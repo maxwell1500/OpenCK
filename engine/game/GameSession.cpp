@@ -12620,12 +12620,27 @@ void GameSession::Update(float deltaSeconds)
     UpdateCharacterAnimations(*mImpl->world, deltaSeconds);
     mImpl->SyncNpcSnapshots();
 
-    // Exterior streaming: when the player crosses a cell boundary, slide the 3x3 window.
+    // Exterior streaming: when the player crosses a cell boundary (with hysteresis margin to
+    // prevent reload thrashing right on a seam), slide the 3x3 window.
     if (mImpl->world && mImpl->world->cell.exterior && mImpl->world->player.IsValid()) {
         const CharacterState st = mImpl->world->physics.GetCharacterState(mImpl->world->player);
         int32_t gx = 0, gy = 0;
         EnginePositionToCellGrid(mImpl->world->esm, st.position, gx, gy);
-        if (gx != mImpl->world->cell.gridX || gy != mImpl->world->cell.gridY) {
+        const bool crossedCell = (gx != mImpl->world->cell.gridX || gy != mImpl->world->cell.gridY);
+        bool pastHysteresis = false;
+        if (crossedCell) {
+            const float cellMeters =
+                CellUnitsForEsm(mImpl->world->esm) *
+                (mImpl->world->esm.format == EsmPlugin::Starfield ? 1.0f : kNifGameUnitToMeters);
+            const float margin = mImpl->world->esm.format == EsmPlugin::Starfield ? 8.0f : 4.0f;
+            const float minX = static_cast<float>(mImpl->world->cell.gridX) * cellMeters;
+            const float maxX = minX + cellMeters;
+            const float minZ = -static_cast<float>(mImpl->world->cell.gridY + 1) * cellMeters;
+            const float maxZ = minZ + cellMeters;
+            pastHysteresis = st.position.x < minX - margin || st.position.x > maxX + margin ||
+                             st.position.z < minZ - margin || st.position.z > maxZ + margin;
+        }
+        if (pastHysteresis) {
             bool changed = false;
             std::string streamError;
             mImpl->world->playerLevel = std::max(1, mImpl->stats.level);

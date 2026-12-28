@@ -708,14 +708,14 @@ std::string FindDdsInChunk(const uint8_t *ptr, size_t sz)
 {
     if (ptr == nullptr || sz < 14)
         return {};
-    for (size_t i = 0; i + 9 <= sz; ++i) {
-        const char c0 = static_cast<char>(std::tolower(ptr[i]));
-        if (c0 != 't')
+    const size_t limit = sz - 9;
+    for (size_t i = 0; i <= limit; ++i) {
+        if ((ptr[i] | 0x20u) != 't')
             continue;
-        if (std::tolower(ptr[i + 1]) == 'e' && std::tolower(ptr[i + 2]) == 'x' &&
-            std::tolower(ptr[i + 3]) == 't' && std::tolower(ptr[i + 4]) == 'u' &&
-            std::tolower(ptr[i + 5]) == 'r' && std::tolower(ptr[i + 6]) == 'e' &&
-            std::tolower(ptr[i + 7]) == 's' && (ptr[i + 8] == '\\' || ptr[i + 8] == '/')) {
+        if ((ptr[i + 1] | 0x20u) == 'e' && (ptr[i + 2] | 0x20u) == 'x' &&
+            (ptr[i + 3] | 0x20u) == 't' && (ptr[i + 4] | 0x20u) == 'u' &&
+            (ptr[i + 5] | 0x20u) == 'r' && (ptr[i + 6] | 0x20u) == 'e' &&
+            (ptr[i + 7] | 0x20u) == 's' && (ptr[i + 8] == '\\' || ptr[i + 8] == '/')) {
             size_t end = i + 9;
             while (end < sz && ptr[end] != 0 && end - i < 512)
                 ++end;
@@ -780,6 +780,8 @@ bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
         return Fail(error, "Starfield CDB missing Objects/Components/Edges/DIFF sections");
 
     mObjects.reserve(objCnt);
+    mParents.reserve(objCnt);
+    mOidTextures.reserve(objCnt / 2u + 1u);
     for (size_t i = 0; i < objCnt; ++i) {
         const uint8_t *e = data + objOff + i * 33u;
         const uint32_t fileHash = CdbU32(e);
