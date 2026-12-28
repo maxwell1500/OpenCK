@@ -242,6 +242,11 @@ bool TryLoadAssetBytes(const std::string &rawRel, const std::string &extraPrefix
     if (!extraPrefix.empty()) {
         const std::string lowerRel = LowerAscii(rel);
         const std::string prefixSlash = LowerAscii(extraPrefix) + "/";
+        // Bethesda NIFs occasionally embed dev-workstation absolute prefixes
+        // (e.g. "\Projects\Fallout4\Build\PC\Data\materials\...").
+        const size_t marker = lowerRel.find("/" + prefixSlash);
+        if (marker != std::string::npos)
+            candidates.push_back(rel.substr(marker + 1));
         if (lowerRel.rfind(prefixSlash, 0) != 0)
             candidates.push_back(extraPrefix + "/" + rel);
     }

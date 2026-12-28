@@ -23,6 +23,7 @@ constexpr uint32_t kNifUserVersionSkyrim = 12u;
 constexpr uint32_t kNifBsVersionSkyrim = 83u;
 constexpr uint32_t kNifBsVersionSkyrimSe = 100u;
 constexpr uint32_t kNifBsVersionFallout4 = 130u;
+constexpr uint32_t kNifBsVersionStarfield = 173u;
 // Header layout thresholds from the NIF format definition (nifgen Header).
 constexpr uint32_t kNifVersionStringTable = 0x14010001u;    // 20.1.0.1
 constexpr uint32_t kNifVersionIndexedStrings = 0x14010003u; // 20.1.0.3
@@ -246,16 +247,17 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
     } else {
         const bool supported = (h.bsVersion == kNifBsVersionFallout3 && h.userVersion == 11u) ||
                                ((h.bsVersion == kNifBsVersionSkyrim || h.bsVersion == kNifBsVersionSkyrimSe ||
-                                 h.bsVersion == kNifBsVersionFallout4) &&
+                                 h.bsVersion == kNifBsVersionFallout4 || h.bsVersion == kNifBsVersionStarfield) &&
                                 h.userVersion == kNifUserVersionSkyrim);
         if (!supported) {
             if (h.bsVersion != kNifBsVersionFallout3 && h.bsVersion != kNifBsVersionSkyrim &&
-                h.bsVersion != kNifBsVersionSkyrimSe && h.bsVersion != kNifBsVersionFallout4)
+                h.bsVersion != kNifBsVersionSkyrimSe && h.bsVersion != kNifBsVersionFallout4 &&
+                h.bsVersion != kNifBsVersionStarfield)
                 return Fail(error, "unsupported NIF bsVersion " + std::to_string(h.bsVersion) +
-                                       " (expected 34, 83, 100 or 130)");
+                                       " (expected 34, 83, 100, 130 or 173)");
             if (h.userVersion != 11u && h.userVersion != kNifUserVersionSkyrim)
                 return Fail(error, "unsupported NIF user version " + std::to_string(h.userVersion) +
-                                       " (expected 11 for bsVersion 34, 12 for 83/100/130)");
+                                       " (expected 11 for bsVersion 34, 12 for 83/100/130/173)");
             return Fail(error, "unsupported NIF bsVersion " + std::to_string(h.bsVersion) +
                                    " for user version " + std::to_string(h.userVersion));
         }
@@ -477,7 +479,8 @@ bool IsNifSseShapeType(const std::string &type)
 
 bool IsNifShapeType(const std::string &type)
 {
-    return type == "NiTriShape" || type == "NiTriStrips" || type == "BSLODTriShape" || IsNifSseShapeType(type);
+    return type == "NiTriShape" || type == "NiTriStrips" || type == "BSLODTriShape" ||
+           type == "BSGeometry" || IsNifSseShapeType(type);
 }
 
 struct NodeHeader {
@@ -800,10 +803,25 @@ bool ParseShaderTexturePath(const Header &h, int32_t shaderRef, std::string &out
         return Fail(error, "shader property reference out of range");
     }
     const Block &shader = h.blocks[static_cast<size_t>(shaderRef)];
+    if (h.bsVersion >= kNifBsVersionStarfield) {
+        if (shader.type != "BSLightingShaderProperty")
+            return true;
+        Cursor sc(shader.data, shader.size);
+        std::string matName;
+        if (!ReadIndexedString(sc, h, matName, error)) {
+            error.clear();
+            return true;
+        }
+        if (outMaterial != nullptr && !matName.empty())
+            *outMaterial = matName;
+        return true;
+    }
     if (h.bsVersion >= kNifBsVersionFallout4) {
         if (shader.type != "BSLightingShaderProperty")
             return true;
         Cursor fc(shader.data, shader.size);
+        // Fallout 4 BSLightingShaderProperty places uint32 shaderType BEFORE NiObjectNET.
+        fc.U32(); // shaderType
         std::string shaderName;
         if (!ReadIndexedString(fc, h, shaderName, error)) {
             error.clear();
@@ -834,7 +852,7 @@ bool ParseShaderTexturePath(const Header &h, int32_t shaderRef, std::string &out
         fc.Skip(16); // emissive color + multiple
         std::string rootMaterial;
         if (ReadIndexedString(fc, h, rootMaterial, error)) {
-            if (outMaterial != nullptr && !rootMaterial.empty())
+            if (outMaterial != nullptr && outMaterial->empty() && !rootMaterial.empty())
                 *outMaterial = rootMaterial;
         } else {
             error.clear();
@@ -2299,8 +2317,8 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "bhkMoppBvTreeShape") {
-        // shapeRef(4) + material(4) + unused(32) + approxScale(4) + moppDataSize(4) + origin(12) + scale(4) + bytes
-        if (!c.Skip(4u + 4u + 32u + 4u))
+        // Oblivion 20.0.0.5: shapeRef(4) + material(4) + unused(8) + scale(4) + moppDataSize(4) + origin(12) + moppScale(4) + bytes
+        if (!c.Skip(4u + 4u + 8u + 4u))
             return Fail(error, "truncated bhkMoppBvTreeShape header");
         const uint32_t moppDataSize = c.U32();
         if (!c.Skip(12u + 4u))
@@ -2309,9 +2327,19 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
             return Fail(error, "truncated bhkMoppBvTreeShape mopp data");
         return true;
     }
+    if (type == "bhkRigidBody" || type == "bhkRigidBodyT") {
+        // Oblivion 20.0.0.5 fixed body block: 228B before numConstraints (u32 + refs) + u32 unknownInt9.
+        if (!c.Skip(228u))
+            return Fail(error, "truncated " + type + " body");
+        const uint32_t numConstraints = c.U32();
+        if (!c.ok || numConstraints > 4096u || !c.Skip(size_t(numConstraints) * 4u))
+            return Fail(error, "truncated " + type + " constraints");
+        c.U32(); // unknownInt9 (0 or bodyFlags)
+        return true;
+    }
     if (type == "bhkSimpleShapePhantom") {
-        // bhkWorldObject: shapeRef(4) + layer(4) + unkBytes(4) + unused(8) + transform(28) = 48 + numPhantom? check real
-        if (!c.Skip(4u + 4u + 4u + 28u + 8u + 4u))
+        // Oblivion 20.0.0.5: 36B bhkWorldObject header + 64B 4x4 hkTransform = 100B.
+        if (!c.Skip(100u))
             return Fail(error, "truncated bhkSimpleShapePhantom");
         return true;
     }
@@ -2667,6 +2695,62 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
 
         if (!AppendParsedShape(ctx, shape, data, diffuse, nullptr, parent, error))
             return false;
+        ctx.state[blockIndex] = 2;
+        return true;
+    }
+
+    if (block.type == "BSGeometry") {
+        ctx.state[blockIndex] = 1;
+        Cursor c(block.data, block.size);
+        NodeHeader shape;
+        if (!ReadObjectPrefix(c, ctx.h, shape, error))
+            return false;
+        (void)parent;
+        if (shape.collisionObject >= 0 && ctx.collisionRef < 0) {
+            ctx.collisionRef = shape.collisionObject;
+            ctx.collisionXform = MulXform(parent, LocalXform(shape));
+        }
+        // Starfield BSGeometry: boundingSphere(16) + boundMinMax(24) + skinRef(4) + shaderRef(4) + alphaRef(4)
+        if (!c.Skip(40u))
+            return Fail(error, "truncated BSGeometry bounds");
+        c.I32(); // skinRef
+        const int32_t shaderRef = c.I32();
+        const int32_t alphaRef = c.I32();
+        if (!c.ok)
+            return Fail(error, "truncated BSGeometry refs");
+        const uint8_t hasMesh = c.U8();
+        if (!c.ok)
+            return Fail(error, "truncated BSGeometry mesh flag");
+        std::string meshPath;
+        if (hasMesh != 0) {
+            c.U32(); // indicesCount
+            c.U32(); // verticesCount
+            c.U32(); // meshFlags
+            if (!ReadSizedString(c, meshPath, 512u, error))
+                return Fail(error, "truncated BSGeometry mesh path: " + error);
+        }
+        std::string diffuse;
+        std::string materialPath;
+        if (!ParseShaderTexturePath(ctx.h, shaderRef, diffuse, &materialPath, error)) {
+            error.clear();
+        }
+        bool hasAlpha = false;
+        uint16_t alphaFlags = 0;
+        uint8_t alphaThreshold = 0;
+        if (alphaRef >= 0) {
+            if (!ParseAlphaProperty(ctx.h, alphaRef, hasAlpha, alphaFlags, alphaThreshold, error))
+                error.clear();
+        }
+        if (!meshPath.empty()) {
+            NifShape ns;
+            ns.name = meshPath;
+            ns.diffuseTexture = diffuse;
+            ns.materialPath = materialPath;
+            ns.alphaTest = hasAlpha && (alphaFlags & 0x0200u) != 0 && ((alphaFlags >> 10) & 0x7u) != 0;
+            ns.alphaThreshold = float(alphaThreshold) / 255.0f;
+            ctx.model.shapes.push_back(std::move(ns));
+            ctx.model.shapeCount = static_cast<uint32_t>(ctx.model.shapes.size());
+        }
         ctx.state[blockIndex] = 2;
         return true;
     }
@@ -4413,7 +4497,8 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
         if (!ParseNodeBlock(ctx, root, ctx.identity, 0, error))
             return false;
     }
-    if (out.shapes.empty() || out.vertices.empty() || out.indices.empty())
+    const bool starfieldExternal = h.bsVersion >= kNifBsVersionStarfield && !out.shapes.empty();
+    if (out.shapes.empty() || (!starfieldExternal && (out.vertices.empty() || out.indices.empty())))
         return Fail(error, "NIF contains no supported geometry");
 
     // Fallout 4 / Starfield bhkNPCollisionObject/bhkPhysicsSystem carry hknp binary payloads.
@@ -4435,7 +4520,7 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
                 ApplyCollisionOwnerXform(ctx.collisionXform, body);
                 out.collision = std::move(body);
                 out.hasCollision = true;
-            } else if (h.bsVersion < kNifBsVersionSkyrimSe) {
+            } else if (h.bsVersion < kNifBsVersionSkyrimSe && h.bsVersion != kNifBsVersionOblivion) {
                 return Fail(error, "bhk collision translation failed: " + bhkError);
             }
         }
