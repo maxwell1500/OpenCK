@@ -8,6 +8,7 @@
 #include "anim/Skeleton.hpp"
 #include "io/Ba2Reader.hpp"
 #include "io/BsaReader.hpp"
+#include "io/BtdReader.hpp"
 #include "io/EsmReader.hpp"
 #include "io/GameManifest.hpp"
 #include "io/MaterialReader.hpp"
@@ -194,6 +195,8 @@ struct GameWorld {
     std::vector<BsaReader> bsaArchives; // TES3/BSA fallbacks in Data directory (Morrowind.bsa first)
     std::vector<Ba2Reader> ba2Archives; // Fallout 4 BA2 (GNRL/DX10) fallbacks in Data directory
     StarfieldCdb starfieldCdb;          // Starfield compiled material DB (materialsbeta.cdb)
+    BtdReader starfieldBtd;             // Starfield planetary terrain heightmap for active worldspace
+    uint32_t starfieldBtdWorldspace = 0;
     std::vector<GameModel> models;
     GameCell cell; // active cell metadata + instances from every loaded cell
     std::vector<StreamedCell> streamedCells; // loaded cells (1 interior or up to 9 exterior)

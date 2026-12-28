@@ -1205,7 +1205,63 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
         }
         EsmLandData land;
         std::string landError;
-        if (EsmReader::LoadLand(world.esm, world.exteriorWorldspaceFormId, gridX, gridY, land, &landError)) {
+        bool hasLand = EsmReader::LoadLand(world.esm, world.exteriorWorldspaceFormId, gridX, gridY, land, &landError);
+        if (!hasLand && world.esm.format == EsmPlugin::Starfield) {
+            const uint32_t wsId = esmCell != nullptr ? esmCell->worldspaceFormId : world.exteriorWorldspaceFormId;
+            if (wsId != 0 && world.starfieldBtdWorldspace != wsId) {
+                world.starfieldBtd.Clear();
+                world.starfieldBtdWorldspace = wsId;
+                std::string wsEditorId;
+                for (const EsmWorldspace &space : world.esm.worldspaces) {
+                    if (space.formId == wsId) {
+                        wsEditorId = space.editorId;
+                        break;
+                    }
+                }
+                if (!wsEditorId.empty()) {
+                    const std::string btdRel = "terrain/" + LowerAscii(wsEditorId) + ".btd";
+                    std::vector<uint8_t> btdBytes;
+                    std::string btdSource;
+                    if (TryLoadAssetBytes(btdRel, "", world.manifest.dataDirPath, world, btdBytes, btdSource)) {
+                        world.starfieldBtd.LoadMemory(btdBytes.data(), btdBytes.size(), nullptr);
+                    }
+                }
+            }
+            if (world.starfieldBtd.IsLoaded()) {
+                std::vector<float> rawHeights;
+                if (world.starfieldBtd.LoadCellHeights(gridX, gridY, rawHeights, nullptr) &&
+                    rawHeights.size() == BtdReader::kCellSampleCount) {
+                    constexpr int kBtdMeshGrid = 33;
+                    land = EsmLandData{};
+                    land.gridX = gridX;
+                    land.gridY = gridY;
+                    land.gridSize = kBtdMeshGrid;
+                    land.tes4 = false;
+                    land.hasHeights = true;
+                    land.heights.resize(size_t(kBtdMeshGrid) * size_t(kBtdMeshGrid));
+                    float minH = rawHeights[0];
+                    float maxH = rawHeights[0];
+                    for (int iy = 0; iy < kBtdMeshGrid; ++iy) {
+                        const uint32_t sy = std::min<uint32_t>(
+                            BtdReader::kCellGridSize - 1u,
+                            static_cast<uint32_t>((iy * (BtdReader::kCellGridSize - 1u)) / (kBtdMeshGrid - 1)));
+                        for (int ix = 0; ix < kBtdMeshGrid; ++ix) {
+                            const uint32_t sx = std::min<uint32_t>(
+                                BtdReader::kCellGridSize - 1u,
+                                static_cast<uint32_t>((ix * (BtdReader::kCellGridSize - 1u)) / (kBtdMeshGrid - 1)));
+                            const float h = rawHeights[size_t(sy) * BtdReader::kCellGridSize + size_t(sx)];
+                            land.heights[size_t(iy) * kBtdMeshGrid + size_t(ix)] = h;
+                            minH = std::min(minH, h);
+                            maxH = std::max(maxH, h);
+                        }
+                    }
+                    land.minHeight = minH;
+                    land.maxHeight = maxH;
+                    hasLand = true;
+                }
+            }
+        }
+        if (hasLand) {
             const int gridSize = land.gridSize > 1 ? land.gridSize : EsmLandData::kSize;
             if (land.hasHeights && land.heights.size() == size_t(gridSize) * size_t(gridSize)) {
                 GameModel model;
@@ -2217,7 +2273,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         const StreamedCell *active = world.ActiveStreamedCell();
         Vec3 pathgridSpawn{};
         const bool havePathgridSpawn = FindPathgridSpawnPosition(world, pathgridSpawn);
-        if (active != nullptr && active->hasTerrain) {
+        if (active != nullptr && active->hasTerrain && world.esm.format != EsmPlugin::Starfield) {
             const float cellUnits = CellUnitsForEsm(world.esm);
             const float unitScale = GameUnitToMetersForEsm(world.esm);
             const float centerOffset = cellUnits * 0.5f;

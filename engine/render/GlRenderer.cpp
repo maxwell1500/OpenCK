@@ -1198,7 +1198,8 @@ struct GlRenderer::Impl {
 
     unsigned int ResolveTexture(const std::string &texturePath, const std::string &dataDir,
                                 const std::vector<BsaReader> *bsaArchives = nullptr,
-                                const std::vector<Ba2Reader> *ba2Archives = nullptr)
+                                const std::vector<Ba2Reader> *ba2Archives = nullptr,
+                                bool logMissing = true)
     {
         if (texturePath.empty())
             return 0;
@@ -1336,8 +1337,10 @@ struct GlRenderer::Impl {
             }
         }
         if (!loaded) {
-            std::fprintf(stderr, "openck_engine: texture skipped: %s\n",
-                         error.empty() ? (texturePath + " (not found)").c_str() : error.c_str());
+            if (logMissing) {
+                std::fprintf(stderr, "openck_engine: texture skipped: %s\n",
+                             error.empty() ? (texturePath + " (not found)").c_str() : error.c_str());
+            }
             textureCache[key] = 0;
             textureBytes[key] = 0;
             textureLastUse[key] = ++textureClock;
@@ -1706,7 +1709,8 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
         if (range.texture != 0)
             ++mImpl->textureRefs[range.texture];
         std::string normalPath = shape.normalTexture;
-        if (normalPath.empty() && !shape.diffuseTexture.empty()) {
+        const bool normalIsGuessed = normalPath.empty() && !shape.diffuseTexture.empty();
+        if (normalIsGuessed) {
             const size_t dot = shape.diffuseTexture.find_last_of('.');
             if (dot != std::string::npos) {
                 const std::string stem = shape.diffuseTexture.substr(0, dot);
@@ -1719,8 +1723,9 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
                     normalPath = stem + "_n.dds";
             }
         }
-        range.normalTexture =
-            normalPath.empty() ? 0u : mImpl->ResolveTexture(normalPath, dataDir, bsaArchives, ba2Archives);
+        range.normalTexture = normalPath.empty()
+                                  ? 0u
+                                  : mImpl->ResolveTexture(normalPath, dataDir, bsaArchives, ba2Archives, !normalIsGuessed);
         if (range.normalTexture != 0)
             ++mImpl->textureRefs[range.normalTexture];
         range.roughnessTexture = shape.roughnessTexture.empty()
