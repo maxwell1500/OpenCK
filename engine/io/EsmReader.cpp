@@ -1810,6 +1810,8 @@ struct ParsedSubrecords {
     bool hasTx00 = false;
     uint32_t tnam = 0;
     bool hasTnam = false;
+    std::string bnam;
+    bool hasBnam = false;
     // TES4/TES5 actor/appearance subrecords.
     const uint8_t *acbs = nullptr;
     size_t acbsSize = 0;
@@ -1954,6 +1956,9 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
         } else if (std::memcmp(type, "TNAM", 4) == 0 && size >= 4) {
             out.tnam = LeU32(body);
             out.hasTnam = true;
+        } else if (recordType == "LTEX" && std::memcmp(type, "BNAM", 4) == 0 && size > 0) {
+            out.bnam = ZString(body, size);
+            out.hasBnam = !out.bnam.empty();
         } else if (std::memcmp(type, "XSCL", 4) == 0) {
             out.xscl = body;
             out.xsclSize = size;
@@ -2308,6 +2313,8 @@ struct Parser {
             ltex.editorId = sub.editorId;
             ltex.formId = formId;
             ltex.textureSetFormId = sub.hasTnam ? sub.tnam : 0;
+            if (sub.hasBnam)
+                ltex.texturePath = sub.bnam;
             out.landTextureFormIndex[formId] = out.landTextures.size();
             out.landTextures.push_back(std::move(ltex));
             return true;

@@ -192,6 +192,7 @@ bool BtdReader::ValidateLayout(uint64_t totalSize, uint64_t afterLtexOffset, std
         return Fail(error, "truncated BTDB per-cell min/max height map");
 
     // Per-quadrant land-texture indices (32 bytes/cell).
+    mQuadLtexOffset = pos;
     if (!CheckedMul(cellCount, 32u, bytes) || !CheckedAdd(pos, bytes, pos) || pos > totalSize)
         return Fail(error, "truncated BTDB per-quadrant land texture map");
 
@@ -358,6 +359,28 @@ bool BtdReader::LoadCellRaw(int32_t cellX, int32_t cellY, std::vector<uint16_t> 
         outHeights[i] = LeU16(raw.data() + i * 2u);
         outTextures[i] = LeU16(raw.data() + 32768u + i * 2u);
     }
+    return true;
+}
+
+bool BtdReader::LoadCellQuadrantLtex(int32_t cellX, int32_t cellY, uint8_t outLtex[32],
+                                     std::string *error) const
+{
+    std::memset(outLtex, 0xFF, 32u);
+    if (error != nullptr)
+        error->clear();
+    if (!mLoaded)
+        return Fail(error, "BTDB archive is not loaded");
+    if (cellX < mHeader.minCellX || cellX > mHeader.maxCellX || cellY < mHeader.minCellY ||
+        cellY > mHeader.maxCellY) {
+        return Fail(error, "BTDB cell coordinate out of bounds");
+    }
+    const uint64_t localX = static_cast<uint64_t>(int64_t(cellX) - int64_t(mHeader.minCellX));
+    const uint64_t localY = static_cast<uint64_t>(int64_t(cellY) - int64_t(mHeader.minCellY));
+    const uint64_t cellIndex = localY * mHeader.cellCountX + localX;
+    std::vector<uint8_t> buf;
+    if (!ReadRange(mQuadLtexOffset + cellIndex * 32u, 32u, buf, error) || buf.size() < 32u)
+        return false;
+    std::memcpy(outLtex, buf.data(), 32u);
     return true;
 }
 

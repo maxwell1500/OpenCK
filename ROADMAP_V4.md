@@ -190,4 +190,9 @@ Live validation was run against real local installs on `C:\XboxGames` and `F:\Xb
 | **M71** | **Memory, Streaming & GPU Texture Budget Optimization** | #8 | Reduce Starfield RAM and GPU texture eviction pressure (currently `4.05–4.48 GB` RAM, `1.20–2.05 GB` GPU textures, `evicted=98–159`) via streaming mip/resolution caps, PBR texture deduplication, and unused asset pruning across dense cities and interiors. |
 | **M72** | **Whole-Game Multi-Scene End-to-End Gate** | All | Verify multiple distinct Starfield scenes — **not just New Atlantis** (e.g. `NewAtlantisSpaceport`, `CityNewAtlantisLodgeInt`, plus other cities/interiors such as Akila City, Cydonia, Neon, or orbital stations) — all passing with `model_errors=0`, `unique_dxgi_errors=0`, real skinning, obstacle-avoiding navmesh AI, textured `BTD` terrain, `leaked=0`, and zero-Qt `openck_engine.exe`. |
 
+### Known Tech Debt (Post-M68)
+- Full Papyrus `VMAD` v6 `Struct`/`Var` (`propType` 6/7/17) script bytecode execution on NPCs is not implemented; `VMAD` v6 `Object`/`String`/`Int`/`Float`/`Bool`/`Array` properties parse cleanly.
+- Non-ref `PACK` location types (e.g. cell/editor-loc/keyword `PLDT` types) still fall back to `Sandbox`/`Patrol` on the real `NAVM`.
+- `FindExteriorCell(sc.gridX, sc.gridY)` does not yet filter by `worldspaceFormId` when collecting streamed exterior `NAVM`s (harmless on New Atlantis where `BTD` terrain bridges outside the 44 loaded town `NAVM`s).
+
 ---

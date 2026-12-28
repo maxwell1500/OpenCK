@@ -1206,6 +1206,10 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
         EsmLandData land;
         std::string landError;
         bool hasLand = EsmReader::LoadLand(world.esm, world.exteriorWorldspaceFormId, gridX, gridY, land, &landError);
+        std::vector<uint16_t> btdRawTex;
+        uint8_t btdQuadLtex[32];
+        std::memset(btdQuadLtex, 0xFF, sizeof(btdQuadLtex));
+        bool hasBtdTextures = false;
         if (!hasLand && world.esm.format == EsmPlugin::Starfield) {
             const uint32_t wsId = esmCell != nullptr ? esmCell->worldspaceFormId : world.exteriorWorldspaceFormId;
             if (wsId != 0 && world.starfieldBtdWorldspace != wsId) {
@@ -1228,9 +1232,16 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                 }
             }
             if (world.starfieldBtd.IsLoaded()) {
-                std::vector<float> rawHeights;
-                if (world.starfieldBtd.LoadCellHeights(gridX, gridY, rawHeights, nullptr) &&
-                    rawHeights.size() == BtdReader::kCellSampleCount) {
+                std::vector<uint16_t> rawH;
+                if (world.starfieldBtd.LoadCellRaw(gridX, gridY, rawH, btdRawTex, nullptr) &&
+                    rawH.size() == BtdReader::kCellSampleCount) {
+                    const BtdHeader &hdr = world.starfieldBtd.Header();
+                    const float hSpan = hdr.maxHeight - hdr.minHeight;
+                    std::vector<float> rawHeights(rawH.size());
+                    for (size_t i = 0; i < rawH.size(); ++i)
+                        rawHeights[i] = hdr.minHeight + (static_cast<float>(rawH[i]) / 65535.0f) * hSpan;
+                    hasBtdTextures = world.starfieldBtd.LoadCellQuadrantLtex(gridX, gridY, btdQuadLtex, nullptr) &&
+                                     btdRawTex.size() == BtdReader::kCellSampleCount;
                     constexpr int kBtdMeshGrid = 33;
                     land = EsmLandData{};
                     land.gridX = gridX;
@@ -1268,6 +1279,129 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                 model.relativePath = "__terrain__:" + std::to_string(gridX) + "," + std::to_string(gridY);
                 model.path = "land://" + std::to_string(gridX) + "," + std::to_string(gridY);
                 model.nif = BuildTerrainModelImpl(land, world.esm);
+                if (world.esm.format == EsmPlugin::Starfield && world.starfieldBtd.IsLoaded() &&
+                    world.starfieldCdb.Loaded()) {
+                    const BtdHeader &hdr = world.starfieldBtd.Header();
+                    if (hasBtdTextures && !hdr.ltexFormIds.empty()) {
+                        struct ResolvedTerrainMat {
+                            bool ok = false;
+                            std::string matPath;
+                            MaterialInfo info;
+                        };
+                        ResolvedTerrainMat slotMats[4][8];
+                        ResolvedTerrainMat fallbackMat;
+                        auto resolveSlot = [&](uint8_t rawIdx) {
+                            ResolvedTerrainMat r;
+                            if (rawIdx == 0xFFu || rawIdx >= hdr.ltexFormIds.size())
+                                return r;
+                            const EsmLandTexture *lt = world.esm.FindLandTextureByFormId(hdr.ltexFormIds[rawIdx]);
+                            if (lt == nullptr || lt->texturePath.empty())
+                                return r;
+                            r.matPath = lt->texturePath;
+                            if (world.starfieldCdb.Resolve(lt->texturePath, r.info) &&
+                                !r.info.diffuseTexture.empty()) {
+                                r.ok = true;
+                            }
+                            return r;
+                        };
+                        for (int q = 0; q < 4; ++q) {
+                            for (int s = 0; s < 8; ++s) {
+                                slotMats[q][s] = resolveSlot(btdQuadLtex[q * 8 + s]);
+                                if (!fallbackMat.ok && slotMats[q][s].ok)
+                                    fallbackMat = slotMats[q][s];
+                            }
+                        }
+                        if (!fallbackMat.ok) {
+                            // Fallback: pick the first resolvable LTEX from the worldspace palette.
+                            for (size_t i = 0; i < hdr.ltexFormIds.size() && !fallbackMat.ok; ++i) {
+                                const EsmLandTexture *lt = world.esm.FindLandTextureByFormId(hdr.ltexFormIds[i]);
+                                if (lt == nullptr || lt->texturePath.empty())
+                                    continue;
+                                MaterialInfo info;
+                                if (world.starfieldCdb.Resolve(lt->texturePath, info) &&
+                                    !info.diffuseTexture.empty()) {
+                                    fallbackMat.ok = true;
+                                    fallbackMat.matPath = lt->texturePath;
+                                    fallbackMat.info = std::move(info);
+                                }
+                            }
+                        }
+                        if (fallbackMat.ok) {
+                            const int quads = gridSize - 1;
+                            const int half = quads / 2;
+                            std::map<std::string, std::pair<ResolvedTerrainMat, std::vector<std::pair<int, int>>>> groups;
+                            for (int iy = 0; iy < quads; ++iy) {
+                                const uint32_t sy = std::min<uint32_t>(
+                                    BtdReader::kCellGridSize - 1u,
+                                    static_cast<uint32_t>((iy * (BtdReader::kCellGridSize - 1u)) / quads));
+                                for (int ix = 0; ix < quads; ++ix) {
+                                    const uint32_t sx = std::min<uint32_t>(
+                                        BtdReader::kCellGridSize - 1u,
+                                        static_cast<uint32_t>((ix * (BtdReader::kCellGridSize - 1u)) / quads));
+                                    const int q = (iy >= half ? 2 : 0) + (ix >= half ? 1 : 0);
+                                    const int s = static_cast<int>(
+                                        btdRawTex[size_t(sy) * BtdReader::kCellGridSize + size_t(sx)] & 0x7u);
+                                    const ResolvedTerrainMat *chosen = &slotMats[q][s];
+                                    if (!chosen->ok) {
+                                        for (int k = 0; k < 8; ++k) {
+                                            if (slotMats[q][k].ok) {
+                                                chosen = &slotMats[q][k];
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (!chosen->ok)
+                                        chosen = &fallbackMat;
+                                    auto &grp = groups[LowerAscii(chosen->info.diffuseTexture)];
+                                    if (!grp.first.ok)
+                                        grp.first = *chosen;
+                                    grp.second.push_back({ix, iy});
+                                }
+                            }
+                            if (!groups.empty()) {
+                                for (NifVertex &v : model.nif.vertices) {
+                                    v.r = 1.0f;
+                                    v.g = 1.0f;
+                                    v.b = 1.0f;
+                                    v.u = v.px * 0.25f;
+                                    v.v = v.pz * 0.25f;
+                                }
+                                model.nif.indices.clear();
+                                model.nif.indices.reserve(size_t(quads) * quads * 6u);
+                                model.nif.shapes.clear();
+                                for (const auto &entry : groups) {
+                                    const ResolvedTerrainMat &rm = entry.second.first;
+                                    NifShape shape;
+                                    shape.name = "btd_terrain_" + std::to_string(gridX) + "_" +
+                                                 std::to_string(gridY) + "_" +
+                                                 std::to_string(model.nif.shapes.size());
+                                    shape.materialPath = rm.matPath;
+                                    shape.diffuseTexture = rm.info.diffuseTexture;
+                                    shape.normalTexture = rm.info.normalTexture;
+                                    shape.roughnessTexture = rm.info.roughnessTexture;
+                                    shape.metalnessTexture = rm.info.metalnessTexture;
+                                    shape.aoTexture = rm.info.aoTexture;
+                                    shape.firstIndex = static_cast<uint32_t>(model.nif.indices.size());
+                                    for (const auto &quad : entry.second.second) {
+                                        const uint32_t v00 = static_cast<uint32_t>(quad.second * gridSize + quad.first);
+                                        const uint32_t v10 = v00 + 1u;
+                                        const uint32_t v01 = v00 + static_cast<uint32_t>(gridSize);
+                                        const uint32_t v11 = v01 + 1u;
+                                        model.nif.indices.push_back(v00);
+                                        model.nif.indices.push_back(v10);
+                                        model.nif.indices.push_back(v01);
+                                        model.nif.indices.push_back(v10);
+                                        model.nif.indices.push_back(v11);
+                                        model.nif.indices.push_back(v01);
+                                    }
+                                    shape.indexCount =
+                                        static_cast<uint32_t>(model.nif.indices.size()) - shape.firstIndex;
+                                    model.nif.shapes.push_back(std::move(shape));
+                                }
+                            }
+                        }
+                    }
+                }
                 const size_t modelIndex = world.models.size();
                 world.models.push_back(std::move(model));
 
