@@ -618,6 +618,39 @@ void TestStarfieldVmadV6()
     std::printf("M68 VMAD v6: objFormat=2 int+object=ok\n");
 }
 
+void TestStarfieldMatBaseTint()
+{
+    const std::string paintedJson = R"({"Color":{"r":0.2,"g":0.5,"b":0.8,"w":1.0}})";
+    openck::MaterialInfo info;
+    std::string err;
+    Check(openck::ParseStarfieldMat(reinterpret_cast<const uint8_t *>(paintedJson.data()),
+                                    paintedJson.size(), info, &err),
+          "ParseStarfieldMat parses painted Color JSON");
+    Check(info.hasBaseTint &&
+              std::fabs(info.baseTint[0] - 0.2f) < 1e-4f &&
+              std::fabs(info.baseTint[1] - 0.5f) < 1e-4f &&
+              std::fabs(info.baseTint[2] - 0.8f) < 1e-4f,
+          "MaterialInfo baseTint matches painted Color RGB");
+
+    const std::string halfJson = R"({"Color":{"r":0.2,"g":0.4,"b":0.6,"w":0.5}})";
+    Check(openck::ParseStarfieldMat(reinterpret_cast<const uint8_t *>(halfJson.data()),
+                                    halfJson.size(), info, &err),
+          "ParseStarfieldMat parses weighted Color JSON");
+    Check(info.hasBaseTint &&
+              std::fabs(info.baseTint[0] - 0.6f) < 1e-4f &&
+              std::fabs(info.baseTint[1] - 0.7f) < 1e-4f &&
+              std::fabs(info.baseTint[2] - 0.8f) < 1e-4f,
+          "MaterialInfo baseTint applies w blend factor");
+
+    const std::string unsetBlack = R"({"Color":{"r":0.0,"g":0.0,"b":0.0,"w":0.0}})";
+    Check(openck::ParseStarfieldMat(reinterpret_cast<const uint8_t *>(unsetBlack.data()),
+                                    unsetBlack.size(), info, &err),
+          "ParseStarfieldMat accepts unset black Color JSON");
+    Check(!info.hasBaseTint, "unset black (0,0,0,0) leaves hasBaseTint=false");
+
+    std::printf("M74 MaterialInfo baseTint: painted+weighted+unset_black=ok\n");
+}
+
 int main()
 {
     TestStarfieldCdb();
@@ -628,6 +661,7 @@ int main()
     TestStarfieldAnimReaders();
     TestStarfieldNavmV17();
     TestStarfieldVmadV6();
+    TestStarfieldMatBaseTint();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

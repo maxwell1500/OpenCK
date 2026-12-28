@@ -389,8 +389,16 @@ private:
             const SlotHint keyHint = HintFromToken(keyLower);
             if (keyHint != SlotHint::None)
                 objHint = keyHint;
+            const bool isColorObj = (keyLower == "color" || keyLower == "basetint");
+            if (isColorObj) {
+                mColorDepth = depth;
+                mColorR = mColorG = mColorB = mColorW = 0.0;
+                mHasR = mHasG = mHasB = mHasW = false;
+            }
             if (mPos < mSize && mData[mPos] == '}') {
                 ++mPos;
+                if (isColorObj && mColorDepth == depth)
+                    mColorDepth = -1;
                 return true;
             }
             for (;;) {
@@ -428,6 +436,22 @@ private:
                     return Fail(error, "unterminated JSON object");
                 if (mData[mPos] == '}') {
                     ++mPos;
+                    if (isColorObj && mColorDepth == depth) {
+                        const bool unsetBlack =
+                            mColorW == 0.0 && mColorR == 0.0 && mColorG == 0.0 && mColorB == 0.0;
+                        if (!mOut.hasBaseTint && mHasR && mHasG && mHasB && !unsetBlack) {
+                            const double s = mColorW > 0.0 ? mColorW : 1.0;
+                            auto mixC = [&](double c) {
+                                return static_cast<float>(
+                                    (std::max)(0.0, (std::min)(1.0, 1.0 + (c - 1.0) * s)));
+                            };
+                            mOut.hasBaseTint = true;
+                            mOut.baseTint[0] = mixC(mColorR);
+                            mOut.baseTint[1] = mixC(mColorG);
+                            mOut.baseTint[2] = mixC(mColorB);
+                        }
+                        mColorDepth = -1;
+                    }
                     return true;
                 }
                 if (mData[mPos] != ',')
@@ -510,6 +534,12 @@ private:
                 return false;
             if (keyLower == "alphathreshold" || keyLower == "alpharef")
                 mOut.alphaRef = static_cast<float>((std::max)(0.0, (std::min)(1.0, num)));
+            else if (mColorDepth >= 0 && depth == mColorDepth + 1) {
+                if (keyLower == "r") { mColorR = num; mHasR = true; }
+                else if (keyLower == "g") { mColorG = num; mHasG = true; }
+                else if (keyLower == "b") { mColorB = num; mHasB = true; }
+                else if (keyLower == "w") { mColorW = num; mHasW = true; }
+            }
             return true;
         }
         return Fail(error, "unexpected character in Starfield .mat JSON");
@@ -519,6 +549,9 @@ private:
     size_t mSize = 0;
     size_t mPos = 0;
     MaterialInfo &mOut;
+    int mColorDepth = -1;
+    double mColorR = 0.0, mColorG = 0.0, mColorB = 0.0, mColorW = 0.0;
+    bool mHasR = false, mHasG = false, mHasB = false, mHasW = false;
 };
 
 } // namespace
