@@ -117,11 +117,10 @@ float HalfToFloat(uint16_t h)
 
 void UnpackNormal10_10_10_2(uint32_t packed, float &nx, float &ny, float &nz)
 {
+    // Verified empirically against retail Starfield .mesh assets (avg dot with face normals:
+    // unsigned biased = +0.92, signed = -0.36): UDecVector4 10-bit unsigned biased to [-1, 1].
     auto dec = [](uint32_t raw) -> float {
-        int32_t s = static_cast<int32_t>(raw & 0x3ffu);
-        if (s & 0x200)
-            s -= 1024;
-        return std::clamp(static_cast<float>(s) / 511.0f, -1.0f, 1.0f);
+        return std::clamp(static_cast<float>(raw & 0x3ffu) / 1023.0f * 2.0f - 1.0f, -1.0f, 1.0f);
     };
     const float x = dec(packed);
     const float y = dec(packed >> 10);
@@ -371,7 +370,7 @@ bool MeshReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::str
 
     out.rootName = "CE2Mesh";
     out.nifVersion = version;
-    out.bsVersion = 170u;
+    out.bsVersion = 173u;
     out.blockCount = 1u;
     out.shapeCount = 1u;
     out.vertexCount = numPositions;

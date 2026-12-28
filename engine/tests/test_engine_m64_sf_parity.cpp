@@ -238,7 +238,8 @@ void TestDdsFormats()
         Check(img.mips.size() == 2u && img.mips[0].dataSize == 32u && img.mips[1].dataSize == 8u,
               "BC4_SNORM mip byte sizes match");
         openck::RgbaImage decoded;
-        Check(!openck::DecodeDds(dds.data(), dds.size(), decoded, err), "DecodeDds rejects signed BC4_SNORM");
+        Check(openck::DecodeDds(dds.data(), dds.size(), decoded, err) && decoded.width == 8u && decoded.height == 8u,
+              "DecodeDds decodes signed BC4_SNORM");
     }
 
     // BC5_SNORM (84): 8x8 -> 2x2 blocks * 16B = 64B, mip1 4x4 -> 16B (total 80B)
@@ -251,7 +252,8 @@ void TestDdsFormats()
         Check(img.mips.size() == 2u && img.mips[0].dataSize == 64u && img.mips[1].dataSize == 16u,
               "BC5_SNORM mip byte sizes match");
         openck::RgbaImage decoded;
-        Check(!openck::DecodeDds(dds.data(), dds.size(), decoded, err), "DecodeDds rejects signed BC5_SNORM");
+        Check(openck::DecodeDds(dds.data(), dds.size(), decoded, err) && decoded.width == 8u && decoded.height == 8u,
+              "DecodeDds decodes signed BC5_SNORM");
     }
 
     // DXGI 28 (R8G8B8A8_UNORM) & DXGI 29 (R8G8B8A8_UNORM_SRGB)
@@ -889,6 +891,117 @@ void TestM89SkeletonAndAfRoundTrip()
     std::printf("M89 Skeleton+bs175+RigV5+AfDecode: ok\n");
 }
 
+void TestM91AndM92Parity()
+{
+    // M91: EsmReader::ParseStringsBuffer (.strings null-terminated & .ilstrings length-prefixed).
+    {
+        std::vector<uint8_t> strBuf;
+        PushU32(strBuf, 1u); // count
+        PushU32(strBuf, 6u); // dataSize
+        PushU32(strBuf, 42u); // id
+        PushU32(strBuf, 0u);  // offset
+        PushRaw(strBuf, "Hello\0", 6);
+        std::unordered_map<uint32_t, std::string> outMap;
+        std::string err;
+        Check(openck::EsmReader::ParseStringsBuffer(strBuf.data(), strBuf.size(), false, outMap, err) &&
+                  outMap.count(42u) == 1u && outMap[42u] == "Hello",
+              "ParseStringsBuffer decodes null-terminated .strings");
+
+        std::vector<uint8_t> ilBuf;
+        PushU32(ilBuf, 1u);
+        PushU32(ilBuf, 10u);
+        PushU32(ilBuf, 77u);
+        PushU32(ilBuf, 0u);
+        PushU32(ilBuf, 6u);
+        PushRaw(ilBuf, "World\0", 6);
+        Check(openck::EsmReader::ParseStringsBuffer(ilBuf.data(), ilBuf.size(), true, outMap, err) &&
+                  outMap.count(77u) == 1u && outMap[77u] == "World",
+              "ParseStringsBuffer decodes length-prefixed .ilstrings");
+    }
+
+    // M92: ImageLoader DXGI 31 (R8G8B8A8_SNORM), DXGI 61 (R8_UNORM), DXGI 87 (BGRA8).
+    auto makeDx10Dds = [](uint32_t dxgi, const std::vector<uint8_t> &payload) {
+        std::vector<uint8_t> dds(148u, 0u);
+        std::memcpy(dds.data(), "DDS ", 4);
+        auto put = [&](size_t off, uint32_t v) { std::memcpy(dds.data() + off, &v, 4); };
+        put(4u, 124u);
+        put(8u, 0x1007u);
+        put(12u, 1u); // h
+        put(16u, 1u); // w
+        put(76u, 32u);
+        put(80u, 0x4u); // DDPF_FOURCC
+        std::memcpy(dds.data() + 84u, "DX10", 4);
+        put(128u, dxgi);
+        put(132u, 3u); // TEXTURE2D
+        put(140u, 1u); // arraySize
+        dds.insert(dds.end(), payload.begin(), payload.end());
+        return dds;
+    };
+    {
+        openck::RgbaImage img;
+        std::string err;
+        // DXGI 31: SNORM {0, 127, -127, 127} -> UNORM {128, 255, 0, 255}
+        const auto d31 = makeDx10Dds(31u, {0u, 127u, 129u, 127u});
+        Check(openck::DecodeDds(d31.data(), d31.size(), img, err) && img.width == 1u && img.height == 1u &&
+                  img.pixels[0] >= 127u && img.pixels[0] <= 128u && img.pixels[1] == 255u &&
+                  img.pixels[2] == 0u && img.pixels[3] == 255u,
+              "DecodeDds decodes DXGI 31 (R8G8B8A8_SNORM)");
+
+        // DXGI 61: R8_UNORM {200} -> RGBA {200, 200, 200, 255}
+        const auto d61 = makeDx10Dds(61u, {200u});
+        Check(openck::DecodeDds(d61.data(), d61.size(), img, err) && img.pixels[0] == 200u &&
+                  img.pixels[1] == 200u && img.pixels[2] == 200u && img.pixels[3] == 255u,
+              "DecodeDds decodes DXGI 61 (R8_UNORM)");
+
+        // DXGI 87: BGRA8 {10, 20, 30, 40} -> RGBA {30, 20, 10, 40}
+        const auto d87 = makeDx10Dds(87u, {10u, 20u, 30u, 40u});
+        Check(openck::DecodeDds(d87.data(), d87.size(), img, err) && img.pixels[0] == 30u &&
+                  img.pixels[1] == 20u && img.pixels[2] == 10u && img.pixels[3] == 40u,
+              "DecodeDds decodes DXGI 87 (B8G8R8A8_UNORM)");
+
+        // RLE TGA type 10: 2x1 red pixels encoded as 1 RLE packet (0x81, B=0, G=0, R=255)
+        std::vector<uint8_t> tga(18u, 0u);
+        tga[2] = 10u;
+        tga[12] = 2u; // width
+        tga[14] = 1u; // height
+        tga[16] = 24u;
+        tga.push_back(0x81u);
+        tga.push_back(0u); tga.push_back(0u); tga.push_back(255u);
+        Check(openck::DecodeTga(tga.data(), tga.size(), img, err) && img.width == 2u && img.pixels[0] == 255u &&
+                  img.pixels[4] == 255u && img.pixels[1] == 0u,
+              "DecodeTga decodes RLE truecolor type 10");
+    }
+
+    // M92: MeshReader unsigned biased 10-10-10-2 normal (+Z game -> +Y engine) & bsVersion 173.
+    {
+        std::vector<uint8_t> mesh;
+        PushU32(mesh, 1u); // version
+        PushU32(mesh, 3u); // indicesCount
+        PushU16(mesh, 0u); PushU16(mesh, 1u); PushU16(mesh, 2u);
+        PushF32(mesh, 1.0f); // maxCoord
+        PushU32(mesh, 0u);   // weightsPerVertex
+        PushU32(mesh, 3u);   // numPositions
+        for (int i = 0; i < 9; ++i)
+            PushU16(mesh, 0u);
+        PushU32(mesh, 0u); // numUv1
+        PushU32(mesh, 0u); // numUv2
+        PushU32(mesh, 0u); // numColors
+        PushU32(mesh, 3u); // numNormals
+        // Unsigned biased: x=512 (0), y=512 (0), z=1023 (+1.0) -> game (0,0,+1) -> engine (0,+1,0)
+        const uint32_t packedUp = 512u | (512u << 10) | (1023u << 20);
+        for (int i = 0; i < 3; ++i)
+            PushU32(mesh, packedUp);
+        openck::NifModel model;
+        std::string err;
+        Check(openck::MeshReader::Parse(mesh.data(), mesh.size(), model, err) && model.bsVersion == 173u &&
+                  std::fabs(model.vertices[0].ny - 1.0f) < 0.01f &&
+                  std::fabs(model.vertices[0].nx) < 0.01f && std::fabs(model.vertices[0].nz) < 0.01f,
+              "MeshReader decodes unsigned biased 10-10-10-2 normals (+Z->+Y) and sets bsVersion=173");
+    }
+
+    std::printf("M91 Strings+M92 DDS(31/61/87)+RLE_TGA+MeshNormals: ok\n");
+}
+
 int main()
 {
     TestStarfieldCdb();
@@ -902,6 +1015,7 @@ int main()
     TestStarfieldMatBaseTint();
     TestBtdLod4AndQuadrantLtex();
     TestM89SkeletonAndAfRoundTrip();
+    TestM91AndM92Parity();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);
