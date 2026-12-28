@@ -32,8 +32,14 @@
 #ifndef GL_COMPRESSED_RED_RGTC1
 #define GL_COMPRESSED_RED_RGTC1 0x8DBB
 #endif
+#ifndef GL_COMPRESSED_SIGNED_RED_RGTC1
+#define GL_COMPRESSED_SIGNED_RED_RGTC1 0x8DBC
+#endif
 #ifndef GL_COMPRESSED_RG_RGTC2
 #define GL_COMPRESSED_RG_RGTC2 0x8DBD
+#endif
+#ifndef GL_COMPRESSED_SIGNED_RG_RGTC2
+#define GL_COMPRESSED_SIGNED_RG_RGTC2 0x8DBE
 #endif
 #ifndef GL_COMPRESSED_RGBA_BPTC_UNORM
 #define GL_COMPRESSED_RGBA_BPTC_UNORM 0x8E8C
@@ -320,6 +326,7 @@ uniform sampler2D uDiffuse;
 uniform int uHasDiffuse;
 uniform sampler2D uNormalMap;
 uniform int uHasNormalMap;
+uniform int uNormalMapSigned;
 uniform int uAlphaTest;
 uniform float uAlphaCutoff;
 uniform sampler2D uShadowMap0;
@@ -391,7 +398,8 @@ void main() {
         N = -N;
     }
     if (uHasNormalMap != 0) {
-        vec2 tnxy = texture(uNormalMap, vUV).rg * 2.0 - 1.0;
+        vec2 nraw = texture(uNormalMap, vUV).rg;
+        vec2 tnxy = (uNormalMapSigned != 0) ? nraw : (nraw * 2.0 - 1.0);
         float tnz = sqrt(clamp(1.0 - dot(tnxy, tnxy), 0.0, 1.0));
         vec3 mapN = vec3(tnxy, tnz);
         vec3 dp1 = dFdx(vWorldPos);
@@ -818,7 +826,7 @@ struct GlRenderer::Impl {
     size_t lightCacheSize = 0;
 
     int uLitModel = -1, uLitViewProj = -1, uLitCameraPos = -1, uLitSunDir = -1, uLitSunColor = -1, uLitAmbient = -1;
-    int uLitFogColor = -1, uLitFogStart = -1, uLitFogEnd = -1, uLitDiffuse = -1, uLitHasDiffuse = -1, uLitNormalMap = -1, uLitHasNormalMap = -1, uLitAlphaTest = -1,
+    int uLitFogColor = -1, uLitFogStart = -1, uLitFogEnd = -1, uLitDiffuse = -1, uLitHasDiffuse = -1, uLitNormalMap = -1, uLitHasNormalMap = -1, uLitNormalMapSigned = -1, uLitAlphaTest = -1,
         uLitAlphaCutoff = -1;
     int uLitBones = -1, uLitSkinned = -1;
     int uLitLightViewProj = -1, uLitShadowMap0 = -1, uLitShadowMap1 = -1, uLitShadowEnabled = -1;
@@ -841,6 +849,7 @@ struct GlRenderer::Impl {
     std::unordered_map<std::string, uint64_t> textureBytes;
     std::unordered_map<std::string, uint64_t> textureLastUse;
     std::unordered_map<unsigned int, int> textureRefs;
+    std::unordered_map<unsigned int, bool> textureIsSigned;
     uint64_t textureClock = 0;
     uint64_t textureBytesTotal = 0;
     uint64_t evictedTextureCount = 0;
@@ -1000,7 +1009,9 @@ struct GlRenderer::Impl {
         case DdsCompressedFormat::Bc3:
             return compressionS3tc;
         case DdsCompressedFormat::Bc4:
+        case DdsCompressedFormat::Bc4Snorm:
         case DdsCompressedFormat::Bc5:
+        case DdsCompressedFormat::Bc5Snorm:
             return compressionRgtc;
         case DdsCompressedFormat::Bc7:
             return compressionBptc;
@@ -1019,8 +1030,12 @@ struct GlRenderer::Impl {
             return GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
         case DdsCompressedFormat::Bc4:
             return GL_COMPRESSED_RED_RGTC1;
+        case DdsCompressedFormat::Bc4Snorm:
+            return GL_COMPRESSED_SIGNED_RED_RGTC1;
         case DdsCompressedFormat::Bc5:
             return GL_COMPRESSED_RG_RGTC2;
+        case DdsCompressedFormat::Bc5Snorm:
+            return GL_COMPRESSED_SIGNED_RG_RGTC2;
         case DdsCompressedFormat::Bc7:
             return GL_COMPRESSED_RGBA_BPTC_UNORM;
         }
@@ -1112,13 +1127,16 @@ struct GlRenderer::Impl {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-        if (compressed.format == DdsCompressedFormat::Bc4) {
+        if (compressed.format == DdsCompressedFormat::Bc4 ||
+            compressed.format == DdsCompressedFormat::Bc4Snorm) {
             // Match the RGBA fallback (r,r,r,255) for single-channel BC4 diffuse textures.
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_RED);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
         }
+        textureIsSigned[tex] = (compressed.format == DdsCompressedFormat::Bc4Snorm ||
+                                compressed.format == DdsCompressedFormat::Bc5Snorm);
         glBindTexture(GL_TEXTURE_2D, 0);
         outBytes = uploadedBytes;
         return tex;
@@ -1472,6 +1490,7 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitHasDiffuse = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasDiffuse");
     mImpl->uLitNormalMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uNormalMap");
     mImpl->uLitHasNormalMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasNormalMap");
+    mImpl->uLitNormalMapSigned = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uNormalMapSigned");
     mImpl->uLitAlphaTest = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaTest");
     mImpl->uLitAlphaCutoff = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaCutoff");
     mImpl->uLitBones = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBonePalette[0]");
@@ -1674,7 +1693,12 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
             const size_t dot = shape.diffuseTexture.find_last_of('.');
             if (dot != std::string::npos) {
                 const std::string stem = shape.diffuseTexture.substr(0, dot);
-                if (stem.size() < 2 || stem.substr(stem.size() - 2) != "_n")
+                std::string lowerStem = stem;
+                for (char &ch : lowerStem)
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (lowerStem.size() >= 6 && lowerStem.substr(lowerStem.size() - 6) == "_color")
+                    normalPath = stem.substr(0, stem.size() - 6) + "_normal.dds";
+                else if (lowerStem.size() < 2 || lowerStem.substr(lowerStem.size() - 2) != "_n")
                     normalPath = stem + "_n.dds";
             }
         }
@@ -2228,10 +2252,14 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                 glBindTexture(GL_TEXTURE_2D, range.normalTexture);
                 mImpl->gl.glUniform1i(mImpl->uLitHasNormalMap, 1);
                 mImpl->gl.glUniform1i(mImpl->uLitNormalMap, 2);
+                const auto sIt = mImpl->textureIsSigned.find(range.normalTexture);
+                mImpl->gl.glUniform1i(mImpl->uLitNormalMapSigned,
+                                      (sIt != mImpl->textureIsSigned.end() && sIt->second) ? 1 : 0);
             } else {
                 glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
                 mImpl->gl.glUniform1i(mImpl->uLitHasNormalMap, 0);
                 mImpl->gl.glUniform1i(mImpl->uLitNormalMap, 2);
+                mImpl->gl.glUniform1i(mImpl->uLitNormalMapSigned, 0);
             }
             mImpl->gl.glActiveTexture(GL_TEXTURE0);
             glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,

@@ -14,7 +14,7 @@ struct RgbaImage {
     std::vector<uint8_t> pixels; // RGBA8, top-left origin
 };
 
-enum class DdsCompressedFormat { Bc1, Bc2, Bc3, Bc4, Bc5, Bc7 };
+enum class DdsCompressedFormat { Bc1, Bc2, Bc3, Bc4, Bc4Snorm, Bc5, Bc5Snorm, Bc7 };
 
 struct DdsCompressedMip {
     uint32_t width = 0;

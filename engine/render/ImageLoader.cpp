@@ -421,8 +421,14 @@ bool ParseCompressedDds(const uint8_t *data, size_t size, CompressedDdsImage &ou
         case 80u: // BC4_UNORM
             format = DdsCompressedFormat::Bc4;
             break;
+        case 81u: // BC4_SNORM
+            format = DdsCompressedFormat::Bc4Snorm;
+            break;
         case 83u: // BC5_UNORM
             format = DdsCompressedFormat::Bc5;
+            break;
+        case 84u: // BC5_SNORM
+            format = DdsCompressedFormat::Bc5Snorm;
             break;
         case 98u: // BC7_UNORM
             format = DdsCompressedFormat::Bc7;
@@ -447,7 +453,10 @@ bool ParseCompressedDds(const uint8_t *data, size_t size, CompressedDdsImage &ou
         return Fail(error, "invalid DDS mip count");
 
     const size_t blockBytes =
-        (format == DdsCompressedFormat::Bc1 || format == DdsCompressedFormat::Bc4) ? 8u : 16u;
+        (format == DdsCompressedFormat::Bc1 || format == DdsCompressedFormat::Bc4 ||
+         format == DdsCompressedFormat::Bc4Snorm)
+            ? 8u
+            : 16u;
     out.format = format;
     out.width = width;
     out.height = height;
