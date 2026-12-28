@@ -451,6 +451,25 @@ bool DecodeStarfieldAfTracks(const uint8_t *data, size_t size, const StarfieldAf
                 return Fail(error, "Starfield .af posB run lengths do not sum to nPosA");
         }
 
+        // Decode uniform scale keyframes (u16 / 5000.0f; empirically verified on retail
+        // scale_test.af: 2500=0.5x, 5000=1.0x, 10000=2.0x).
+        if (tr.nScaleA > 0u) {
+            constexpr float kScaleDiv = 5000.0f;
+            size_t sOff = pbOff + static_cast<size_t>(tr.nPosB) * 8u;
+            if ((sOff & 1u) != 0u)
+                ++sOff;
+            if (sOff + static_cast<size_t>(tr.nScaleA) * 2u > size)
+                return Fail(error, "Starfield .af scaleAData is truncated");
+            dt.scaleKeys.reserve(tr.nScaleA);
+            for (uint8_t s = 0; s < tr.nScaleA; ++s) {
+                const uint16_t raw = LeU16(data + sOff + static_cast<size_t>(s) * 2u);
+                StarfieldAfScaleKey sk;
+                sk.frame = (s < tr.scaleAFrames.size()) ? tr.scaleAFrames[s] : 0u;
+                sk.scale = static_cast<float>(raw) / kScaleDiv;
+                dt.scaleKeys.push_back(sk);
+            }
+        }
+
         outTracks.push_back(std::move(dt));
     }
     return true;

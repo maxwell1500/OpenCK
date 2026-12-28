@@ -96,10 +96,16 @@ struct StarfieldAfPosKey {
     float z = 0.0f;
 };
 
+struct StarfieldAfScaleKey {
+    uint16_t frame = 0;
+    float scale = 1.0f;
+};
+
 struct StarfieldAfDecodedTrack {
     uint16_t boneSlot = 0;
     std::vector<StarfieldAfRotKey> rotKeys;
     std::vector<StarfieldAfPosKey> posKeys;
+    std::vector<StarfieldAfScaleKey> scaleKeys;
 };
 
 bool ParseStarfieldAfx(const uint8_t *data, size_t size, StarfieldAfxInfo &out, std::string *error = nullptr);

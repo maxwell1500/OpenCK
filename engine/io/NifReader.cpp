@@ -3531,9 +3531,15 @@ bool ParseImmRotationKeyGroup(Cursor &c, ImmKeyframeData &out, std::string &erro
     if (count > kMaxTriangles * 4u)
         return Fail(error, "NetImmerse NiKeyframeData rotation key count out of range");
     out.rotationInterp = interp;
-    if (interp == 4) // XYZ Euler rotations: consume the axis order and three float groups.
+    if (interp == 4) // XYZ Euler rotations: decode axis order and three float groups into quaternions.
     {
-        c.U32(); // axis order
+        const uint32_t axisOrder = c.U32();
+        (void)axisOrder;
+        struct AxisKey {
+            float t = 0.0f;
+            float v = 0.0f;
+        };
+        std::vector<AxisKey> axes[3];
         for (int group = 0; group < 3; ++group) {
             const uint32_t floatCount = c.U32();
             if (!c.ok || floatCount > kMaxTriangles * 4u)
@@ -3550,9 +3556,64 @@ bool ParseImmRotationKeyGroup(Cursor &c, ImmKeyframeData &out, std::string &erro
                 else
                     return Fail(error, "unsupported NetImmerse NiKeyframeData XYZ interpolation " +
                                            std::to_string(floatInterp));
-                if (!c.Skip(size_t(floatCount) * keyBytes))
+                if (!c.Has(size_t(floatCount) * keyBytes))
                     return Fail(error, "truncated NetImmerse NiKeyframeData XYZ rotation keys");
+                axes[group].reserve(floatCount);
+                for (uint32_t ki = 0; ki < floatCount; ++ki) {
+                    const float t = c.F32();
+                    const float v = c.F32();
+                    if (keyBytes > 8u)
+                        c.Skip(keyBytes - 8u);
+                    if (!c.ok)
+                        return Fail(error, "truncated NetImmerse NiKeyframeData XYZ rotation key");
+                    axes[group].push_back({t, v});
+                }
             }
+        }
+        auto sampleAxis = [](const std::vector<AxisKey> &keys, float t) -> float {
+            if (keys.empty())
+                return 0.0f;
+            if (t <= keys.front().t)
+                return keys.front().v;
+            if (t >= keys.back().t)
+                return keys.back().v;
+            for (size_t i = 0; i + 1 < keys.size(); ++i) {
+                if (t >= keys[i].t && t <= keys[i + 1].t) {
+                    const float dt = keys[i + 1].t - keys[i].t;
+                    const float f = (dt > 1e-6f) ? (t - keys[i].t) / dt : 0.0f;
+                    return keys[i].v + (keys[i + 1].v - keys[i].v) * f;
+                }
+            }
+            return keys.back().v;
+        };
+        std::vector<float> times;
+        for (int g = 0; g < 3; ++g)
+            for (const AxisKey &k : axes[g])
+                times.push_back(k.t);
+        std::sort(times.begin(), times.end());
+        times.erase(std::unique(times.begin(), times.end(), [](float a, float b) { return std::fabs(a - b) < 1e-5f; }),
+                    times.end());
+        out.rotations.reserve(times.size());
+        auto axisQuat = [](float ax, float ay, float az, float angle) -> Quat {
+            const float half = angle * 0.5f;
+            const float s = std::sin(half);
+            return {ax * s, ay * s, az * s, std::cos(half)};
+        };
+        auto mulQ = [](const Quat &a, const Quat &b) -> Quat {
+            return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                    a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                    a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+                    a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+        };
+        for (float t : times) {
+            const float rx = sampleAxis(axes[0], t);
+            const float ry = sampleAxis(axes[1], t);
+            const float rz = sampleAxis(axes[2], t);
+            const Quat gameQ = mulQ(mulQ(axisQuat(1, 0, 0, rx), axisQuat(0, 1, 0, ry)), axisQuat(0, 0, 1, rz));
+            NifKfRotationKey rk;
+            rk.time = t;
+            rk.value = EngineQuatFromGame(gameQ);
+            out.rotations.push_back(rk);
         }
         return true;
     }
