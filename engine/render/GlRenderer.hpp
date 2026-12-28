@@ -331,7 +331,7 @@ public:
     bool CreateModelMesh(const NifModel &model, const std::string &dataDir, RenderMesh &out, std::string &error,
                          const std::vector<BsaReader> *bsaArchives = nullptr,
                          const std::vector<Ba2Reader> *ba2Archives = nullptr);
-    // Optional GPU skinning path (4 bone indices + 4 weights, up to 128 palette bones).
+    // Optional GPU skinning path (4 bone indices + 4 weights, up to 256 palette bones).
     // Static meshes built by CreateModelMesh keep uSkinned = 0 and are unaffected.
     bool CreateSkinnedMesh(const std::vector<SkinnedVertex> &vertices, const std::vector<uint32_t> &indices,
                            const std::string &diffuseTexture, const std::string &dataDir, RenderMesh &out,

@@ -285,7 +285,7 @@ std::vector<KfEvent> ParseKfEvents(const std::vector<NifKfTextKey> &keys)
                 if (colon != std::string::npos) {
                     const std::string label = LowerAscii(TrimAscii(line.substr(0, colon)));
                     const std::string key = LowerAscii(TrimAscii(line.substr(colon + 1)));
-                    if (label != "soundgen" && !label.empty() && !key.empty())
+                    if (!line.empty() && !label.empty() && !key.empty())
                         events.push_back(KfEvent{label, key, textKey.time});
                 }
             }
@@ -793,13 +793,30 @@ bool MergePartModel(GameWorld &world, const CharacterAnimSet &animSet, const std
         NifShape outShape;
         outShape.name = shape.name;
         outShape.diffuseTexture = shape.diffuseTexture;
+        outShape.normalTexture = shape.normalTexture;
+        outShape.roughnessTexture = shape.roughnessTexture;
+        outShape.metalnessTexture = shape.metalnessTexture;
+        outShape.aoTexture = shape.aoTexture;
+        outShape.emissiveTexture = shape.emissiveTexture;
+        outShape.opacityTexture = shape.opacityTexture;
+        outShape.alphaTest = shape.alphaTest;
+        outShape.alphaThreshold = shape.alphaThreshold;
         outShape.firstIndex = static_cast<uint32_t>(cm.mesh.indices.size());
         outShape.firstVertex = baseVertex;
         outShape.vertexCount = shape.vertexCount;
         outShape.nodePath = shape.nodePath;
-        for (uint32_t k = 0; k < shape.indexCount; ++k) {
-            const uint32_t globalIndex = part.indices[shape.firstIndex + k];
-            cm.mesh.indices.push_back(baseVertex + (globalIndex - shape.firstVertex));
+        for (uint32_t k = 0; k + 2u < shape.indexCount; k += 3u) {
+            const uint32_t i0 = baseVertex + (part.indices[shape.firstIndex + k] - shape.firstVertex);
+            const uint32_t i1 = baseVertex + (part.indices[shape.firstIndex + k + 1u] - shape.firstVertex);
+            const uint32_t i2 = baseVertex + (part.indices[shape.firstIndex + k + 2u] - shape.firstVertex);
+            cm.mesh.indices.push_back(i0);
+            if (mirrorLeft) {
+                cm.mesh.indices.push_back(i2);
+                cm.mesh.indices.push_back(i1);
+            } else {
+                cm.mesh.indices.push_back(i1);
+                cm.mesh.indices.push_back(i2);
+            }
         }
         outShape.indexCount = static_cast<uint32_t>(cm.mesh.indices.size()) - outShape.firstIndex;
         if (outShape.indexCount > 0) {
@@ -1505,9 +1522,15 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
     }
     bool faceGenLoaded = false;
     {
+        std::string facePlugin = "skyrim.esm";
+        if (!esm.masterNames.empty() && !esm.masterNames[0].empty()) {
+            facePlugin = LowerAscii(std::filesystem::u8path(esm.masterNames[0]).filename().u8string());
+        } else if (!esm.sourcePath.empty()) {
+            facePlugin = LowerAscii(std::filesystem::u8path(esm.sourcePath).filename().u8string());
+        }
         char faceFile[32];
         std::snprintf(faceFile, sizeof(faceFile), "%08x", traits->formId);
-        const std::string faceRel = "meshes/actors/character/facegendata/facegeom/skyrim.esm/" +
+        const std::string faceRel = "meshes/actors/character/facegendata/facegeom/" + facePlugin + "/" +
                                     std::string(faceFile) + ".nif";
         size_t facePartIndex = 0;
         std::string faceFailure;
@@ -1540,7 +1563,7 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
                 if (headShape < 0)
                     headShape = static_cast<int>(largestShape);
                 const std::string tintRel =
-                    "textures/actors/character/facegendata/facetint/skyrim.esm/" + std::string(faceFile) + ".dds";
+                    "textures/actors/character/facegendata/facetint/" + facePlugin + "/" + std::string(faceFile) + ".dds";
                 const bool hasTint = WorldFileExists(world, tintRel);
                 for (size_t i = 0; i < facePart.shapes.size(); ++i) {
                     const std::string overrideTexture =
@@ -1562,11 +1585,8 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
         if (hp == nullptr || hp->modelPath.empty())
             continue;
         size_t partIndex = 0;
-        if (!LoadPartModelIndex(world, hp->modelPath, partIndex, failure)) {
-            if (error != nullptr)
-                *error = failure;
-            return -1;
-        }
+        if (!LoadPartModelIndex(world, hp->modelPath, partIndex, failure))
+            continue;
         if (partIndex >= world.partModels.size())
             continue;
         std::string textureOverride;
@@ -2466,7 +2486,10 @@ long long EnsureCharacterModel(GameWorld &world, const EsmObject &npcBase, std::
         }
     }
     if (hasWeapon && !weaponModel.empty()) {
-        if (!MergePartModel(world, *animSet, bindWorld, weaponModel, "Weapon Bone", "Weapon Bone", cm, usedModels,
+        const std::string weaponBone = FindBoneIndexCI(animSet->skeleton, "Weapon Bone") >= 0
+                                           ? "Weapon Bone"
+                                           : (FindBoneIndexCI(animSet->skeleton, "R_Wrist") >= 0 ? "R_Wrist" : "Weapon Bone");
+        if (!MergePartModel(world, *animSet, bindWorld, weaponModel, weaponBone, weaponBone, cm, usedModels,
                             failure)) {
             if (error != nullptr)
                 *error = failure;
@@ -2474,7 +2497,13 @@ long long EnsureCharacterModel(GameWorld &world, const EsmObject &npcBase, std::
         }
     }
     if (hasShield && !shieldModel.empty()) {
-        if (!MergePartModel(world, *animSet, bindWorld, shieldModel, "Shield Bone", "Shield Bone", cm, usedModels,
+        const std::string shieldBone = FindBoneIndexCI(animSet->skeleton, "Shield Bone") >= 0
+                                           ? "Shield Bone"
+                                           : (FindBoneIndexCI(animSet->skeleton, "WeaponLeft") >= 0
+                                                  ? "WeaponLeft"
+                                                  : (FindBoneIndexCI(animSet->skeleton, "L_Wrist") >= 0 ? "L_Wrist"
+                                                                                                         : "Shield Bone"));
+        if (!MergePartModel(world, *animSet, bindWorld, shieldModel, shieldBone, shieldBone, cm, usedModels,
                             failure)) {
             if (error != nullptr)
                 *error = failure;
