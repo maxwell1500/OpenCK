@@ -179,6 +179,11 @@ BodyId AddShape(PhysicsWorld::Impl &impl, const JPH::ShapeSettings &shapeSetting
     body.mRestitution = settings.restitution;
     body.mLinearDamping = settings.linearDamping;
     body.mAngularDamping = settings.angularDamping;
+    body.mGravityFactor = settings.gravityFactor;
+    if (dynamic && settings.mass > 0.0f) {
+        body.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+        body.mMassPropertiesOverride.mMass = settings.mass;
+    }
     const JPH::BodyID id = impl.system.GetBodyInterface().CreateAndAddBody(
         body, dynamic ? JPH::EActivation::Activate : JPH::EActivation::DontActivate);
     if (id.IsInvalid()) {

@@ -669,6 +669,140 @@ bool TranslateMoppShape(const BhkBlockView *blocks, size_t blockCount, const Bhk
     return TranslateShape(blocks, blockCount, childRef, bsVersion, out, error, depth + 1);
 }
 
+bool TranslateListShape(const BhkBlockView *blocks, size_t blockCount, const BhkBlockView &block, uint32_t bsVersion,
+                        BhkShapeDesc &out, std::string &error, int depth) {
+    // bhkListShape: numSubShapes(u32) + subShapeRefs[n](u32) + material(u32) ...
+    if (block.size < 4u)
+        return Fail(error, "truncated bhkListShape");
+    Reader r(block.data, block.size);
+    const uint32_t numSub = r.U32();
+    if (!r.ok || numSub == 0u || numSub > 512u || !r.Has(size_t(numSub) * 4u))
+        return Fail(error, "invalid bhkListShape subshape table");
+    std::vector<uint32_t> refs(numSub);
+    for (uint32_t i = 0; i < numSub; ++i)
+        refs[i] = r.U32();
+
+    BhkShapeDesc mergedMesh;
+    mergedMesh.kind = BhkShapeKind::Mesh;
+    bool haveFirst = false;
+    BhkShapeDesc firstValid;
+    for (uint32_t ref : refs) {
+        BhkShapeDesc child;
+        std::string childErr;
+        if (!TranslateShape(blocks, blockCount, ref, bsVersion, child, childErr, depth + 1))
+            continue;
+        if (!haveFirst) {
+            firstValid = child;
+            haveFirst = true;
+        }
+        if (child.kind == BhkShapeKind::Mesh && !child.points.empty() && !child.indices.empty()) {
+            const uint32_t base = static_cast<uint32_t>(mergedMesh.points.size());
+            mergedMesh.points.insert(mergedMesh.points.end(), child.points.begin(), child.points.end());
+            for (uint32_t idx : child.indices)
+                mergedMesh.indices.push_back(base + idx);
+        }
+    }
+    if (!mergedMesh.points.empty() && !mergedMesh.indices.empty()) {
+        out = std::move(mergedMesh);
+        return true;
+    }
+    if (haveFirst) {
+        out = std::move(firstValid);
+        return true;
+    }
+    return Fail(error, "bhkListShape contains no supported subshapes");
+}
+
+bool TranslateTransformShape(const BhkBlockView *blocks, size_t blockCount, const BhkBlockView &block,
+                             uint32_t bsVersion, BhkShapeDesc &out, std::string &error, int depth) {
+    // bhkTransformShape / bhkConvexTransformShape: shapeRef(u32) + material(u32) +
+    // unknown(8B) + hkTransform 4x4 row-major floats (64B).
+    if (block.size < 80u)
+        return Fail(error, "truncated bhkTransformShape");
+    Reader r(block.data, block.size);
+    const uint32_t childRef = r.U32();
+    r.Skip(12u); // material + radius/unused
+    float m[16]{};
+    for (int i = 0; i < 16; ++i)
+        m[i] = r.F32();
+    if (!r.ok)
+        return Fail(error, "truncated bhkTransformShape matrix");
+    if (!TranslateShape(blocks, blockCount, childRef, bsVersion, out, error, depth + 1))
+        return false;
+    auto xformPt = [&](const Vec3 &p) -> Vec3 {
+        return {m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
+                m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13],
+                m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14]};
+    };
+    if (out.kind == BhkShapeKind::Mesh || out.kind == BhkShapeKind::ConvexHull) {
+        for (Vec3 &p : out.points)
+            p = xformPt(p);
+    } else if (out.kind == BhkShapeKind::Capsule) {
+        out.pointA = xformPt(out.pointA);
+        out.pointB = xformPt(out.pointB);
+    }
+    return true;
+}
+
+bool TranslatePackedNiTriStripsShape(const BhkBlockView *blocks, size_t blockCount, const BhkBlockView &block,
+                                     BhkShapeDesc &out, std::string &error) {
+    // bhkPackedNiTriStripsShape: numSubShapes(u16) + subShapes(num*8B or 12B) +
+    // unused(20B) + scale(3f32) + ... + dataRef(u32). Keep bounds-checked parsing for
+    // hkPackedNiTriStripsData (numTriangles u32, triangles[n]*12B, numVertices u32, verts[n]*12B).
+    if (block.size < 4u)
+        return Fail(error, "truncated bhkPackedNiTriStripsShape");
+    Reader r(block.data, block.size);
+    const uint16_t numSub = r.U16();
+    (void)numSub;
+    // Locate referenced hkPackedNiTriStripsData block in trailing u32 refs.
+    uint32_t dataRef = 0xffffffffu;
+    if (block.size >= 4u) {
+        Reader tail(block.data + block.size - 4u, 4u);
+        const uint32_t candidate = tail.U32();
+        if (candidate < blockCount && blocks[candidate].type != nullptr &&
+            std::strcmp(blocks[candidate].type, "hkPackedNiTriStripsData") == 0) {
+            dataRef = candidate;
+        }
+    }
+    if (dataRef == 0xffffffffu)
+        return Fail(error, "bhkPackedNiTriStripsShape has no valid hkPackedNiTriStripsData ref");
+    const BhkBlockView &dataBlock = blocks[dataRef];
+    if (dataBlock.size < 8u)
+        return Fail(error, "truncated hkPackedNiTriStripsData");
+    Reader dr(dataBlock.data, dataBlock.size);
+    const uint32_t numTris = dr.U32();
+    if (!dr.ok || numTris == 0u || numTris > kMaxShapes || !dr.Has(size_t(numTris) * 12u))
+        return Fail(error, "invalid hkPackedNiTriStripsData triangles");
+    BhkShapeDesc shape;
+    shape.kind = BhkShapeKind::Mesh;
+    shape.indices.reserve(size_t(numTris) * 3u);
+    for (uint32_t i = 0; i < numTris; ++i) {
+        const uint16_t i0 = dr.U16();
+        const uint16_t i1 = dr.U16();
+        const uint16_t i2 = dr.U16();
+        dr.Skip(6u); // weldInfo + normal
+        shape.indices.push_back(i0);
+        shape.indices.push_back(i1);
+        shape.indices.push_back(i2);
+    }
+    const uint32_t numVerts = dr.U32();
+    if (!dr.ok || numVerts == 0u || numVerts > kMaxVertices || !dr.Has(size_t(numVerts) * 12u))
+        return Fail(error, "invalid hkPackedNiTriStripsData vertices");
+    shape.points.reserve(numVerts);
+    for (uint32_t i = 0; i < numVerts; ++i) {
+        const Vec3 v = dr.V3();
+        if (!dr.ok || !IsFinite(v))
+            return Fail(error, "non-finite hkPackedNiTriStripsData vertex");
+        shape.points.push_back(v);
+    }
+    for (uint32_t idx : shape.indices) {
+        if (idx >= numVerts)
+            return Fail(error, "hkPackedNiTriStripsData triangle index out of range");
+    }
+    out = std::move(shape);
+    return true;
+}
+
 bool TranslateShape(const BhkBlockView *blocks, size_t blockCount, uint32_t shapeIndex, uint32_t bsVersion,
                     BhkShapeDesc &out, std::string &error, int depth) {
     if (depth > kMaxShapeDepth) {
@@ -696,6 +830,15 @@ bool TranslateShape(const BhkBlockView *blocks, size_t blockCount, uint32_t shap
     }
     if (type == "bhkCompressedMeshShape") {
         return TranslateCompressedMeshShape(blocks, blockCount, *block, out, error);
+    }
+    if (type == "bhkListShape") {
+        return TranslateListShape(blocks, blockCount, *block, bsVersion, out, error, depth);
+    }
+    if (type == "bhkTransformShape" || type == "bhkConvexTransformShape") {
+        return TranslateTransformShape(blocks, blockCount, *block, bsVersion, out, error, depth);
+    }
+    if (type == "bhkPackedNiTriStripsShape") {
+        return TranslatePackedNiTriStripsShape(blocks, blockCount, *block, out, error);
     }
     return Fail(error, "unsupported bhk shape block type '" + type + "'");
 }
@@ -1179,6 +1322,8 @@ BodyId SpawnBhkBody(PhysicsWorld &world, const BhkBodyDesc &body, std::string &e
     settings.restitution = body.restitution;
     settings.linearDamping = body.linearDamping;
     settings.angularDamping = body.angularDamping;
+    settings.mass = body.mass;
+    settings.gravityFactor = body.gravityFactor;
 
     BodyId id;
     switch (body.shape.kind) {

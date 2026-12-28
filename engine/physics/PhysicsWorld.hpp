@@ -41,6 +41,8 @@ struct BodySettings {
     float restitution = 0.0f;
     float linearDamping = 0.0f;
     float angularDamping = 0.0f;
+    float mass = 0.0f;          // <= 0 keeps Jolt's density-derived mass
+    float gravityFactor = 1.0f; // 0 disables gravity on this body
     // -1 picks the default layer: static (0) for static bodies, moving (1) for dynamic
     // bodies. Layers >= 2 are self-isolated: bodies sharing a layer >= 2 do not collide
     // with each other (used by ragdoll parts so adjacent limbs never fight joints).
