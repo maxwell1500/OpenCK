@@ -5,6 +5,7 @@
 #include "io/MaterialReader.hpp"
 #include "io/MeshReader.hpp"
 #include "io/NifReader.hpp"
+#include "io/StarfieldAnimReader.hpp"
 #include "render/ImageLoader.hpp"
 
 #include <zlib.h>
@@ -464,6 +465,67 @@ void TestMeshSkinWeights()
     std::printf("M65 MeshReader skinning: weights+indices+normalize=ok\n");
 }
 
+void TestStarfieldAnimReaders()
+{
+    std::string err;
+
+    // .afx XML metadata
+    const std::string afx =
+        "<root>\n\t<is_state>1</is_state>\n\t<tag>Idle</tag>\n\t<filename>Idle_Body.af</filename>\n"
+        "\t<suffix>Body</suffix>\n\t<rampout>20</rampout>\n\t<compression>3</compression>\n</root>\n";
+    openck::StarfieldAfxInfo afxInfo;
+    Check(openck::ParseStarfieldAfx(reinterpret_cast<const uint8_t *>(afx.data()), afx.size(), afxInfo, &err),
+          "ParseStarfieldAfx succeeds");
+    Check(afxInfo.isState && afxInfo.tag == "Idle" && afxInfo.filename == "Idle_Body.af" &&
+              afxInfo.suffix == "Body" && afxInfo.rampOut == 20 && afxInfo.compression == 3,
+          "StarfieldAfxInfo fields match");
+    Check(!openck::ParseStarfieldAfx(nullptr, 0, afxInfo, &err), "ParseStarfieldAfx rejects null");
+
+    // .agx XML graph
+    const std::string agx =
+        "<root>\n<Name>Data\\Test\\Graph.agx</Name>\n<Category>RootGraphs</Category>\n"
+        "<node>\n\t<node_type>NT_SWAP_GRAPH</node_type>\n\t<name>Swap Graph</name>\n</node>\n</root>\n";
+    openck::StarfieldAgxInfo agxInfo;
+    Check(openck::ParseStarfieldAgx(reinterpret_cast<const uint8_t *>(agx.data()), agx.size(), agxInfo, &err),
+          "ParseStarfieldAgx succeeds");
+    Check(agxInfo.category == "RootGraphs" && agxInfo.nodes.size() == 1u &&
+              agxInfo.nodes[0].nodeType == "NT_SWAP_GRAPH" && agxInfo.nodes[0].name == "Swap Graph",
+          "StarfieldAgxInfo fields match");
+
+    // .rig binary header + string table
+    std::vector<uint8_t> rig(48u, 0u);
+    auto putU32 = [&](std::vector<uint8_t> &v, size_t off, uint32_t x) { std::memcpy(v.data() + off, &x, 4); };
+    auto putU16 = [&](std::vector<uint8_t> &v, size_t off, uint16_t x) { std::memcpy(v.data() + off, &x, 2); };
+    auto putF32 = [&](std::vector<uint8_t> &v, size_t off, float x) { std::memcpy(v.data() + off, &x, 4); };
+    const char boneStrs[] = "C_Hips\0C_Spine\0C_Head\0";
+    rig.insert(rig.end(), boneStrs, boneStrs + sizeof(boneStrs));
+    putU32(rig, 0, 5u);
+    putU32(rig, 4, static_cast<uint32_t>(rig.size()));
+    putU32(rig, 8, 32u);  // boneOffset low
+    putU32(rig, 16, 48u); // stringTableOffset low
+    openck::StarfieldRigInfo rigInfo;
+    Check(openck::ParseStarfieldRig(rig.data(), rig.size(), rigInfo, &err), "ParseStarfieldRig succeeds");
+    Check(rigInfo.version == 5u && rigInfo.boneNames.size() == 3u && rigInfo.boneNames[0] == "C_Hips",
+          "StarfieldRigInfo bone names match");
+
+    // .af binary header (rootDelta + frame count -> duration)
+    std::vector<uint8_t> af(64u, 0u);
+    putF32(af, 24, 0.0f);
+    putF32(af, 28, 3.0f); // game Y forward
+    putF32(af, 32, 0.0f);
+    putU16(af, 40, 5u);   // version
+    putU16(af, 42, 82u);  // numBones
+    putU16(af, 44, 60u);  // numFrames -> 2.0s @ 30fps
+    openck::StarfieldAfInfo afInfo;
+    Check(openck::ParseStarfieldAf(af.data(), af.size(), afInfo, &err), "ParseStarfieldAf succeeds");
+    Check(afInfo.validHeader && afInfo.numBones == 82u && afInfo.numFrames == 60u &&
+              std::fabs(afInfo.duration - 2.0f) < 1e-4f && std::fabs(afInfo.rootDelta.z + 3.0f) < 1e-4f,
+          "StarfieldAfInfo duration and Y-up rootDelta match");
+    Check(!openck::ParseStarfieldAf(af.data(), 16u, afInfo, &err), "ParseStarfieldAf rejects truncated");
+
+    std::printf("M66 StarfieldAnimReader: afx+agx+rig+af=ok truncated=rejected\n");
+}
+
 int main()
 {
     TestStarfieldCdb();
@@ -471,6 +533,7 @@ int main()
     TestStarfieldBsGeometryTransform();
     TestBtdHeaderAndDownsample();
     TestMeshSkinWeights();
+    TestStarfieldAnimReaders();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

@@ -1,5 +1,6 @@
 #include "render/CharacterAssembly.hpp"
 #include "io/HkxReader.hpp"
+#include "io/StarfieldAnimReader.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1876,21 +1877,53 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
                     clip.tracks.push_back(std::move(track));
                 };
                 const std::vector<float> tIdle{0.0f, 0.6f, 1.2f, 1.8f, 2.4f};
+                float idleDur = 2.4f;
+                float walkDur = 1.0f;
+                // Probe Starfield - Animations.ba2 for native .rig/.af/.afx metadata on this skeleton.
+                {
+                    std::string skelRel = LowerAscii(NormalizeRel(kind.substr(7)));
+                    const size_t caPos = skelRel.find("/characterassets/");
+                    if (caPos != std::string::npos) {
+                        const std::string actorRoot = skelRel.substr(0, caPos);
+                        std::vector<uint8_t> rigBytes, idleAfBytes, idleAfxBytes, walkAfBytes;
+                        std::string tmpErr;
+                        StarfieldRigInfo rigInfo;
+                        if (LoadBytesFromWorld(world, actorRoot + "/characterassets/skeleton.rig", rigBytes, tmpErr))
+                            ParseStarfieldRig(rigBytes.data(), rigBytes.size(), rigInfo, nullptr);
+                        StarfieldAfxInfo afxInfo;
+                        if (LoadBytesFromWorld(world, actorRoot + "/animations/chargen/idle_body.afx", idleAfxBytes, tmpErr))
+                            ParseStarfieldAfx(idleAfxBytes.data(), idleAfxBytes.size(), afxInfo, nullptr);
+                        StarfieldAfInfo afIdle;
+                        if (LoadBytesFromWorld(world, actorRoot + "/animations/chargen/idle_body.af", idleAfBytes, tmpErr) &&
+                            ParseStarfieldAf(idleAfBytes.data(), idleAfBytes.size(), afIdle, nullptr) &&
+                            afIdle.duration >= 0.25f && afIdle.duration <= 15.0f) {
+                            idleDur = afIdle.duration;
+                        }
+                        StarfieldAfInfo afWalk;
+                        if (LoadBytesFromWorld(world, actorRoot + "/animations/chargen/walkforward_body.af", walkAfBytes, tmpErr) &&
+                            ParseStarfieldAf(walkAfBytes.data(), walkAfBytes.size(), afWalk, nullptr) &&
+                            afWalk.duration >= 0.25f && afWalk.duration <= 10.0f) {
+                            walkDur = afWalk.duration;
+                        }
+                    }
+                }
+                const float idleScale = idleDur / 2.4f;
+                const std::vector<float> tIdleScaled{0.0f, 0.6f * idleScale, 1.2f * idleScale, 1.8f * idleScale, idleDur};
                 set.idle.name = anim::AnimStateMachine::Idle;
                 set.idle.loop = true;
-                set.idle.duration = 2.4f;
-                addBobTrack(set.idle, "C_Hips", tIdle, {0.0f, 0.012f, 0.0f, -0.008f, 0.0f});
-                addRotTrack(set.idle, "C_Spine", tIdle, {0.0f, 0.025f, 0.0f, -0.015f, 0.0f}, 1.0f, 0.0f, 0.0f);
-                addRotTrack(set.idle, "C_Head", tIdle, {0.0f, 0.04f, 0.0f, -0.04f, 0.0f}, 0.0f, 1.0f, 0.0f);
+                set.idle.duration = idleDur;
+                addBobTrack(set.idle, "C_Hips", tIdleScaled, {0.0f, 0.012f, 0.0f, -0.008f, 0.0f});
+                addRotTrack(set.idle, "C_Spine", tIdleScaled, {0.0f, 0.025f, 0.0f, -0.015f, 0.0f}, 1.0f, 0.0f, 0.0f);
+                addRotTrack(set.idle, "C_Head", tIdleScaled, {0.0f, 0.04f, 0.0f, -0.04f, 0.0f}, 0.0f, 1.0f, 0.0f);
                 if (set.idle.tracks.empty())
-                    addBobTrack(set.idle, set.skeleton.bones[0].name.c_str(), tIdle,
+                    addBobTrack(set.idle, set.skeleton.bones[0].name.c_str(), tIdleScaled,
                                 {0.0f, 0.015f, 0.0f, -0.01f, 0.0f});
                 set.hasIdle = !set.idle.tracks.empty();
 
-                const std::vector<float> tWalk{0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
+                const std::vector<float> tWalk{0.0f, 0.25f * walkDur, 0.5f * walkDur, 0.75f * walkDur, walkDur};
                 set.walk.name = anim::AnimStateMachine::Walk;
                 set.walk.loop = true;
-                set.walk.duration = 1.0f;
+                set.walk.duration = walkDur;
                 addBobTrack(set.walk, "C_Hips", tWalk, {0.0f, 0.03f, 0.0f, 0.03f, 0.0f});
                 addRotTrack(set.walk, "L_Thigh", tWalk, {0.42f, 0.0f, -0.42f, 0.0f, 0.42f}, 1.0f, 0.0f, 0.0f);
                 addRotTrack(set.walk, "R_Thigh", tWalk, {-0.42f, 0.0f, 0.42f, 0.0f, -0.42f}, 1.0f, 0.0f, 0.0f);
