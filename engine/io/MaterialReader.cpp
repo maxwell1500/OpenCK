@@ -950,6 +950,27 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
     if (it == mObjects.end())
         return false;
 
+    auto isGenericCommonTex = [](const std::string &path) -> bool {
+        const std::string low = LowerAscii(path);
+        return low.find("textures/common/") != std::string::npos ||
+               low.find("textures\\common\\") != std::string::npos;
+    };
+    auto preferTex = [&](std::string &dst, const std::string &candidate) -> bool {
+        if (candidate.empty())
+            return false;
+        if (dst.empty()) {
+            dst = candidate;
+            return true;
+        }
+        // Upgrade from a generic Textures/Common/* detail/overlay layer to a real
+        // asset-specific texture found later in the same material graph.
+        if (isGenericCommonTex(dst) && !isGenericCommonTex(candidate)) {
+            dst = candidate;
+            return true;
+        }
+        return false;
+    };
+
     auto bfs = [&](uint32_t startId) {
         if (startId == 0)
             return;
@@ -961,36 +982,39 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
             const uint32_t cur = queue[qi];
             const auto texIt = mOidTextures.find(cur);
             if (texIt != mOidTextures.end()) {
-                if (out.diffuseTexture.empty() && !texIt->second.colorDds.empty()) {
-                    out.diffuseTexture = texIt->second.colorDds;
-                    if (!out.hasUvScale && texIt->second.hasUvScale) {
+                if (preferTex(out.diffuseTexture, texIt->second.colorDds)) {
+                    if (texIt->second.hasColor) {
+                        out.hasBaseTint = true;
+                        out.baseTint[0] = texIt->second.colorR;
+                        out.baseTint[1] = texIt->second.colorG;
+                        out.baseTint[2] = texIt->second.colorB;
+                    }
+                    if (texIt->second.hasUvScale) {
                         out.hasUvScale = true;
                         out.uvScale[0] = texIt->second.uvScaleU;
                         out.uvScale[1] = texIt->second.uvScaleV;
+                    } else {
+                        out.hasUvScale = false;
+                        out.uvScale[0] = 1.0f;
+                        out.uvScale[1] = 1.0f;
                     }
                 }
-                if (out.normalTexture.empty() && !texIt->second.normalDds.empty())
-                    out.normalTexture = texIt->second.normalDds;
-                if (out.roughnessTexture.empty() && !texIt->second.roughDds.empty())
-                    out.roughnessTexture = texIt->second.roughDds;
-                if (out.metalnessTexture.empty() && !texIt->second.metalDds.empty())
-                    out.metalnessTexture = texIt->second.metalDds;
-                if (out.emissiveTexture.empty() && !texIt->second.emissiveDds.empty())
-                    out.emissiveTexture = texIt->second.emissiveDds;
-                if (out.opacityTexture.empty() && !texIt->second.opacityDds.empty())
-                    out.opacityTexture = texIt->second.opacityDds;
-                if (out.aoTexture.empty() && !texIt->second.aoDds.empty())
-                    out.aoTexture = texIt->second.aoDds;
+                preferTex(out.normalTexture, texIt->second.normalDds);
+                preferTex(out.roughnessTexture, texIt->second.roughDds);
+                preferTex(out.metalnessTexture, texIt->second.metalDds);
+                preferTex(out.emissiveTexture, texIt->second.emissiveDds);
+                preferTex(out.opacityTexture, texIt->second.opacityDds);
+                preferTex(out.aoTexture, texIt->second.aoDds);
                 if (!out.hasBaseTint && texIt->second.hasColor) {
                     out.hasBaseTint = true;
                     out.baseTint[0] = texIt->second.colorR;
                     out.baseTint[1] = texIt->second.colorG;
                     out.baseTint[2] = texIt->second.colorB;
                 }
-                // Only apply uvScale from the exact node that owns diffuseTexture (handled above),
-                // never from unrelated detail/weave/layer nodes in the CDB BFS walk.
-                if (!out.diffuseTexture.empty() && !out.normalTexture.empty() &&
-                    !out.roughnessTexture.empty())
+                // Stop early only once all three core PBR maps are asset-specific (non-Common).
+                if (!out.diffuseTexture.empty() && !isGenericCommonTex(out.diffuseTexture) &&
+                    !out.normalTexture.empty() && !isGenericCommonTex(out.normalTexture) &&
+                    !out.roughnessTexture.empty() && !isGenericCommonTex(out.roughnessTexture))
                     return;
             }
             const auto chIt = mChildren.find(cur);
@@ -1018,7 +1042,9 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
     uint32_t curRoot = it->second.ownId != 0 ? it->second.ownId : it->second.parentId;
     for (int hop = 0; hop < 8 && curRoot != 0; ++hop) {
         bfs(curRoot);
-        if (!out.diffuseTexture.empty() && !out.normalTexture.empty() && !out.roughnessTexture.empty())
+        if (!out.diffuseTexture.empty() && !isGenericCommonTex(out.diffuseTexture) &&
+            !out.normalTexture.empty() && !isGenericCommonTex(out.normalTexture) &&
+            !out.roughnessTexture.empty() && !isGenericCommonTex(out.roughnessTexture))
             break;
         if (hop == 0 && curRoot == it->second.ownId && it->second.parentId != 0 &&
             it->second.parentId != curRoot) {

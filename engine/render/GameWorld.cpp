@@ -2232,6 +2232,35 @@ void FindSpawnPosition(GameWorld &world, Vec3 &out)
     out = {bboxCenter.x, minRefY + 1.0f, bboxCenter.z};
 }
 
+bool AssetExistsInWorld(const std::string &rawPath, const char *category, const std::string &dataDir,
+                        const GameWorld &world)
+{
+    if (rawPath.empty())
+        return false;
+    std::string rel = NormalizeRelAssetPath(rawPath);
+    std::vector<std::string> candidates;
+    candidates.push_back(rel);
+    if (category != nullptr && category[0] != '\0') {
+        const std::string prefix = std::string(category) + "/";
+        if (rel.size() < prefix.size() || LowerAscii(rel.substr(0, prefix.size())) != prefix)
+            candidates.push_back(prefix + rel);
+    }
+    for (const std::string &cand : candidates) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(std::filesystem::u8path(dataDir) / std::filesystem::u8path(cand), ec))
+            return true;
+        for (const Ba2Reader &ba2 : world.ba2Archives) {
+            if (ba2.Contains(cand))
+                return true;
+        }
+        for (const BsaReader &bsa : world.bsaArchives) {
+            if (bsa.Contains(cand))
+                return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir, NifModel &model)
@@ -2337,9 +2366,7 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                     // Starfield CDB templates frequently inherit nonexistent *_opacity.dds strings; setting
                     // alphaBlend=true on solid jackets/pants/suits disables depth writes (glDepthMask FALSE)
                     // and turns every character inside-out and blotchy.
-                    std::vector<uint8_t> opProbe;
-                    std::string opSrc;
-                    if (TryLoadAssetBytes(matInfo.opacityTexture, "textures", dataDir, world, opProbe, opSrc)) {
+                    if (AssetExistsInWorld(matInfo.opacityTexture, "textures", dataDir, world)) {
                         shape.opacityTexture = matInfo.opacityTexture;
                         const std::string lowMat = LowerAscii(shape.materialPath);
                         const bool isCutout = lowMat.find("hair") != std::string::npos ||
