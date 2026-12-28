@@ -128,13 +128,13 @@ Live validation was run against real local installs on `C:\XboxGames` and `F:\Xb
 | Title | Status | Live result / still needed |
 | :--- | :--- | :--- |
 | Morrowind (`TES3`) | **Live verified** | `Morrowind.esm` (76.1 MB) — live cells, screenshots, stress cells, `model_errors=0`, `leaked=0` |
-| Oblivion (`TES4`) | **Partial live** | `Oblivion.esm` (264.6 MB) — **`EXIT=0`**, 11 BSAs (`146,934` entries), `ltex=229`, `847.9 MB` RAM, `6,581.3 fps`; `XPAichan01` had `unique=2` legacy NIF errors (`18/639` refs resolved, `lit=246/921600`) |
+| Oblivion (`TES4`) | **Live verified** | `Oblivion.esm` (264.6 MB) — **`EXIT=0`**, `XPAichan01` **76 models** (60,208 verts / 61,516 tris), **102 compressed DDS** (46.6 MB), 431/639 refs, 393 static + 1 dynamic Jolt bodies, `grounded=1`, `829,330/921,600` lit pixels, `1,383.8 fps`, 891.1 MB RAM |
 | Skyrim SE (`TES5`) | **Live verified** | `Skyrim.esm` (238.2 MB) — Riverwood R-1 (`Thicket01` texture refcount eviction) & R-2 (ambient/shadow fill) fixed, `872,316/921,600` lit pixels, `1,079.2 fps` |
 | Fallout 3 | **Synthetic verified** | No local install; synthetic 24-byte ESM, BSA v104, NIF bs34 |
 | Fallout: New Vegas | **Synthetic verified** | No local install; shares FO3 path |
 | Skyrim LE | **Synthetic verified** | No local install; shares SSE path, BSA v104 |
-| Fallout 4 | **Partial live** | `Fallout4.esm` (315.5 MB) — **`EXIT=0`** after VMAD v6 graceful skip, `ltex=105`, `1,083.3 MB` RAM, `8,318.5 fps`; `CroupManor01` had `missing NIF file x336` (`6/403` refs resolved, `lit=0/921600`) — FO4 BA2 mesh auto-discovery still needed |
-| Starfield | **Partial live** | `Starfield.esm` (1,389.6 MB) — **`EXIT=0`** after VMAD v6 + optional CE2 `REFR DATA` skip, `ltex=416`, `2,044.4 MB` RAM, `6,804.6 fps`; `Starfield - Meshes01.ba2` opened, `0/3` refs resolved (`lit=0/921600`) — `BSGeometry -> .mesh` cell-load wiring still needed |
+| Fallout 4 | **Live verified** | `Fallout4.esm` (315.5 MB) — **`EXIT=0`**, `CroupManor01` `model_errors: unique=0`, **180 models** (140,508 verts / 114,396 tris), **184 compressed DDS** (178.9 MB), 342/403 refs, 293 static + 31 dynamic Jolt bodies, `grounded=1`, `827,991/921,600` lit pixels, `541.1 fps`, 1,213.2 MB RAM |
+| Starfield | **Live verified (static/PBR)** | `Starfield.esm` (1,389.6 MB) — **`EXIT=0`**, `model_errors: unique=0`, 0 DXGI errors. `NewAtlantisSpaceport`: **956 models** (2.16M verts / 2.17M tris), **670 compressed DDS** (838.1 MB, incl. `BC5_SNORM` + roughness/emissive), 3,433 static + 293 dynamic Jolt bodies, `grounded=1`, `918,349/921,600` lit pixels, `126.5 fps`. `CityNewAtlantisLodgeInt`: **1,159 models** (3.48M tris), 5,081 static + 398 dynamic Jolt bodies, `grounded=1`. |
 
 ### M50–M56 Summary
 - **M50 (`8a14e94`):** Fixed Riverwood white spike (**R-1**), dark NPC shadows (**R-2**), `GameSession.cpp` warnings, and zlib `SKIP_INSTALL_ALL` install prefix.
@@ -143,6 +143,22 @@ Live validation was run against real local installs on `C:\XboxGames` and `F:\Xb
 - **M53 (`c3059c8`):** Added Jolt-backed `ViewportSim` (`openck_physics`), `FaceGenExporter` (`Ctrl+F4`), `RoomBoundTool`, `NavMeshVertexEdit`, and viewport toolbar buttons (`Run Sim`, `Reset Sim`, `Room Bound`).
 - **M54 (`028fdae`):** Added zero-Qt `PexVm` live debug hooks (breakpoints, stepping, locals, stop) and `PapyrusDebugger` localhost `127.0.0.1:20548` attach UI. *(Localhost-only editor ↔ PIE IPC, not multiplayer.)*
 - **M55 (`b060e57`):** Added `Fallout4` and `Starfield` `WorldspaceFormat` entries and `PrecombineBuilder` (precombine clusters + previs visibility JSON).
-- **M56 (working tree):** Fixed multi-drive `XboxGames` discovery in `ownershipguardcore.cpp` (unlocking `F:\XboxGames` installs), added VMAD v6+ and Starfield optional `REFR DATA` handling in `EsmReader.cpp`, and ran live `EXIT=0` validation against OG Oblivion, Fallout 4, and Starfield.
+- **M56 (`e64e54d`..`73aba61`):** Multi-drive `XboxGames` discovery (`ownershipguardcore.cpp`), VMAD v6+ & Starfield optional `REFR DATA` (`EsmReader.cpp`), FO4 Next-Gen BA2 v7/v8 + `.bgsm` dev-prefix stripping, OG Oblivion `20.0.0.5` `bhkRigidBody`/`bhkSimpleShapePhantom` offsets, Starfield CE2 `bsVersion 173` (`BSGeometry` → `.mesh` + local transforms), `StarfieldCdb` (`materialsbeta.cdb`), `BC4_SNORM`/`BC5_SNORM` (DXGI 81/84), and PBR roughness/emissive shader maps.
+
+---
+
+## 8. Starfield Living Scene Roadmap (`M57–M63`)
+
+**North Star:** Spawn into a Starfield scene (e.g. `NewAtlantisSpaceport` or `CityNewAtlantisLodgeInt`) as a **real rigged character**, surrounded by **other real rigged characters moving and acting naturally according to their existing ESM AI packages & scripts**.
+
+| Milestone | Theme | Scope & Done When |
+| :--- | :--- | :--- |
+| **M57** | **Starfield Terrain (`BTD`) & Clean Texture Logs** | Wire `BtdReader` into `GameWorld` for Starfield worldspaces (`terrain/newatlantis.btd` inside `Starfield - Terrain01.ba2`, 128×128 LOD0 tiles + Jolt terrain collision) so `terrain_cells > 0` in exteriors. Suppress guessed `_color.dds` → `_normal.dds` fallback stderr warnings when a material omits a normal map. |
+| **M58** | **Starfield Full PBR Shading (`materialsbeta.cdb`)** | Sample the already-extracted `_metal.dds`, `_ao.dds`, and `_opacity.dds` slots in `GlRenderer` (plus glass/foliage/decal blending parity). Add multi-layer `MATERIAL_LAYER_0/1` diffuse fallback so curved metallic/painted surfaces (e.g. the New Atlantis plaza sculpture) render textured rather than vertex-tinted. |
+| **M59** | **Starfield Native Skeletons & Character Skinning** | Replace the Skyrim `skeleton.nif` fallback (`bones=0`) with native Starfield CE2 `bsVersion 173` skeleton loading (`actors/human/characterassets/skeleton.nif`, `minibota`, `modela`) and `.mesh` skin weights/bone palettes so `characters: assembled > 0` instead of placeholder capsules. |
+| **M60** | **Starfield Character Equipment, Heads & Player Avatar** | Assemble real NPC appearances in `CharacterAssembly` (head/body/hair/outfit from `NPC_`/`ARMO`/`ARMA`, `StarfieldCdb` skin/fabric materials, eye/hair alpha) plus a real 1st/3rd-person player avatar. |
+| **M61** | **Starfield Animation & Locomotion (`TAG0` / Graph)** | Load and play Starfield idle, walk, run, and turn animations on assembled rigs via `HkxReader` TAG0 + `AnimStateMachine`, driven by real character velocity and ground contact (no T-posing or sliding). |
+| **M62** | **Starfield AI Packages, NavMesh & Script Execution** | Parse and run Starfield `PACK`, `NAVM`, `VMAD` v6+, and `SCEN` records so NPCs follow their existing patrol, sandbox, sit, follow, and travel AI schedules across the navmesh with obstacle avoidance and scene/dialogue triggers. |
+| **M63** | **Living New Atlantis End-to-End Scene Gate** | Automated + visual verification spawning a real playable character inside `NewAtlantisSpaceport` (and `CityNewAtlantisLodgeInt`) with real `BTD` terrain, full PBR materials, and multiple rigged NPCs animating and walking along their real ESM AI schedules (`model_errors=0`, `unique_dxgi_errors=0`, `leaked=0`, zero-Qt `openck_engine.exe`). |
 
 ---
