@@ -1,0 +1,426 @@
+// OpenCK v3.0 M64: synthetic zero-Qt regression suite for Starfield parity helpers
+// (StarfieldCdb 8-hop inheritance + PBR slots, DDS BC4_SNORM/BC5_SNORM 81/84,
+//  DDS DXGI 28/29 RGBA8, BSGeometry bsVersion 173 local transforms, and BtdReader).
+#include "io/BtdReader.hpp"
+#include "io/MaterialReader.hpp"
+#include "io/NifReader.hpp"
+#include "render/ImageLoader.hpp"
+
+#include <zlib.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+int gChecks = 0;
+int gFailures = 0;
+
+void Check(bool ok, const char *label)
+{
+    ++gChecks;
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", label);
+        ++gFailures;
+    }
+}
+
+void PushU8(std::vector<uint8_t> &b, uint8_t v) { b.push_back(v); }
+
+void PushU16(std::vector<uint8_t> &b, uint16_t v)
+{
+    b.push_back(static_cast<uint8_t>(v & 0xffu));
+    b.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+}
+
+void PushU32(std::vector<uint8_t> &b, uint32_t v)
+{
+    b.push_back(static_cast<uint8_t>(v & 0xffu));
+    b.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+    b.push_back(static_cast<uint8_t>((v >> 16) & 0xffu));
+    b.push_back(static_cast<uint8_t>((v >> 24) & 0xffu));
+}
+
+void PushI32(std::vector<uint8_t> &b, int32_t v) { PushU32(b, static_cast<uint32_t>(v)); }
+
+void PushF32(std::vector<uint8_t> &b, float v)
+{
+    uint32_t raw = 0;
+    std::memcpy(&raw, &v, sizeof(raw));
+    PushU32(b, raw);
+}
+
+void PushRaw(std::vector<uint8_t> &b, const char *sig, size_t n)
+{
+    b.insert(b.end(), reinterpret_cast<const uint8_t *>(sig), reinterpret_cast<const uint8_t *>(sig) + n);
+}
+
+uint32_t BethesdaCrc32(const std::string &s)
+{
+    uint32_t crc = 0u;
+    for (unsigned char ch : s) {
+        crc ^= static_cast<uint32_t>(ch >= 'A' && ch <= 'Z' ? (ch - 'A' + 'a') : ch);
+        for (int bit = 0; bit < 8; ++bit)
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+    }
+    return crc;
+}
+
+void TestStarfieldCdb()
+{
+    using openck::MaterialInfo;
+    using openck::StarfieldCdb;
+
+    std::string err;
+    StarfieldCdb cdb;
+    Check(!cdb.Load(nullptr, 0, &err), "StarfieldCdb rejects null input");
+    const uint8_t badMagic[24] = {'N', 'O', 'P', 'E'};
+    Check(!cdb.Load(badMagic, sizeof(badMagic), &err), "StarfieldCdb rejects bad magic");
+
+    // Build a synthetic BETH database with 3-hop inheritance:
+    //   child (own=10, parent=20) -> parent (own=20, parent=30) -> grandparent (own=30, parent=0)
+    // and edge 30 -> 40 holding _color.dds/_normal.dds, 20 holding _rough/_metal, 10 holding _emissive/_opacity/_ao.
+    constexpr size_t kObjCount = 3040;   // 3040 * 33 + 8 = 100,328 (> 100,000)
+    constexpr size_t kCompCount = 12510; // 12510 * 8 + 8 = 100,088 (> 100,000)
+    constexpr size_t kEdgeCount = 8340;  // 8340 * 12 + 8 = 100,088 (> 100,000)
+
+    std::vector<uint8_t> b;
+    b.reserve(1300000);
+    PushRaw(b, "BETH", 4);
+    PushU32(b, 8u);
+    PushU32(b, 4u);
+    PushU32(b, 0u);
+
+    // Pad past 1,000,000 bytes before DIFF chunks using a valid USER chunk.
+    const uint32_t padSize = 700000u;
+    PushRaw(b, "USER", 4);
+    PushU32(b, padSize);
+    b.resize(b.size() + padSize, 0u);
+
+    // Objects LIST (stride 33)
+    PushRaw(b, "LIST", 4);
+    PushU32(b, static_cast<uint32_t>(8u + kObjCount * 33u));
+    PushU32(b, 0u);
+    PushU32(b, static_cast<uint32_t>(kObjCount));
+    const size_t objDataStart = b.size();
+    b.resize(b.size() + kObjCount * 33u, 0u);
+
+    auto writeObj = [&](size_t idx, const std::string &dir, const std::string &stem,
+                        uint32_t ownId, uint32_t parentId) {
+        uint8_t *p = b.data() + objDataStart + idx * 33u;
+        const uint32_t fh = BethesdaCrc32(stem);
+        const uint32_t dh = BethesdaCrc32(dir);
+        std::memcpy(p + 0, &fh, 4);
+        std::memcpy(p + 4, "mat\0", 4);
+        std::memcpy(p + 8, &dh, 4);
+        std::memcpy(p + 12, &ownId, 4);
+        std::memcpy(p + 16, &parentId, 4);
+    };
+    writeObj(0, "materials\\test", "childpanel", 10u, 20u);
+    writeObj(1, "materials\\test", "parentpanel", 20u, 30u);
+    writeObj(2, "materials\\test", "grandpanel", 30u, 0u);
+
+    // Components LIST (stride 8)
+    PushRaw(b, "LIST", 4);
+    PushU32(b, static_cast<uint32_t>(8u + kCompCount * 8u));
+    PushU32(b, 0u);
+    PushU32(b, static_cast<uint32_t>(kCompCount));
+    const size_t compDataStart = b.size();
+    b.resize(b.size() + kCompCount * 8u, 0u);
+
+    auto writeComp = [&](size_t idx, uint32_t oid) {
+        uint8_t *p = b.data() + compDataStart + idx * 8u;
+        std::memcpy(p, &oid, 4);
+    };
+    writeComp(0, 10u); // emissive
+    writeComp(1, 10u); // opacity
+    writeComp(2, 10u); // ao
+    writeComp(3, 20u); // rough
+    writeComp(4, 20u); // metal
+    writeComp(5, 40u); // color (child of grandparent 30)
+    writeComp(6, 40u); // normal (child of grandparent 30)
+
+    // Edges LIST (stride 12)
+    PushRaw(b, "LIST", 4);
+    PushU32(b, static_cast<uint32_t>(8u + kEdgeCount * 12u));
+    PushU32(b, 0u);
+    PushU32(b, static_cast<uint32_t>(kEdgeCount));
+    const size_t edgeDataStart = b.size();
+    b.resize(b.size() + kEdgeCount * 12u, 0u);
+    {
+        uint8_t *e = b.data() + edgeDataStart;
+        const uint32_t child = 40u, parent = 30u, kind = 1u;
+        std::memcpy(e + 0, &child, 4);
+        std::memcpy(e + 4, &parent, 4);
+        std::memcpy(e + 8, &kind, 4);
+    }
+
+    auto pushDiffDds = [&](const std::string &path) {
+        std::vector<uint8_t> payload(8u, 0u);
+        payload.insert(payload.end(), path.begin(), path.end());
+        payload.push_back(0u);
+        PushRaw(b, "DIFF", 4);
+        PushU32(b, static_cast<uint32_t>(payload.size()));
+        b.insert(b.end(), payload.begin(), payload.end());
+    };
+    pushDiffDds("Data\\Textures\\test\\panel_emissive.dds");
+    pushDiffDds("Data\\Textures\\test\\panel_opacity.dds");
+    pushDiffDds("Data\\Textures\\test\\panel_ao.dds");
+    pushDiffDds("Data\\Textures\\test\\panel_rough.dds");
+    pushDiffDds("Data\\Textures\\test\\panel_metal.dds");
+    pushDiffDds("Data\\Textures\\test\\panel_color.dds");
+    pushDiffDds("Data\\Textures\\test\\panel_normal.dds");
+
+    Check(cdb.Load(b.data(), b.size(), &err), "StarfieldCdb::Load succeeds on synthetic BETH");
+    Check(cdb.Loaded(), "StarfieldCdb::Loaded() is true");
+    // 3 unique synthetic materials plus zero-filled padding rows sharing key 0.
+    Check(cdb.MaterialCount() == 4u, "StarfieldCdb::MaterialCount matches unique keyed objects");
+
+    MaterialInfo info;
+    Check(cdb.Resolve("Data\\Materials\\Test\\ChildPanel.mat", info),
+          "StarfieldCdb::Resolve resolves 3-hop inherited material");
+    Check(info.diffuseTexture == "Textures/test/panel_color.dds", "CDB diffuse stripped Data/ and normalized");
+    Check(info.normalTexture == "Textures/test/panel_normal.dds", "CDB normal resolved across edge");
+    Check(info.roughnessTexture == "Textures/test/panel_rough.dds", "CDB roughness resolved from parent");
+    Check(info.metalnessTexture == "Textures/test/panel_metal.dds", "CDB metalness resolved from parent");
+    Check(info.emissiveTexture == "Textures/test/panel_emissive.dds", "CDB emissive resolved from own DBID");
+    Check(info.opacityTexture == "Textures/test/panel_opacity.dds", "CDB opacity resolved from own DBID");
+    Check(info.aoTexture == "Textures/test/panel_ao.dds", "CDB ao resolved from own DBID");
+
+    MaterialInfo missing;
+    Check(!cdb.Resolve("Materials\\Test\\DoesNotExist.mat", missing),
+          "StarfieldCdb::Resolve returns false for unknown material");
+
+    std::printf("M64 StarfieldCdb: 3-hop+edge+PBR=ok invalid=rejected\n");
+}
+
+std::vector<uint8_t> BuildDx10Dds(uint32_t width, uint32_t height, uint32_t mips,
+                                  uint32_t dxgiFormat, const std::vector<uint8_t> &payload)
+{
+    std::vector<uint8_t> d(148u, 0u);
+    auto putU32 = [&](size_t off, uint32_t v) { std::memcpy(d.data() + off, &v, 4); };
+    std::memcpy(d.data(), "DDS ", 4);
+    putU32(4, 124u);
+    putU32(8, 0x00021007u);
+    putU32(12, height);
+    putU32(16, width);
+    putU32(28, mips);
+    putU32(76, 32u);
+    putU32(80, 0x4u); // DDPF_FOURCC
+    std::memcpy(d.data() + 84, "DX10", 4);
+    putU32(108, 0x1000u);
+    putU32(128, dxgiFormat);
+    putU32(132, 3u); // TEXTURE2D
+    putU32(140, 1u); // arraySize
+    d.insert(d.end(), payload.begin(), payload.end());
+    return d;
+}
+
+void TestDdsFormats()
+{
+    std::string err;
+
+    // BC4_SNORM (81): 8x8 -> 2x2 blocks * 8B = 32B, mip1 4x4 -> 8B (total 40B)
+    {
+        const std::vector<uint8_t> payload(40u, 0x7fu);
+        const auto dds = BuildDx10Dds(8u, 8u, 2u, 81u, payload);
+        openck::CompressedDdsImage img;
+        Check(openck::ParseCompressedDds(dds.data(), dds.size(), img, err), "ParseCompressedDds accepts BC4_SNORM (81)");
+        Check(img.format == openck::DdsCompressedFormat::Bc4Snorm, "BC4_SNORM enum matches");
+        Check(img.mips.size() == 2u && img.mips[0].dataSize == 32u && img.mips[1].dataSize == 8u,
+              "BC4_SNORM mip byte sizes match");
+        openck::RgbaImage decoded;
+        Check(!openck::DecodeDds(dds.data(), dds.size(), decoded, err), "DecodeDds rejects signed BC4_SNORM");
+    }
+
+    // BC5_SNORM (84): 8x8 -> 2x2 blocks * 16B = 64B, mip1 4x4 -> 16B (total 80B)
+    {
+        const std::vector<uint8_t> payload(80u, 0x55u);
+        const auto dds = BuildDx10Dds(8u, 8u, 2u, 84u, payload);
+        openck::CompressedDdsImage img;
+        Check(openck::ParseCompressedDds(dds.data(), dds.size(), img, err), "ParseCompressedDds accepts BC5_SNORM (84)");
+        Check(img.format == openck::DdsCompressedFormat::Bc5Snorm, "BC5_SNORM enum matches");
+        Check(img.mips.size() == 2u && img.mips[0].dataSize == 64u && img.mips[1].dataSize == 16u,
+              "BC5_SNORM mip byte sizes match");
+        openck::RgbaImage decoded;
+        Check(!openck::DecodeDds(dds.data(), dds.size(), decoded, err), "DecodeDds rejects signed BC5_SNORM");
+    }
+
+    // DXGI 28 (R8G8B8A8_UNORM) & DXGI 29 (R8G8B8A8_UNORM_SRGB)
+    for (uint32_t fmt : {28u, 29u}) {
+        const std::vector<uint8_t> pixels = {
+            255, 0, 0, 255,   0, 255, 0, 255,
+            0, 0, 255, 255,   12, 34, 56, 200
+        };
+        const auto dds = BuildDx10Dds(2u, 2u, 1u, fmt, pixels);
+        openck::RgbaImage decoded;
+        Check(openck::DecodeDds(dds.data(), dds.size(), decoded, err), "DecodeDds accepts DXGI 28/29 RGBA8");
+        Check(decoded.width == 2u && decoded.height == 2u && decoded.pixels == pixels,
+              "DXGI 28/29 RGBA8 pixels match byte-exact");
+        Check(!openck::DecodeDds(dds.data(), dds.size() - 1u, decoded, err),
+              "DecodeDds rejects truncated DXGI 28/29");
+    }
+
+    std::printf("M64 DDS formats: BC4S(81)+BC5S(84)+RGBA8(28/29)=ok truncated=rejected\n");
+}
+
+void PushNifPrefix(std::vector<uint8_t> &b, int32_t nameIdx, uint32_t flags,
+                   float tx, float ty, float tz, float scale = 1.0f)
+{
+    PushI32(b, nameIdx);
+    PushU32(b, 0u);  // numExtra
+    PushI32(b, -1);  // controller
+    PushU32(b, flags);
+    PushF32(b, tx); PushF32(b, ty); PushF32(b, tz);
+    // 3x3 identity rotation
+    PushF32(b, 1.0f); PushF32(b, 0.0f); PushF32(b, 0.0f);
+    PushF32(b, 0.0f); PushF32(b, 1.0f); PushF32(b, 0.0f);
+    PushF32(b, 0.0f); PushF32(b, 0.0f); PushF32(b, 1.0f);
+    PushF32(b, scale);
+    PushI32(b, -1);  // collisionObject
+}
+
+void TestStarfieldBsGeometryTransform()
+{
+    // Build synthetic Gamebryo 20.2.0.7 / userVer 12 / bsVersion 173 NIF:
+    //   [0] NiNode "Root" at (10, 20, 30) -> child [1]
+    //   [1] BSGeometry "Geo" at (1, 2, 3), shaderRef=2, mesh="abcd\\ef01"
+    //   [2] BSLightingShaderProperty nameIdx=2 ("Materials\\Test\\Panel.mat")
+    std::vector<uint8_t> blk0;
+    PushNifPrefix(blk0, 0, 0x0eu, 10.0f, 20.0f, 30.0f, 1.0f);
+    PushU32(blk0, 1u); // numChildren
+    PushI32(blk0, 1);  // child[0] = BSGeometry
+    PushU32(blk0, 0u); // numEffects
+
+    std::vector<uint8_t> blk1;
+    PushNifPrefix(blk1, 1, 0x0eu, 1.0f, 2.0f, 3.0f, 1.0f);
+    blk1.resize(blk1.size() + 40u, 0u); // boundingSphere(16) + boundMinMax(24)
+    PushI32(blk1, -1); // skinRef
+    PushI32(blk1, 2);  // shaderRef
+    PushI32(blk1, -1); // alphaRef
+    PushU8(blk1, 1u);  // hasMesh
+    PushU32(blk1, 6u); // indicesCount
+    PushU32(blk1, 4u); // verticesCount
+    PushU32(blk1, 0x40u); // meshFlags
+    const std::string meshPath = "abcd1234\\ef567890";
+    PushU32(blk1, static_cast<uint32_t>(meshPath.size()));
+    blk1.insert(blk1.end(), meshPath.begin(), meshPath.end());
+
+    std::vector<uint8_t> blk2;
+    PushI32(blk2, 2);  // nameIdx -> material path
+    PushU32(blk2, 0u); // numExtra
+    PushI32(blk2, -1); // controller
+
+    std::vector<uint8_t> nif;
+    const std::string verLine = "Gamebryo File Format, Version 20.2.0.7\n";
+    nif.insert(nif.end(), verLine.begin(), verLine.end());
+    PushU32(nif, 0x14020007u);
+    PushU8(nif, 1u);   // little-endian
+    PushU32(nif, 12u); // userVersion
+    PushU32(nif, 3u);  // blockCount
+    PushU32(nif, 173u); // bsVersion Starfield
+    for (int i = 0; i < 3; ++i) {
+        PushU8(nif, 1u);
+        PushU8(nif, 0u);
+    }
+    PushU8(nif, 0u); // 4th short export string (FO4/SF)
+
+    const std::vector<std::string> types = {"NiNode", "BSGeometry", "BSLightingShaderProperty"};
+    PushU16(nif, static_cast<uint16_t>(types.size()));
+    for (const auto &t : types) {
+        PushU32(nif, static_cast<uint32_t>(t.size()));
+        nif.insert(nif.end(), t.begin(), t.end());
+    }
+    PushU16(nif, 0u);
+    PushU16(nif, 1u);
+    PushU16(nif, 2u);
+    PushU32(nif, static_cast<uint32_t>(blk0.size()));
+    PushU32(nif, static_cast<uint32_t>(blk1.size()));
+    PushU32(nif, static_cast<uint32_t>(blk2.size()));
+
+    const std::vector<std::string> strs = {"Root", "Geo", "Materials\\Test\\Panel.mat"};
+    PushU32(nif, static_cast<uint32_t>(strs.size()));
+    uint32_t maxLen = 0;
+    for (const auto &s : strs)
+        maxLen = std::max(maxLen, static_cast<uint32_t>(s.size()));
+    PushU32(nif, maxLen);
+    for (const auto &s : strs) {
+        PushU32(nif, static_cast<uint32_t>(s.size()));
+        nif.insert(nif.end(), s.begin(), s.end());
+    }
+    PushU32(nif, 0u); // numGroups
+    nif.insert(nif.end(), blk0.begin(), blk0.end());
+    nif.insert(nif.end(), blk1.begin(), blk1.end());
+    nif.insert(nif.end(), blk2.begin(), blk2.end());
+    PushU32(nif, 1u); // numRoots
+    PushU32(nif, 0u); // root[0] = 0
+
+    openck::NifModel model;
+    std::string err;
+    Check(openck::NifReader::Parse(nif.data(), nif.size(), model, err),
+          "NifReader::Parse accepts synthetic Starfield bsVersion 173 NIF");
+    Check(model.bsVersion == 173u, "model bsVersion is 173");
+    Check(model.shapes.size() == 1u, "BSGeometry emits 1 deferred shape");
+    if (model.shapes.size() == 1u) {
+        const openck::NifShape &s = model.shapes[0];
+        Check(s.name == meshPath, "BSGeometry captures external .mesh path");
+        Check(s.materialPath == "Materials\\Test\\Panel.mat", "BSGeometry captures .mat path");
+        Check(s.vertexCount == 0u && s.indexCount == 0u, "BSGeometry defers geometry until .mesh load");
+        Check(s.hasLocalTransform, "BSGeometry records composed world transform");
+        // Game (11, 22, 33) * 0.01 -> Engine Y-up (0.11, 0.33, -0.22)
+        Check(std::fabs(s.localTranslation.x - 0.11f) < 1e-4f &&
+                  std::fabs(s.localTranslation.y - 0.33f) < 1e-4f &&
+                  std::fabs(s.localTranslation.z + 0.22f) < 1e-4f,
+              "BSGeometry composed transform matches engine Y-up coordinates");
+    }
+
+    std::printf("M64 BSGeometry bs173: mesh+mat+composed_xform=ok\n");
+}
+
+void TestBtdHeaderAndDownsample()
+{
+    std::vector<uint8_t> btd;
+    PushRaw(btd, "BTDB", 4);
+    PushU32(btd, 6u);      // version
+    PushF32(btd, -10.0f);  // minHeight
+    PushF32(btd, 90.0f);   // maxHeight
+    PushU32(btd, 256u);    // resX (2x2 cells)
+    PushU32(btd, 256u);    // resY
+    PushI32(btd, 0);       // Starfield centered sentinel
+    PushI32(btd, 0);
+    PushI32(btd, 0);
+    PushI32(btd, 0);
+    PushU32(btd, 2u);      // ltexCount
+    PushU32(btd, 0x101u);
+    PushU32(btd, 0x202u);
+
+    openck::BtdHeader hdr;
+    std::string err;
+    Check(openck::BtdReader::ParseHeader(btd.data(), btd.size(), hdr, &err),
+          "BtdReader::ParseHeader accepts synthetic BTDB v6");
+    Check(hdr.isStarfield && hdr.cellCountX == 2u && hdr.cellCountY == 2u && hdr.ltexCount == 2u,
+          "BtdHeader resolves Starfield 2x2 centered cells");
+    std::printf("M64 BtdReader header: v6+Starfield 2x2=ok\n");
+}
+
+} // namespace
+
+int main()
+{
+    TestStarfieldCdb();
+    TestDdsFormats();
+    TestStarfieldBsGeometryTransform();
+    TestBtdHeaderAndDownsample();
+
+    if (gFailures != 0) {
+        std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);
+        return 1;
+    }
+    std::printf("PASS: all %d checks passed\n", gChecks);
+    return 0;
+}

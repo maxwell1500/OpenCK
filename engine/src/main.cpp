@@ -124,6 +124,7 @@ namespace {
         float viewDistanceMeters = openck::kDefaultViewDistanceMeters;
         float fogEndScale = 1.0f;
         bool settingsSmoke = false;
+        int aiVerifyTicks = 0;
         std::vector<std::string> masterPaths;
     };
 
@@ -477,7 +478,7 @@ namespace {
             openck::PhysicsWorld::ShutdownJolt();
             return 1;
         }
-        if (!screenshotPath.empty() && !session.Npcs().empty()) {
+        if (cli.aiVerifyTicks > 0 && !session.Npcs().empty()) {
             const auto &initialNpcs = session.Npcs();
             std::vector<openck::Vec3> startPos(initialNpcs.size());
             size_t withPkg = 0;
@@ -486,7 +487,7 @@ namespace {
                 if (!initialNpcs[i].aiPackage.empty() && initialNpcs[i].aiPackage != "None")
                     ++withPkg;
             }
-            for (int tick = 0; tick < 90; ++tick)
+            for (int tick = 0; tick < cli.aiVerifyTicks; ++tick)
                 session.Update(1.0f / 30.0f);
             const auto &afterNpcs = session.Npcs();
             size_t moved = 0;
@@ -501,8 +502,8 @@ namespace {
                 if (d > maxDisp)
                     maxDisp = d;
             }
-            std::printf("ai_verify: navmesh_baked=%d npcs=%zu with_packages=%zu moved=%zu max_disp=%.3fm\n",
-                        session.IsNavMeshBaked() ? 1 : 0, afterNpcs.size(), withPkg, moved, maxDisp);
+            std::printf("ai_verify: ticks=%d navmesh_baked=%d npcs=%zu with_packages=%zu moved=%zu max_disp=%.3fm\n",
+                        cli.aiVerifyTicks, session.IsNavMeshBaked() ? 1 : 0, afterNpcs.size(), withPkg, moved, maxDisp);
             for (size_t i = 0; i < std::min<size_t>(5, afterNpcs.size()); ++i) {
                 std::printf("  npc[%zu]: id=%s pkg=%s alive=%d state=%d start=(%.2f,%.2f,%.2f) end=(%.2f,%.2f,%.2f)\n",
                             i, afterNpcs[i].baseEditorId.c_str(), afterNpcs[i].aiPackage.c_str(),
@@ -510,6 +511,9 @@ namespace {
                             startPos[i].x, startPos[i].y, startPos[i].z,
                             afterNpcs[i].position.x, afterNpcs[i].position.y, afterNpcs[i].position.z);
             }
+        } else if (cli.aiVerifyTicks > 0) {
+            std::printf("ai_verify: ticks=%d navmesh_baked=%d npcs=0 with_packages=0 moved=0 max_disp=0.000m\n",
+                        cli.aiVerifyTicks, session.IsNavMeshBaked() ? 1 : 0);
         }
         worldOptions.hasSpawn = false;
         if (cli.hasYaw || cli.hasPitch)
@@ -3708,6 +3712,7 @@ namespace {
                      "  --travel-benchmark <cellA,cellB,...>  load/unload cells in one GL session and report memory\n"
                      "  --auto-smoke [--smoke-shot <file.ppm>]  run scripted interactive UI smoke test and exit\n"
                      "  --settings-smoke                  live-toggle LOD/view/fog settings in one GL session and exit\n"
+                     "  --ai-verify <ticks>               step NPC AI for <ticks> frames (1..600) and print ai_verify summary\n"
                      "  --hour <0..24>                   initial game hour\n"
                      "  --weather <clear|cloudy|foggy|overcast|rain|thunder|ashstorm|snow|blizzard>\n"
                      "  --headless-ticks <n>             legacy M0 box drop check\n"
@@ -3849,6 +3854,19 @@ int main(int argc, char **argv) {
                 return 2;
             }
             cli.fogEndScale = openck::ClampFogEndScale(value);
+        } else if (arg == "--ai-verify") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--ai-verify requires a tick count 1..600\n");
+                return 2;
+            }
+            const char *raw = argv[++i];
+            char *endPtr = nullptr;
+            const long aiTicks = std::strtol(raw, &endPtr, 10);
+            if (raw == endPtr || *endPtr != '\0' || aiTicks < 1 || aiTicks > 600) {
+                std::fprintf(stderr, "invalid --ai-verify value: %s (expected 1..600)\n", raw);
+                return 2;
+            }
+            cli.aiVerifyTicks = static_cast<int>(aiTicks);
         } else if (arg == "--exit-pose-file") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "--exit-pose-file requires a path\n");
