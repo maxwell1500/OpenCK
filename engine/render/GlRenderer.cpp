@@ -361,8 +361,8 @@ uniform float uShadowTexel1;
 uniform mat4 uLightViewProj[2];
 uniform vec3 uShadowSplits;
 uniform int uPointLightCount;
-uniform vec4 uPointLightPosRadius[8];
-uniform vec4 uPointLightColor[8];
+uniform vec4 uPointLightPosRadius[24];
+uniform vec4 uPointLightColor[24];
 uniform int uHdrOutput;
 out vec4 fragColor;
 
@@ -567,7 +567,7 @@ void main() {
     if (uHasEmissiveMap != 0) {
         color += toLinear(texture(uEmissiveMap, vUV).rgb) * 1.35;
     }
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 24; ++i) {
         if (i >= uPointLightCount) break;
         vec3 toLight = uPointLightPosRadius[i].xyz - vWorldPos;
         float ld = length(toLight);
@@ -588,7 +588,9 @@ void main() {
         color += pContrib * uPointLightColor[i].rgb * att;
     }
     float fog = clamp((camDist - uFogStart) / max(uFogEnd - uFogStart, 0.001), 0.0, 1.0);
-    color = mix(color, fogLin, fog * fog * (3.0 - 2.0 * fog));
+    float mie = pow(max(dot(-V, L), 0.0), 6.0);
+    vec3 atmFog = mix(fogLin, toLinear(uSunColor) * 0.95 + fogLin * 0.35, mie * 0.38);
+    color = mix(color, atmFog, fog * fog * (3.0 - 2.0 * fog));
     fragColor = vec4(encodeDisplay(color), opacity);
 }
 )GLSL";
@@ -2645,9 +2647,9 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     }
     std::sort(lightCandidates.begin(), lightCandidates.end(),
               [](const PointLightCandidate &a, const PointLightCandidate &b) { return a.distSq < b.distSq; });
-    const int pointLightCount = static_cast<int>(std::min<size_t>(8, lightCandidates.size()));
-    float pointPosRadius[8 * 4] = {};
-    float pointColors[8 * 4] = {};
+    const int pointLightCount = static_cast<int>(std::min<size_t>(24, lightCandidates.size()));
+    float pointPosRadius[24 * 4] = {};
+    float pointColors[24 * 4] = {};
     for (int i = 0; i < pointLightCount; ++i) {
         const PointLightCandidate &light = lightCandidates[static_cast<size_t>(i)];
         pointPosRadius[i * 4 + 0] = light.position.x;

@@ -1396,17 +1396,103 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                                     v.r = 1.0f;
                                     v.g = 1.0f;
                                     v.b = 1.0f;
+                                    v.a = 1.0f;
                                     v.u = v.px * 0.25f;
                                     v.v = v.pz * 0.25f;
                                 }
-                                model.nif.indices.clear();
-                                model.nif.indices.reserve(size_t(quads) * quads * 6u);
-                                model.nif.shapes.clear();
+                                // Find dominant texture across the cell to serve as the opaque base layer.
+                                const std::string *dominantKey = nullptr;
+                                size_t dominantCount = 0;
                                 for (const auto &entry : groups) {
+                                    if (entry.second.second.size() > dominantCount) {
+                                        dominantCount = entry.second.second.size();
+                                        dominantKey = &entry.first;
+                                    }
+                                }
+                                // Build a per-vertex texture key index for smooth alpha-feathered overlays.
+                                std::vector<std::string> vertMatKey(size_t(gridSize) * size_t(gridSize));
+                                for (int iy = 0; iy < gridSize; ++iy) {
+                                    const uint32_t sy = std::min<uint32_t>(
+                                        BtdReader::kCellGridSize - 1u,
+                                        static_cast<uint32_t>((iy * (BtdReader::kCellGridSize - 1u)) / quads));
+                                    const int qy = (iy >= half) ? 2 : 0;
+                                    for (int ix = 0; ix < gridSize; ++ix) {
+                                        const uint32_t sx = std::min<uint32_t>(
+                                            BtdReader::kCellGridSize - 1u,
+                                            static_cast<uint32_t>((ix * (BtdReader::kCellGridSize - 1u)) / quads));
+                                        const int q = qy + ((ix >= half) ? 1 : 0);
+                                        const int s = static_cast<int>(
+                                            btdRawTex[size_t(sy) * BtdReader::kCellGridSize + size_t(sx)] & 0x7u);
+                                        const ResolvedTerrainMat *chosen = &slotMats[q][s];
+                                        if (!chosen->ok) {
+                                            for (int k = 0; k < 8; ++k) {
+                                                if (slotMats[q][k].ok) {
+                                                    chosen = &slotMats[q][k];
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (!chosen->ok)
+                                            chosen = &fallbackMat;
+                                        vertMatKey[size_t(iy) * size_t(gridSize) + size_t(ix)] =
+                                            LowerAscii(chosen->info.diffuseTexture);
+                                    }
+                                }
+                                model.nif.indices.clear();
+                                model.nif.indices.reserve(size_t(quads) * quads * 12u);
+                                model.nif.shapes.clear();
+                                // Base shape: dominant texture opaque across all quads.
+                                if (dominantKey != nullptr) {
+                                    const ResolvedTerrainMat &rm = groups[*dominantKey].first;
+                                    NifShape baseShape;
+                                    baseShape.name = "btd_terrain_" + std::to_string(gridX) + "_" +
+                                                     std::to_string(gridY) + "_base";
+                                    baseShape.materialPath = rm.matPath;
+                                    baseShape.diffuseTexture = rm.info.diffuseTexture;
+                                    baseShape.normalTexture = rm.info.normalTexture;
+                                    baseShape.roughnessTexture = rm.info.roughnessTexture;
+                                    baseShape.metalnessTexture = rm.info.metalnessTexture;
+                                    baseShape.aoTexture = rm.info.aoTexture;
+                                    baseShape.firstIndex = static_cast<uint32_t>(model.nif.indices.size());
+                                    for (int iy = 0; iy < quads; ++iy) {
+                                        for (int ix = 0; ix < quads; ++ix) {
+                                            const uint32_t v00 = static_cast<uint32_t>(iy * gridSize + ix);
+                                            const uint32_t v10 = v00 + 1u;
+                                            const uint32_t v01 = v00 + static_cast<uint32_t>(gridSize);
+                                            const uint32_t v11 = v01 + 1u;
+                                            model.nif.indices.push_back(v00);
+                                            model.nif.indices.push_back(v10);
+                                            model.nif.indices.push_back(v01);
+                                            model.nif.indices.push_back(v10);
+                                            model.nif.indices.push_back(v11);
+                                            model.nif.indices.push_back(v01);
+                                        }
+                                    }
+                                    baseShape.indexCount =
+                                        static_cast<uint32_t>(model.nif.indices.size()) - baseShape.firstIndex;
+                                    model.nif.shapes.push_back(std::move(baseShape));
+                                }
+                                // Secondary layers: alpha-blended overlays feathering smoothly across quads.
+                                const size_t baseVertCount = size_t(gridSize) * size_t(gridSize);
+                                for (const auto &entry : groups) {
+                                    if (dominantKey != nullptr && entry.first == *dominantKey)
+                                        continue;
                                     const ResolvedTerrainMat &rm = entry.second.first;
+                                    std::vector<uint32_t> remap(baseVertCount, UINT32_MAX);
+                                    auto getOverlayVert = [&](uint32_t srcIdx) {
+                                        uint32_t &dst = remap[srcIdx];
+                                        if (dst != UINT32_MAX)
+                                            return dst;
+                                        NifVertex v = model.nif.vertices[srcIdx];
+                                        v.py += 0.004f; // slight lift avoids coplanar Z-fighting
+                                        v.a = (vertMatKey[srcIdx] == entry.first) ? 1.0f : 0.0f;
+                                        dst = static_cast<uint32_t>(model.nif.vertices.size());
+                                        model.nif.vertices.push_back(v);
+                                        return dst;
+                                    };
                                     NifShape shape;
                                     shape.name = "btd_terrain_" + std::to_string(gridX) + "_" +
-                                                 std::to_string(gridY) + "_" +
+                                                 std::to_string(gridY) + "_splat_" +
                                                  std::to_string(model.nif.shapes.size());
                                     shape.materialPath = rm.matPath;
                                     shape.diffuseTexture = rm.info.diffuseTexture;
@@ -1414,22 +1500,37 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                                     shape.roughnessTexture = rm.info.roughnessTexture;
                                     shape.metalnessTexture = rm.info.metalnessTexture;
                                     shape.aoTexture = rm.info.aoTexture;
+                                    shape.alphaBlend = true;
                                     shape.firstIndex = static_cast<uint32_t>(model.nif.indices.size());
-                                    for (const auto &quad : entry.second.second) {
-                                        const uint32_t v00 = static_cast<uint32_t>(quad.second * gridSize + quad.first);
-                                        const uint32_t v10 = v00 + 1u;
-                                        const uint32_t v01 = v00 + static_cast<uint32_t>(gridSize);
-                                        const uint32_t v11 = v01 + 1u;
-                                        model.nif.indices.push_back(v00);
-                                        model.nif.indices.push_back(v10);
-                                        model.nif.indices.push_back(v01);
-                                        model.nif.indices.push_back(v10);
-                                        model.nif.indices.push_back(v11);
-                                        model.nif.indices.push_back(v01);
+                                    for (int iy = 0; iy < quads; ++iy) {
+                                        for (int ix = 0; ix < quads; ++ix) {
+                                            const uint32_t i00 = static_cast<uint32_t>(iy * gridSize + ix);
+                                            const uint32_t i10 = i00 + 1u;
+                                            const uint32_t i01 = i00 + static_cast<uint32_t>(gridSize);
+                                            const uint32_t i11 = i01 + 1u;
+                                            const bool touches =
+                                                vertMatKey[i00] == entry.first ||
+                                                vertMatKey[i10] == entry.first ||
+                                                vertMatKey[i01] == entry.first ||
+                                                vertMatKey[i11] == entry.first;
+                                            if (!touches)
+                                                continue;
+                                            const uint32_t v00 = getOverlayVert(i00);
+                                            const uint32_t v10 = getOverlayVert(i10);
+                                            const uint32_t v01 = getOverlayVert(i01);
+                                            const uint32_t v11 = getOverlayVert(i11);
+                                            model.nif.indices.push_back(v00);
+                                            model.nif.indices.push_back(v10);
+                                            model.nif.indices.push_back(v01);
+                                            model.nif.indices.push_back(v10);
+                                            model.nif.indices.push_back(v11);
+                                            model.nif.indices.push_back(v01);
+                                        }
                                     }
                                     shape.indexCount =
                                         static_cast<uint32_t>(model.nif.indices.size()) - shape.firstIndex;
-                                    model.nif.shapes.push_back(std::move(shape));
+                                    if (shape.indexCount > 0)
+                                        model.nif.shapes.push_back(std::move(shape));
                                 }
                             }
                         }
@@ -1452,8 +1553,22 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                 BodySettings settings;
                 settings.position = inst.position;
                 settings.rotation = inst.rotation;
-                const std::vector<Vec3> positions = ModelPositions(world.models[modelIndex].nif);
-                const BodyId id = world.physics.AddTriangleMesh(positions, world.models[modelIndex].nif.indices, settings);
+                const NifModel &terrainNif = world.models[modelIndex].nif;
+                const std::vector<Vec3> positions = ModelPositions(terrainNif);
+                std::vector<uint32_t> collisionIndices;
+                const bool hasAlphaOverlays = std::any_of(
+                    terrainNif.shapes.begin(), terrainNif.shapes.end(),
+                    [](const NifShape &s) { return s.alphaBlend; });
+                if (hasAlphaOverlays && !terrainNif.shapes.empty()) {
+                    const NifShape &base = terrainNif.shapes.front();
+                    const size_t start = std::min<size_t>(base.firstIndex, terrainNif.indices.size());
+                    const size_t end = std::min<size_t>(start + base.indexCount, terrainNif.indices.size());
+                    collisionIndices.assign(terrainNif.indices.begin() + static_cast<ptrdiff_t>(start),
+                                            terrainNif.indices.begin() + static_cast<ptrdiff_t>(end));
+                }
+                const std::vector<uint32_t> &physIndices =
+                    hasAlphaOverlays && !collisionIndices.empty() ? collisionIndices : terrainNif.indices;
+                const BodyId id = world.physics.AddTriangleMesh(positions, physIndices, settings);
                 if (!id.IsValid()) {
                     return Fail(error, "terrain collision failed for cell (" + std::to_string(gridX) + "," +
                                            std::to_string(gridY) + "): " + world.physics.GetLastError());
