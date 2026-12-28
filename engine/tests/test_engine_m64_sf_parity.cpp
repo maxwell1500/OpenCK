@@ -651,6 +651,81 @@ void TestStarfieldMatBaseTint()
     std::printf("M74 MaterialInfo baseTint: painted+weighted+unset_black=ok\n");
 }
 
+void TestBtdLod4AndQuadrantLtex()
+{
+    // Build a synthetic 2x2 Starfield BTDB v6 with ltex table, quadrant LTEX table,
+    // LOD4 height/tex maps, and one zlib-compressed LOD0 block.
+    std::vector<uint8_t> btd;
+    PushRaw(btd, "BTDB", 4);
+    PushU32(btd, 6u);      // version
+    PushF32(btd, 0.0f);    // minHeight
+    PushF32(btd, 100.0f);  // maxHeight
+    PushU32(btd, 256u);    // resX (2x2 cells)
+    PushU32(btd, 256u);    // resY
+    PushI32(btd, 0);       // Starfield centered sentinel
+    PushI32(btd, 0);
+    PushI32(btd, 0);
+    PushI32(btd, 0);
+    PushU32(btd, 2u);      // ltexCount
+    PushU32(btd, 0x101u);
+    PushU32(btd, 0x202u);
+
+    constexpr size_t cellCount = 4u;
+    // Per-cell min/max height map (8 bytes/cell)
+    btd.resize(btd.size() + cellCount * 8u, 0u);
+    // Per-quadrant land-texture indices (32 bytes/cell); mark cell (minX, minY) slot 0 = 1
+    const size_t qOff = btd.size();
+    btd.resize(btd.size() + cellCount * 32u, 0xFFu);
+    btd[qOff + 0u] = 1u;
+    // LOD4 heights (128 bytes/cell = 64 u16/cell)
+    const size_t lod4HOff = btd.size();
+    btd.resize(btd.size() + cellCount * 128u, 0u);
+    btd[lod4HOff + 0u] = 0x34u;
+    btd[lod4HOff + 1u] = 0x12u; // 0x1234
+    // LOD4 textures (128 bytes/cell = 64 u16/cell)
+    const size_t lod4TOff = btd.size();
+    btd.resize(btd.size() + cellCount * 128u, 0u);
+    btd[lod4TOff + 0u] = 0x78u;
+    btd[lod4TOff + 1u] = 0x56u; // 0x5678
+    // Block tables: LOD3 (1), LOD2 (1), LOD1 (1), LOD0 (4) -> 7 * 8 = 56 bytes
+    // Put LOD0 cell 0 pointing to compressed block at relOffs=0.
+    std::vector<uint8_t> rawLod0(65536u, 0u);
+    rawLod0[0] = 0xFFu;
+    rawLod0[1] = 0xFFu; // height = 65535 -> maxHeight (100.0)
+    rawLod0[32768u] = 0x03u; // tex = 3
+    uLongf compBound = compressBound(static_cast<uLong>(rawLod0.size()));
+    std::vector<uint8_t> comp(compBound);
+    Check(compress(comp.data(), &compBound, rawLod0.data(), static_cast<uLong>(rawLod0.size())) == Z_OK,
+          "zlib compress synthetic BTDB LOD0 block");
+    comp.resize(compBound);
+    btd.resize(btd.size() + 3u * 8u, 0u); // LOD3, LOD2, LOD1 tables
+    PushU32(btd, 0u);
+    PushU32(btd, static_cast<uint32_t>(comp.size()));
+    btd.resize(btd.size() + 3u * 8u, 0u); // remaining LOD0 entries
+    btd.insert(btd.end(), comp.begin(), comp.end());
+
+    openck::BtdReader reader;
+    std::string err;
+    Check(reader.LoadMemory(btd.data(), btd.size(), &err), "BtdReader loads synthetic 2x2 BTDB v6");
+    uint8_t quadLtex[32] = {};
+    Check(reader.LoadCellQuadrantLtex(reader.Header().minCellX, reader.Header().minCellY, quadLtex, &err),
+          "LoadCellQuadrantLtex succeeds");
+    Check(quadLtex[0] == 1u && quadLtex[1] == 0xFFu, "LoadCellQuadrantLtex reads exact slot bytes");
+
+    std::vector<uint16_t> lod4H, lod4T;
+    Check(reader.LoadLod4Maps(lod4H, lod4T, &err), "LoadLod4Maps succeeds");
+    Check(lod4H.size() == cellCount * 64u && lod4H[0] == 0x1234u && lod4T[0] == 0x5678u,
+          "LoadLod4Maps returns expected LOD4 height and texture values");
+
+    std::vector<uint16_t> cellH, cellT;
+    Check(reader.LoadCellRaw(reader.Header().minCellX, reader.Header().minCellY, cellH, cellT, &err),
+          "LoadCellRaw decompresses LOD0 block");
+    Check(cellH.size() == 16384u && cellH[0] == 0xFFFFu && cellT[0] == 3u,
+          "LoadCellRaw returns expected height and texture samples");
+
+    std::printf("M75 BtdReader LOD4+quadLtex+LOD0: ok\n");
+}
+
 int main()
 {
     TestStarfieldCdb();
@@ -662,6 +737,7 @@ int main()
     TestStarfieldNavmV17();
     TestStarfieldVmadV6();
     TestStarfieldMatBaseTint();
+    TestBtdLod4AndQuadrantLtex();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

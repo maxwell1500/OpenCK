@@ -216,8 +216,10 @@ bool BtdReader::ValidateLayout(uint64_t totalSize, uint64_t afterLtexOffset, std
     uint64_t lod4Bytes = 0;
     if (!CheckedMul(cellCount, 128u, lod4Bytes))
         return Fail(error, "BTDB LOD4 size overflow");
+    mLod4HeightOffset = pos;
     if (!CheckedAdd(pos, lod4Bytes, pos) || pos > totalSize)
         return Fail(error, "truncated BTDB LOD4 height map");
+    mLod4TexOffset = pos;
     if (!CheckedAdd(pos, lod4Bytes, pos) || pos > totalSize)
         return Fail(error, "truncated BTDB LOD4 land texture map");
 
@@ -381,6 +383,36 @@ bool BtdReader::LoadCellQuadrantLtex(int32_t cellX, int32_t cellY, uint8_t outLt
     if (!ReadRange(mQuadLtexOffset + cellIndex * 32u, 32u, buf, error) || buf.size() < 32u)
         return false;
     std::memcpy(outLtex, buf.data(), 32u);
+    return true;
+}
+
+bool BtdReader::LoadLod4Maps(std::vector<uint16_t> &outHeights, std::vector<uint16_t> &outTextures,
+                             std::string *error) const
+{
+    outHeights.clear();
+    outTextures.clear();
+    if (error != nullptr)
+        error->clear();
+    if (!mLoaded)
+        return Fail(error, "BTDB archive is not loaded");
+    uint64_t cellCount = 0;
+    uint64_t lod4Bytes = 0;
+    if (!CheckedMul(mHeader.cellCountX, mHeader.cellCountY, cellCount) ||
+        !CheckedMul(cellCount, 128u, lod4Bytes)) {
+        return Fail(error, "BTDB LOD4 size overflow");
+    }
+    std::vector<uint8_t> hBuf, tBuf;
+    if (!ReadRange(mLod4HeightOffset, static_cast<size_t>(lod4Bytes), hBuf, error) ||
+        !ReadRange(mLod4TexOffset, static_cast<size_t>(lod4Bytes), tBuf, error)) {
+        return false;
+    }
+    const size_t samples = static_cast<size_t>(lod4Bytes / 2u);
+    outHeights.resize(samples);
+    outTextures.resize(samples);
+    for (size_t i = 0; i < samples; ++i) {
+        outHeights[i] = LeU16(hBuf.data() + i * 2u);
+        outTextures[i] = LeU16(tBuf.data() + i * 2u);
+    }
     return true;
 }
 

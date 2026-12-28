@@ -1317,12 +1317,12 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                                 const EsmLandTexture *lt = world.esm.FindLandTextureByFormId(hdr.ltexFormIds[i]);
                                 if (lt == nullptr || lt->texturePath.empty())
                                     continue;
-                                MaterialInfo info;
-                                if (world.starfieldCdb.Resolve(lt->texturePath, info) &&
-                                    !info.diffuseTexture.empty()) {
+                                MaterialInfo ltInfo;
+                                if (world.starfieldCdb.Resolve(lt->texturePath, ltInfo) &&
+                                    !ltInfo.diffuseTexture.empty()) {
                                     fallbackMat.ok = true;
                                     fallbackMat.matPath = lt->texturePath;
-                                    fallbackMat.info = std::move(info);
+                                    fallbackMat.info = std::move(ltInfo);
                                 }
                             }
                         }

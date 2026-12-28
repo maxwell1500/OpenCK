@@ -56,6 +56,10 @@ public:
     bool LoadCellQuadrantLtex(int32_t cellX, int32_t cellY, uint8_t outLtex[32],
                               std::string *error = nullptr) const;
 
+    // Reads the LOD4 height and land-texture maps (cellCountY*8 * cellCountX*8 uint16 each).
+    bool LoadLod4Maps(std::vector<uint16_t> &outHeights, std::vector<uint16_t> &outTextures,
+                      std::string *error = nullptr) const;
+
     // Parses and validates a BTDB header buffer (at least 44 + ltexCount*4 bytes).
     static bool ParseHeader(const uint8_t *data, size_t size, BtdHeader &out,
                             std::string *error = nullptr);
@@ -69,6 +73,8 @@ private:
     std::vector<uint8_t> mData;
     uint64_t mTotalSize = 0;
     uint64_t mQuadLtexOffset = 0;
+    uint64_t mLod4HeightOffset = 0;
+    uint64_t mLod4TexOffset = 0;
     uint64_t mLod0TableOffset = 0;
     uint64_t mBlockDataOffset = 0;
     bool mLoaded = false;

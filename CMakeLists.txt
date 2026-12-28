@@ -1022,6 +1022,7 @@ target_compile_definitions(openck_security PRIVATE NOMINMAX)
 add_library(openck_model STATIC
     ${MODEL_SOURCES}
     ${MODEL_HEADERS}
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine/io/BtdReader.cpp
 )
 
 target_include_directories(openck_model PUBLIC
