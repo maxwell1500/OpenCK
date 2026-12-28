@@ -244,6 +244,22 @@ Live validation was run against real local installs on `C:\XboxGames` and `F:\Xb
 
 **M73/M77 complete** (read-only audit; zero behavior changes). Next: **M74 — Unify Materials & Texture Budget**.
 
+### M77 Shared Parity Gate Results (`M73–M77` Complete)
+
+| Scene | World / Type | Exit | `NAVM` (polys) | AI Moving | Textured Terrain | GPU Tex (evict) | `model_errors` | Lit Pixels | FPS | RAM |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: | ---: |
+| `CityNewAtlantisLodgeInt` | Jemison Interior | `0` | `3` (`286`) | `9/9` (`4.20m`) | n/a (`0`) | `1,466 MB` (`71`) | `0` | `856,968` | `37.9` | `3,761 MB` |
+| `NewAtlantisSpaceport` | Jemison Exterior | `0` | **`236`** (`4,062`) | `7/7` (`3.07m`) | **`60`** | `853 MB` (`43`) | `0` | `921,596` | `253.8` | `1,726 MB` |
+| `CityAkilaCityTheRock` | Akila Interior | `0` | `1` (`198`) | `20/20` (`3.21m`) | n/a (`0`) | `1,113 MB` (`65`) | `1` (`BullpupDummyReceiver.nif`) | `918,299` | `65.7` | `1,008 MB` |
+| `CityAkilaSpaceport01` | Akila Exterior | `0` | **`225`** (`3,611`) | `7/7` (`3.11m`) | **`76`** | `869 MB` (`37`) | `0` | `921,590` | `59.2` | `2,136 MB` |
+
+- Shared zero-Qt library `openck_io_core` (`MaterialReader` + `BtdReader`) compiled once and linked by `openck_files`, `openck_model`, and `openck_world`.
+- `test_editor_engine_parity.exe` → **`PASS: all 110 checks passed`** (includes Starfield `MAT baseTint` + `BTDB v6` parity).
+- `test_engine_m64_sf_parity.exe` → **`PASS: all 80 checks passed`**.
+- `test_btdterrain.exe` → **`EXIT=0`** (`2 passed, 0 failed, 1 skipped`).
+- `dumpbin.exe /dependents .\build\bin\RelWithDebInfo\openck_engine.exe` → **`QT_DEPS=0`**.
+- Note: `GL_RENDERER` reported `NVIDIA GeForce RTX 4070/PCIe/SSE2` (Windows OpenGL `WGL` ignores per-app `UserGpuPreferences` and follows the primary desktop adapter); AMD RX 5700 XT cross-vendor validation remains open.
+
 ---
 
 ---
