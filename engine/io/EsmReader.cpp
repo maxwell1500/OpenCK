@@ -254,7 +254,10 @@ bool IsTes4ObjectType(const std::string &type)
         "FLTS", "HAZD", "IDLM", "KEYM", "LVLN", "LVLQ", "LVLI", "MACT", "MSWP", "PAPF", "RFCT",
         "SCEN", "TACT", "WRLD", "NAVI", "CLMT", "RGDL", "DOBJ", "EQUP", "MSTT", "FURN",
         "FLOR", "TREE", "SLGM", "SCRL", "PROJ", "ARMA", "HDPT", "OTFT", "PACK",
-        "QUST", "CLFM",
+        "QUST", "CLFM", "WTHR", "IMGS", "IMAD", "WATR", "LTMP", "GRAS", "SNDR",
+        "SNCT", "MUSC", "MUST", "FLST", "KYWD", "SHOU", "PERK", "DLBR", "DLVW",
+        "MESG", "VOLI", "LENS", "GDRY", "FOGV", "ATMO", "BIOM", "PNDT", "STDT",
+        "SUNP", "PDCL", "MATO",
     };
     for (const char *tag : extra) {
         if (type == tag)
@@ -592,9 +595,12 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                 if (!IndexTes3Land(payload, recSize, gx, gy, error))
                     return false;
                 const uint64_t key = LandKey(gx, gy);
-                if (out.landIndex.find(key) == out.landIndex.end()) {
+                const auto existing = out.landIndex.find(key);
+                if (existing == out.landIndex.end()) {
                     out.landIndex.emplace(key, out.lands.size());
                     out.lands.push_back(EsmLandRef{gx, gy, payloadOffset, recSize});
+                } else {
+                    out.lands[existing->second] = EsmLandRef{gx, gy, payloadOffset, recSize};
                 }
             } else {
                 EsmLandData land;
@@ -1449,6 +1455,8 @@ void EnterTes4Group(int32_t groupType, const uint8_t *header, Tes4Context &conte
         context.activeCell = labelId;
         context.parentCell = labelId;
         context.activeDialogue = static_cast<size_t>(-1);
+    } else if (groupType == 7) {
+        // Topic Children: preserve context.activeDialogue for child INFO records.
     }
 }
 
@@ -2083,9 +2091,18 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
                 out.hasLvlf = true;
             } else if (std::memcmp(type, "LVLO", 4) == 0 && size == 12) {
                 EsmLevelItem item;
-                item.level = static_cast<int32_t>(LeU32(body));
+                item.level = static_cast<int32_t>(LeU16(body));
                 item.formId = LeU32(body + 4);
-                item.count = static_cast<int32_t>(LeU32(body + 8));
+                item.count = static_cast<int32_t>(LeU16(body + 8));
+                if (item.count == 0)
+                    item.count = 1;
+                out.lvItems.push_back(std::move(item));
+            } else if (std::memcmp(type, "LVLO", 4) == 0 && size == 8) {
+                // Oblivion 8-byte LVLO: u16 level, u16 pad, u32 formId.
+                EsmLevelItem item;
+                item.level = static_cast<int32_t>(LeU16(body));
+                item.formId = LeU32(body + 4);
+                item.count = 1;
                 out.lvItems.push_back(std::move(item));
             }
         } else if (recordType == "PACK") {
