@@ -273,7 +273,7 @@ layout(location = 4) in ivec4 aBoneIndices;
 layout(location = 5) in vec4 aBoneWeights;
 uniform mat4 uModel;
 uniform mat4 uViewProj;
-uniform mat4 uBonePalette[256];
+uniform mat4 uBonePalette[240];
 uniform int uSkinned;
 out vec3 vWorldPos;
 out vec3 vNormal;
@@ -302,7 +302,7 @@ layout(location = 4) in ivec4 aBoneIndices;
 layout(location = 5) in vec4 aBoneWeights;
 uniform mat4 uModel;
 uniform mat4 uLightViewProj;
-uniform mat4 uBonePalette[256];
+uniform mat4 uBonePalette[240];
 uniform int uSkinned;
 void main() {
     mat4 skinMatrix = mat4(1.0);
@@ -2185,7 +2185,7 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
             return false;
         }
     }
-    constexpr int kMaxBones = 256;
+    constexpr int kMaxBones = 240;
     std::vector<SkinnedVertex> sanitized = vertices;
     int maxBoneIndex = -1;
     for (SkinnedVertex &v : sanitized) {
@@ -2197,7 +2197,7 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
                 v.boneIndices[k] = 0;
             } else {
                 if (v.boneIndices[k] >= static_cast<uint32_t>(kMaxBones)) {
-                    error = "skinned vertex bone index out of range (max 256 bones)";
+                    error = "skinned vertex bone index out of range (max 240 bones)";
                     return false;
                 }
                 maxBoneIndex = std::max(maxBoneIndex, static_cast<int>(v.boneIndices[k]));
@@ -2563,7 +2563,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                                    reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
                 }
             }
-            constexpr size_t kMaxBones = 256;
+            constexpr size_t kMaxBones = 240;
             for (const SkinnedDraw &draw : skinnedDraws) {
                 if (draw.viewModel)
                     continue;
@@ -2864,7 +2864,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         mImpl->gl.glUniform1i(mImpl->uLitShadowEnabled, shadowEnabled ? 1 : 0);
     }
 
-    constexpr size_t kMaxBones = 256;
+    constexpr size_t kMaxBones = 240;
     for (const SkinnedDraw &draw : skinnedDraws) {
         if (draw.mesh == nullptr || draw.mesh->vao == 0 || !draw.mesh->skinned)
             continue;
