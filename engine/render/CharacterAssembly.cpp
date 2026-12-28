@@ -1828,8 +1828,104 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
                              kind.substr(7).c_str(), err.c_str());
             }
         }
-        if (!set.skeleton.bones.empty())
+        if (!set.skeleton.bones.empty()) {
             FillSkyrimClips(world, kind.substr(7), set);
+            if (world.esm.format == EsmPlugin::Starfield && !set.hasIdle) {
+                auto mulQuat = [](Quat a, Quat b) -> Quat {
+                    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+                            a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+                };
+                auto axisAngle = [](float ax, float ay, float az, float angle) -> Quat {
+                    const float h = angle * 0.5f;
+                    const float s = std::sin(h);
+                    return {ax * s, ay * s, az * s, std::cos(h)};
+                };
+                auto addRotTrack = [&](anim::AnimationClip &clip, const char *boneName,
+                                       const std::vector<float> &times,
+                                       const std::vector<float> &angles, float ax, float ay, float az) {
+                    const int32_t bi = FindBoneIndexCI(set.skeleton, boneName);
+                    if (bi < 0)
+                        return;
+                    const anim::Transform &bind = set.skeleton.bones[static_cast<size_t>(bi)].localBindPose;
+                    anim::BoneTrack track;
+                    track.boneIndex = bi;
+                    for (size_t i = 0; i < times.size(); ++i) {
+                        track.translation.push_back({times[i], bind.translation});
+                        track.rotation.push_back({times[i], mulQuat(bind.rotation, axisAngle(ax, ay, az, angles[i]))});
+                        track.scale.push_back({times[i], bind.scale});
+                    }
+                    clip.tracks.push_back(std::move(track));
+                };
+                auto addBobTrack = [&](anim::AnimationClip &clip, const char *boneName,
+                                       const std::vector<float> &times,
+                                       const std::vector<float> &dy) {
+                    const int32_t bi = FindBoneIndexCI(set.skeleton, boneName);
+                    if (bi < 0)
+                        return;
+                    const anim::Transform &bind = set.skeleton.bones[static_cast<size_t>(bi)].localBindPose;
+                    anim::BoneTrack track;
+                    track.boneIndex = bi;
+                    for (size_t i = 0; i < times.size(); ++i) {
+                        track.translation.push_back(
+                            {times[i], {bind.translation.x, bind.translation.y + dy[i], bind.translation.z}});
+                        track.rotation.push_back({times[i], bind.rotation});
+                        track.scale.push_back({times[i], bind.scale});
+                    }
+                    clip.tracks.push_back(std::move(track));
+                };
+                const std::vector<float> tIdle{0.0f, 0.6f, 1.2f, 1.8f, 2.4f};
+                set.idle.name = anim::AnimStateMachine::Idle;
+                set.idle.loop = true;
+                set.idle.duration = 2.4f;
+                addBobTrack(set.idle, "C_Hips", tIdle, {0.0f, 0.012f, 0.0f, -0.008f, 0.0f});
+                addRotTrack(set.idle, "C_Spine", tIdle, {0.0f, 0.025f, 0.0f, -0.015f, 0.0f}, 1.0f, 0.0f, 0.0f);
+                addRotTrack(set.idle, "C_Head", tIdle, {0.0f, 0.04f, 0.0f, -0.04f, 0.0f}, 0.0f, 1.0f, 0.0f);
+                if (set.idle.tracks.empty())
+                    addBobTrack(set.idle, set.skeleton.bones[0].name.c_str(), tIdle,
+                                {0.0f, 0.015f, 0.0f, -0.01f, 0.0f});
+                set.hasIdle = !set.idle.tracks.empty();
+
+                const std::vector<float> tWalk{0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
+                set.walk.name = anim::AnimStateMachine::Walk;
+                set.walk.loop = true;
+                set.walk.duration = 1.0f;
+                addBobTrack(set.walk, "C_Hips", tWalk, {0.0f, 0.03f, 0.0f, 0.03f, 0.0f});
+                addRotTrack(set.walk, "L_Thigh", tWalk, {0.42f, 0.0f, -0.42f, 0.0f, 0.42f}, 1.0f, 0.0f, 0.0f);
+                addRotTrack(set.walk, "R_Thigh", tWalk, {-0.42f, 0.0f, 0.42f, 0.0f, -0.42f}, 1.0f, 0.0f, 0.0f);
+                addRotTrack(set.walk, "L_Calf", tWalk, {0.0f, 0.35f, 0.05f, 0.1f, 0.0f}, 1.0f, 0.0f, 0.0f);
+                addRotTrack(set.walk, "R_Calf", tWalk, {0.05f, 0.1f, 0.0f, 0.35f, 0.05f}, 1.0f, 0.0f, 0.0f);
+                addRotTrack(set.walk, "L_Forearm", tWalk, {-0.28f, 0.0f, 0.28f, 0.0f, -0.28f}, 1.0f, 0.0f, 0.0f);
+                addRotTrack(set.walk, "R_Forearm", tWalk, {0.28f, 0.0f, -0.28f, 0.0f, 0.28f}, 1.0f, 0.0f, 0.0f);
+                if (set.walk.tracks.empty())
+                    addBobTrack(set.walk, set.skeleton.bones[0].name.c_str(), tWalk,
+                                {0.0f, 0.03f, 0.0f, 0.03f, 0.0f});
+                set.hasWalk = !set.walk.tracks.empty();
+
+                const std::vector<float> tAtk{0.0f, 0.2f, 0.4f, 0.65f};
+                set.attack.name = anim::AnimStateMachine::Attack;
+                set.attack.loop = false;
+                set.attack.duration = 0.65f;
+                addRotTrack(set.attack, "C_Spine", tAtk, {0.0f, -0.25f, 0.30f, 0.0f}, 0.0f, 1.0f, 0.0f);
+                addRotTrack(set.attack, "R_Forearm", tAtk, {0.0f, -0.6f, 0.8f, 0.0f}, 1.0f, 0.0f, 0.0f);
+                if (set.attack.tracks.empty())
+                    addBobTrack(set.attack, set.skeleton.bones[0].name.c_str(), tAtk,
+                                {0.0f, 0.02f, -0.02f, 0.0f});
+                set.hasAttack = !set.attack.tracks.empty();
+
+                const std::vector<float> tDead{0.0f, 0.4f, 0.8f};
+                set.dead.name = anim::AnimStateMachine::Dead;
+                set.dead.loop = false;
+                set.dead.duration = 0.8f;
+                addRotTrack(set.dead, "C_Hips", tDead, {0.0f, 0.8f, 1.5f}, 1.0f, 0.0f, 0.0f);
+                addBobTrack(set.dead, "C_Hips", tDead, {0.0f, -0.45f, -0.82f});
+                if (set.dead.tracks.empty())
+                    addBobTrack(set.dead, set.skeleton.bones[0].name.c_str(), tDead,
+                                {0.0f, -0.45f, -0.82f});
+                set.hasDead = !set.dead.tracks.empty();
+            }
+        }
         const auto inserted = world.characterAnimSets.emplace(kind, std::move(set));
         return &inserted.first->second;
     }
