@@ -218,3 +218,32 @@ Live validation was run against real local installs on `C:\XboxGames` and `F:\Xb
 - Zero-Qt check: `dumpbin.exe /dependents .\build\bin\RelWithDebInfo\openck_engine.exe` → **`QT_DEPS=0`**.
 
 ---
+
+## 10. Editor/Engine Zero-Qt Reader Unification (`M73–M77`)
+
+**Direction:** Migrate strictly one way (`openck/src/` → zero-Qt `engine/io/`) so both `openck` and `openck_engine.exe` share a single C++ reader stack with 100% parity by construction. Qt remains strictly a thin UI shell.
+
+| Milestone | Scope | Done When |
+| :--- | :--- | :--- |
+| **M73** | **Parity Audit & Gap Matrix** | Read-only diff comparing each Qt reader against its `engine/io/` counterpart (`MatFile` vs `MaterialReader`, `btdfile`/`btdterrain` vs `BtdReader`, `AssetResolver` vs `BsaReader`/`Ba2Reader`, `NIF`/`.mesh`/`ESM`). Concrete checklist of every gap recorded in `ROADMAP_V4.md`. |
+| **M74** | **Unify Materials & Texture Budget** | Port remaining `MatFile` features (`Tools/ContentResources.zip` JSON `.mat`, flat-color `.mat` tint/color) into zero-Qt `engine/io/MaterialReader`, raise the `512 MB` texture cache budget in `GlRenderer.hpp` to eliminate Starfield eviction churn, and wire the Qt editor to call `engine/io/MaterialReader`. |
+| **M75** | **Unify `BTD` Terrain & Splat Blending** | Compare `btdfile.cpp` / `btdterrain.cpp` against `BtdReader.cpp`, add smooth multi-layer terrain blending (closing post-M69 hard-quad debt), and route the editor terrain preview through `engine/io/BtdReader`. |
+| **M76** | **Unify `BSA`/`BA2`/`NIF`/`Mesh`/`ESM` Loaders** | Port remaining record/field gaps from M73 into `engine/io/`, and switch the editor's `AssetResolver` / viewport loading to call `engine/io/` with thin `QString` ↔ `std::string` wrappers only at the UI edge. |
+| **M77** | **Shared Parity Gate** | Expand `test_editor_engine_parity` + `test_engine_m64_sf_parity` to assert identical results across `openck` and `openck_engine.exe`, verify live PNG screenshots across all 4 Starfield scenes (Akila + New Atlantis), and confirm `QT_DEPS=0` on `openck_engine.exe`. |
+
+### M73 Parity Audit & Gap Matrix (`libs/files/` + `src/model/tools/` vs zero-Qt `engine/io/`)
+
+| Domain | Qt Reader (`openck/libs/files/` / `src/model/tools/`) | Zero-Qt Reader (`openck/engine/io/`) | Gaps to Port → `engine/io/` | Already Ahead in `engine/io/` |
+| :--- | :--- | :--- | :--- | :--- |
+| **Starfield Materials & CDB** | `libs/files/nif/matfile.hpp` + `matdatabase.hpp` | `engine/io/MaterialReader.{hpp,cpp}` (`StarfieldCdb`) | 1) **`baseTint()`** — painted/flat-color materials (e.g. `Vase_Ceramic.mat`, `SoapDispenser02_Soap01.mat`) carry paint colour without a `_color.dds` map; 2) **Slot 7 `_color` fallback** for unlit/emissive-only materials (`GlowDecal_*`, 879 entries); 3) Optional **`Tools/ContentResources.zip`** JSON `.mat` fallback when CK is installed; 4) Raise `512 MB` `kDefaultTextureCacheBudgetBytes` in `GlRenderer.hpp` (`72–174` evictions) | Bidirectional `mParents` + `mChildren` BFS (commit `7c2c530`), full PBR slots (`_rough`/`_metal`/`_ao`/`_emissive`/`_opacity`) |
+| **Starfield `BTD` Terrain** | `src/model/tools/btdterrain.hpp` (plus `btdfile.hpp` JSON editor model for Morrowind) | `engine/io/BtdReader.{hpp,cpp}` | Optional **`heightMapLOD4` / `landTexturesLOD4`** exposure for distant planet horizons; smooth per-pixel alpha splat blending (post-M69 debt) | File-backed lazy `LoadCellRaw(x, y)` for any cell (not just cell 0), `LoadCellQuadrantLtex(x, y)`, `StarfieldCdb` PBR terrain wiring |
+| **Archives (`BSA` / `BA2`)** | `libs/files/ba2/bsaarchive.hpp`, `ba2archive.hpp` + `src/model/tools/assetresolver.hpp` | `engine/io/BsaReader.{hpp,cpp}`, `Ba2Reader.{hpp,cpp}` | Verify editor `AssetResolver` can delegate directly to `BsaReader`/`Ba2Reader`; keep BA2 v2/v3 LZ4 support aligned | Zero-Qt lazy in-memory extraction; already handles Starfield BA2 `DX10` + `GNRL` + `BSA` v103/v104/v105 |
+| **`NIF` / CE2 `.mesh` / Skinning** | `libs/files/nif/nifparser.hpp`, `nifblockfile.hpp`, `nifskinning.hpp` | `engine/io/NifReader.{hpp,cpp}`, `MeshReader.{hpp,cpp}` | Audit any remaining Oblivion/FO3/FNV block types and editor-only write helpers (`nifanimationwriter`); migrate editor read path to `engine/io/` | Neutralized CE2 `.mesh` vertex-color blend masks (`9d0232d`), real bone-weight skinning (`M65`), Starfield NPC `minY` grounding (`3b03f77`) |
+| **`ESM` / `NAVM` / `PACK` / `SCEN` / `VMAD`** | `libs/files/esm/esmreader.hpp`, `esmfile.hpp`, `records.hpp` (`~180` record headers) | `engine/io/EsmReader.{hpp,cpp}` | **Lazy `SCEN` offset indexing** (restore sub-minute cold loads after M70's 7,613 eager `SCEN` parses); `VMAD` v6 `Struct`/`Var` (`propType` 6/7/17); non-ref `PACK` `PLDT` types; `worldspaceFormId` exterior `NAVM` filter | Zero-Qt streaming `LAND` + `NAVM` (`NVNM` v17) offset indexing, `LTEX` `BNAM`, `VMAD` v6 basic properties |
+| **Animations** | `libs/files/nifanim/` + `facefx/` | `engine/io/HkxReader.{hpp,cpp}`, `StarfieldAnimReader.{hpp,cpp}` | FaceFX (`.fuz`/`.lip`) remains editor/audio-side; native `.af` keyframe curve decode beyond duration/rootDelta | Zero-Qt `.afx`/`.agx`/`.rig`/`.af` reader (`M66`) |
+
+**M73/M77 complete** (read-only audit; zero behavior changes). Next: **M74 — Unify Materials & Texture Budget**.
+
+---
+
+---
