@@ -473,6 +473,19 @@ bool ParseTes3Cell(const uint8_t *payload, size_t size, EsmPlugin &out, uint32_t
                 cell.flags = static_cast<uint8_t>(flags & 0xffu);
                 cell.gridX = static_cast<int32_t>(LeU32(body + 4));
                 cell.gridY = static_cast<int32_t>(LeU32(body + 8));
+            } else if (std::memcmp(tag, "WHGT", 4) == 0 && subSize >= 4) {
+                const float wh = LeF32(body);
+                if (std::isfinite(wh)) {
+                    cell.hasWaterHeight = true;
+                    cell.waterHeight = wh;
+                }
+            } else if (std::memcmp(tag, "AMBI", 4) == 0 && subSize >= 16) {
+                cell.lighting.present = true;
+                cell.lighting.ambientColor = LeU32(body);
+                cell.lighting.directionalColor = LeU32(body + 4);
+                cell.lighting.fogColor = LeU32(body + 8);
+                const float fd = LeF32(body + 12);
+                cell.tes3FogDensity = std::isfinite(fd) ? fd : 0.0f;
             }
         } else {
             if (std::memcmp(tag, "NAME", 4) == 0 && cur.baseEditorId.empty()) {
@@ -807,12 +820,18 @@ bool ParseTes3(const uint8_t *data, size_t size, EsmPlugin &out, std::string &er
                     if (type == "NPC_") {
                         if (subSize == 52) {
                             obj.npcLevel = static_cast<int>(LeU16(body));
+                            std::memcpy(obj.npcAttributes, body + 2, 8);
+                            obj.npcHealth = LeU16(body + 37);
+                            obj.npcMana = LeU16(body + 39);
+                            obj.npcFatigue = LeU16(body + 41);
                             obj.npcDisposition = static_cast<int>(body[44]);
+                            obj.npcReputation = static_cast<int8_t>(body[45]);
                             obj.npcRank = static_cast<int>(body[46]);
                             obj.npcGold = LeI32(body + 48);
                         } else if (subSize == 12) {
                             obj.npcLevel = static_cast<int>(LeU16(body));
                             obj.npcDisposition = static_cast<int>(body[2]);
+                            obj.npcReputation = static_cast<int8_t>(body[3]);
                             obj.npcRank = static_cast<int>(body[4]);
                             obj.npcGold = LeI32(body + 8);
                         } else {
@@ -1904,6 +1923,20 @@ struct ParsedSubrecords {
     size_t vmadSize = 0;
     uint32_t xlcn = 0;
     bool hasXlcn = false;
+    uint32_t ltmp = 0;
+    bool hasLtmp = false;
+    const uint8_t *xcll = nullptr;
+    size_t xcllSize = 0;
+    const uint8_t *hnam = nullptr;
+    size_t hnamSize = 0;
+    const uint8_t *pnam = nullptr;
+    size_t pnamSize = 0;
+    const uint8_t *nam0Raw = nullptr;
+    size_t nam0RawSize = 0;
+    const uint8_t *anamRaw = nullptr;
+    size_t anamRawSize = 0;
+    const uint8_t *tnamRaw = nullptr;
+    size_t tnamRawSize = 0;
     uint32_t dialFirstInfo = 0;
     bool hasDialFirstInfo = false;
     uint32_t infoSpeaker = 0;
@@ -2012,6 +2045,27 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
         } else if (std::memcmp(type, "XLCN", 4) == 0 && size >= 4) {
             out.xlcn = LeU32(body);
             out.hasXlcn = true;
+        } else if (recordType == "CELL" && std::memcmp(type, "LTMP", 4) == 0 && size >= 4) {
+            out.ltmp = LeU32(body);
+            out.hasLtmp = true;
+        } else if (recordType == "CELL" && std::memcmp(type, "XCLL", 4) == 0) {
+            out.xcll = body;
+            out.xcllSize = size;
+        } else if (recordType == "IMGS" && std::memcmp(type, "HNAM", 4) == 0) {
+            out.hnam = body;
+            out.hnamSize = size;
+        } else if (recordType == "WTHR" && std::memcmp(type, "PNAM", 4) == 0) {
+            out.pnam = body;
+            out.pnamSize = size;
+        } else if (recordType == "WTHR" && std::memcmp(type, "NAM0", 4) == 0) {
+            out.nam0Raw = body;
+            out.nam0RawSize = size;
+        } else if (recordType == "WATR" && std::memcmp(type, "ANAM", 4) == 0) {
+            out.anamRaw = body;
+            out.anamRawSize = size;
+        } else if ((recordType == "CLMT" || recordType == "IMGS") && std::memcmp(type, "TNAM", 4) == 0) {
+            out.tnamRaw = body;
+            out.tnamRawSize = size;
         }
         if (recordType == "NPC_") {
             if (std::memcmp(type, "ACBS", 4) == 0) {
@@ -2414,6 +2468,22 @@ struct Parser {
             }
             if (sub.hasXlcn)
                 cell.locationFormId = sub.xlcn;
+            if (sub.hasLtmp)
+                cell.lightingTemplateFormId = sub.ltmp;
+            if (sub.xcll != nullptr && sub.xcllSize >= 36) {
+                cell.lighting.present = true;
+                cell.lighting.ambientColor = LeU32(sub.xcll);
+                cell.lighting.directionalColor = LeU32(sub.xcll + 4);
+                cell.lighting.fogColor = LeU32(sub.xcll + 8);
+                cell.lighting.fogNear = LeF32(sub.xcll + 12);
+                cell.lighting.fogFar = LeF32(sub.xcll + 16);
+                cell.lighting.directionalRotXY = LeI32(sub.xcll + 20);
+                cell.lighting.directionalRotZ = LeI32(sub.xcll + 24);
+                cell.lighting.directionalFade = LeF32(sub.xcll + 28);
+                cell.lighting.fogClipDist = LeF32(sub.xcll + 32);
+                if (sub.xcllSize >= 40)
+                    cell.lighting.fogPower = LeF32(sub.xcll + 36);
+            }
             out.cellIndex[formId] = out.cells.size();
             out.cells.push_back(std::move(cell));
             return true;
@@ -2677,6 +2747,77 @@ struct Parser {
             if (sub.hasGlobValue) {
                 obj.global.floatValue = sub.globValue;
                 obj.global.intValue = static_cast<int32_t>(sub.globValue);
+            }
+        } else if (type == "LIGH" && sub.data != nullptr && sub.dataSize >= 16) {
+            obj.light.present = true;
+            obj.light.time = LeI32(sub.data);
+            obj.light.radius = LeI32(sub.data + 4);
+            obj.light.color = LeU32(sub.data + 8);
+            obj.light.flags = LeU32(sub.data + 12);
+            if (sub.dataSize >= 20)
+                obj.light.falloffExponent = LeF32(sub.data + 16);
+            if (sub.dataSize >= 24)
+                obj.light.fov = LeF32(sub.data + 20);
+            if (sub.dataSize >= 28)
+                obj.light.nearClip = LeF32(sub.data + 24);
+            if (sub.dataSize >= 32)
+                obj.light.fadeValue = LeF32(sub.data + 28);
+        } else if (type == "WTHR") {
+            obj.weather.present = true;
+            if (sub.data != nullptr && sub.dataSize >= 16) {
+                obj.weather.windSpeed = sub.data[0];
+                std::memcpy(obj.weather.cloudSpeed, sub.data + 1, 4);
+                obj.weather.translucency = sub.data[5];
+                obj.weather.sunGlare = sub.data[6];
+                obj.weather.sunDamage = sub.data[7];
+                obj.weather.precipBeginFadeIn = sub.data[8];
+                obj.weather.precipEndFadeOut = sub.data[9];
+                obj.weather.thunderBeginFadeIn = sub.data[10];
+                obj.weather.thunderEndFadeOut = sub.data[11];
+                obj.weather.thunderFrequency = sub.data[12];
+                obj.weather.flags = sub.data[13];
+                if (sub.dataSize >= 19)
+                    obj.weather.lightningColor = uint32_t(sub.data[16]) | (uint32_t(sub.data[17]) << 8) |
+                                                 (uint32_t(sub.data[18]) << 16);
+            }
+            if (sub.nam0Raw != nullptr) {
+                for (size_t off = 0; off + 4 <= sub.nam0RawSize; off += 4)
+                    obj.weather.skyColors.push_back(LeU32(sub.nam0Raw + off));
+            }
+            if (sub.pnam != nullptr) {
+                for (size_t off = 0; off + 4 <= sub.pnamSize; off += 4)
+                    obj.weather.cloudColors.push_back(LeU32(sub.pnam + off));
+            }
+        } else if (type == "CLMT" && sub.tnamRaw != nullptr && sub.tnamRawSize >= 6) {
+            obj.climate.present = true;
+            obj.climate.sunriseBegin = sub.tnamRaw[0];
+            obj.climate.sunriseEnd = sub.tnamRaw[1];
+            obj.climate.sunsetBegin = sub.tnamRaw[2];
+            obj.climate.sunsetEnd = sub.tnamRaw[3];
+            obj.climate.volatility = sub.tnamRaw[4];
+            obj.climate.moonPhaseLength = sub.tnamRaw[5];
+        } else if (type == "IMGS") {
+            obj.imageSpace.present = true;
+            if (sub.hnam != nullptr) {
+                for (size_t off = 0; off + 4 <= sub.hnamSize; off += 4)
+                    obj.imageSpace.hdr.push_back(LeF32(sub.hnam + off));
+            }
+            if (sub.cnam != nullptr) {
+                for (size_t off = 0; off + 4 <= sub.cnamSize; off += 4)
+                    obj.imageSpace.cinematic.push_back(LeF32(sub.cnam + off));
+            }
+            if (sub.tnamRaw != nullptr && sub.tnamRawSize >= 16) {
+                obj.imageSpace.tintAmount = LeF32(sub.tnamRaw);
+                obj.imageSpace.tintColor = LeU32(sub.tnamRaw + 4);
+            }
+        } else if (type == "WATR") {
+            obj.water.present = true;
+            if (sub.anamRaw != nullptr && sub.anamRawSize >= 1)
+                obj.water.opacity = sub.anamRaw[0];
+            if (sub.dnam != nullptr && sub.dnamSize >= 12) {
+                obj.water.shallowColor = LeU32(sub.dnam);
+                obj.water.deepColor = LeU32(sub.dnam + 4);
+                obj.water.reflectionColor = LeU32(sub.dnam + 8);
             }
         }
         if (sub.vmad != nullptr && !ParseVmad(sub.vmad, sub.vmadSize, type, obj.vmad)) {
@@ -4674,27 +4815,15 @@ bool EsmReader::LoadWithOverlay(const std::string &path, const std::vector<std::
     if (resolvedMasters.empty())
         return LoadPluginFile(path, out, error, true);
 
-    EsmPlugin merged;
-    if (!LoadPluginFile(resolvedMasters.front(), merged, error, true)) {
-        error = "master '" + resolvedMasters.front() + "': " + error;
+    std::vector<std::string> overlayChain;
+    overlayChain.reserve(resolvedMasters.size());
+    for (size_t i = 1; i < resolvedMasters.size(); ++i)
+        overlayChain.push_back(resolvedMasters[i]);
+    overlayChain.push_back(path);
+
+    if (!LoadWithOverlays(resolvedMasters.front(), overlayChain, out, &error))
         return false;
-    }
-    for (size_t i = 1; i < resolvedMasters.size(); ++i) {
-        EsmPlugin extra;
-        if (!LoadPluginFile(resolvedMasters[i], extra, error, true)) {
-            error = "master '" + resolvedMasters[i] + "': " + error;
-            return false;
-        }
-        if (!ApplyOverlayImpl(merged, extra, error))
-            return false;
-    }
-    EsmPlugin patch;
-    if (!LoadPluginFile(path, patch, error, false))
-        return false;
-    if (!ApplyOverlayImpl(merged, patch, error))
-        return false;
-    merged.masterNames = masterNames;
-    out = std::move(merged);
+    out.masterNames = masterNames;
     return true;
 }
 

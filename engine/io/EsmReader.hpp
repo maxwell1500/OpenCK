@@ -456,6 +456,68 @@ struct EsmLightData {
     int32_t radius = 256;
     uint32_t color = 0x00ffffffu; // 0x00BBGGRR packed
     uint32_t flags = 0;
+    float falloffExponent = 1.0f; // TES4/TES5 LIGH DATA
+    float fov = 90.0f;            // TES4/TES5 LIGH DATA
+    float nearClip = 0.001f;      // TES5+ LIGH DATA
+    float fadeValue = 1.0f;       // TES4/TES5 LIGH DATA
+};
+
+struct EsmCellLighting {
+    bool present = false;
+    uint32_t ambientColor = 0;     // 0x00BBGGRR
+    uint32_t directionalColor = 0; // 0x00BBGGRR
+    uint32_t fogColor = 0;         // 0x00BBGGRR
+    float fogNear = 0.0f;
+    float fogFar = 0.0f;
+    int32_t directionalRotXY = 0;
+    int32_t directionalRotZ = 0;
+    float directionalFade = 1.0f;
+    float fogClipDist = 0.0f;
+    float fogPower = 1.0f;
+};
+
+struct EsmWeatherData {
+    bool present = false;
+    uint8_t windSpeed = 0;
+    uint8_t cloudSpeed[4] = {};
+    uint8_t translucency = 0;
+    uint8_t sunGlare = 0;
+    uint8_t sunDamage = 0;
+    uint8_t precipBeginFadeIn = 0;
+    uint8_t precipEndFadeOut = 0;
+    uint8_t thunderBeginFadeIn = 0;
+    uint8_t thunderEndFadeOut = 0;
+    uint8_t thunderFrequency = 0;
+    uint8_t flags = 0;
+    uint32_t lightningColor = 0;
+    std::vector<uint32_t> skyColors;   // NAM0 packed RGBA
+    std::vector<uint32_t> cloudColors; // PNAM packed RGBA
+};
+
+struct EsmClimateData {
+    bool present = false;
+    uint8_t sunriseBegin = 0;
+    uint8_t sunriseEnd = 0;
+    uint8_t sunsetBegin = 0;
+    uint8_t sunsetEnd = 0;
+    uint8_t volatility = 0;
+    uint8_t moonPhaseLength = 0;
+};
+
+struct EsmImageSpaceData {
+    bool present = false;
+    std::vector<float> hdr;       // HNAM
+    std::vector<float> cinematic; // CNAM
+    float tintAmount = 0.0f;      // TNAM[0]
+    uint32_t tintColor = 0;       // TNAM rgb
+};
+
+struct EsmWaterData {
+    bool present = false;
+    uint8_t opacity = 0; // ANAM
+    uint32_t shallowColor = 0;
+    uint32_t deepColor = 0;
+    uint32_t reflectionColor = 0;
 };
 
 struct EsmPathgridPoint {
@@ -505,6 +567,11 @@ struct EsmObject {
     int npcRank = 0;
     int npcLevel = 1;
     int npcGold = 0;
+    uint8_t npcAttributes[8] = {}; // TES3 NPDT 52-byte struct
+    uint16_t npcHealth = 0;
+    uint16_t npcMana = 0;
+    uint16_t npcFatigue = 0;
+    int8_t npcReputation = 0;
     std::vector<EsmAiPackage> aiPackages;
     EsmAiData aiData;
     std::vector<EsmTransportDest> transport;
@@ -531,6 +598,10 @@ struct EsmObject {
     EsmLeveledListData leveledList;
     EsmCreatureData creature;
     EsmLightData light;
+    EsmWeatherData weather;
+    EsmClimateData climate;
+    EsmImageSpaceData imageSpace;
+    EsmWaterData water;
     EsmSoundData sound;
     EsmSoundGenData soundGen;
     EsmGlobalData global;
@@ -593,8 +664,11 @@ struct EsmCell {
     int32_t gridY = 0; // TES3 exterior grid Y
     uint32_t worldspaceFormId = 0; // TES4/TES5 WRLD grouping
     uint32_t locationFormId = 0;   // TES4/TES5 XLCN location form id
-    bool hasWaterHeight = false; // TES4/TES5 XCLW
+    bool hasWaterHeight = false; // TES4/TES5 XCLW / TES3 WHGT
     float waterHeight = 0.0f;    // game units (Z-up)
+    uint32_t lightingTemplateFormId = 0; // TES4/TES5 LTMP
+    EsmCellLighting lighting;            // TES4/TES5 XCLL or TES3 AMBI
+    float tes3FogDensity = 0.0f;         // TES3 AMBI fogDensity
     std::vector<EsmRef> refs;
     bool IsInterior() const { return (flags & 0x01u) != 0; }
 };

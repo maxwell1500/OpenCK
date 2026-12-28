@@ -2728,12 +2728,27 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
         if (!c.ok)
             return Fail(error, "truncated BSGeometry mesh flag");
         std::string meshPath;
+        std::array<std::string, 3> lodMeshPaths{};
         if (hasMesh != 0) {
             c.U32(); // indicesCount
             c.U32(); // verticesCount
             c.U32(); // meshFlags
             if (!ReadSizedString(c, meshPath, 512u, error))
                 return Fail(error, "truncated BSGeometry mesh path: " + error);
+        }
+        // Starfield BSGeometry carries up to 4 LOD mesh slots (slot 0 primary, slots 1..3 LODs).
+        for (size_t slot = 0; slot < 3u && c.Has(1u); ++slot) {
+            const uint8_t hasLod = c.U8();
+            if (!c.ok || hasLod == 0)
+                continue;
+            c.U32(); // indicesCount
+            c.U32(); // verticesCount
+            c.U32(); // meshFlags
+            std::string lodPath;
+            std::string lodErr;
+            if (!c.ok || !ReadSizedString(c, lodPath, 512u, lodErr))
+                break;
+            lodMeshPaths[slot] = std::move(lodPath);
         }
         std::string diffuse;
         std::string materialPath;
@@ -2754,6 +2769,7 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
                                     world.m[2][0], world.m[2][1], world.m[2][2]};
             NifShape ns;
             ns.name = meshPath;
+            ns.lodMeshPaths = std::move(lodMeshPaths);
             ns.diffuseTexture = diffuse;
             ns.materialPath = materialPath;
             ns.alphaTest = hasAlpha && (alphaFlags & 0x0200u) != 0 && ((alphaFlags >> 10) & 0x7u) != 0;
@@ -2784,6 +2800,37 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
                     if (!ec.ok || exRef < 0 || static_cast<size_t>(exRef) >= ctx.h.blocks.size())
                         continue;
                     const Block &exBlock = ctx.h.blocks[static_cast<size_t>(exRef)];
+                    if (exBlock.type == "BSConnectPoint::Parents" || exBlock.type == "BSConnectPoint::Children") {
+                        Cursor cp(exBlock.data, exBlock.size);
+                        cp.I32(); // nameIdx
+                        const uint32_t count = cp.U32();
+                        const bool isParent = (exBlock.type == "BSConnectPoint::Parents");
+                        if (cp.ok && count <= 256u) {
+                            for (uint32_t ci = 0; ci < count; ++ci) {
+                                NifConnectPoint pt;
+                                pt.isParent = isParent;
+                                std::string cpErr;
+                                if (!ReadSizedString(cp, pt.parent, 256u, cpErr) ||
+                                    !ReadSizedString(cp, pt.name, 256u, cpErr))
+                                    break;
+                                if (isParent) {
+                                    const float qx = cp.F32(), qy = cp.F32(), qz = cp.F32(), qw = cp.F32();
+                                    const float tx = cp.F32(), ty = cp.F32(), tz = cp.F32();
+                                    pt.scale = cp.F32();
+                                    if (!cp.ok)
+                                        break;
+                                    pt.rotation = EngineQuatFromGame({qx, qy, qz, qw});
+                                    pt.translation = {tx, tz, -ty};
+                                } else {
+                                    // Children only store a target parent name and string tag.
+                                    cp.U8();
+                                    cp.U32();
+                                }
+                                ctx.model.connectPoints.push_back(std::move(pt));
+                            }
+                        }
+                        continue;
+                    }
                     if (exBlock.type != "SkinAttach")
                         continue;
                     Cursor sc(exBlock.data, exBlock.size);

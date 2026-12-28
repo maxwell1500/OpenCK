@@ -352,10 +352,14 @@ bool ParseArchive(Source &source, uint32_t &version, uint32_t &format, bool &use
             for (uint32_t c = 0; c < numChunks; ++c) {
                 if (rec + chunkHdrLen > source.size)
                     return Fail(error, "BA2 DX10 chunk table extends past input");
-                uint8_t ch[20];
-                if (!source.ReadAt(rec, ch, sizeof(ch), error))
+                uint8_t ch[24]{};
+                const size_t readLen = std::min<size_t>(chunkHdrLen, sizeof(ch));
+                if (!source.ReadAt(rec, ch, readLen, error))
                     return false;
                 rec += chunkHdrLen;
+                // Optional trailing 0xBAADF00D alignment/sentinel marker in FO4/Starfield DX10 chunks.
+                if (chunkHdrLen >= 24u && LeU32(ch + 20u) != 0xBAADF00Du && LeU32(ch + 20u) != 0u)
+                    return Fail(error, "BA2 DX10 chunk sentinel mismatch");
                 Ba2Reader::Chunk chunk;
                 chunk.offset = LeU64(ch);
                 chunk.packedSize = LeU32(ch + 8);
@@ -396,6 +400,8 @@ void Ba2Reader::Clear()
 {
     mData.clear();
     mPath.clear();
+    if (mFile.is_open())
+        mFile.close();
     mFileSize = 0;
     mFileBacked = false;
     mEntries.clear();
@@ -432,6 +438,7 @@ bool Ba2Reader::LoadFile(const std::string &path, std::string *error)
     if (!ParseArchive(source, version, format, useLz4, entries, err))
         return false;
     mPath = path;
+    mFile = std::move(source.file);
     mFileSize = source.size;
     mFileBacked = true;
     mVersion = version;
@@ -491,10 +498,9 @@ bool Ba2Reader::Extract(const std::string &relativePath, std::vector<uint8_t> &o
         return Fail(err, "BA2 entry not found: '" + relativePath + "'");
     const Entry &entry = mEntries[it->second];
 
-    std::ifstream file;
-    if (mFileBacked) {
-        file.open(std::filesystem::u8path(mPath), std::ios::binary);
-        if (!file)
+    if (mFileBacked && !mFile.is_open()) {
+        mFile.open(std::filesystem::u8path(mPath), std::ios::binary);
+        if (!mFile)
             return Fail(err, "cannot reopen BA2 '" + mPath + "'");
     }
     auto readStored = [&](uint64_t offset, uint64_t size, std::vector<uint8_t> &dst) -> bool {
@@ -504,8 +510,9 @@ bool Ba2Reader::Extract(const std::string &relativePath, std::vector<uint8_t> &o
         if (size == 0)
             return true;
         if (mFileBacked) {
-            file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-            if (!file || !file.read(reinterpret_cast<char *>(dst.data()), static_cast<std::streamsize>(size)))
+            mFile.clear();
+            mFile.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            if (!mFile || !mFile.read(reinterpret_cast<char *>(dst.data()), static_cast<std::streamsize>(size)))
                 return Fail(err, "failed to read BA2 entry data");
             return true;
         }

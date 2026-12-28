@@ -970,6 +970,32 @@ void TestM91AndM92Parity()
         Check(openck::DecodeTga(tga.data(), tga.size(), img, err) && img.width == 2u && img.pixels[0] == 255u &&
                   img.pixels[4] == 255u && img.pixels[1] == 0u,
               "DecodeTga decodes RLE truecolor type 10");
+
+        // BC6H_UF16 (95) & BC6H_SF16 (96) + cubemap/array DX10 flags.
+        {
+            std::vector<uint8_t> bc6(148u + 16u, 0u);
+            std::memcpy(bc6.data(), "DDS ", 4);
+            auto put = [&](size_t off, uint32_t v) { std::memcpy(bc6.data() + off, &v, 4); };
+            put(4u, 124u);
+            put(8u, 0x1007u);
+            put(12u, 4u);
+            put(16u, 4u);
+            put(28u, 1u);
+            put(76u, 32u);
+            put(80u, 0x4u);
+            std::memcpy(bc6.data() + 84u, "DX10", 4);
+            put(128u, 95u); // BC6H_UF16
+            put(132u, 3u);  // TEXTURE2D
+            put(136u, 4u);  // RESOURCE_MISC_TEXTURECUBE
+            put(140u, 6u);  // arraySize = 6 cubemap faces
+            openck::CompressedDdsImage cimg;
+            Check(openck::ParseCompressedDds(bc6.data(), bc6.size(), cimg, err) &&
+                      cimg.format == openck::DdsCompressedFormat::Bc6hUf16 &&
+                      cimg.isCubemap && cimg.arraySize == 6u,
+                  "ParseCompressedDds accepts BC6H_UF16 cubemap array");
+            Check(openck::DecodeDds(bc6.data(), bc6.size(), img, err) && img.width == 4u && img.height == 4u,
+                  "DecodeDds decodes BC6H_UF16");
+        }
     }
 
     // M92: MeshReader unsigned biased 10-10-10-2 normal (+Z game -> +Y engine) & bsVersion 173.

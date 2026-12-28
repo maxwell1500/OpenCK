@@ -1361,6 +1361,8 @@ struct GlRenderer::Impl {
         case DdsCompressedFormat::Bc5:
         case DdsCompressedFormat::Bc5Snorm:
             return compressionRgtc;
+        case DdsCompressedFormat::Bc6hUf16:
+        case DdsCompressedFormat::Bc6hSf16:
         case DdsCompressedFormat::Bc7:
             return compressionBptc;
         }
@@ -1384,6 +1386,10 @@ struct GlRenderer::Impl {
             return GL_COMPRESSED_RG_RGTC2;
         case DdsCompressedFormat::Bc5Snorm:
             return GL_COMPRESSED_SIGNED_RG_RGTC2;
+        case DdsCompressedFormat::Bc6hUf16:
+            return 0x8E8F; // GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT
+        case DdsCompressedFormat::Bc6hSf16:
+            return 0x8E8E; // GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT
         case DdsCompressedFormat::Bc7:
             return GL_COMPRESSED_RGBA_BPTC_UNORM;
         }

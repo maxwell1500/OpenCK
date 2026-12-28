@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -65,6 +66,7 @@ private:
     void SetEntries(std::vector<Entry> entries);
     std::vector<uint8_t> mData;
     std::string mPath;
+    mutable std::ifstream mFile;
     uint64_t mFileSize = 0;
     bool mFileBacked = false;
     std::vector<Entry> mEntries;

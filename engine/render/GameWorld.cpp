@@ -408,16 +408,80 @@ bool LoadBsaArchives(GameWorld &world)
         else if (ext == ".ba2")
             ba2Paths.push_back(it->path());
     }
-    auto archiveRank = [](const std::string &name) {
+    // Parse optional game INI [Archive] lists in the parent directory of Data/ so archives
+    // follow retail load order (sResourceStartUpArchiveList, sResourceArchiveList,
+    // sResourceArchiveList2, sResourceIndexFileList).
+    std::unordered_map<std::string, int> iniOrder;
+    {
+        const std::filesystem::path dataPath = std::filesystem::u8path(world.manifest.dataDirPath);
+        const std::filesystem::path rootDir = dataPath.parent_path();
+        const std::vector<std::string> iniNames = {
+            "Starfield.ini", "Fallout4.ini", "Skyrim.ini", "Oblivion.ini", "Fallout.ini"};
+        int nextRank = 0;
+        for (const std::string &iniName : iniNames) {
+            std::ifstream iniFile(rootDir / iniName);
+            if (!iniFile)
+                continue;
+            std::string line;
+            bool inArchive = false;
+            while (std::getline(iniFile, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+                    line.pop_back();
+                size_t start = 0;
+                while (start < line.size() && (line[start] == ' ' || line[start] == '\t'))
+                    ++start;
+                if (start >= line.size() || line[start] == ';' || line[start] == '#')
+                    continue;
+                if (line[start] == '[') {
+                    const std::string sec = LowerAscii(line.substr(start));
+                    inArchive = (sec.find("[archive]") == 0);
+                    continue;
+                }
+                if (!inArchive)
+                    continue;
+                const size_t eq = line.find('=', start);
+                if (eq == std::string::npos)
+                    continue;
+                const std::string key = LowerAscii(line.substr(start, eq - start));
+                if (key.find("sresourcearchivelist") != 0 && key.find("sresourcestartuparchivelist") != 0 &&
+                    key.find("sresourceindexfilelist") != 0)
+                    continue;
+                const std::string val = line.substr(eq + 1);
+                size_t p = 0;
+                while (p < val.size()) {
+                    const size_t comma = val.find(',', p);
+                    std::string item = val.substr(p, comma == std::string::npos ? std::string::npos : comma - p);
+                    size_t s = 0;
+                    while (s < item.size() && (item[s] == ' ' || item[s] == '\t'))
+                        ++s;
+                    while (!item.empty() && (item.back() == ' ' || item.back() == '\t'))
+                        item.pop_back();
+                    if (s < item.size()) {
+                        const std::string lowerItem = LowerAscii(item.substr(s));
+                        if (iniOrder.find(lowerItem) == iniOrder.end())
+                            iniOrder.emplace(lowerItem, nextRank++);
+                    }
+                    if (comma == std::string::npos)
+                        break;
+                    p = comma + 1;
+                }
+            }
+            break;
+        }
+    }
+    auto archiveRank = [&](const std::string &name) {
+        if (const auto it = iniOrder.find(name); it != iniOrder.end())
+            return it->second;
+        const int baseOffset = 1000;
         if (name == "morrowind.bsa")
-            return 0;
+            return baseOffset + 0;
         if (name.rfind("skyrim - meshes", 0) == 0)
-            return 1;
+            return baseOffset + 1;
         if (name.rfind("skyrim - textures", 0) == 0)
-            return 2;
+            return baseOffset + 2;
         if (name.rfind("skyrim - voices", 0) == 0 || name.rfind("skyrim - sounds", 0) == 0)
-            return 4;
-        return 3;
+            return baseOffset + 4;
+        return baseOffset + 3;
     };
     std::sort(paths.begin(), paths.end(), [&](const std::filesystem::path &a, const std::filesystem::path &b) {
         const std::string an = LowerAscii(a.filename().u8string());
@@ -433,8 +497,18 @@ bool LoadBsaArchives(GameWorld &world)
         if (reader.LoadFile(path.u8string(), nullptr))
             world.bsaArchives.push_back(std::move(reader));
     }
-    std::sort(ba2Paths.begin(), ba2Paths.end(), [](const std::filesystem::path &a, const std::filesystem::path &b) {
-        return LowerAscii(a.filename().u8string()) < LowerAscii(b.filename().u8string());
+    std::sort(ba2Paths.begin(), ba2Paths.end(), [&](const std::filesystem::path &a, const std::filesystem::path &b) {
+        const std::string an = LowerAscii(a.filename().u8string());
+        const std::string bn = LowerAscii(b.filename().u8string());
+        const auto ait = iniOrder.find(an);
+        const auto bit = iniOrder.find(bn);
+        if (ait != iniOrder.end() && bit != iniOrder.end())
+            return ait->second < bit->second;
+        if (ait != iniOrder.end())
+            return true;
+        if (bit != iniOrder.end())
+            return false;
+        return an < bn;
     });
     for (const std::filesystem::path &path : ba2Paths) {
         Ba2Reader reader;

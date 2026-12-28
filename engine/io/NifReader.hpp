@@ -92,6 +92,16 @@ struct NifShape {
     std::vector<NifShapePart> dismemberParts; // SSE skinned partition ranges
     bool alphaBlend = false; // terrain ATXT overlays blend with vertex alpha over the opaque base
     bool isLod = false; // NiAVObject 0x08000000 LOD-only sub-shape; skip when detail shapes exist
+    std::array<std::string, 3> lodMeshPaths{}; // Starfield BSGeometry LOD slots 1..3
+};
+
+struct NifConnectPoint {
+    bool isParent = true; // true = BSConnectPoint::Parents, false = BSConnectPoint::Children
+    std::string parent;
+    std::string name;
+    Vec3 translation{};
+    Quat rotation{};
+    float scale = 1.0f;
 };
 
 struct NifSkinBone {
@@ -154,6 +164,7 @@ struct NifModel {
     std::vector<NifVertexSkin> vertexSkin; // assembled character skinning (parallel to vertices)
     std::vector<NifMorphSet> morphSets;    // NetImmerse 4 NiGeomMorpherController targets
     std::vector<NifKfTextKey> textKeys;    // NetImmerse 4 NiTextKeyExtraData (Talk/Blink keys)
+    std::vector<NifConnectPoint> connectPoints; // FO4/Starfield BSConnectPoint::Parents/Children
     bool hasCollision = false;
     // Bhk collision from the node collision_object graph, converted to engine space.
     BhkBodyDesc collision;

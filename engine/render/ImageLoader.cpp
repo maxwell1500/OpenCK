@@ -99,7 +99,7 @@ void DecodeBc4Block(const uint8_t *block, uint8_t out[16])
         out[i] = palette[(bits >> (3 * i)) & 7u];
 }
 
-enum class DdsBlockFormat { Dxt1, Dxt2, Dxt3, Dxt4, Dxt5, Bc4, Bc4Snorm, Bc5, Bc5Snorm, Bc7 };
+enum class DdsBlockFormat { Dxt1, Dxt2, Dxt3, Dxt4, Dxt5, Bc4, Bc4Snorm, Bc5, Bc5Snorm, Bc6hUf16, Bc6hSf16, Bc7 };
 
 void DecodeBc4SnormBlock(const uint8_t *block, uint8_t out[16])
 {
@@ -194,6 +194,18 @@ bool DecodeDdsBlocks(const uint8_t *data, size_t size, size_t dataOffset, DdsBlo
                     DecodeBc4Block(block, red);
                 for (int i = 0; i < 16; ++i) {
                     pixels[i][0] = pixels[i][1] = pixels[i][2] = red[i];
+                    pixels[i][3] = 255;
+                }
+            } else if (format == DdsBlockFormat::Bc6hUf16 || format == DdsBlockFormat::Bc6hSf16) {
+                float decoded[48];
+                bcdec_bc6h_float(block, decoded, 12, format == DdsBlockFormat::Bc6hSf16 ? 1 : 0);
+                for (int i = 0; i < 16; ++i) {
+                    for (int c = 0; c < 3; ++c) {
+                        const float v = std::max(0.0f, decoded[i * 3 + c]);
+                        const float mapped = v / (1.0f + v); // Reinhard tonemap HDR -> [0,1]
+                        const float srgb = std::pow(std::clamp(mapped, 0.0f, 1.0f), 1.0f / 2.2f);
+                        pixels[i][c] = static_cast<uint8_t>(std::lround(srgb * 255.0f));
+                    }
                     pixels[i][3] = 255;
                 }
             } else if (format == DdsBlockFormat::Bc7) {
@@ -491,6 +503,10 @@ bool DecodeDds(const uint8_t *data, size_t size, RgbaImage &out, std::string &er
                 return DecodeDdsBlocks(data, size, 148, DdsBlockFormat::Bc5, width, height, out, error);
             case 84u: // BC5_SNORM
                 return DecodeDdsBlocks(data, size, 148, DdsBlockFormat::Bc5Snorm, width, height, out, error);
+            case 95u: // BC6H_UF16
+                return DecodeDdsBlocks(data, size, 148, DdsBlockFormat::Bc6hUf16, width, height, out, error);
+            case 96u: // BC6H_SF16
+                return DecodeDdsBlocks(data, size, 148, DdsBlockFormat::Bc6hSf16, width, height, out, error);
             case 98u: // BC7_UNORM
             case 99u: // BC7_UNORM_SRGB
                 return DecodeDdsBlocks(data, size, 148, DdsBlockFormat::Bc7, width, height, out, error);
@@ -578,11 +594,14 @@ bool ParseCompressedDds(const uint8_t *data, size_t size, CompressedDdsImage &ou
             return Fail(error, "truncated DDS DX10 header");
         const uint32_t dxgiFormat = LeU32(data + 128);
         const uint32_t resourceDimension = LeU32(data + 132);
+        const uint32_t miscFlag = LeU32(data + 136);
         const uint32_t arraySize = LeU32(data + 140);
         if (resourceDimension != 3u)
             return Fail(error, "DDS DX10 resource is not a 2D texture");
-        if (arraySize != 1u)
-            return Fail(error, "DDS DX10 texture arrays are unsupported");
+        if (arraySize == 0u || arraySize > 2048u)
+            return Fail(error, "DDS DX10 array size out of range");
+        out.isCubemap = (miscFlag & 0x4u) != 0;
+        out.arraySize = arraySize;
         dataOffset = 148;
         switch (dxgiFormat) {
         case 71u: // BC1_UNORM
@@ -617,6 +636,12 @@ bool ParseCompressedDds(const uint8_t *data, size_t size, CompressedDdsImage &ou
             break;
         case 84u: // BC5_SNORM
             format = DdsCompressedFormat::Bc5Snorm;
+            break;
+        case 95u: // BC6H_UF16
+            format = DdsCompressedFormat::Bc6hUf16;
+            break;
+        case 96u: // BC6H_SF16
+            format = DdsCompressedFormat::Bc6hSf16;
             break;
         case 98u: // BC7_UNORM
             format = DdsCompressedFormat::Bc7;
