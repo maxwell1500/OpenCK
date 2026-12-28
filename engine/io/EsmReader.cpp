@@ -1852,6 +1852,8 @@ struct ParsedSubrecords {
     std::string mod3Str;
     uint32_t nam0 = 0;
     uint32_t nam1 = 0;
+    const uint8_t *nam1Data = nullptr;
+    size_t nam1Size = 0;
     bool hasNam0 = false;
     bool hasNam1 = false;
     std::vector<EsmSkyrimAltTexture> maleAltTextures;
@@ -2044,9 +2046,13 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
             } else if (std::memcmp(type, "NAM0", 4) == 0 && size >= 4) {
                 out.nam0 = LeU32(body);
                 out.hasNam0 = true;
-            } else if (std::memcmp(type, "NAM1", 4) == 0 && size >= 4) {
-                out.nam1 = LeU32(body);
-                out.hasNam1 = true;
+            } else if (std::memcmp(type, "NAM1", 4) == 0) {
+                out.nam1Data = body;
+                out.nam1Size = size;
+                if (size >= 4) {
+                    out.nam1 = LeU32(body);
+                    out.hasNam1 = true;
+                }
             } else if (std::memcmp(type, "MO2S", 4) == 0) {
                 ParseTes5AlternateTextures(body, size, out.maleAltTextures);
             } else if (std::memcmp(type, "MO3S", 4) == 0) {
@@ -2459,7 +2465,9 @@ struct Parser {
             EsmDialogueInfo info;
             info.tes5 = true;
             info.formId = formId;
-            if (sub.cnam != nullptr && !(localized && sub.cnamSize == 4))
+            if (sub.nam1Data != nullptr && !(localized && sub.nam1Size == 4))
+                info.responseText = ZString(sub.nam1Data, sub.nam1Size);
+            else if (sub.cnam != nullptr && !(localized && sub.cnamSize == 4))
                 info.responseText = ZString(sub.cnam, sub.cnamSize);
             if (sub.hasInfoSpeaker)
                 info.speakerFormId = sub.infoSpeaker;
