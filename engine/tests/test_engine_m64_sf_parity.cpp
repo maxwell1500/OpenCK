@@ -726,6 +726,169 @@ void TestBtdLod4AndQuadrantLtex()
     std::printf("M75 BtdReader LOD4+quadLtex+LOD0: ok\n");
 }
 
+void TestM89SkeletonAndAfRoundTrip()
+{
+    auto buildSkeletonNif = [](uint32_t bsVer) {
+        // Minimal valid Gamebryo 20.2.0.7 userVersion=12 bsVersion=173..175 skeleton with Root -> COM.
+        std::vector<uint8_t> rootData;
+        PushU32(rootData, 0u); // nameIdx = "Root"
+        PushU32(rootData, 0u); // numExtra
+        PushI32(rootData, -1); // controller
+        PushU32(rootData, 0u); // flags
+        PushF32(rootData, 0.0f); PushF32(rootData, 0.0f); PushF32(rootData, 0.0f); // translation
+        // Identity 3x3 rotation matrix
+        PushF32(rootData, 1.0f); PushF32(rootData, 0.0f); PushF32(rootData, 0.0f);
+        PushF32(rootData, 0.0f); PushF32(rootData, 1.0f); PushF32(rootData, 0.0f);
+        PushF32(rootData, 0.0f); PushF32(rootData, 0.0f); PushF32(rootData, 1.0f);
+        PushF32(rootData, 1.0f); // scale
+        PushI32(rootData, -1);   // collision
+        PushU32(rootData, 1u);   // numChildren
+        PushI32(rootData, 1);    // child = block 1 (COM)
+        PushU32(rootData, 0u);   // numEffects
+
+        std::vector<uint8_t> comData;
+        PushU32(comData, 1u); // nameIdx = "COM"
+        PushU32(comData, 0u); // numExtra
+        PushI32(comData, -1); // controller
+        PushU32(comData, 0u); // flags
+        // Game Z-up metres: (0, -0.0161, 1.059) -> Engine Y-up metres: (0, 1.059, 0.0161)
+        PushF32(comData, 0.0f); PushF32(comData, -0.0161f); PushF32(comData, 1.059f);
+        PushF32(comData, 1.0f); PushF32(comData, 0.0f); PushF32(comData, 0.0f);
+        PushF32(comData, 0.0f); PushF32(comData, 1.0f); PushF32(comData, 0.0f);
+        PushF32(comData, 0.0f); PushF32(comData, 0.0f); PushF32(comData, 1.0f);
+        PushF32(comData, 1.0f);
+        PushI32(comData, -1);
+        PushU32(comData, 0u);
+        PushU32(comData, 0u);
+
+        std::vector<uint8_t> nif;
+        const std::string hdr = "Gamebryo File Format, Version 20.2.0.7\n";
+        PushRaw(nif, hdr.data(), hdr.size());
+        PushU32(nif, 0x14020007u);
+        PushU8(nif, 1u);
+        PushU32(nif, 12u);    // userVersion
+        PushU32(nif, 2u);     // blockCount
+        PushU32(nif, bsVer);  // bsVersion (173 or 175)
+        for (int i = 0; i < 3; ++i) {
+            PushU8(nif, 1u);
+            PushU8(nif, 0u);
+        }
+        PushU8(nif, 0u); // bsVersion >= 130 export path (empty)
+        PushU16(nif, 1u); // typeCount
+        const std::string nodeType = "NiNode";
+        PushU32(nif, static_cast<uint32_t>(nodeType.size()));
+        PushRaw(nif, nodeType.data(), nodeType.size());
+        PushU16(nif, 0u); PushU16(nif, 0u); // block type indices
+        PushU32(nif, static_cast<uint32_t>(rootData.size()));
+        PushU32(nif, static_cast<uint32_t>(comData.size()));
+        PushU32(nif, 2u);  // numStrings
+        PushU32(nif, 4u);  // maxStringLen
+        PushU32(nif, 4u); PushRaw(nif, "Root", 4);
+        PushU32(nif, 3u); PushRaw(nif, "COM", 3);
+        PushU32(nif, 0u);  // numGroups
+        nif.insert(nif.end(), rootData.begin(), rootData.end());
+        nif.insert(nif.end(), comData.begin(), comData.end());
+        PushU32(nif, 1u);  // numRoots
+        PushI32(nif, 0);   // root = block 0
+        return nif;
+    };
+
+    std::string err;
+    std::vector<openck::NifBone> bones173;
+    const std::vector<uint8_t> nif173 = buildSkeletonNif(173u);
+    Check(openck::NifReader::ParseSseSkeleton(nif173.data(), nif173.size(), bones173, err),
+          "ParseSseSkeleton parses Starfield bsVersion 173 skeleton");
+    Check(bones173.size() == 2u && bones173[1].name == "COM",
+          "Starfield bsVersion 173 skeleton has Root and COM");
+    Check(std::fabs(bones173[1].translation.y - 1.059f) < 1e-4f &&
+              std::fabs(bones173[1].translation.z - 0.0161f) < 1e-4f,
+          "Starfield bsVersion 173 skeleton keeps metre scale (no 0.01x shrink)");
+
+    std::vector<openck::NifBone> bones175;
+    const std::vector<uint8_t> nif175 = buildSkeletonNif(175u);
+    Check(openck::NifReader::ParseSseSkeleton(nif175.data(), nif175.size(), bones175, err),
+          "ParseSseSkeleton accepts Starfield bsVersion 175 skeleton");
+
+    // Starfield .rig v5 96-byte bone record table round-trip.
+    std::vector<uint8_t> rig(80u + 2u * 96u, 0u);
+    const char rigStrs[] = "C_Spine\0L_Thigh_Twist\0";
+    const uint64_t strBase = rig.size();
+    rig.insert(rig.end(), rigStrs, rigStrs + sizeof(rigStrs));
+    auto putU16 = [&](std::vector<uint8_t> &v, size_t off, uint16_t x) { std::memcpy(v.data() + off, &x, 2); };
+    auto putU32 = [&](std::vector<uint8_t> &v, size_t off, uint32_t x) { std::memcpy(v.data() + off, &x, 4); };
+    auto putI32 = [&](std::vector<uint8_t> &v, size_t off, int32_t x) { std::memcpy(v.data() + off, &x, 4); };
+    auto putU64 = [&](std::vector<uint8_t> &v, size_t off, uint64_t x) { std::memcpy(v.data() + off, &x, 8); };
+    auto putF32 = [&](std::vector<uint8_t> &v, size_t off, float x) { std::memcpy(v.data() + off, &x, 4); };
+    putU32(rig, 0u, 5u);
+    putU32(rig, 4u, static_cast<uint32_t>(rig.size()));
+    putU64(rig, 8u, 80u);
+    putU64(rig, 16u, strBase);
+    putU16(rig, 56u, 2u); // totalBones
+    putU16(rig, 58u, 1u); // animatedBones
+    // Bone 0: C_Spine, localQuat (w=0.707, x=0, y=0.707, z=0), localPos (0, 0, 0.052)
+    putF32(rig, 80u + 0u, 0.7071068f);
+    putF32(rig, 80u + 8u, 0.7071068f);
+    putF32(rig, 80u + 40u, 0.052f);
+    putI32(rig, 80u + 44u, -1);
+    putU64(rig, 80u + 48u, strBase);
+    putI32(rig, 80u + 56u, -1);
+    putI32(rig, 80u + 64u, -1);
+    putI32(rig, 80u + 72u, 0);
+    // Bone 1: L_Thigh_Twist, driver=0, mirror=1
+    putF32(rig, 176u + 0u, 1.0f);
+    putI32(rig, 176u + 44u, 1);
+    putU64(rig, 176u + 48u, strBase + 8u);
+    putI32(rig, 176u + 56u, 0);
+    putI32(rig, 176u + 64u, 0);
+    putI32(rig, 176u + 72u, 1);
+    openck::StarfieldRigInfo rigV5;
+    Check(openck::ParseStarfieldRig(rig.data(), rig.size(), rigV5, &err), "ParseStarfieldRig v5 96B table succeeds");
+    Check(rigV5.totalBones == 2u && rigV5.animatedBones == 1u && rigV5.bones.size() == 2u &&
+              rigV5.bones[0].name == "C_Spine" && rigV5.bones[1].name == "L_Thigh_Twist" &&
+              std::fabs(rigV5.bones[0].localQuat[3] - 0.7071068f) < 1e-4f &&
+              std::fabs(rigV5.bones[0].localQuat[1] - 0.7071068f) < 1e-4f &&
+              std::fabs(rigV5.bones[0].localPos.z - 0.052f) < 1e-4f &&
+              rigV5.bones[1].driverBone == 0 && rigV5.bones[1].mirrorIndex == 1,
+          "ParseStarfieldRig v5 decodes quat (wxyz->xyzw), localPos, driverBone, mirrorIndex");
+
+    // Starfield .af v5 single-block track round-trip with negative rot15 and negative pos24 values.
+    std::vector<uint8_t> af;
+    af.resize(64u, 0u);
+    putU16(af, 40u, 5u);  // version
+    putU16(af, 42u, 1u);  // numBones
+    putU16(af, 44u, 10u); // numFrames
+    putU16(af, 46u, 2u);  // sectionCount
+    putU16(af, 50u, 0u);  // preBlockSize
+    PushU8(af, 0u); // skippedBones
+    PushU8(af, 1u); // trackCount
+    // Track header: nRotA=1, nRotB=1, nPosA=1, nPosB=1, nScaleA=0, nScaleB=0
+    PushU8(af, 1u); PushU8(af, 1u); PushU8(af, 1u); PushU8(af, 1u); PushU8(af, 0u); PushU8(af, 0u);
+    PushU8(af, 0u); // rotAFrame[0]
+    PushU8(af, 0u); // posAFrame[0]
+    // rotA = {0x00, 0x00, 0x00}, rotB = {int7(-4)=0x7C, 0, int7(4)=0x04, (largest=3<<6)|runLenMinus1(0)}
+    // -> qx = -1024/32768 = -0.03125, qy = 0, qz = +1024/32768 = +0.03125
+    PushU8(af, 0x00u); PushU8(af, 0x00u); PushU8(af, 0x00u);
+    PushU8(af, 0x7Cu); PushU8(af, 0x00u); PushU8(af, 0x04u); PushU8(af, 0xC0u);
+    // posA = {0, 0, 0}, posB = {hx=-1, hy=0, hz=1, runLen=1} -> (-256/8192, 0, +256/8192) = (-0.03125, 0, +0.03125)
+    PushU8(af, 0x00u); PushU8(af, 0x00u); PushU8(af, 0x00u);
+    PushU16(af, 0xFFFFu); PushU16(af, 0x0000u); PushU16(af, 0x0001u); PushU16(af, 1u);
+
+    openck::StarfieldAfInfo afInfo;
+    std::vector<openck::StarfieldAfDecodedTrack> decoded;
+    Check(openck::ParseStarfieldAf(af.data(), af.size(), afInfo, &err) && afInfo.validTrackLayout,
+          "ParseStarfieldAf validates synthetic single-block .af layout");
+    Check(openck::DecodeStarfieldAfTracks(af.data(), af.size(), afInfo, decoded, &err) && decoded.size() == 1u,
+          "DecodeStarfieldAfTracks decodes synthetic negative rot15/pos24 track");
+    Check(std::fabs(decoded[0].rotKeys[0].qx + 0.03125f) < 1e-5f &&
+              std::fabs(decoded[0].rotKeys[0].qz - 0.03125f) < 1e-5f &&
+              decoded[0].rotKeys[0].qw > 0.99f &&
+              std::fabs(decoded[0].posKeys[0].x + 0.03125f) < 1e-5f &&
+              std::fabs(decoded[0].posKeys[0].z - 0.03125f) < 1e-5f,
+          "DecodeStarfieldAfTracks values match exact signed 15-bit rot and 24-bit pos math");
+
+    std::printf("M89 Skeleton+bs175+RigV5+AfDecode: ok\n");
+}
+
 int main()
 {
     TestStarfieldCdb();
@@ -738,6 +901,7 @@ int main()
     TestStarfieldVmadV6();
     TestStarfieldMatBaseTint();
     TestBtdLod4AndQuadrantLtex();
+    TestM89SkeletonAndAfRoundTrip();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

@@ -1977,16 +1977,14 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
                                 track.boneIndex = bi;
                                 for (const StarfieldAfRotKey &rk : dt.rotKeys) {
                                     const float t = static_cast<float>(rk.frame) / 30.0f;
-                                    const Quat dq{rk.qx, rk.qy, rk.qz, rk.qw};
+                                    // Convert game Z-up delta quaternion -> engine Y-up basis (matching ParseSseSkeleton).
+                                    const Quat dq{rk.qx, rk.qz, -rk.qy, rk.qw};
                                     track.rotation.push_back({t, mulQuat(bind.rotation, dq)});
                                 }
-                                // Keep verified local bone position deltas on non-COM/pelvis bones subtle;
-                                // convert game Z-up (x, y, z) -> engine Y-up (x, z, -y) for COM height bob.
+                                // Convert all bone local position deltas from game Z-up (x, y, z) -> engine Y-up (x, z, -y).
                                 for (const StarfieldAfPosKey &pk : dt.posKeys) {
                                     const float t = static_cast<float>(pk.frame) / 30.0f;
-                                    const Vec3 dp = (boneName == "COM")
-                                                        ? Vec3{pk.x, pk.z, -pk.y}
-                                                        : Vec3{pk.x, pk.y, pk.z};
+                                    const Vec3 dp{pk.x, pk.z, -pk.y};
                                     track.translation.push_back(
                                         {t, {bind.translation.x + dp.x, bind.translation.y + dp.y, bind.translation.z + dp.z}});
                                 }
@@ -2757,10 +2755,12 @@ void ApplyTalkingPose(const anim::Skeleton &skeleton, std::vector<anim::Transfor
         r.z = a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w;
         localPose[static_cast<size_t>(index)].rotation = anim::NormalizeQuat(r);
     };
+    const bool starfieldHead = head >= 0 && LowerAscii(skeleton.bones[static_cast<size_t>(head)].name) == "c_head";
+    const Vec3 nodAxis = starfieldHead ? Vec3{0.0f, 1.0f, 0.0f} : Vec3{1.0f, 0.0f, 0.0f};
     if (head >= 0)
-        rotateLocal(head, Quat::FromAxisAngle({1.0f, 0.0f, 0.0f}, nod));
+        rotateLocal(head, Quat::FromAxisAngle(nodAxis, nod));
     if (jaw >= 0)
-        rotateLocal(jaw, Quat::FromAxisAngle({1.0f, 0.0f, 0.0f}, 0.05f + openness * 0.18f));
+        rotateLocal(jaw, Quat::FromAxisAngle(nodAxis, 0.05f + openness * 0.18f));
 }
 
 void PruneUnloadedCharacters(GameWorld &world)

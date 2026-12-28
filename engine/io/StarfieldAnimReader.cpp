@@ -225,14 +225,15 @@ bool ParseStarfieldRig(const uint8_t *data, size_t size, StarfieldRigInfo &out, 
 //     uint16 scaleAData[nScaleA], uint16 scaleBData[nScaleB]
 //
 // Verified against Starfield - Animations.ba2 (3rd-person human .af v5, 2026-12-28):
-//   - rotB[k] = {int8 h0, int8 h1, int8 h2, uint8 tagRun}:
+//   - rotB[k] = {u8 b0, u8 b1, u8 b2, uint8 tagRun}:
 //       largest_idx = tagRun >> 6 (0..3), run_len = (tagRun & 0x3F) + 1
 //       sum(run_len) == nRotA verified 1549/1549 (100.0%)
-//       q_small[c] = int16((h[c] << 8) | rotA[idxA*3 + c]) / 65536.0
-//       sum_sq <= 0.746983 <= 0.75 verified 370,794/370,794 (100.0%, 0 invalid)
+//       b0..b2 low 7 bits are sign-extended int7 (-64..+63) * 256 + rotA uint8 (15-bit signed / 32768.0)
+//       bit 7 is a rare (~1%) flag not yet decoded; verified 636,331/636,331 keys max_ssq=0.384 <= 0.75
+//       (whereas sqrt(2)/32768 violates unit-quaternion sum_sq <= 0.75 on 9/636,331 keys, max=0.768)
 //   - posB[k] = {int16 hx, int16 hy, int16 hz, uint16 run_len}:
 //       sum(run_len) == nPosA verified 254/254 (100.0%)
-//       pos[c] = ((h[c] << 8) | posA[idxA*3 + c]) / 8192.0 metres (verified vs header rootDelta)
+//       pos[c] = (h[c] * 256 + posA[idxA*3 + c]) / 8192.0 metres (verified vs header rootDelta)
 //
 // NOT YET VERIFIED (do not decode speculatively):
 //   - scaleAData/scaleBData (2B) encoding
@@ -362,7 +363,7 @@ bool DecodeStarfieldAfTracks(const uint8_t *data, size_t size, const StarfieldAf
         int32_t hi = static_cast<int32_t>(hiByte & 0x7Fu);
         if (hi >= 64)
             hi -= 128;
-        return static_cast<float>((hi << 8) | static_cast<int32_t>(loByte)) * (1.0f / 32768.0f);
+        return static_cast<float>(hi * 256 + static_cast<int32_t>(loByte)) * (1.0f / 32768.0f);
     };
     outTracks.reserve(info.tracks.size());
 
@@ -401,6 +402,8 @@ bool DecodeStarfieldAfTracks(const uint8_t *data, size_t size, const StarfieldAf
                         decodeRot15(rb[2], ra[2])
                     };
                     const float sumSq = small[0] * small[0] + small[1] * small[1] + small[2] * small[2];
+                    if (!std::isfinite(sumSq) || sumSq > 1.001f)
+                        return Fail(error, "Starfield .af quaternion sumSq exceeds 1.0");
                     const float largest = std::sqrt(std::max(0.0f, 1.0f - sumSq));
                     float q[4] = {};
                     size_t si = 0u;
@@ -433,9 +436,9 @@ bool DecodeStarfieldAfTracks(const uint8_t *data, size_t size, const StarfieldAf
                     return Fail(error, "Starfield .af posB run length exceeds nPosA");
                 for (uint32_t r = 0; r < runLen; ++r, ++idxA) {
                     const uint8_t *pa = data + paOff + idxA * 3u;
-                    const int32_t rx = (static_cast<int32_t>(hx) << 8) | static_cast<int32_t>(pa[0]);
-                    const int32_t ry = (static_cast<int32_t>(hy) << 8) | static_cast<int32_t>(pa[1]);
-                    const int32_t rz = (static_cast<int32_t>(hz) << 8) | static_cast<int32_t>(pa[2]);
+                    const int32_t rx = static_cast<int32_t>(hx) * 256 + static_cast<int32_t>(pa[0]);
+                    const int32_t ry = static_cast<int32_t>(hy) * 256 + static_cast<int32_t>(pa[1]);
+                    const int32_t rz = static_cast<int32_t>(hz) * 256 + static_cast<int32_t>(pa[2]);
                     StarfieldAfPosKey key;
                     key.frame = (idxA < tr.posAFrames.size()) ? tr.posAFrames[idxA] : 0u;
                     key.x = static_cast<float>(rx) * kPosScale;

@@ -105,6 +105,13 @@ struct SkinnedMeshRange {
     uint32_t firstIndex = 0;
     uint32_t indexCount = 0;
     std::string diffuseTexture;
+    std::string normalTexture;
+    std::string roughnessTexture;
+    std::string metalnessTexture;
+    std::string aoTexture;
+    std::string emissiveTexture;
+    std::string opacityTexture;
+    bool alphaBlend = false;
     bool alphaTest = true;
     float alphaCutoff = 0.33f;
 };

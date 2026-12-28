@@ -24,6 +24,11 @@ constexpr uint32_t kNifBsVersionSkyrim = 83u;
 constexpr uint32_t kNifBsVersionSkyrimSe = 100u;
 constexpr uint32_t kNifBsVersionFallout4 = 130u;
 constexpr uint32_t kNifBsVersionStarfield = 173u;
+constexpr uint32_t kNifBsVersionStarfieldMax = 175u;
+inline bool IsStarfieldBsVersion(uint32_t bsVersion)
+{
+    return bsVersion >= kNifBsVersionStarfield && bsVersion <= kNifBsVersionStarfieldMax;
+}
 // Header layout thresholds from the NIF format definition (nifgen Header).
 constexpr uint32_t kNifVersionStringTable = 0x14010001u;    // 20.1.0.1
 constexpr uint32_t kNifVersionIndexedStrings = 0x14010003u; // 20.1.0.3
@@ -247,17 +252,17 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
     } else {
         const bool supported = (h.bsVersion == kNifBsVersionFallout3 && h.userVersion == 11u) ||
                                ((h.bsVersion == kNifBsVersionSkyrim || h.bsVersion == kNifBsVersionSkyrimSe ||
-                                 h.bsVersion == kNifBsVersionFallout4 || h.bsVersion == kNifBsVersionStarfield) &&
+                                 h.bsVersion == kNifBsVersionFallout4 || IsStarfieldBsVersion(h.bsVersion)) &&
                                 h.userVersion == kNifUserVersionSkyrim);
         if (!supported) {
             if (h.bsVersion != kNifBsVersionFallout3 && h.bsVersion != kNifBsVersionSkyrim &&
                 h.bsVersion != kNifBsVersionSkyrimSe && h.bsVersion != kNifBsVersionFallout4 &&
-                h.bsVersion != kNifBsVersionStarfield)
+                !IsStarfieldBsVersion(h.bsVersion))
                 return Fail(error, "unsupported NIF bsVersion " + std::to_string(h.bsVersion) +
-                                       " (expected 34, 83, 100, 130 or 173)");
+                                       " (expected 34, 83, 100, 130 or 173-175)");
             if (h.userVersion != 11u && h.userVersion != kNifUserVersionSkyrim)
                 return Fail(error, "unsupported NIF user version " + std::to_string(h.userVersion) +
-                                       " (expected 11 for bsVersion 34, 12 for 83/100/130/173)");
+                                       " (expected 11 for bsVersion 34, 12 for 83/100/130/173-175)");
             return Fail(error, "unsupported NIF bsVersion " + std::to_string(h.bsVersion) +
                                    " for user version " + std::to_string(h.userVersion));
         }
@@ -4666,7 +4671,11 @@ bool NifReader::ParseSseSkeleton(const uint8_t *data, size_t size, std::vector<N
         NifBone bone;
         bone.name = node.name;
         bone.parentIndex = cur.parent;
-        bone.translation = GameToEnginePoint(node.translation[0], node.translation[1], node.translation[2]);
+        // Starfield CE2 skeleton.nif (bsVersion >= 173) is already in Z-up metres -> engine Y-up metres
+        // (do NOT apply the legacy 0.01f cm->m factor).
+        bone.translation = (h.bsVersion >= kNifBsVersionStarfield)
+                               ? Vec3{node.translation[0], node.translation[2], -node.translation[1]}
+                               : GameToEnginePoint(node.translation[0], node.translation[1], node.translation[2]);
         bone.rotation = EngineQuatFromGame(GameQuatFromMatrix(node.rotation));
         bone.scale = node.scale;
         const int32_t boneIndex = static_cast<int32_t>(out.size());

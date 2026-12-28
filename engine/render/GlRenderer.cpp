@@ -2241,10 +2241,56 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
         range.indexCount = std::min<unsigned int>(
             srcRange.indexCount, static_cast<unsigned int>(indices.size() - srcRange.firstIndex));
         range.texture = mImpl->ResolveTexture(srcRange.diffuseTexture, dataDir, bsaArchives, ba2Archives);
-        range.alphaTest = srcRange.alphaTest;
-        range.alphaCutoff = srcRange.alphaCutoff;
         if (range.texture != 0)
             ++mImpl->textureRefs[range.texture];
+        std::string normalPath = srcRange.normalTexture;
+        const bool normalIsGuessed = normalPath.empty() && !srcRange.diffuseTexture.empty();
+        if (normalIsGuessed) {
+            const size_t dot = srcRange.diffuseTexture.find_last_of('.');
+            if (dot != std::string::npos) {
+                const std::string stem = srcRange.diffuseTexture.substr(0, dot);
+                std::string lowerStem = stem;
+                for (char &ch : lowerStem)
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (lowerStem.size() >= 6 && lowerStem.substr(lowerStem.size() - 6) == "_color")
+                    normalPath = stem.substr(0, stem.size() - 6) + "_normal.dds";
+                else if (lowerStem.size() < 2 || lowerStem.substr(lowerStem.size() - 2) != "_n")
+                    normalPath = stem + "_n.dds";
+            }
+        }
+        range.normalTexture = normalPath.empty()
+                                  ? 0u
+                                  : mImpl->ResolveTexture(normalPath, dataDir, bsaArchives, ba2Archives, !normalIsGuessed);
+        if (range.normalTexture != 0)
+            ++mImpl->textureRefs[range.normalTexture];
+        range.roughnessTexture = srcRange.roughnessTexture.empty()
+                                     ? 0u
+                                     : mImpl->ResolveTexture(srcRange.roughnessTexture, dataDir, bsaArchives, ba2Archives);
+        if (range.roughnessTexture != 0)
+            ++mImpl->textureRefs[range.roughnessTexture];
+        range.metalnessTexture = srcRange.metalnessTexture.empty()
+                                     ? 0u
+                                     : mImpl->ResolveTexture(srcRange.metalnessTexture, dataDir, bsaArchives, ba2Archives);
+        if (range.metalnessTexture != 0)
+            ++mImpl->textureRefs[range.metalnessTexture];
+        range.aoTexture = srcRange.aoTexture.empty()
+                              ? 0u
+                              : mImpl->ResolveTexture(srcRange.aoTexture, dataDir, bsaArchives, ba2Archives);
+        if (range.aoTexture != 0)
+            ++mImpl->textureRefs[range.aoTexture];
+        range.emissiveTexture = srcRange.emissiveTexture.empty()
+                                    ? 0u
+                                    : mImpl->ResolveTexture(srcRange.emissiveTexture, dataDir, bsaArchives, ba2Archives);
+        if (range.emissiveTexture != 0)
+            ++mImpl->textureRefs[range.emissiveTexture];
+        range.opacityTexture = srcRange.opacityTexture.empty()
+                                   ? 0u
+                                   : mImpl->ResolveTexture(srcRange.opacityTexture, dataDir, bsaArchives, ba2Archives);
+        if (range.opacityTexture != 0)
+            ++mImpl->textureRefs[range.opacityTexture];
+        range.alphaTest = srcRange.alphaTest;
+        range.alphaCutoff = srcRange.alphaCutoff;
+        range.alphaBlend = srcRange.alphaBlend;
         out.ranges.push_back(range);
     }
     if (out.ranges.empty()) {

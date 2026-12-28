@@ -607,6 +607,13 @@ namespace {
                 range.firstIndex = shape.firstIndex;
                 range.indexCount = shape.indexCount;
                 range.diffuseTexture = shape.diffuseTexture;
+                range.normalTexture = shape.normalTexture;
+                range.roughnessTexture = shape.roughnessTexture;
+                range.metalnessTexture = shape.metalnessTexture;
+                range.aoTexture = shape.aoTexture;
+                range.emissiveTexture = shape.emissiveTexture;
+                range.opacityTexture = shape.opacityTexture;
+                range.alphaBlend = shape.alphaBlend;
                 range.alphaTest = shape.alphaTest;
                 range.alphaCutoff = shape.alphaThreshold;
                 ranges.push_back(std::move(range));
