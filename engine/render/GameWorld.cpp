@@ -441,6 +441,15 @@ bool LoadBsaArchives(GameWorld &world)
         if (reader.LoadFile(path.u8string(), nullptr))
             world.ba2Archives.push_back(std::move(reader));
     }
+    if (!world.starfieldCdb.Loaded()) {
+        for (const Ba2Reader &archive : world.ba2Archives) {
+            std::vector<uint8_t> cdbBytes;
+            if (archive.Extract("materials/materialsbeta.cdb", cdbBytes, nullptr)) {
+                world.starfieldCdb.Load(cdbBytes.data(), cdbBytes.size(), nullptr);
+                break;
+            }
+        }
+    }
     return true;
 }
 
@@ -1852,18 +1861,22 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
         if (!shape.materialPath.empty()) {
             std::vector<uint8_t> matBytes;
             std::string matSource;
+            MaterialInfo matInfo;
+            bool resolvedMat = false;
             if (TryLoadAssetBytes(shape.materialPath, "materials", dataDir, world, matBytes, matSource)) {
-                MaterialInfo matInfo;
-                if (ParseMaterial(shape.materialPath, matBytes.data(), matBytes.size(), matInfo, nullptr)) {
-                    if (shape.diffuseTexture.empty() && !matInfo.diffuseTexture.empty())
-                        shape.diffuseTexture = matInfo.diffuseTexture;
-                    if (shape.normalTexture.empty() && !matInfo.normalTexture.empty())
-                        shape.normalTexture = matInfo.normalTexture;
-                    if (matInfo.alphaTest) {
-                        shape.alphaTest = true;
-                        if (matInfo.alphaRef > 0.0f)
-                            shape.alphaThreshold = matInfo.alphaRef;
-                    }
+                resolvedMat = ParseMaterial(shape.materialPath, matBytes.data(), matBytes.size(), matInfo, nullptr);
+            } else if (world.starfieldCdb.Loaded()) {
+                resolvedMat = world.starfieldCdb.Resolve(shape.materialPath, matInfo);
+            }
+            if (resolvedMat) {
+                if (shape.diffuseTexture.empty() && !matInfo.diffuseTexture.empty())
+                    shape.diffuseTexture = matInfo.diffuseTexture;
+                if (shape.normalTexture.empty() && !matInfo.normalTexture.empty())
+                    shape.normalTexture = matInfo.normalTexture;
+                if (matInfo.alphaTest) {
+                    shape.alphaTest = true;
+                    if (matInfo.alphaRef > 0.0f)
+                        shape.alphaThreshold = matInfo.alphaRef;
                 }
             }
         }

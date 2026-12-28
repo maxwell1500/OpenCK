@@ -635,4 +635,232 @@ bool ParseMaterial(const std::string &path, const uint8_t *data, size_t size, Ma
     return Fail(error, "unrecognized material format for '" + path + "'");
 }
 
+namespace {
+
+uint32_t BethesdaCrc32(const std::string &s)
+{
+    uint32_t crc = 0u;
+    for (unsigned char ch : s) {
+        crc ^= static_cast<uint32_t>(std::tolower(ch));
+        for (int b = 0; b < 8; ++b)
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+    }
+    return crc;
+}
+
+uint32_t CdbU32(const uint8_t *p)
+{
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+uint16_t CdbU16(const uint8_t *p)
+{
+    return static_cast<uint16_t>(uint32_t(p[0]) | (uint32_t(p[1]) << 8));
+}
+
+std::string NormalizeCdbDdsPath(const std::string &raw)
+{
+    std::string s = raw;
+    for (char &ch : s) {
+        if (ch == '\\')
+            ch = '/';
+    }
+    std::string lower = LowerAscii(s);
+    if (lower.rfind("data/", 0) == 0)
+        s = s.substr(5);
+    return s;
+}
+
+std::string FindDdsInChunk(const uint8_t *ptr, size_t sz)
+{
+    if (ptr == nullptr || sz < 14)
+        return {};
+    for (size_t i = 0; i + 9 <= sz; ++i) {
+        const char c0 = static_cast<char>(std::tolower(ptr[i]));
+        if (c0 != 't')
+            continue;
+        if (std::tolower(ptr[i + 1]) == 'e' && std::tolower(ptr[i + 2]) == 'x' &&
+            std::tolower(ptr[i + 3]) == 't' && std::tolower(ptr[i + 4]) == 'u' &&
+            std::tolower(ptr[i + 5]) == 'r' && std::tolower(ptr[i + 6]) == 'e' &&
+            std::tolower(ptr[i + 7]) == 's' && (ptr[i + 8] == '\\' || ptr[i + 8] == '/')) {
+            size_t end = i + 9;
+            while (end < sz && ptr[end] != 0 && end - i < 512)
+                ++end;
+            if (end < sz && end - i >= 14) {
+                std::string candidate(reinterpret_cast<const char *>(ptr + i), end - i);
+                if (ExtensionLower(candidate) == ".dds")
+                    return NormalizeCdbDdsPath(candidate);
+            }
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+void StarfieldCdb::Clear()
+{
+    mLoaded = false;
+    mObjects.clear();
+    mChildren.clear();
+    mOidTextures.clear();
+}
+
+bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
+{
+    Clear();
+    if (data == nullptr || size < 24 || std::memcmp(data, "BETH", 4) != 0)
+        return Fail(error, "not a Starfield BETH compiled material database");
+
+    size_t objOff = 0, objCnt = 0;
+    size_t compOff = 0, compCnt = 0;
+    size_t edgeOff = 0, edgeCnt = 0;
+    size_t firstDiffOff = 0;
+
+    size_t pos = 16;
+    while (pos + 8 <= size) {
+        const uint8_t *hdr = data + pos;
+        const uint32_t sz = CdbU32(hdr + 4);
+        if (pos + 8 + sz > size)
+            break;
+        if (std::memcmp(hdr, "LIST", 4) == 0 && sz > 100000u) {
+            const uint32_t cnt = CdbU32(hdr + 8 + 4);
+            const size_t payload = sz - 8;
+            if (cnt > 0 && payload == size_t(cnt) * 33u && objOff == 0) {
+                objOff = pos + 16;
+                objCnt = cnt;
+            } else if (cnt > 0 && payload == size_t(cnt) * 8u && compOff == 0) {
+                compOff = pos + 16;
+                compCnt = cnt;
+            } else if (cnt > 0 && payload == size_t(cnt) * 12u && edgeOff == 0) {
+                edgeOff = pos + 16;
+                edgeCnt = cnt;
+            }
+        } else if (firstDiffOff == 0 && std::memcmp(hdr, "DIFF", 4) == 0 && pos > 1000000u) {
+            firstDiffOff = pos;
+        }
+        pos += 8 + sz;
+    }
+
+    if (objOff == 0 || compOff == 0 || edgeOff == 0 || firstDiffOff == 0)
+        return Fail(error, "Starfield CDB missing Objects/Components/Edges/DIFF sections");
+
+    mObjects.reserve(objCnt);
+    for (size_t i = 0; i < objCnt; ++i) {
+        const uint8_t *e = data + objOff + i * 33u;
+        const uint32_t fileHash = CdbU32(e);
+        const uint32_t dirHash = CdbU32(e + 8);
+        const uint32_t ownId = CdbU32(e + 12);
+        const uint32_t parentId = CdbU32(e + 16);
+        const uint64_t key = (uint64_t(dirHash) << 32) | uint64_t(fileHash);
+        mObjects.emplace(key, ObjEntry{ownId, parentId});
+    }
+
+    mChildren.reserve(edgeCnt / 2 + 1);
+    for (size_t i = 0; i < edgeCnt; ++i) {
+        const uint8_t *e = data + edgeOff + i * 12u;
+        const uint32_t child = CdbU32(e);
+        const uint32_t parent = CdbU32(e + 4);
+        mChildren[parent].push_back(child);
+    }
+
+    size_t compIdx = 0;
+    pos = firstDiffOff;
+    while (pos + 8 <= size && compIdx < compCnt) {
+        const uint8_t *hdr = data + pos;
+        const uint32_t sz = CdbU32(hdr + 4);
+        if (pos + 8 + sz > size)
+            break;
+        const bool isDiff = std::memcmp(hdr, "DIFF", 4) == 0;
+        const bool isObjt = std::memcmp(hdr, "OBJT", 4) == 0;
+        if (isDiff || isObjt) {
+            if (isDiff && sz >= 18) {
+                const uint32_t oid = CdbU32(data + compOff + compIdx * 8u);
+                std::string dds = FindDdsInChunk(hdr + 8, sz);
+                if (!dds.empty()) {
+                    const std::string lowerDds = LowerAscii(dds);
+                    if (lowerDds.find("_color.dds") != std::string::npos) {
+                        OidTextures &slot = mOidTextures[oid];
+                        if (slot.colorDds.empty())
+                            slot.colorDds = std::move(dds);
+                    } else if (lowerDds.find("_normal.dds") != std::string::npos) {
+                        OidTextures &slot = mOidTextures[oid];
+                        if (slot.normalDds.empty())
+                            slot.normalDds = std::move(dds);
+                    }
+                }
+            }
+            ++compIdx;
+        }
+        pos += 8 + sz;
+    }
+
+    mLoaded = true;
+    return true;
+}
+
+bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
+{
+    out = MaterialInfo{};
+    if (!mLoaded || matPath.empty())
+        return false;
+
+    std::string norm = matPath;
+    for (char &ch : norm) {
+        if (ch == '/')
+            ch = '\\';
+        else
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (norm.rfind("data\\", 0) == 0)
+        norm = norm.substr(5);
+    const size_t slash = norm.rfind('\\');
+    if (slash == std::string::npos)
+        return false;
+    const std::string dir = norm.substr(0, slash);
+    std::string stem = norm.substr(slash + 1);
+    if (stem.size() > 4 && stem.substr(stem.size() - 4) == ".mat")
+        stem.resize(stem.size() - 4);
+
+    const uint64_t key = (uint64_t(BethesdaCrc32(dir)) << 32) | uint64_t(BethesdaCrc32(stem));
+    const auto it = mObjects.find(key);
+    if (it == mObjects.end())
+        return false;
+
+    auto bfs = [&](uint32_t startId) {
+        if (startId == 0)
+            return;
+        std::vector<uint32_t> queue;
+        std::unordered_map<uint32_t, bool> seen;
+        queue.push_back(startId);
+        seen[startId] = true;
+        for (size_t qi = 0; qi < queue.size() && qi < 512u; ++qi) {
+            const uint32_t cur = queue[qi];
+            const auto texIt = mOidTextures.find(cur);
+            if (texIt != mOidTextures.end()) {
+                if (out.diffuseTexture.empty() && !texIt->second.colorDds.empty())
+                    out.diffuseTexture = texIt->second.colorDds;
+                if (out.normalTexture.empty() && !texIt->second.normalDds.empty())
+                    out.normalTexture = texIt->second.normalDds;
+                if (!out.diffuseTexture.empty() && !out.normalTexture.empty())
+                    return;
+            }
+            const auto chIt = mChildren.find(cur);
+            if (chIt != mChildren.end()) {
+                for (uint32_t ch : chIt->second) {
+                    if (seen.find(ch) == seen.end()) {
+                        seen[ch] = true;
+                        queue.push_back(ch);
+                    }
+                }
+            }
+        }
+    };
+
+    bfs(it->second.ownId);
+    if (out.diffuseTexture.empty())
+        bfs(it->second.parentId);
+    return !out.diffuseTexture.empty() || !out.normalTexture.empty();
+}
+
 } // namespace openck

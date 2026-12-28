@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace openck {
 
@@ -17,6 +19,32 @@ struct MaterialInfo {
     float alphaRef = 0.0f;
     bool twoSided = false;
     bool isGlow = false;
+};
+
+// Lightweight zero-Qt index for Starfield's compiled material database (materialsbeta.cdb).
+// Maps BSResource::ID (dirHash, fileHash) -> diffuse/normal DDS paths without retaining the
+// raw 100+ MB CDB blob in memory.
+class StarfieldCdb {
+public:
+    bool Load(const uint8_t *data, size_t size, std::string *error = nullptr);
+    bool Resolve(const std::string &matPath, MaterialInfo &out) const;
+    bool Loaded() const { return mLoaded; }
+    size_t MaterialCount() const { return mObjects.size(); }
+    void Clear();
+
+private:
+    struct ObjEntry {
+        uint32_t ownId = 0;
+        uint32_t parentId = 0;
+    };
+    struct OidTextures {
+        std::string colorDds;
+        std::string normalDds;
+    };
+    bool mLoaded = false;
+    std::unordered_map<uint64_t, ObjEntry> mObjects;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> mChildren;
+    std::unordered_map<uint32_t, OidTextures> mOidTextures;
 };
 
 // Parses a Fallout 4 binary BGSM (magic 0x4D534742) material buffer.
