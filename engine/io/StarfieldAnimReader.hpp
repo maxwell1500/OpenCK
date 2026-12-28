@@ -31,11 +31,24 @@ struct StarfieldAgxInfo {
     std::vector<StarfieldAgxNode> nodes;
 };
 
+struct StarfieldRigBone {
+    std::string name;
+    int32_t parentIndex = -1;
+    int32_t driverBone = -1;
+    int32_t mirrorIndex = -1;
+    float localQuat[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // (x, y, z, w)
+    float worldQuat[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // (x, y, z, w)
+    Vec3 localPos{};                                // game Z-up metres
+};
+
 struct StarfieldRigInfo {
     uint32_t version = 0;
     uint32_t fileSize = 0;
     uint64_t boneOffset = 0;
     uint64_t stringTableOffset = 0;
+    uint16_t totalBones = 0;
+    uint16_t animatedBones = 0;
+    std::vector<StarfieldRigBone> bones;
     std::vector<std::string> boneNames;
 };
 

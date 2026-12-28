@@ -126,6 +126,63 @@ bool ParseStarfieldRig(const uint8_t *data, size_t size, StarfieldRigInfo &out, 
     if (out.stringTableOffset >= size)
         return Fail(error, "Starfield .rig stringTableOffset out of range");
 
+    // Starfield .rig v5 header: totalBones (u16 @0x38), animatedBones (u16 @0x3A).
+    // Each bone record at boneOffset is 96 bytes:
+    //   0x00..0x0F  localQuat (w, x, y, z)
+    //   0x10..0x1F  worldQuat (w, x, y, z)
+    //   0x20..0x2B  localPos  (x, y, z) metres
+    //   0x2C..0x2F  twistFlag (-1 animated, 1 twist/helper)
+    //   0x30..0x37  uint64 nameOffset (absolute file offset)
+    //   0x38..0x3B  int32 parentIndex
+    //   0x40..0x43  int32 driverBone
+    //   0x48..0x4B  int32 mirrorIndex
+    if (out.version == 5u && size >= 60u && out.boneOffset >= 60u &&
+        out.stringTableOffset > out.boneOffset) {
+        const uint16_t totalBones = LeU16(data + 56u);
+        const uint16_t animatedBones = LeU16(data + 58u);
+        const size_t tableBytes = static_cast<size_t>(out.stringTableOffset - out.boneOffset);
+        if (totalBones > 0u && totalBones <= 1024u && tableBytes == static_cast<size_t>(totalBones) * 96u) {
+            out.totalBones = totalBones;
+            out.animatedBones = animatedBones;
+            out.bones.reserve(totalBones);
+            out.boneNames.reserve(totalBones);
+            for (uint16_t b = 0; b < totalBones; ++b) {
+                const uint8_t *rec = data + static_cast<size_t>(out.boneOffset) + static_cast<size_t>(b) * 96u;
+                StarfieldRigBone bone;
+                // File stores (w, x, y, z); normalize to engine (x, y, z, w).
+                bone.localQuat[3] = LeF32(rec + 0u);
+                bone.localQuat[0] = LeF32(rec + 4u);
+                bone.localQuat[1] = LeF32(rec + 8u);
+                bone.localQuat[2] = LeF32(rec + 12u);
+                bone.worldQuat[3] = LeF32(rec + 16u);
+                bone.worldQuat[0] = LeF32(rec + 20u);
+                bone.worldQuat[1] = LeF32(rec + 24u);
+                bone.worldQuat[2] = LeF32(rec + 28u);
+                bone.localPos = {LeF32(rec + 32u), LeF32(rec + 36u), LeF32(rec + 40u)};
+                const uint64_t nameOff = LeU64(rec + 48u);
+                int32_t parentIdx = 0;
+                int32_t driverIdx = -1;
+                int32_t mirrorIdx = -1;
+                std::memcpy(&parentIdx, rec + 56u, sizeof(parentIdx));
+                std::memcpy(&driverIdx, rec + 64u, sizeof(driverIdx));
+                std::memcpy(&mirrorIdx, rec + 72u, sizeof(mirrorIdx));
+                bone.parentIndex = parentIdx;
+                bone.driverBone = driverIdx;
+                bone.mirrorIndex = mirrorIdx;
+                if (nameOff < size) {
+                    size_t end = static_cast<size_t>(nameOff);
+                    while (end < size && data[end] != 0)
+                        ++end;
+                    bone.name.assign(reinterpret_cast<const char *>(data + nameOff),
+                                     end - static_cast<size_t>(nameOff));
+                }
+                out.boneNames.push_back(bone.name);
+                out.bones.push_back(std::move(bone));
+            }
+            return !out.bones.empty();
+        }
+    }
+
     size_t p = static_cast<size_t>(out.stringTableOffset);
     while (p < size && out.boneNames.size() < 1024u) {
         size_t end = p;
