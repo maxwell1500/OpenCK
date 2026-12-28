@@ -1830,7 +1830,10 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
             return id;
         };
 
-        if (model.nif.hasCollision) {
+        // On Starfield, hknp/bhkPhysicsSystem payloads often yield coarse or partial hulls;
+        // use exact 1:1 visual triangle-mesh collision for static fixtures so floors, ramps,
+        // and walkways match rendered geometry cleanly.
+        if (model.nif.hasCollision && (pickup || world.esm.format != EsmPlugin::Starfield)) {
             BhkBodyDesc body = model.nif.collision;
             if (pickup)
                 body.dynamic = true; // loose pickups are simulated even if their NIF authors a fixed box
