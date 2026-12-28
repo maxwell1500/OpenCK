@@ -69,7 +69,15 @@ struct NifShape {
     std::string name;
     std::string diffuseTexture;
     std::string normalTexture; // BSShaderTextureSet slot 1 (BC5 _n.dds), optional
+    std::string roughnessTexture; // optional PBR roughness map (Starfield _rough.dds)
+    std::string metalnessTexture; // optional PBR metalness map (Starfield _metal.dds)
+    std::string emissiveTexture;  // optional PBR emissive map (Starfield _emissive.dds)
+    std::string opacityTexture;   // optional opacity map (Starfield _opacity.dds)
     std::string materialPath; // FO4 BSLightingShaderProperty root material (.bgsm/.bgem), recorded only
+    bool hasLocalTransform = false; // Starfield BSGeometry deferred world transform (applied on .mesh load)
+    Vec3 localTranslation{};
+    Quat localRotation{};
+    float localScale = 1.0f;
     uint32_t firstIndex = 0;
     uint32_t indexCount = 0;
     uint32_t firstVertex = 0;
@@ -82,6 +90,7 @@ struct NifShape {
     float alphaThreshold = 0.33f; // normalized NiAlphaProperty threshold
     std::vector<NifShapePart> dismemberParts; // SSE skinned partition ranges
     bool alphaBlend = false; // terrain ATXT overlays blend with vertex alpha over the opaque base
+    bool isLod = false; // NiAVObject 0x08000000 LOD-only sub-shape; skip when detail shapes exist
 };
 
 struct NifSkinBone {

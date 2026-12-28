@@ -15,6 +15,10 @@ struct MaterialInfo {
     std::string normalTexture;
     std::string specularTexture;
     std::string roughnessTexture;
+    std::string metalnessTexture;
+    std::string emissiveTexture;
+    std::string opacityTexture;
+    std::string aoTexture;
     bool alphaTest = false;
     float alphaRef = 0.0f;
     bool twoSided = false;
@@ -40,6 +44,11 @@ private:
     struct OidTextures {
         std::string colorDds;
         std::string normalDds;
+        std::string roughDds;
+        std::string metalDds;
+        std::string emissiveDds;
+        std::string opacityDds;
+        std::string aoDds;
     };
     bool mLoaded = false;
     std::unordered_map<uint64_t, ObjEntry> mObjects;

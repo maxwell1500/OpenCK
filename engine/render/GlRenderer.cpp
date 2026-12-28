@@ -327,6 +327,10 @@ uniform int uHasDiffuse;
 uniform sampler2D uNormalMap;
 uniform int uHasNormalMap;
 uniform int uNormalMapSigned;
+uniform sampler2D uRoughnessMap;
+uniform int uHasRoughnessMap;
+uniform sampler2D uEmissiveMap;
+uniform int uHasEmissiveMap;
 uniform int uAlphaTest;
 uniform float uAlphaCutoff;
 uniform sampler2D uShadowMap0;
@@ -450,13 +454,19 @@ void main() {
     float shadowFill = mix(0.25, 1.0, shadow);
     vec3 light = uAmbient * hemi * 1.45 + uSunColor * ndl * shadowFill;
     vec3 color = albedoLin * light;
-    if (uHasNormalMap != 0 && ndl > 0.0) {
+    if ((uHasNormalMap != 0 || uHasRoughnessMap != 0) && ndl > 0.0) {
         vec3 toCam = uCameraPos - vWorldPos;
         float vLen = length(toCam);
         vec3 V = vLen > 1e-5 ? (toCam / vLen) : vec3(0.0, 0.0, 1.0);
         vec3 H = normalize(L + V);
-        float spec = pow(max(dot(N, H), 0.0), 28.0) * 0.16 * shadow;
+        float rough = uHasRoughnessMap != 0 ? clamp(texture(uRoughnessMap, vUV).r, 0.05, 1.0) : 0.65;
+        float shininess = mix(96.0, 8.0, rough);
+        float specStrength = mix(0.35, 0.05, rough);
+        float spec = pow(max(dot(N, H), 0.0), shininess) * specStrength * shadow;
         color += uSunColor * spec;
+    }
+    if (uHasEmissiveMap != 0) {
+        color += toLinear(texture(uEmissiveMap, vUV).rgb) * 1.25;
     }
     for (int i = 0; i < 8; ++i) {
         if (i >= uPointLightCount) break;
@@ -826,7 +836,9 @@ struct GlRenderer::Impl {
     size_t lightCacheSize = 0;
 
     int uLitModel = -1, uLitViewProj = -1, uLitCameraPos = -1, uLitSunDir = -1, uLitSunColor = -1, uLitAmbient = -1;
-    int uLitFogColor = -1, uLitFogStart = -1, uLitFogEnd = -1, uLitDiffuse = -1, uLitHasDiffuse = -1, uLitNormalMap = -1, uLitHasNormalMap = -1, uLitNormalMapSigned = -1, uLitAlphaTest = -1,
+    int uLitFogColor = -1, uLitFogStart = -1, uLitFogEnd = -1, uLitDiffuse = -1, uLitHasDiffuse = -1, uLitNormalMap = -1, uLitHasNormalMap = -1, uLitNormalMapSigned = -1;
+    int uLitRoughnessMap = -1, uLitHasRoughnessMap = -1, uLitEmissiveMap = -1, uLitHasEmissiveMap = -1;
+    int uLitAlphaTest = -1,
         uLitAlphaCutoff = -1;
     int uLitBones = -1, uLitSkinned = -1;
     int uLitLightViewProj = -1, uLitShadowMap0 = -1, uLitShadowMap1 = -1, uLitShadowEnabled = -1;
@@ -1324,7 +1336,8 @@ struct GlRenderer::Impl {
             }
         }
         if (!loaded) {
-            std::fprintf(stderr, "openck_engine: texture skipped: %s\n", error.c_str());
+            std::fprintf(stderr, "openck_engine: texture skipped: %s\n",
+                         error.empty() ? (texturePath + " (not found)").c_str() : error.c_str());
             textureCache[key] = 0;
             textureBytes[key] = 0;
             textureLastUse[key] = ++textureClock;
@@ -1491,6 +1504,10 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitNormalMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uNormalMap");
     mImpl->uLitHasNormalMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasNormalMap");
     mImpl->uLitNormalMapSigned = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uNormalMapSigned");
+    mImpl->uLitRoughnessMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uRoughnessMap");
+    mImpl->uLitHasRoughnessMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasRoughnessMap");
+    mImpl->uLitEmissiveMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uEmissiveMap");
+    mImpl->uLitHasEmissiveMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasEmissiveMap");
     mImpl->uLitAlphaTest = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaTest");
     mImpl->uLitAlphaCutoff = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaCutoff");
     mImpl->uLitBones = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBonePalette[0]");
@@ -1706,6 +1723,16 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
             normalPath.empty() ? 0u : mImpl->ResolveTexture(normalPath, dataDir, bsaArchives, ba2Archives);
         if (range.normalTexture != 0)
             ++mImpl->textureRefs[range.normalTexture];
+        range.roughnessTexture = shape.roughnessTexture.empty()
+                                     ? 0u
+                                     : mImpl->ResolveTexture(shape.roughnessTexture, dataDir, bsaArchives, ba2Archives);
+        if (range.roughnessTexture != 0)
+            ++mImpl->textureRefs[range.roughnessTexture];
+        range.emissiveTexture = shape.emissiveTexture.empty()
+                                    ? 0u
+                                    : mImpl->ResolveTexture(shape.emissiveTexture, dataDir, bsaArchives, ba2Archives);
+        if (range.emissiveTexture != 0)
+            ++mImpl->textureRefs[range.emissiveTexture];
         range.alphaTest = shape.name.rfind("terrain_", 0) == 0 ? false : shape.alphaTest;
         range.alphaCutoff = shape.alphaThreshold;
         range.alphaBlend = shape.alphaBlend;
@@ -1849,7 +1876,7 @@ void GlRenderer::DestroyMesh(RenderMesh &mesh)
 {
     if (mImpl && mImpl->initialized) {
         for (const RenderMesh::Range &range : mesh.ranges) {
-            for (unsigned int tex : {range.texture, range.normalTexture}) {
+            for (unsigned int tex : {range.texture, range.normalTexture, range.roughnessTexture, range.emissiveTexture}) {
                 if (tex == 0)
                     continue;
                 const auto it = mImpl->textureRefs.find(tex);
@@ -2260,6 +2287,26 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                 mImpl->gl.glUniform1i(mImpl->uLitHasNormalMap, 0);
                 mImpl->gl.glUniform1i(mImpl->uLitNormalMap, 2);
                 mImpl->gl.glUniform1i(mImpl->uLitNormalMapSigned, 0);
+            }
+            mImpl->gl.glActiveTexture(GL_TEXTURE3);
+            if (range.roughnessTexture != 0) {
+                glBindTexture(GL_TEXTURE_2D, range.roughnessTexture);
+                mImpl->gl.glUniform1i(mImpl->uLitHasRoughnessMap, 1);
+                mImpl->gl.glUniform1i(mImpl->uLitRoughnessMap, 3);
+            } else {
+                glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
+                mImpl->gl.glUniform1i(mImpl->uLitHasRoughnessMap, 0);
+                mImpl->gl.glUniform1i(mImpl->uLitRoughnessMap, 3);
+            }
+            mImpl->gl.glActiveTexture(GL_TEXTURE4);
+            if (range.emissiveTexture != 0) {
+                glBindTexture(GL_TEXTURE_2D, range.emissiveTexture);
+                mImpl->gl.glUniform1i(mImpl->uLitHasEmissiveMap, 1);
+                mImpl->gl.glUniform1i(mImpl->uLitEmissiveMap, 4);
+            } else {
+                glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
+                mImpl->gl.glUniform1i(mImpl->uLitHasEmissiveMap, 0);
+                mImpl->gl.glUniform1i(mImpl->uLitEmissiveMap, 4);
             }
             mImpl->gl.glActiveTexture(GL_TEXTURE0);
             glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,

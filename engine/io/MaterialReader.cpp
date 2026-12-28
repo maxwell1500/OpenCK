@@ -787,6 +787,26 @@ bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
                         OidTextures &slot = mOidTextures[oid];
                         if (slot.normalDds.empty())
                             slot.normalDds = std::move(dds);
+                    } else if (lowerDds.find("_rough.dds") != std::string::npos) {
+                        OidTextures &slot = mOidTextures[oid];
+                        if (slot.roughDds.empty())
+                            slot.roughDds = std::move(dds);
+                    } else if (lowerDds.find("_metal.dds") != std::string::npos) {
+                        OidTextures &slot = mOidTextures[oid];
+                        if (slot.metalDds.empty())
+                            slot.metalDds = std::move(dds);
+                    } else if (lowerDds.find("_emissive.dds") != std::string::npos) {
+                        OidTextures &slot = mOidTextures[oid];
+                        if (slot.emissiveDds.empty())
+                            slot.emissiveDds = std::move(dds);
+                    } else if (lowerDds.find("_opacity.dds") != std::string::npos) {
+                        OidTextures &slot = mOidTextures[oid];
+                        if (slot.opacityDds.empty())
+                            slot.opacityDds = std::move(dds);
+                    } else if (lowerDds.find("_ao.dds") != std::string::npos) {
+                        OidTextures &slot = mOidTextures[oid];
+                        if (slot.aoDds.empty())
+                            slot.aoDds = std::move(dds);
                     }
                 }
             }
@@ -842,7 +862,18 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
                     out.diffuseTexture = texIt->second.colorDds;
                 if (out.normalTexture.empty() && !texIt->second.normalDds.empty())
                     out.normalTexture = texIt->second.normalDds;
-                if (!out.diffuseTexture.empty() && !out.normalTexture.empty())
+                if (out.roughnessTexture.empty() && !texIt->second.roughDds.empty())
+                    out.roughnessTexture = texIt->second.roughDds;
+                if (out.metalnessTexture.empty() && !texIt->second.metalDds.empty())
+                    out.metalnessTexture = texIt->second.metalDds;
+                if (out.emissiveTexture.empty() && !texIt->second.emissiveDds.empty())
+                    out.emissiveTexture = texIt->second.emissiveDds;
+                if (out.opacityTexture.empty() && !texIt->second.opacityDds.empty())
+                    out.opacityTexture = texIt->second.opacityDds;
+                if (out.aoTexture.empty() && !texIt->second.aoDds.empty())
+                    out.aoTexture = texIt->second.aoDds;
+                if (!out.diffuseTexture.empty() && !out.normalTexture.empty() &&
+                    !out.roughnessTexture.empty())
                     return;
             }
             const auto chIt = mChildren.find(cur);

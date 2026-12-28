@@ -2742,12 +2742,20 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
                 error.clear();
         }
         if (!meshPath.empty()) {
+            const Xform world = MulXform(parent, LocalXform(shape));
+            const float flatM[9] = {world.m[0][0], world.m[0][1], world.m[0][2],
+                                    world.m[1][0], world.m[1][1], world.m[1][2],
+                                    world.m[2][0], world.m[2][1], world.m[2][2]};
             NifShape ns;
             ns.name = meshPath;
             ns.diffuseTexture = diffuse;
             ns.materialPath = materialPath;
             ns.alphaTest = hasAlpha && (alphaFlags & 0x0200u) != 0 && ((alphaFlags >> 10) & 0x7u) != 0;
             ns.alphaThreshold = float(alphaThreshold) / 255.0f;
+            ns.hasLocalTransform = true;
+            ns.localTranslation = GameToEnginePoint(world.t[0], world.t[1], world.t[2]);
+            ns.localRotation = EngineQuatFromGame(GameQuatFromMatrix(flatM));
+            ns.localScale = world.scale;
             ctx.model.shapes.push_back(std::move(ns));
             ctx.model.shapeCount = static_cast<uint32_t>(ctx.model.shapes.size());
         }

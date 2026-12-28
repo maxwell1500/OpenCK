@@ -1844,8 +1844,31 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                     continue;
                 const uint32_t baseVertex = static_cast<uint32_t>(model.vertices.size());
                 const uint32_t baseIndex = static_cast<uint32_t>(model.indices.size());
-                model.vertices.insert(model.vertices.end(), externalMesh.vertices.begin(),
-                                      externalMesh.vertices.end());
+                model.vertices.reserve(model.vertices.size() + externalMesh.vertices.size());
+                const bool applyXform = shape.hasLocalTransform;
+                const Quat q = shape.localRotation;
+                const Vec3 t = shape.localTranslation;
+                const float sc = shape.localScale;
+                auto rotVec = [&](Vec3 v) -> Vec3 {
+                    const Vec3 u{q.x, q.y, q.z};
+                    const Vec3 uv{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
+                    const Vec3 uuv{u.y * uv.z - u.z * uv.y, u.z * uv.x - u.x * uv.z, u.x * uv.y - u.y * uv.x};
+                    return {v.x + 2.0f * (q.w * uv.x + uuv.x), v.y + 2.0f * (q.w * uv.y + uuv.y),
+                            v.z + 2.0f * (q.w * uv.z + uuv.z)};
+                };
+                for (NifVertex v : externalMesh.vertices) {
+                    if (applyXform) {
+                        const Vec3 p = rotVec({v.px * sc, v.py * sc, v.pz * sc});
+                        v.px = p.x + t.x;
+                        v.py = p.y + t.y;
+                        v.pz = p.z + t.z;
+                        const Vec3 n = rotVec({v.nx, v.ny, v.nz});
+                        v.nx = n.x;
+                        v.ny = n.y;
+                        v.nz = n.z;
+                    }
+                    model.vertices.push_back(v);
+                }
                 model.indices.reserve(model.indices.size() + externalMesh.indices.size());
                 for (uint32_t idx : externalMesh.indices)
                     model.indices.push_back(baseVertex + idx);
@@ -1873,6 +1896,14 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                     shape.diffuseTexture = matInfo.diffuseTexture;
                 if (shape.normalTexture.empty() && !matInfo.normalTexture.empty())
                     shape.normalTexture = matInfo.normalTexture;
+                if (shape.roughnessTexture.empty() && !matInfo.roughnessTexture.empty())
+                    shape.roughnessTexture = matInfo.roughnessTexture;
+                if (shape.metalnessTexture.empty() && !matInfo.metalnessTexture.empty())
+                    shape.metalnessTexture = matInfo.metalnessTexture;
+                if (shape.emissiveTexture.empty() && !matInfo.emissiveTexture.empty())
+                    shape.emissiveTexture = matInfo.emissiveTexture;
+                if (shape.opacityTexture.empty() && !matInfo.opacityTexture.empty())
+                    shape.opacityTexture = matInfo.opacityTexture;
                 if (matInfo.alphaTest) {
                     shape.alphaTest = true;
                     if (matInfo.alphaRef > 0.0f)
