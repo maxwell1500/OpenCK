@@ -2115,6 +2115,16 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                     if (matInfo.alphaRef > 0.0f)
                         shape.alphaThreshold = matInfo.alphaRef;
                 }
+                if (matInfo.hasBaseTint && shape.diffuseTexture.empty()) {
+                    const uint32_t vStart = shape.firstVertex;
+                    const uint32_t vEnd = std::min<uint32_t>(
+                        static_cast<uint32_t>(model.vertices.size()), vStart + shape.vertexCount);
+                    for (uint32_t vi = vStart; vi < vEnd; ++vi) {
+                        model.vertices[vi].r *= matInfo.baseTint[0];
+                        model.vertices[vi].g *= matInfo.baseTint[1];
+                        model.vertices[vi].b *= matInfo.baseTint[2];
+                    }
+                }
             }
         }
     }

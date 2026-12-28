@@ -153,7 +153,7 @@ inline std::vector<std::string> PlanTextureCachePrune(const std::vector<std::str
     return evicted;
 }
 
-inline constexpr uint64_t kDefaultTextureCacheBudgetBytes = 512ull * 1024ull * 1024ull;
+inline constexpr uint64_t kDefaultTextureCacheBudgetBytes = 2048ull * 1024ull * 1024ull;
 
 // OPENCK_TEXTURE_CACHE_MB accepts a positive whole number of MiB (1..65536);
 // empty or malformed values keep the default budget.

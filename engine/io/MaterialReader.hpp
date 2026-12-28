@@ -23,6 +23,8 @@ struct MaterialInfo {
     float alphaRef = 0.0f;
     bool twoSided = false;
     bool isGlow = false;
+    bool hasBaseTint = false;
+    float baseTint[3] = {1.0f, 1.0f, 1.0f};
 };
 
 // Lightweight zero-Qt index for Starfield's compiled material database (materialsbeta.cdb).
