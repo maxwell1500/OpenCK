@@ -160,6 +160,10 @@ struct EsmDialogueInfo {
     uint32_t formId = 0;
     uint32_t speakerFormId = 0; // ANAM
     bool tes5 = false;
+    bool hasTrdt = false;
+    uint32_t emotionType = 0;
+    uint32_t emotionValue = 0;
+    uint8_t responseNumber = 0;
     EsmVmAd vmad;
     std::vector<EsmSkyrimCondition> skyrimConditions;
 };
@@ -654,6 +658,10 @@ struct EsmLandTexture {
     std::string texturePath; // diffuse texture path
     uint32_t formId = 0;     // TES4/TES5 LTEX form id
     uint32_t textureSetFormId = 0; // TES4/TES5 LTEX TNAM -> TXST
+    uint8_t friction = 0;          // TES4/TES5 HNAM[0]
+    uint8_t restitution = 0;       // TES4/TES5 HNAM[1]
+    uint8_t specularExponent = 0;  // TES4/TES5 SNAM[0]
+    std::vector<uint32_t> grassFormIds; // TES4/TES5 GNAM entries
 };
 
 struct EsmLandRef {
@@ -732,6 +740,23 @@ struct EsmNavMeshData {
     std::vector<uint32_t> indices; // triangle list (3 * numTriangles)
 };
 
+struct EsmStringsTable {
+    enum class Type { LString = 0, DLString = 1, ILString = 2 };
+    std::unordered_map<uint32_t, std::string> strings;   // .STRINGS (null-terminated)
+    std::unordered_map<uint32_t, std::string> dlStrings; // .DLSTRINGS (u32 length-prefixed)
+    std::unordered_map<uint32_t, std::string> ilStrings; // .ILSTRINGS (u32 length-prefixed)
+
+    bool empty() const { return strings.empty() && dlStrings.empty() && ilStrings.empty(); }
+    const std::string *Find(uint32_t id, Type type) const
+    {
+        const auto &map = (type == Type::DLString) ? dlStrings
+                         : (type == Type::ILString) ? ilStrings
+                                                    : strings;
+        const auto it = map.find(id);
+        return it == map.end() ? nullptr : &it->second;
+    }
+};
+
 struct EsmPlugin {
     // Tes4Tes5 is kept as the legacy name for the Skyrim SE (formVersion 44)
     // family; every TES4-family game is also recognized distinctly.
@@ -757,6 +782,8 @@ struct EsmPlugin {
     uint16_t formVersion = 0;      // TES4 header record form version (44 = Skyrim SE, 0 = 20-byte Oblivion)
     bool hasFormVersionField = false; // true when records use 24-byte headers
     uint8_t recordHeaderSize = 24;    // 20 for Oblivion, 24 for FO3/FNV/Skyrim LE/SE
+    bool localized = false;           // TES4 header flag 0x80
+    EsmStringsTable stringsTable;     // external .STRINGS/.DLSTRINGS/.ILSTRINGS table
     std::vector<EsmObject> objects;
     std::vector<EsmCell> cells;
     std::vector<EsmWorldspace> worldspaces;
@@ -776,6 +803,7 @@ struct EsmPlugin {
     std::unordered_map<int32_t, size_t> landTextureIndex;
     std::unordered_map<uint32_t, size_t> landTextureFormIndex;
     std::unordered_map<uint32_t, std::string> textureSetPaths; // TES4/TES5 TXST formId -> TX00 diffuse path
+    std::unordered_map<uint32_t, std::array<std::string, 8>> textureSets; // TES4/TES5 TXST formId -> TX00..TX07
     std::vector<EsmBodyPart> bodyParts;
     std::unordered_map<std::string, size_t> bodyPartIndex; // lowercase editor id
     std::unordered_map<std::string, size_t> objectEditorIndex; // lowercase editor id
@@ -837,6 +865,11 @@ public:
     // Merges patch onto base: TES3 by case-insensitive editorId, TES4/TES5 by formId.
     static bool ApplyOverlay(EsmPlugin &base, const EsmPlugin &patch, std::string &error);
     static bool ReadMasterNames(const std::string &path, std::vector<std::string> &out, std::string &error);
+    // Zero-Qt .STRINGS/.DLSTRINGS/.ILSTRINGS binary table parser (lengthPrefixed=false for .STRINGS).
+    static bool ParseStringsBuffer(const uint8_t *data, size_t size, bool lengthPrefixed,
+                                   std::unordered_map<uint32_t, std::string> &out, std::string &error);
+    static bool LoadStringsForPlugin(const std::string &pluginPath, const std::string &language,
+                                     EsmStringsTable &out);
     static bool Parse(const uint8_t *data, size_t size, EsmPlugin &out, std::string &error);
     // Parses one LAND record payload (INTV/DATA/VNML/VHGT/VCLR subrecords).
     static bool ParseLand(const uint8_t *data, size_t size, EsmLandData &out, std::string &error);

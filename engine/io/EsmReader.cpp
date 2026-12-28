@@ -1817,10 +1817,20 @@ struct ParsedSubrecords {
     size_t xsclSize = 0;
     std::string tx00;
     bool hasTx00 = false;
+    std::array<std::string, 8> txSlots{};
+    bool hasAnyTxSlot = false;
     uint32_t tnam = 0;
     bool hasTnam = false;
     std::string bnam;
     bool hasBnam = false;
+    uint8_t ltexFriction = 0;
+    uint8_t ltexRestitution = 0;
+    uint8_t ltexSpecExp = 0;
+    std::vector<uint32_t> ltexGrass;
+    bool hasTrdt = false;
+    uint32_t trdtEmotionType = 0;
+    uint32_t trdtEmotionValue = 0;
+    uint8_t trdtResponseNumber = 0;
     // TES4/TES5 actor/appearance subrecords.
     const uint8_t *acbs = nullptr;
     size_t acbsSize = 0;
@@ -1906,7 +1916,7 @@ struct ParsedSubrecords {
 };
 
 bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::string &recordType, bool localized,
-                     ParsedSubrecords &out, std::string &error)
+                     const EsmStringsTable *strings, ParsedSubrecords &out, std::string &error)
 {
     size_t pos = 0;
     while (pos + 6 <= payloadSize) {
@@ -1933,8 +1943,14 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
         if (std::memcmp(type, "EDID", 4) == 0) {
             out.editorId = ZString(body, size);
         } else if (std::memcmp(type, "FULL", 4) == 0) {
-            if (!(localized && size == 4))
+            if (localized && size == 4) {
+                if (strings != nullptr) {
+                    if (const std::string *resolved = strings->Find(LeU32(body), EsmStringsTable::Type::LString))
+                        out.fullName = *resolved;
+                }
+            } else {
                 out.fullName = ZString(body, size);
+            }
         } else if (std::memcmp(type, "MODL", 4) == 0) {
             // ARMO MODL is a list of ARMA form IDs, not a model path.
             if (recordType != "ARMO" && IsPrintablePathString(body, size))
@@ -1963,15 +1979,27 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
         } else if (std::memcmp(type, "NAM4", 4) == 0) {
             out.nam4 = body;
             out.nam4Size = size;
-        } else if (std::memcmp(type, "TX00", 4) == 0) {
-            out.tx00 = ZString(body, size);
-            out.hasTx00 = true;
+        } else if (std::memcmp(type, "TX0", 3) == 0 && type[3] >= '0' && type[3] <= '7') {
+            const size_t slot = static_cast<size_t>(type[3] - '0');
+            out.txSlots[slot] = ZString(body, size);
+            out.hasAnyTxSlot = true;
+            if (slot == 0) {
+                out.tx00 = out.txSlots[0];
+                out.hasTx00 = true;
+            }
         } else if (std::memcmp(type, "TNAM", 4) == 0 && size >= 4) {
             out.tnam = LeU32(body);
             out.hasTnam = true;
         } else if (recordType == "LTEX" && std::memcmp(type, "BNAM", 4) == 0 && size > 0) {
             out.bnam = ZString(body, size);
             out.hasBnam = !out.bnam.empty();
+        } else if (recordType == "LTEX" && std::memcmp(type, "HNAM", 4) == 0 && size >= 2) {
+            out.ltexFriction = body[0];
+            out.ltexRestitution = body[1];
+        } else if (recordType == "LTEX" && std::memcmp(type, "SNAM", 4) == 0 && size >= 1) {
+            out.ltexSpecExp = body[0];
+        } else if (recordType == "LTEX" && std::memcmp(type, "GNAM", 4) == 0 && size >= 4) {
+            out.ltexGrass.push_back(LeU32(body));
         } else if (std::memcmp(type, "XSCL", 4) == 0) {
             out.xscl = body;
             out.xsclSize = size;
@@ -2140,6 +2168,11 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
         if (recordType == "INFO" && std::memcmp(type, "ANAM", 4) == 0 && size >= 4) {
             out.infoSpeaker = LeU32(body);
             out.hasInfoSpeaker = true;
+        } else if (recordType == "INFO" && std::memcmp(type, "TRDT", 4) == 0 && size >= 13) {
+            out.hasTrdt = true;
+            out.trdtEmotionType = LeU32(body);
+            out.trdtEmotionValue = LeU32(body + 4);
+            out.trdtResponseNumber = body[12];
         }
         if (std::memcmp(type, "CTDA", 4) == 0) {
             out.hasCtda = true;
@@ -2328,13 +2361,15 @@ struct Parser {
         }
 
         ParsedSubrecords sub;
-        if (!ParseSubrecords(recordPayload, recordPayloadSize, type, localized, sub, error)) {
+        if (!ParseSubrecords(recordPayload, recordPayloadSize, type, localized, &out.stringsTable, sub, error)) {
             error = type + ": " + error;
             return false;
         }
         if (isTxst) {
             if (sub.hasTx00)
                 out.textureSetPaths[formId] = sub.tx00;
+            if (sub.hasAnyTxSlot)
+                out.textureSets[formId] = std::move(sub.txSlots);
             return true;
         }
         if (isLtex) {
@@ -2344,6 +2379,10 @@ struct Parser {
             ltex.textureSetFormId = sub.hasTnam ? sub.tnam : 0;
             if (sub.hasBnam)
                 ltex.texturePath = sub.bnam;
+            ltex.friction = sub.ltexFriction;
+            ltex.restitution = sub.ltexRestitution;
+            ltex.specularExponent = sub.ltexSpecExp;
+            ltex.grassFormIds = std::move(sub.ltexGrass);
             out.landTextureFormIndex[formId] = out.landTextures.size();
             out.landTextures.push_back(std::move(ltex));
             return true;
@@ -2482,10 +2521,23 @@ struct Parser {
             EsmDialogueInfo info;
             info.tes5 = true;
             info.formId = formId;
-            if (sub.nam1Data != nullptr && !(localized && sub.nam1Size == 4))
-                info.responseText = ZString(sub.nam1Data, sub.nam1Size);
-            else if (sub.cnam != nullptr && !(localized && sub.cnamSize == 4))
+            if (sub.nam1Data != nullptr) {
+                if (localized && sub.nam1Size == 4) {
+                    if (const std::string *resolved =
+                            out.stringsTable.Find(LeU32(sub.nam1Data), EsmStringsTable::Type::ILString))
+                        info.responseText = *resolved;
+                } else {
+                    info.responseText = ZString(sub.nam1Data, sub.nam1Size);
+                }
+            } else if (sub.cnam != nullptr && !(localized && sub.cnamSize == 4)) {
                 info.responseText = ZString(sub.cnam, sub.cnamSize);
+            }
+            if (sub.hasTrdt) {
+                info.hasTrdt = true;
+                info.emotionType = sub.trdtEmotionType;
+                info.emotionValue = sub.trdtEmotionValue;
+                info.responseNumber = sub.trdtResponseNumber;
+            }
             if (sub.hasInfoSpeaker)
                 info.speakerFormId = sub.infoSpeaker;
             info.skyrimConditions = std::move(sub.ctdaConditions);
@@ -2941,8 +2993,11 @@ bool LoadPluginFile(const std::string &path, EsmPlugin &out, std::string &error,
     out.formVersion = formVersion;
     out.hasFormVersionField = headerSize == kTes4RecordHeaderSize;
     out.recordHeaderSize = static_cast<uint8_t>(headerSize);
+    out.localized = (LeU32(header.data() + 8) & 0x80u) != 0;
+    if (out.localized)
+        EsmReader::LoadStringsForPlugin(path, "en", out.stringsTable);
     {
-        DiskParser parser(path, out, (LeU32(header.data() + 8) & 0x80u) != 0, headerSize);
+        DiskParser parser(path, out, out.localized, headerSize);
         if (!parser.Run(firstGroup, static_cast<uint64_t>(length), error)) {
             error = path + ": " + error;
             return false;
@@ -3095,6 +3150,38 @@ void RebuildOverlayIndices(EsmPlugin &plugin)
             if (refs[ri].formId != 0)
                 plugin.refIndex[refs[ri].formId] = std::make_pair(ci, ri);
         }
+    }
+    plugin.landTextureIndex.clear();
+    plugin.landTextureFormIndex.clear();
+    for (size_t i = 0; i < plugin.landTextures.size(); ++i) {
+        const EsmLandTexture &lt = plugin.landTextures[i];
+        if (lt.formId != 0)
+            plugin.landTextureFormIndex[lt.formId] = i;
+        else
+            plugin.landTextureIndex[lt.index] = i;
+    }
+    plugin.dialogueIndex.clear();
+    plugin.dialogueFormIndex.clear();
+    for (size_t i = 0; i < plugin.dialogues.size(); ++i) {
+        const EsmDialogue &d = plugin.dialogues[i];
+        if (!d.editorId.empty())
+            plugin.dialogueIndex[LowerAscii(d.editorId)] = i;
+        if (d.formId != 0)
+            plugin.dialogueFormIndex[d.formId] = i;
+    }
+    plugin.sceneIndex.clear();
+    plugin.sceneFormIndex.clear();
+    for (size_t i = 0; i < plugin.scenes.size(); ++i) {
+        const EsmScene &s = plugin.scenes[i];
+        if (!s.editorId.empty())
+            plugin.sceneIndex[LowerAscii(s.editorId)] = i;
+        if (s.formId != 0)
+            plugin.sceneFormIndex[s.formId] = i;
+    }
+    plugin.navMeshCellIndex.clear();
+    for (size_t i = 0; i < plugin.navMeshes.size(); ++i) {
+        if (plugin.navMeshes[i].cellFormId != 0)
+            plugin.navMeshCellIndex[plugin.navMeshes[i].cellFormId].push_back(i);
     }
 }
 
@@ -3297,6 +3384,64 @@ bool ApplyOverlayImpl(EsmPlugin &base, const EsmPlugin &patch, std::string &erro
                     refPositions[srcRef.formId] = std::make_pair(destCellIndex, newIndex);
                 ++base.overlayRefsAdded;
             }
+        }
+        for (const auto &tx : patch.textureSetPaths)
+            base.textureSetPaths[tx.first] = tx.second;
+        for (const auto &tx : patch.textureSets)
+            base.textureSets[tx.first] = tx.second;
+        for (const EsmLandTexture &lt : patch.landTextures) {
+            bool replaced = false;
+            if (lt.formId != 0) {
+                const auto it = base.landTextureFormIndex.find(lt.formId);
+                if (it != base.landTextureFormIndex.end() && it->second < base.landTextures.size()) {
+                    base.landTextures[it->second] = lt;
+                    replaced = true;
+                }
+            }
+            if (!replaced) {
+                if (lt.formId != 0)
+                    base.landTextureFormIndex[lt.formId] = base.landTextures.size();
+                base.landTextures.push_back(lt);
+            }
+        }
+        for (const EsmDialogue &dlg : patch.dialogues) {
+            bool replaced = false;
+            if (dlg.formId != 0) {
+                const auto it = base.dialogueFormIndex.find(dlg.formId);
+                if (it != base.dialogueFormIndex.end() && it->second < base.dialogues.size()) {
+                    base.dialogues[it->second] = dlg;
+                    replaced = true;
+                }
+            }
+            if (!replaced) {
+                const size_t idx = base.dialogues.size();
+                if (dlg.formId != 0)
+                    base.dialogueFormIndex[dlg.formId] = idx;
+                if (!dlg.editorId.empty())
+                    base.dialogueIndex[LowerAscii(dlg.editorId)] = idx;
+                base.dialogues.push_back(dlg);
+            }
+        }
+        for (const EsmScene &scn : patch.scenes) {
+            bool replaced = false;
+            if (scn.formId != 0) {
+                const auto it = base.sceneFormIndex.find(scn.formId);
+                if (it != base.sceneFormIndex.end() && it->second < base.scenes.size()) {
+                    base.scenes[it->second] = scn;
+                    replaced = true;
+                }
+            }
+            if (!replaced) {
+                const size_t idx = base.scenes.size();
+                if (scn.formId != 0)
+                    base.sceneFormIndex[scn.formId] = idx;
+                if (!scn.editorId.empty())
+                    base.sceneIndex[LowerAscii(scn.editorId)] = idx;
+                base.scenes.push_back(scn);
+            }
+        }
+        for (const EsmNavMeshRef &nav : patch.navMeshes) {
+            base.navMeshes.push_back(nav);
         }
         RebuildOverlayIndices(base);
     }
@@ -4375,6 +4520,99 @@ bool EsmReader::Parse(const uint8_t *data, size_t size, EsmPlugin &out, std::str
 bool EsmReader::ReadMasterNames(const std::string &path, std::vector<std::string> &out, std::string &error)
 {
     return ReadMasterNamesFromFile(path, out, error);
+}
+
+bool EsmReader::ParseStringsBuffer(const uint8_t *data, size_t size, bool lengthPrefixed,
+                                   std::unordered_map<uint32_t, std::string> &out, std::string &error)
+{
+    out.clear();
+    if (data == nullptr || size < 8)
+        return Fail(error, "truncated strings table header");
+    const uint32_t count = LeU32(data);
+    const uint32_t dataSize = LeU32(data + 4);
+    (void)dataSize;
+    if (count > 5'000'000u)
+        return Fail(error, "strings table entry count out of range");
+    const size_t dirBytes = static_cast<size_t>(count) * 8u;
+    if (8u + dirBytes > size)
+        return Fail(error, "truncated strings table directory");
+    const uint8_t *dataBlock = data + 8u + dirBytes;
+    const size_t dataLen = size - (8u + dirBytes);
+    out.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t id = LeU32(data + 8u + static_cast<size_t>(i) * 8u);
+        const uint32_t offset = LeU32(data + 8u + static_cast<size_t>(i) * 8u + 4u);
+        if (offset >= dataLen)
+            continue;
+        std::string text;
+        if (!lengthPrefixed) {
+            size_t end = offset;
+            while (end < dataLen && dataBlock[end] != 0)
+                ++end;
+            text.assign(reinterpret_cast<const char *>(dataBlock + offset), end - offset);
+        } else {
+            if (static_cast<size_t>(offset) + 4u > dataLen)
+                continue;
+            const uint32_t len = LeU32(dataBlock + offset);
+            const size_t avail = dataLen - (static_cast<size_t>(offset) + 4u);
+            size_t strLen = std::min<size_t>(len, avail);
+            if (strLen > 0 && dataBlock[offset + 4u + strLen - 1u] == 0)
+                --strLen;
+            text.assign(reinterpret_cast<const char *>(dataBlock + offset + 4u), strLen);
+        }
+        out[id] = std::move(text);
+    }
+    return true;
+}
+
+bool EsmReader::LoadStringsForPlugin(const std::string &pluginPath, const std::string &language,
+                                     EsmStringsTable &out)
+{
+    out = EsmStringsTable{};
+    const std::filesystem::path esmPath = std::filesystem::u8path(pluginPath);
+    const std::filesystem::path stringsDir = esmPath.parent_path() / "Strings";
+    const std::string stem = esmPath.stem().u8string();
+    std::error_code ec;
+    if (!std::filesystem::is_directory(stringsDir, ec))
+        return false;
+
+    const std::vector<std::string> langs = {language.empty() ? std::string("en") : language, "en", "english"};
+    struct TableDesc {
+        const char *ext;
+        bool lengthPrefixed;
+        std::unordered_map<uint32_t, std::string> *dest;
+    };
+    const TableDesc tables[3] = {
+        {".strings", false, &out.strings},
+        {".dlstrings", true, &out.dlStrings},
+        {".ilstrings", true, &out.ilStrings},
+    };
+    bool loadedAny = false;
+    for (const TableDesc &desc : tables) {
+        for (const std::string &lang : langs) {
+            const std::string filename = stem + "_" + lang + desc.ext;
+            const std::string found = FindFileInDirectory(stringsDir.generic_u8string(), filename);
+            if (found.empty())
+                continue;
+            std::ifstream f(std::filesystem::u8path(found), std::ios::binary);
+            if (!f)
+                continue;
+            f.seekg(0, std::ios::end);
+            const std::streamoff sz = f.tellg();
+            if (sz < 8)
+                continue;
+            std::vector<uint8_t> buf(static_cast<size_t>(sz));
+            f.seekg(0, std::ios::beg);
+            if (!f.read(reinterpret_cast<char *>(buf.data()), sz))
+                continue;
+            std::string err;
+            if (ParseStringsBuffer(buf.data(), buf.size(), desc.lengthPrefixed, *desc.dest, err)) {
+                loadedAny = true;
+                break;
+            }
+        }
+    }
+    return loadedAny;
 }
 
 bool EsmReader::ApplyOverlay(EsmPlugin &base, const EsmPlugin &patch, std::string &error)
