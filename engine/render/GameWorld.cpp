@@ -1932,6 +1932,18 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                 shape.vertexCount = static_cast<uint32_t>(externalMesh.vertices.size());
                 shape.firstIndex = baseIndex;
                 shape.indexCount = static_cast<uint32_t>(externalMesh.indices.size());
+                if (!externalMesh.shapeSkins.empty() &&
+                    !externalMesh.shapeSkins[0].boneIndices.empty() &&
+                    externalMesh.shapeSkins[0].boneIndices.size() == externalMesh.vertices.size()) {
+                    if (shape.skinIndex >= 0 && static_cast<size_t>(shape.skinIndex) < model.shapeSkins.size()) {
+                        NifShapeSkin &dstSkin = model.shapeSkins[static_cast<size_t>(shape.skinIndex)];
+                        dstSkin.boneIndices = std::move(externalMesh.shapeSkins[0].boneIndices);
+                        dstSkin.boneWeights = std::move(externalMesh.shapeSkins[0].boneWeights);
+                    } else {
+                        shape.skinIndex = static_cast<int32_t>(model.shapeSkins.size());
+                        model.shapeSkins.push_back(std::move(externalMesh.shapeSkins[0]));
+                    }
+                }
                 break;
             }
         }

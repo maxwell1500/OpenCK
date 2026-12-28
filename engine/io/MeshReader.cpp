@@ -298,12 +298,69 @@ bool MeshReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::str
     if (!hasNormals)
         DeriveNormals(vertices, indices);
 
+    // Optional tangent channel (skip numTangents * 4 bytes).
+    if (r.Remaining() >= 4) {
+        uint32_t numTangents = 0;
+        if (r.ReadU32(numTangents)) {
+            if (numTangents == numPositions) {
+                r.Skip(static_cast<size_t>(numTangents) * 4u);
+            } else if (numTangents != 0) {
+                // Unexpected tangent count; do not attempt to read trailing skin weights.
+                weightsPerVertex = 0u;
+            }
+        }
+    }
+
+    // Optional CE2 skin weights stream: numWeights == numPositions * weightsPerVertex,
+    // each entry is (uint16 boneIndex, uint16 weight / 65535.0f).
+    int32_t skinIndex = -1;
+    if (weightsPerVertex > 0 && r.Remaining() >= 4) {
+        uint32_t numWeights = 0;
+        const uint64_t expectedWeights = uint64_t(numPositions) * uint64_t(weightsPerVertex);
+        if (r.ReadU32(numWeights) && uint64_t(numWeights) == expectedWeights &&
+            expectedWeights <= uint64_t(r.Remaining()) / 4u) {
+            NifShapeSkin skin;
+            skin.boneIndices.resize(numPositions, {0u, 0u, 0u, 0u});
+            skin.boneWeights.resize(numPositions, {0.0f, 0.0f, 0.0f, 0.0f});
+            for (uint32_t v = 0; v < numPositions; ++v) {
+                std::vector<std::pair<float, uint32_t>> influences;
+                influences.reserve(weightsPerVertex);
+                for (uint32_t w = 0; w < weightsPerVertex; ++w) {
+                    uint16_t bone = 0, rawWeight = 0;
+                    if (!r.ReadU16(bone) || !r.ReadU16(rawWeight)) {
+                        influences.clear();
+                        break;
+                    }
+                    if (rawWeight > 0u)
+                        influences.push_back({static_cast<float>(rawWeight) / 65535.0f, static_cast<uint32_t>(bone)});
+                }
+                if (influences.empty())
+                    continue;
+                std::sort(influences.begin(), influences.end(),
+                          [](const auto &a, const auto &b) { return a.first > b.first; });
+                const size_t keep = std::min<size_t>(4u, influences.size());
+                float sum = 0.0f;
+                for (size_t k = 0; k < keep; ++k)
+                    sum += influences[k].first;
+                if (sum > 1.0e-8f) {
+                    for (size_t k = 0; k < keep; ++k) {
+                        skin.boneIndices[v][k] = influences[k].second;
+                        skin.boneWeights[v][k] = influences[k].first / sum;
+                    }
+                }
+            }
+            skinIndex = static_cast<int32_t>(out.shapeSkins.size());
+            out.shapeSkins.push_back(std::move(skin));
+        }
+    }
+
     NifShape shape;
     shape.name = "CE2Mesh";
     shape.firstVertex = 0;
     shape.vertexCount = numPositions;
     shape.firstIndex = 0;
     shape.indexCount = indicesCount;
+    shape.skinIndex = skinIndex;
 
     out.rootName = "CE2Mesh";
     out.nifVersion = version;

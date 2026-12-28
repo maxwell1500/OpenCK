@@ -3,6 +3,7 @@
 //  DDS DXGI 28/29 RGBA8, BSGeometry bsVersion 173 local transforms, and BtdReader).
 #include "io/BtdReader.hpp"
 #include "io/MaterialReader.hpp"
+#include "io/MeshReader.hpp"
 #include "io/NifReader.hpp"
 #include "render/ImageLoader.hpp"
 
@@ -410,12 +411,66 @@ void TestBtdHeaderAndDownsample()
 
 } // namespace
 
+void TestMeshSkinWeights()
+{
+    // Build a synthetic CE2 .mesh v2 with 3 verts, 1 tri, wpv=2, tangents, and skin weights.
+    std::vector<uint8_t> m;
+    PushU32(m, 2u); // version
+    PushU32(m, 3u); // indicesCount
+    PushU16(m, 0u); PushU16(m, 1u); PushU16(m, 2u);
+    PushF32(m, 1.0f); // maxCoord
+    PushU32(m, 2u);   // weightsPerVertex
+    PushU32(m, 3u);   // numPositions
+    for (int i = 0; i < 3; ++i) {
+        PushU16(m, static_cast<uint16_t>(i * 1000));
+        PushU16(m, 0u);
+        PushU16(m, 0u);
+    }
+    PushU32(m, 0u); // numUv1
+    PushU32(m, 0u); // numUv2
+    PushU32(m, 0u); // numColors
+    PushU32(m, 0u); // numNormals
+    PushU32(m, 3u); // numTangents (skipped)
+    m.resize(m.size() + 3u * 4u, 0u);
+    PushU32(m, 6u); // numWeights = 3 * 2
+    // v0: bone 3 = 32768, bone 1 = 32768 -> 0.5 / 0.5
+    PushU16(m, 3u); PushU16(m, 32768u);
+    PushU16(m, 1u); PushU16(m, 32768u);
+    // v1: bone 7 = 50000, bone 2 = 15535
+    PushU16(m, 7u); PushU16(m, 50000u);
+    PushU16(m, 2u); PushU16(m, 15535u);
+    // v2: bone 0 = 65535, unused = 0
+    PushU16(m, 0u); PushU16(m, 65535u);
+    PushU16(m, 0u); PushU16(m, 0u);
+
+    openck::NifModel out;
+    std::string err;
+    Check(openck::MeshReader::Parse(m.data(), m.size(), out, err), "MeshReader parses skinned CE2 .mesh");
+    Check(out.shapes.size() == 1u && out.shapes[0].skinIndex == 0, "Skinned .mesh links shape.skinIndex=0");
+    Check(out.shapeSkins.size() == 1u && out.shapeSkins[0].boneIndices.size() == 3u,
+          "Skinned .mesh emits 3 vertex bone entries");
+    if (out.shapeSkins.size() == 1u && out.shapeSkins[0].boneIndices.size() == 3u) {
+        Check(out.shapeSkins[0].boneIndices[0][0] == 3u && out.shapeSkins[0].boneIndices[0][1] == 1u,
+              "v0 bone indices match");
+        Check(std::fabs(out.shapeSkins[0].boneWeights[0][0] - 0.5f) < 1e-3f &&
+                  std::fabs(out.shapeSkins[0].boneWeights[0][1] - 0.5f) < 1e-3f,
+              "v0 normalized weights match 0.5/0.5");
+        Check(out.shapeSkins[0].boneIndices[1][0] == 7u && out.shapeSkins[0].boneWeights[1][0] > 0.75f,
+              "v1 dominant bone weight sorted first");
+        Check(out.shapeSkins[0].boneIndices[2][0] == 0u &&
+                  std::fabs(out.shapeSkins[0].boneWeights[2][0] - 1.0f) < 1e-3f,
+              "v2 single weight normalized to 1.0");
+    }
+    std::printf("M65 MeshReader skinning: weights+indices+normalize=ok\n");
+}
+
 int main()
 {
     TestStarfieldCdb();
     TestDdsFormats();
     TestStarfieldBsGeometryTransform();
     TestBtdHeaderAndDownsample();
+    TestMeshSkinWeights();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

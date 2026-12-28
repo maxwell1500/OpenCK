@@ -2756,6 +2756,44 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
             ns.localTranslation = GameToEnginePoint(world.t[0], world.t[1], world.t[2]);
             ns.localRotation = EngineQuatFromGame(GameQuatFromMatrix(flatM));
             ns.localScale = world.scale;
+
+            // Starfield SkinAttach extra data stores the ordered bone name table for .mesh weights.
+            Cursor ec(block.data, block.size);
+            ec.I32(); // nameIdx
+            const uint32_t numExtra = ec.U32();
+            if (ec.ok && numExtra <= 64u) {
+                for (uint32_t ei = 0; ei < numExtra; ++ei) {
+                    const int32_t exRef = ec.I32();
+                    if (!ec.ok || exRef < 0 || static_cast<size_t>(exRef) >= ctx.h.blocks.size())
+                        continue;
+                    const Block &exBlock = ctx.h.blocks[static_cast<size_t>(exRef)];
+                    if (exBlock.type != "SkinAttach")
+                        continue;
+                    Cursor sc(exBlock.data, exBlock.size);
+                    sc.I32(); // extraData nameIdx ("SkinBMP")
+                    const uint32_t numBones = sc.U32();
+                    if (!sc.ok || numBones == 0 || numBones > 256u)
+                        continue;
+                    NifShapeSkin skin;
+                    skin.boneNames.reserve(numBones);
+                    bool namesOk = true;
+                    for (uint32_t bi = 0; bi < numBones; ++bi) {
+                        std::string boneName;
+                        std::string nameErr;
+                        if (!ReadSizedString(sc, boneName, 256u, nameErr)) {
+                            namesOk = false;
+                            break;
+                        }
+                        skin.boneNames.push_back(std::move(boneName));
+                    }
+                    if (namesOk && !skin.boneNames.empty()) {
+                        ns.skinIndex = static_cast<int32_t>(ctx.model.shapeSkins.size());
+                        ctx.model.shapeSkins.push_back(std::move(skin));
+                        break;
+                    }
+                }
+            }
+
             ctx.model.shapes.push_back(std::move(ns));
             ctx.model.shapeCount = static_cast<uint32_t>(ctx.model.shapes.size());
         }
