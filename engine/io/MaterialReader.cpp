@@ -817,7 +817,10 @@ bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
                 std::string dds = FindDdsInChunk(hdr + 8, sz);
                 if (!dds.empty()) {
                     const std::string lowerDds = LowerAscii(dds);
-                    if (lowerDds.find("_color.dds") != std::string::npos) {
+                    if (lowerDds.find("_color.dds") != std::string::npos ||
+                        lowerDds.find("_albedo.dds") != std::string::npos ||
+                        lowerDds.find("_diffuse.dds") != std::string::npos ||
+                        (lowerDds.size() >= 6 && lowerDds.compare(lowerDds.size() - 6, 6, "_d.dds") == 0)) {
                         OidTextures &slot = mOidTextures[oid];
                         if (slot.colorDds.empty())
                             slot.colorDds = std::move(dds);
@@ -833,7 +836,8 @@ bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
                         OidTextures &slot = mOidTextures[oid];
                         if (slot.metalDds.empty())
                             slot.metalDds = std::move(dds);
-                    } else if (lowerDds.find("_emissive.dds") != std::string::npos) {
+                    } else if (lowerDds.find("_emissive.dds") != std::string::npos ||
+                               lowerDds.find("_glow.dds") != std::string::npos) {
                         OidTextures &slot = mOidTextures[oid];
                         if (slot.emissiveDds.empty())
                             slot.emissiveDds = std::move(dds);

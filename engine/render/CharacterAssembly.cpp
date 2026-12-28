@@ -934,15 +934,18 @@ const EsmObject *ResolveSkyrimTemplateActor(const EsmPlugin &esm, uint32_t formI
     return nullptr;
 }
 
-bool SkyrimArmatureAppliesToRace(const EsmSkyrimArmature &arma, uint32_t raceFormId)
+bool SkyrimArmatureAppliesToRace(const EsmSkyrimArmature &arma, uint32_t raceFormId, bool isStarfield = false)
 {
     constexpr uint32_t kDefaultRace = 0x00000019u;
+    constexpr uint32_t kStarfieldHumanRace = 0x0000347Du;
     if (arma.raceFormId == raceFormId)
         return true;
     for (uint32_t allowed : arma.raceFormIds) {
         if (allowed == raceFormId)
             return true;
     }
+    if (isStarfield && arma.raceFormId == kStarfieldHumanRace)
+        return true;
     return arma.raceFormId == kDefaultRace && arma.raceFormIds.empty();
 }
 
@@ -1271,10 +1274,30 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
         return -1;
     }
 
-    // Collect equipped armor addons: default outfit first, else worn inventory armor as a fallback.
+    // Collect equipped armor addons: default outfit first (checking template Inventory chain
+    // if traits didn't carry an outfit), else worn inventory armor as a fallback.
     std::vector<const EsmObject *> armos;
-    if (npc.outfitFormId != 0) {
-        const EsmObject *outfit = esm.FindObject(npc.outfitFormId);
+    uint32_t outfitFormId = npc.outfitFormId != 0 ? npc.outfitFormId : npcBase.skyrimNpc.outfitFormId;
+    if (outfitFormId == 0) {
+        const EsmObject *invSrc = &npcBase;
+        for (int depth = 0; depth < 8 && invSrc != nullptr; ++depth) {
+            if (!invSrc->skyrimNpc.present)
+                break;
+            if (invSrc->skyrimNpc.outfitFormId != 0) {
+                outfitFormId = invSrc->skyrimNpc.outfitFormId;
+                break;
+            }
+            if (invSrc->skyrimNpc.templateFormId == 0)
+                break;
+            const EsmObject *next = ResolveSkyrimTemplateActor(esm, invSrc->skyrimNpc.templateFormId,
+                                                               world.playerLevel, rng);
+            if (next == nullptr || next->type != "NPC_" || next == invSrc)
+                break;
+            invSrc = next;
+        }
+    }
+    if (outfitFormId != 0) {
+        const EsmObject *outfit = esm.FindObject(outfitFormId);
         if (outfit != nullptr && outfit->type == "OTFT") {
             for (uint32_t itemFormId : outfit->skyrimItems) {
                 const EsmObject *item = esm.FindObject(itemFormId);
@@ -1346,7 +1369,8 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
                 const EsmObject *armaObj = esm.FindObject(armaFormId);
                 if (armaObj == nullptr || armaObj->type != "ARMA" || !armaObj->skyrimArmature.present)
                     continue;
-                if (!SkyrimArmatureAppliesToRace(armaObj->skyrimArmature, raceFormId))
+                if (!SkyrimArmatureAppliesToRace(armaObj->skyrimArmature, raceFormId,
+                                                 world.esm.format == EsmPlugin::Starfield))
                     continue;
                 const std::string modelPath = SkyrimArmatureModel(armaObj->skyrimArmature, female);
                 if (modelPath.empty())

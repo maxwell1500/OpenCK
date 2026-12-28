@@ -1825,6 +1825,8 @@ struct ParsedSubrecords {
     bool hasTplt = false;
     uint32_t doft = 0;
     bool hasDoft = false;
+    uint32_t soft = 0;
+    bool hasSoft = false;
     uint32_t ftst = 0;
     bool hasFtst = false;
     uint32_t hclf = 0;
@@ -1985,6 +1987,9 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
             } else if (std::memcmp(type, "DOFT", 4) == 0 && size >= 4) {
                 out.doft = LeU32(body);
                 out.hasDoft = true;
+            } else if (std::memcmp(type, "SOFT", 4) == 0 && size >= 4) {
+                out.soft = LeU32(body);
+                out.hasSoft = true;
             } else if (std::memcmp(type, "FTST", 4) == 0 && size >= 4) {
                 out.ftst = LeU32(body);
                 out.hasFtst = true;
@@ -2489,7 +2494,9 @@ struct Parser {
             EsmSkyrimNpc &npc = obj.skyrimNpc;
             npc.raceFormId = sub.hasRnam ? sub.rnam : 0;
             npc.templateFormId = sub.hasTplt ? sub.tplt : 0;
-            npc.outfitFormId = sub.hasDoft ? sub.doft : 0;
+            // Starfield NPCs such as spaceport techs store their spacesuit outfit in SOFT
+            // with no DOFT subrecord; use SOFT as a fallback when DOFT is absent.
+            npc.outfitFormId = sub.hasDoft ? sub.doft : (sub.hasSoft ? sub.soft : 0);
             npc.faceTextureFormId = sub.hasFtst ? sub.ftst : 0;
             npc.hairColorFormId = sub.hasHclf ? sub.hclf : 0;
             npc.headParts = std::move(sub.pnamValues);
