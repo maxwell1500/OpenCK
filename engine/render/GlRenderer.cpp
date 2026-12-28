@@ -1,5 +1,6 @@
 #include "render/GlRenderer.hpp"
 
+#include "io/Ba2Reader.hpp"
 #include "io/BsaReader.hpp"
 
 #include <SDL.h>
@@ -1166,7 +1167,8 @@ struct GlRenderer::Impl {
     }
 
     unsigned int ResolveTexture(const std::string &texturePath, const std::string &dataDir,
-                                const std::vector<BsaReader> *bsaArchives = nullptr)
+                                const std::vector<BsaReader> *bsaArchives = nullptr,
+                                const std::vector<Ba2Reader> *ba2Archives = nullptr)
     {
         if (texturePath.empty())
             return 0;
@@ -1275,6 +1277,21 @@ struct GlRenderer::Impl {
         }
         if (!loaded && bsaArchives != nullptr) {
             for (const BsaReader &archive : *bsaArchives) {
+                for (const std::string &candidate : candidates) {
+                    std::vector<uint8_t> bytes;
+                    if (!archive.Extract(candidate, bytes, nullptr))
+                        continue;
+                    if (uploadBytes(bytes, archive.Path() + ":" + candidate)) {
+                        loaded = true;
+                        break;
+                    }
+                }
+                if (loaded)
+                    break;
+            }
+        }
+        if (!loaded && ba2Archives != nullptr) {
+            for (const Ba2Reader &archive : *ba2Archives) {
                 for (const std::string &candidate : candidates) {
                     std::vector<uint8_t> bytes;
                     if (!archive.Extract(candidate, bytes, nullptr))
@@ -1573,7 +1590,8 @@ void GlRenderer::Shutdown()
 }
 
 bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataDir, RenderMesh &out, std::string &error,
-                                 const std::vector<BsaReader> *bsaArchives)
+                                 const std::vector<BsaReader> *bsaArchives,
+                                 const std::vector<Ba2Reader> *ba2Archives)
 {
     out = RenderMesh{};
     error.clear();
@@ -1646,7 +1664,7 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
                                                                                              std::min<size_t>(shape.firstIndex, model.indices.size())));
         if (range.firstIndex >= model.indices.size())
             continue;
-        range.texture = mImpl->ResolveTexture(shape.diffuseTexture, dataDir, bsaArchives);
+        range.texture = mImpl->ResolveTexture(shape.diffuseTexture, dataDir, bsaArchives, ba2Archives);
         // Pin the diffuse texture before resolving the normal map so EnforceTextureBudget
         // cannot evict (and recycle the GL handle of) range.texture during the second load.
         if (range.texture != 0)
@@ -1660,7 +1678,8 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
                     normalPath = stem + "_n.dds";
             }
         }
-        range.normalTexture = normalPath.empty() ? 0u : mImpl->ResolveTexture(normalPath, dataDir, bsaArchives);
+        range.normalTexture =
+            normalPath.empty() ? 0u : mImpl->ResolveTexture(normalPath, dataDir, bsaArchives, ba2Archives);
         if (range.normalTexture != 0)
             ++mImpl->textureRefs[range.normalTexture];
         range.alphaTest = shape.name.rfind("terrain_", 0) == 0 ? false : shape.alphaTest;

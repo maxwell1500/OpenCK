@@ -609,7 +609,7 @@ namespace {
                 if (it == meshCache.end()) {
                     openck::RenderMesh mesh;
                     if (!renderer.CreateModelMesh(world.models[i].nif, world.manifest.dataDirPath, mesh, meshError,
-                                                  &world.bsaArchives)) {
+                                                  &world.bsaArchives, &world.ba2Archives)) {
                         std::fprintf(stderr, "openck_engine: mesh upload failed for '%s': %s\n",
                                      world.models[i].relativePath.c_str(), meshError.c_str());
                         meshes.clear();
@@ -625,7 +625,7 @@ namespace {
                 if (it == meshCache.end()) {
                     openck::RenderMesh mesh;
                     if (!renderer.CreateModelMesh(world.lodTerrainTiles[i].mesh, world.manifest.dataDirPath, mesh,
-                                                  meshError, &world.bsaArchives)) {
+                                                  meshError, &world.bsaArchives, &world.ba2Archives)) {
                         std::fprintf(stderr, "openck_engine: LOD mesh upload failed for tile (%d,%d): %s\n",
                                      world.lodTerrainTiles[i].gridX, world.lodTerrainTiles[i].gridY,
                                      meshError.c_str());

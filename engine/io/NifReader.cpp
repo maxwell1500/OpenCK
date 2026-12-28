@@ -804,8 +804,27 @@ bool ParseShaderTexturePath(const Header &h, int32_t shaderRef, std::string &out
         if (shader.type != "BSLightingShaderProperty")
             return true;
         Cursor fc(shader.data, shader.size);
-        if (!SkipObjectNetPrefix(fc, h, error))
+        std::string shaderName;
+        if (!ReadIndexedString(fc, h, shaderName, error)) {
+            error.clear();
             return true;
+        }
+        // Skip extra data list + controller ref from NiObjectNET.
+        const uint32_t numExtra = fc.U32();
+        if (!fc.ok || numExtra > 4096u || !fc.Skip(size_t(numExtra) * 4u))
+            return true;
+        fc.I32(); // controller
+        if (!fc.ok)
+            return true;
+        if (outMaterial != nullptr && !shaderName.empty()) {
+            std::string lower = shaderName;
+            for (char &ch : lower)
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (lower.find(".bgsm") != std::string::npos || lower.find(".bgem") != std::string::npos ||
+                lower.find(".mat") != std::string::npos) {
+                *outMaterial = shaderName;
+            }
+        }
         fc.U32(); // shader flags 1
         fc.U32(); // shader flags 2
         if (!fc.ok)
@@ -814,12 +833,12 @@ bool ParseShaderTexturePath(const Header &h, int32_t shaderRef, std::string &out
         const int32_t textureSetRef = fc.I32();
         fc.Skip(16); // emissive color + multiple
         std::string rootMaterial;
-        if (!ReadIndexedString(fc, h, rootMaterial, error)) {
+        if (ReadIndexedString(fc, h, rootMaterial, error)) {
+            if (outMaterial != nullptr && !rootMaterial.empty())
+                *outMaterial = rootMaterial;
+        } else {
             error.clear();
-            return true;
         }
-        if (outMaterial != nullptr)
-            *outMaterial = rootMaterial;
         if (!fc.ok || textureSetRef < 0 || static_cast<size_t>(textureSetRef) >= h.blocks.size())
             return true;
         const Block &texSet = h.blocks[static_cast<size_t>(textureSetRef)];
