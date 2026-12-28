@@ -98,7 +98,13 @@ bool LoadBytesFromWorld(const GameWorld &world, const std::string &modelRel, std
                 return true;
         }
     }
-    error = "missing NIF for character model '" + modelRel + "' (not found loose or in BSA archives)";
+    for (const Ba2Reader &archive : world.ba2Archives) {
+        for (const std::string &candidate : candidates) {
+            if (archive.Extract(candidate, out, nullptr))
+                return true;
+        }
+    }
+    error = "missing NIF for character model '" + modelRel + "' (not found loose or in BSA/BA2 archives)";
     return false;
 }
 
@@ -135,6 +141,12 @@ bool WorldFileExists(const GameWorld &world, const std::string &relPath)
     if (rel.rfind("textures/", 0) != 0 && rel.rfind("meshes/", 0) != 0)
         candidates.push_back("textures/" + rel);
     for (const BsaReader &archive : world.bsaArchives) {
+        for (const std::string &candidate : candidates) {
+            if (archive.Contains(candidate))
+                return true;
+        }
+    }
+    for (const Ba2Reader &archive : world.ba2Archives) {
         for (const std::string &candidate : candidates) {
             if (archive.Contains(candidate))
                 return true;
@@ -217,7 +229,7 @@ bool BuildSkeletonFromNif(const NifModel &nif, anim::Skeleton &outSkeleton, std:
     skel.bones.reserve(nif.skeleton.size());
     for (const NifBone &nb : nif.skeleton) {
         anim::Bone bone;
-        bone.name = nb.name;
+        bone.name = nb.name.empty() ? ("__bone_" + std::to_string(skel.bones.size())) : nb.name;
         bone.parentIndex = nb.parentIndex;
         bone.localBindPose.translation = nb.translation;
         bone.localBindPose.rotation = nb.rotation;
@@ -1781,8 +1793,13 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
         std::string err;
         if (LoadBytesFromWorld(world, kind.substr(7), bytes, err)) {
             NifModel skelNif;
-            if (NifReader::ParseSseSkeleton(bytes.data(), bytes.size(), skelNif.skeleton, err))
-                BuildSkeletonFromNif(skelNif, set.skeleton, &err);
+            if (!NifReader::ParseSseSkeleton(bytes.data(), bytes.size(), skelNif.skeleton, err)) {
+                std::fprintf(stderr, "openck_engine: skeleton parse failed (%s): %s\n",
+                             kind.substr(7).c_str(), err.c_str());
+            } else if (!BuildSkeletonFromNif(skelNif, set.skeleton, &err)) {
+                std::fprintf(stderr, "openck_engine: skeleton build failed (%s): %s\n",
+                             kind.substr(7).c_str(), err.c_str());
+            }
         }
         if (!set.skeleton.bones.empty())
             FillSkyrimClips(world, kind.substr(7), set);

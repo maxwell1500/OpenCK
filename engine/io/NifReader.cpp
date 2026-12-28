@@ -4612,8 +4612,8 @@ bool NifReader::ParseSseSkeleton(const uint8_t *data, size_t size, std::vector<N
         children.reserve(numChildren);
         for (uint32_t i = 0; i < numChildren; ++i)
             children.push_back(c.I32());
-        if (out.size() >= 128u)
-            return Fail(error, "skeleton exceeds 128 bones");
+        if (out.size() >= 256u)
+            return Fail(error, "skeleton exceeds 256 bones");
         NifBone bone;
         bone.name = node.name;
         bone.parentIndex = cur.parent;
