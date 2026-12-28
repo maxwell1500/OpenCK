@@ -2453,7 +2453,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         std::string ext = std::filesystem::u8path(gameJsonPath).extension().u8string();
         for (char &ch : ext)
             ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        directPlugin = (ext == ".esm" || ext == ".esp");
+        directPlugin = (ext == ".esm" || ext == ".esp" || ext == ".esl");
     }
     world.directPlugin = directPlugin;
     if (directPlugin) {

@@ -2496,8 +2496,8 @@ struct Parser {
             npc.raceFormId = sub.hasRnam ? sub.rnam : 0;
             npc.templateFormId = sub.hasTplt ? sub.tplt : 0;
             // Starfield NPCs such as spaceport techs store their spacesuit outfit in SOFT
-            // with no DOFT subrecord; use SOFT as a fallback when DOFT is absent.
-            npc.outfitFormId = sub.hasDoft ? sub.doft : (sub.hasSoft ? sub.soft : 0);
+            // with no DOFT subrecord (or DOFT == 0); fall back to SOFT cleanly.
+            npc.outfitFormId = (sub.hasDoft && sub.doft != 0u) ? sub.doft : (sub.hasSoft ? sub.soft : 0u);
             npc.faceTextureFormId = sub.hasFtst ? sub.ftst : 0;
             npc.hairColorFormId = sub.hasHclf ? sub.hclf : 0;
             npc.headParts = std::move(sub.pnamValues);
@@ -2537,7 +2537,9 @@ struct Parser {
         } else if (type == "ARMA") {
             EsmSkyrimArmature &arma = obj.skyrimArmature;
             arma.raceFormId = sub.hasRnam ? sub.rnam : 0;
-            arma.slotMask = (sub.bodt != nullptr && sub.bodtSize >= 4) ? LeU32(sub.bodt) : 0;
+            arma.slotMask = (sub.bodt != nullptr && sub.bodtSize >= 4)
+                                ? LeU32(sub.bodt)
+                                : ((sub.bod2 != nullptr && sub.bod2Size >= 4) ? LeU32(sub.bod2) : 0);
             arma.raceFormIds = std::move(sub.modlRefs);
             arma.maleModel = std::move(sub.mod2Str);
             arma.femaleModel = std::move(sub.mod3Str);
@@ -4437,6 +4439,7 @@ struct OverlayLoadSlot {
     bool isLight = false;
     uint32_t index = 0;
     bool valid = false;
+    bool isMedium = false;
 };
 
 bool IsLightPluginPath(const std::string &path)
@@ -4461,6 +4464,8 @@ uint32_t RemapFormId(uint32_t id, const std::vector<OverlayLoadSlot> &masterSlot
     }
     if (target.isLight)
         return 0xFE000000u | ((target.index & 0x0FFFu) << 12) | (id & 0x00000FFFu);
+    if (target.isMedium)
+        return 0xFD000000u | ((target.index & 0x00FFu) << 16) | (id & 0x0000FFFFu);
     return ((target.index & 0xFFu) << 24) | (id & 0x00FFFFFFu);
 }
 
