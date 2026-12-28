@@ -885,7 +885,7 @@ struct GlRenderer::Impl {
     uint64_t textureBytesTotal = 0;
     uint64_t evictedTextureCount = 0;
     uint64_t textureBudgetBytes = kDefaultTextureCacheBudgetBytes;
-    uint32_t maxTextureDim = 0; // OPENCK_MAX_TEX_DIM; 0 = uncapped
+    uint32_t maxTextureDim = 1024; // default 1024px cap to prevent 4K VRAM thrash; override via OPENCK_MAX_TEX_DIM (0 = uncapped)
     bool compressionS3tc = false;
     bool compressionRgtc = false;
     bool compressionBptc = false;
@@ -1226,8 +1226,10 @@ struct GlRenderer::Impl {
         std::replace(rel.begin(), rel.end(), '\\', '/');
         while (!rel.empty() && rel.front() == '/')
             rel.erase(rel.begin());
-        const std::string full = dataDir + "/" + rel;
-        const std::string key = full;
+        std::string full = dataDir + "/" + rel;
+        std::string key = full;
+        for (char &ch : key)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         auto it = textureCache.find(key);
         if (it != textureCache.end()) {
             textureLastUse[key] = ++textureClock;
