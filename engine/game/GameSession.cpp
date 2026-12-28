@@ -2798,8 +2798,46 @@ bool GameSession::Impl::BuildNavMesh(std::string *error)
         return Fail(error, "no world loaded for navmesh bake");
     std::vector<Vec3> vertices;
     std::vector<uint32_t> indices;
+    bool usedStarfieldNavm = false;
+    if (world->esm.format == EsmPlugin::Starfield) {
+        std::vector<uint32_t> cellIds;
+        if (world->cell.exterior) {
+            for (const StreamedCell &sc : world->streamedCells) {
+                if (!sc.exterior)
+                    continue;
+                if (const EsmCell *c = world->esm.FindExteriorCell(sc.gridX, sc.gridY); c != nullptr && c->formId != 0)
+                    cellIds.push_back(c->formId);
+            }
+        }
+        if (const EsmCell *active = world->esm.FindCell(world->cell.editorId); active != nullptr && active->formId != 0) {
+            if (std::find(cellIds.begin(), cellIds.end(), active->formId) == cellIds.end())
+                cellIds.push_back(active->formId);
+        }
+        size_t navmCount = 0;
+        for (uint32_t cid : cellIds) {
+            std::vector<EsmNavMeshData> navDatas;
+            if (!EsmReader::LoadCellNavMeshes(world->esm, cid, navDatas, nullptr))
+                continue;
+            for (const EsmNavMeshData &nm : navDatas) {
+                if (nm.vertices.empty() || nm.indices.empty())
+                    continue;
+                const uint32_t base = static_cast<uint32_t>(vertices.size());
+                vertices.insert(vertices.end(), nm.vertices.begin(), nm.vertices.end());
+                indices.reserve(indices.size() + nm.indices.size());
+                for (uint32_t idx : nm.indices)
+                    indices.push_back(base + idx);
+                ++navmCount;
+            }
+        }
+        if (navmCount > 0 && !indices.empty()) {
+            usedStarfieldNavm = true;
+            std::fprintf(stderr, "openck_engine: navmesh source: starfield NAVM meshes=%zu verts=%zu tris=%zu\n",
+                         navmCount, vertices.size(), indices.size() / 3u);
+        }
+    }
     bool hasCollisionBackedSource = false;
-    if (EsmPlugin::IsTes4Family(world->esm.format) && world->esm.format != EsmPlugin::Starfield) {
+    if (!usedStarfieldNavm && EsmPlugin::IsTes4Family(world->esm.format) &&
+        world->esm.format != EsmPlugin::Starfield) {
         for (const GameInstance &inst : world->cell.instances) {
             if (!world->cell.exterior && !world->IsInActiveCell(inst))
                 continue;
@@ -2816,6 +2854,8 @@ bool GameSession::Impl::BuildNavMesh(std::string *error)
         }
     }
     for (const GameInstance &inst : world->cell.instances) {
+        if (usedStarfieldNavm && !inst.isTerrain)
+            continue;
         if (!world->cell.exterior && !world->IsInActiveCell(inst))
             continue;
         if (inst.collected || inst.dynamic || inst.visualOnly || inst.baseType == "NPC_" ||
@@ -3057,6 +3097,44 @@ bool GameSession::Impl::InitNpcs(std::string *error)
             if (world->esm.format == EsmPlugin::Starfield && entry.config.patrolPoints.empty() &&
                 LowerAscii(entry.baseEditorId).find("mannequin") == std::string::npos) {
                 const Vec3 s = entry.config.startPosition;
+                // First try real Starfield PACK PLDT type-0 (ref) targets in the active cell.
+                if (navMesh.IsBaked() && !entry.skyrimPackages.empty()) {
+                    std::vector<Vec3> packPoints;
+                    Vec3 snappedStart;
+                    if (navMesh.FindNearestPoint(s, snappedStart, 3.5f))
+                        packPoints.push_back(snappedStart);
+                    for (const SkyrimNpcPackage &sp : entry.skyrimPackages) {
+                        for (const EsmSkyrimPackageLocation &loc : sp.data.locations) {
+                            if (loc.type != 0 || loc.formId == 0)
+                                continue;
+                            const EsmCell *refCell = nullptr;
+                            const EsmRef *targetRef = world->esm.FindRef(loc.formId, &refCell);
+                            if (targetRef == nullptr || refCell == nullptr)
+                                continue;
+                            if (!world->cell.exterior &&
+                                LowerAscii(refCell->editorId) != LowerAscii(world->cell.editorId))
+                                continue;
+                            // Starfield refs are in Z-up metres -> engine Y-up metres (x, z, -y).
+                            const Vec3 goal{targetRef->position.x, targetRef->position.z, -targetRef->position.y};
+                            Vec3 snappedGoal;
+                            if (!navMesh.FindNearestPoint(goal, snappedGoal, 3.5f))
+                                continue;
+                            const float dx = snappedGoal.x - s.x;
+                            const float dz = snappedGoal.z - s.z;
+                            if (dx * dx + dz * dz < 0.04f || dx * dx + dz * dz > 60.0f * 60.0f)
+                                continue;
+                            packPoints.push_back(snappedGoal);
+                            break;
+                        }
+                        if (packPoints.size() > 1)
+                            break;
+                    }
+                    if (packPoints.size() > 1) {
+                        entry.config.patrolPoints = std::move(packPoints);
+                        if (entry.aiPackage.empty() || entry.aiPackage == "None")
+                            entry.aiPackage = "Travel";
+                    }
+                }
                 const float r = 2.0f;
                 const std::vector<Vec3> candidates = {
                     s,
@@ -3064,7 +3142,7 @@ bool GameSession::Impl::InitNpcs(std::string *error)
                     {s.x + r, s.y, s.z + r},
                     {s.x, s.y, s.z + r},
                 };
-                if (navMesh.IsBaked()) {
+                if (entry.config.patrolPoints.empty() && navMesh.IsBaked()) {
                     std::vector<Vec3> snappedPatrol;
                     int failNear = 0, failDy = 0, failDup = 0;
                     for (const Vec3 &cand : candidates) {
@@ -3073,7 +3151,8 @@ bool GameSession::Impl::InitNpcs(std::string *error)
                             ++failNear;
                             continue;
                         }
-                        if (std::fabs(snapped.y - s.y) > 2.5f) {
+                        const float maxSnapDy = world->cell.exterior ? 8.0f : 2.5f;
+                        if (std::fabs(snapped.y - s.y) > maxSnapDy) {
                             ++failDy;
                             continue;
                         }
@@ -3100,7 +3179,7 @@ bool GameSession::Impl::InitNpcs(std::string *error)
                                      entry.baseEditorId.c_str(), s.x, s.y, s.z, snappedPatrol.size(), failNear,
                                      failDy, failDup);
                     }
-                } else {
+                } else if (entry.config.patrolPoints.empty()) {
                     entry.config.patrolPoints = candidates;
                 }
                 if (!entry.config.patrolPoints.empty() &&

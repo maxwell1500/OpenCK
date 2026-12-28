@@ -2758,6 +2758,22 @@ class DiskParser {
                 pos = payloadOffset + dataSize;
                 continue;
             }
+            if (type == "NAVM" && out.format == EsmPlugin::Starfield) {
+                const uint32_t formId = LeU32(header.data() + 12);
+                const uint32_t cellFormId = current.activeCell ? current.activeCell : current.parentCell;
+                if (cellFormId != 0) {
+                    EsmNavMeshRef ref;
+                    ref.formId = formId;
+                    ref.cellFormId = cellFormId;
+                    ref.fileOffset = payloadOffset;
+                    ref.payloadSize = dataSize;
+                    ref.flags = flags;
+                    out.navMeshCellIndex[cellFormId].push_back(out.navMeshes.size());
+                    out.navMeshes.push_back(ref);
+                }
+                pos = payloadOffset + dataSize;
+                continue;
+            }
             if (!IsKnownTes4Record(type)) {
                 ++out.unknownRecordCount;
                 out.unknownRecordTypes.insert(type);
@@ -3855,6 +3871,140 @@ bool EsmReader::LoadLand(const EsmPlugin &plugin, uint32_t worldspaceFormId, int
     out.gridX = ref->gridX;
     out.gridY = ref->gridY;
     out.worldspaceFormId = ref->worldspaceFormId;
+    return true;
+}
+
+bool EsmReader::ParseVmadSubrecord(const uint8_t *data, size_t size, const std::string &recordType, EsmVmAd &out)
+{
+    return ParseVmad(data, size, recordType, out);
+}
+
+bool EsmReader::ParseStarfieldNvnm(const uint8_t *data, size_t size, EsmNavMeshData &out, std::string &error)
+{
+    out = EsmNavMeshData{};
+    if (data == nullptr || size < 24)
+        return Fail(error, "NVNM payload is too small");
+    const uint32_t version = LeU32(data);
+    const uint32_t magic = LeU32(data + 4);
+    if (version != 17u || magic != 0xA5E9A03Cu)
+        return Fail(error, "unsupported NVNM version/magic");
+    out.worldspaceFormId = LeU32(data + 8);
+    out.cellFormId = LeU32(data + 12);
+    const uint32_t numVerts = LeU32(data + 16);
+    if (numVerts > 500000u)
+        return Fail(error, "NVNM vertex count out of range");
+    const size_t vertsEnd = 20u + static_cast<size_t>(numVerts) * 16u;
+    if (vertsEnd + 4u > size)
+        return Fail(error, "NVNM vertex array extends past payload");
+    out.vertices.reserve(numVerts);
+    for (uint32_t i = 0; i < numVerts; ++i) {
+        const uint8_t *vp = data + 20u + static_cast<size_t>(i) * 16u;
+        const float gx = LeF32(vp);
+        const float gy = LeF32(vp + 4);
+        const float gz = LeF32(vp + 8);
+        if (!std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(gz))
+            return Fail(error, "NVNM contains non-finite vertex");
+        // Starfield Z-up game metres -> engine Y-up metres: (x, z, -y).
+        out.vertices.push_back({gx, gz, -gy});
+    }
+    const uint32_t numTris = LeU32(data + vertsEnd);
+    if (numTris > 1000000u)
+        return Fail(error, "NVNM triangle count out of range");
+    const size_t trisStart = vertsEnd + 4u;
+    const size_t trisEnd = trisStart + static_cast<size_t>(numTris) * 21u;
+    if (trisEnd > size)
+        return Fail(error, "NVNM triangle array extends past payload");
+    out.indices.reserve(static_cast<size_t>(numTris) * 3u);
+    for (uint32_t t = 0; t < numTris; ++t) {
+        const uint8_t *tp = data + trisStart + static_cast<size_t>(t) * 21u;
+        const uint16_t v0 = LeU16(tp);
+        const uint16_t v1 = LeU16(tp + 2);
+        const uint16_t v2 = LeU16(tp + 4);
+        if (v0 >= numVerts || v1 >= numVerts || v2 >= numVerts)
+            return Fail(error, "NVNM triangle vertex index out of range");
+        out.indices.push_back(v0);
+        out.indices.push_back(v1);
+        out.indices.push_back(v2);
+    }
+    return true;
+}
+
+bool EsmReader::LoadCellNavMeshes(const EsmPlugin &plugin, uint32_t cellFormId, std::vector<EsmNavMeshData> &out,
+                                  std::string *error)
+{
+    out.clear();
+    if (error != nullptr)
+        error->clear();
+    if (cellFormId == 0)
+        return true;
+    const auto it = plugin.navMeshCellIndex.find(cellFormId);
+    if (it == plugin.navMeshCellIndex.end() || it->second.empty())
+        return true;
+    if (plugin.sourcePath.empty()) {
+        if (error != nullptr)
+            *error = "ESM plugin has no sourcePath for lazy NAVM read";
+        return false;
+    }
+    std::ifstream file(plugin.sourcePath, std::ios::binary);
+    if (!file) {
+        if (error != nullptr)
+            *error = "failed to open plugin for lazy NAVM read";
+        return false;
+    }
+    out.reserve(it->second.size());
+    for (size_t idx : it->second) {
+        if (idx >= plugin.navMeshes.size())
+            continue;
+        const EsmNavMeshRef &ref = plugin.navMeshes[idx];
+        if (ref.payloadSize == 0 || ref.payloadSize > 64u * 1024u * 1024u)
+            continue;
+        file.seekg(static_cast<std::streamoff>(ref.fileOffset));
+        if (!file)
+            continue;
+        std::vector<uint8_t> payload(ref.payloadSize);
+        if (!file.read(reinterpret_cast<char *>(payload.data()), static_cast<std::streamsize>(payload.size())))
+            continue;
+        std::vector<uint8_t> inflated;
+        const uint8_t *recordData = payload.data();
+        size_t recordSize = payload.size();
+        if ((ref.flags & kRecordFlagCompressed) != 0) {
+            std::string inflateError;
+            if (!InflatePayload(payload.data(), payload.size(), inflated, inflateError))
+                continue;
+            recordData = inflated.data();
+            recordSize = inflated.size();
+        }
+        size_t sp = 0;
+        uint32_t nextLongSize = 0;
+        bool hasLongSize = false;
+        while (sp + 6 <= recordSize) {
+            const char *tag = reinterpret_cast<const char *>(recordData + sp);
+            uint32_t sz = LeU16(recordData + sp + 4);
+            sp += 6;
+            if (std::memcmp(tag, "XXXX", 4) == 0 && sz == 4 && sp + 4 <= recordSize) {
+                nextLongSize = LeU32(recordData + sp);
+                hasLongSize = true;
+                sp += 4;
+                continue;
+            }
+            if (hasLongSize) {
+                sz = nextLongSize;
+                hasLongSize = false;
+            }
+            if (sp + sz > recordSize)
+                break;
+            if (std::memcmp(tag, "NVNM", 4) == 0) {
+                EsmNavMeshData nm;
+                std::string parseError;
+                if (ParseStarfieldNvnm(recordData + sp, sz, nm, parseError) && !nm.indices.empty()) {
+                    nm.formId = ref.formId;
+                    out.push_back(std::move(nm));
+                }
+                break;
+            }
+            sp += sz;
+        }
+    }
     return true;
 }
 

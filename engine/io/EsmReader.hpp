@@ -709,6 +709,22 @@ struct EsmScene {
     std::vector<EsmSceneAction> actions;
 };
 
+struct EsmNavMeshRef {
+    uint32_t formId = 0;
+    uint32_t cellFormId = 0;
+    uint64_t fileOffset = 0;
+    uint32_t payloadSize = 0;
+    uint32_t flags = 0;
+};
+
+struct EsmNavMeshData {
+    uint32_t formId = 0;
+    uint32_t worldspaceFormId = 0;
+    uint32_t cellFormId = 0;
+    std::vector<Vec3> vertices;    // engine Y-up metres
+    std::vector<uint32_t> indices; // triangle list (3 * numTriangles)
+};
+
 struct EsmPlugin {
     // Tes4Tes5 is kept as the legacy name for the Skyrim SE (formVersion 44)
     // family; every TES4-family game is also recognized distinctly.
@@ -763,6 +779,8 @@ struct EsmPlugin {
     std::unordered_map<std::string, size_t> sceneIndex; // lowercase editor id
     std::unordered_map<uint32_t, size_t> sceneFormIndex; // TES5 SCEN formId -> index
     std::unordered_map<std::string, std::vector<size_t>> pathgridIndex; // lowercase cell/region name -> PGRD objects
+    std::vector<EsmNavMeshRef> navMeshes; // lazy file-offset index for Starfield NAVM records
+    std::unordered_map<uint32_t, std::vector<size_t>> navMeshCellIndex; // cellFormId -> indices into navMeshes
     std::string sourcePath; // set by LoadFile() for lazy LAND/INFO reads
     std::vector<std::string> masterNames; // MAST entries resolved by LoadWithOverlay()
     size_t overlayObjectsOverridden = 0;
@@ -821,6 +839,13 @@ public:
     // TES4/TES5 worldspace-aware lazy LAND read (decompresses zlib-compressed records on demand).
     static bool LoadLand(const EsmPlugin &plugin, uint32_t worldspaceFormId, int32_t gridX, int32_t gridY,
                          EsmLandData &out, std::string *error = nullptr);
+    // Parses a Starfield NVNM v17 subrecord payload into engine Y-up vertices and triangle indices.
+    static bool ParseStarfieldNvnm(const uint8_t *data, size_t size, EsmNavMeshData &out, std::string &error);
+    // Lazy-loads and parses all indexed NAVM records belonging to cellFormId from plugin.sourcePath.
+    static bool LoadCellNavMeshes(const EsmPlugin &plugin, uint32_t cellFormId, std::vector<EsmNavMeshData> &out,
+                                  std::string *error = nullptr);
+    // Public wrapper around ParseVmad for unit testing VMAD v6+ records.
+    static bool ParseVmadSubrecord(const uint8_t *data, size_t size, const std::string &recordType, EsmVmAd &out);
     // Parses one INFO record payload (INAM/PNAM/NNAM/DATA/SCVR/ONAM/...).
     static bool ParseDialogueInfo(const uint8_t *data, size_t size, EsmDialogueInfo &out, std::string &error);
     // Reads and parses every INFO record belonging to a DIAL topic (lazy by file offset, ordered by PNAM/NNAM).

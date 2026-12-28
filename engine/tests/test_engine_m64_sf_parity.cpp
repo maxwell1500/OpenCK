@@ -2,6 +2,7 @@
 // (StarfieldCdb 8-hop inheritance + PBR slots, DDS BC4_SNORM/BC5_SNORM 81/84,
 //  DDS DXGI 28/29 RGBA8, BSGeometry bsVersion 173 local transforms, and BtdReader).
 #include "io/BtdReader.hpp"
+#include "io/EsmReader.hpp"
 #include "io/MaterialReader.hpp"
 #include "io/MeshReader.hpp"
 #include "io/NifReader.hpp"
@@ -526,6 +527,97 @@ void TestStarfieldAnimReaders()
     std::printf("M66 StarfieldAnimReader: afx+agx+rig+af=ok truncated=rejected\n");
 }
 
+void TestStarfieldNavmV17()
+{
+    std::vector<uint8_t> nvnm;
+    PushU32(nvnm, 17u);          // version
+    PushU32(nvnm, 0xA5E9A03Cu);  // magic
+    PushU32(nvnm, 0u);           // worldspaceFormId (interior)
+    PushU32(nvnm, 0x0006BB29u);  // cellFormId
+    PushU32(nvnm, 3u);           // numVerts
+    // 3 x 16-byte vertices: (x, y, z, islandFlags) in Z-up metres
+    PushF32(nvnm, -10.0f); PushF32(nvnm, -95.0f); PushF32(nvnm, 5.0f); PushU32(nvnm, 1u);
+    PushF32(nvnm, -8.0f);  PushF32(nvnm, -95.0f); PushF32(nvnm, 5.0f); PushU32(nvnm, 1u);
+    PushF32(nvnm, -9.0f);  PushF32(nvnm, -93.0f); PushF32(nvnm, 5.5f); PushU32(nvnm, 0u);
+    PushU32(nvnm, 1u);           // numTris
+    // 21-byte triangle: v0,v1,v2 (6B) + e0,e1,e2 (6B) + height (4B) + flags (3B) + cover (2B)
+    PushU16(nvnm, 0u); PushU16(nvnm, 1u); PushU16(nvnm, 2u);
+    PushU16(nvnm, 0xFFFFu); PushU16(nvnm, 0xFFFFu); PushU16(nvnm, 0xFFFFu);
+    PushF32(nvnm, 2.2f);
+    PushU8(nvnm, 0x00u); PushU8(nvnm, 0x00u); PushU8(nvnm, 0x18u);
+    PushU8(nvnm, 0x00u); PushU8(nvnm, 0x00u);
+
+    openck::EsmNavMeshData nm;
+    std::string err;
+    Check(openck::EsmReader::ParseStarfieldNvnm(nvnm.data(), nvnm.size(), nm, err),
+          "ParseStarfieldNvnm accepts valid NVNM v17");
+    Check(nm.cellFormId == 0x0006BB29u && nm.vertices.size() == 3u && nm.indices.size() == 3u,
+          "NVNM v17 cellFormId, vertex count, and triangle count match");
+    // Starfield Z-up (-10, -95, 5) -> engine Y-up (-10, 5, 95)
+    Check(std::fabs(nm.vertices[0].x + 10.0f) < 1e-4f &&
+              std::fabs(nm.vertices[0].y - 5.0f) < 1e-4f &&
+              std::fabs(nm.vertices[0].z - 95.0f) < 1e-4f,
+          "NVNM v17 converts Z-up game metres to engine Y-up");
+    Check(nm.indices[0] == 0u && nm.indices[1] == 1u && nm.indices[2] == 2u,
+          "NVNM v17 triangle indices match");
+
+    // Reject bad magic
+    std::vector<uint8_t> badMagic = nvnm;
+    badMagic[4] = 0x00u;
+    Check(!openck::EsmReader::ParseStarfieldNvnm(badMagic.data(), badMagic.size(), nm, err),
+          "ParseStarfieldNvnm rejects bad magic");
+    // Reject truncated
+    Check(!openck::EsmReader::ParseStarfieldNvnm(nvnm.data(), nvnm.size() - 5u, nm, err),
+          "ParseStarfieldNvnm rejects truncated payload");
+    // Reject OOB triangle index
+    std::vector<uint8_t> badIdx = nvnm;
+    badIdx[20u + 3u * 16u + 4u] = 9u;
+    Check(!openck::EsmReader::ParseStarfieldNvnm(badIdx.data(), badIdx.size(), nm, err),
+          "ParseStarfieldNvnm rejects out-of-range triangle index");
+
+    std::printf("M68 NVNM v17: parse+yup+reject=ok\n");
+}
+
+void TestStarfieldVmadV6()
+{
+    std::vector<uint8_t> vmad;
+    auto pushWStr = [&](const std::string &s) {
+        PushU16(vmad, static_cast<uint16_t>(s.size()));
+        PushRaw(vmad, s.data(), s.size());
+    };
+    PushU16(vmad, 6u); // version 6 (Starfield)
+    PushU16(vmad, 2u); // objectFormat 2
+    PushU16(vmad, 1u); // scriptCount
+    pushWStr("SQ_CompanionScript");
+    PushU8(vmad, 0u);  // script status
+    PushU16(vmad, 2u); // propCount
+    // Property 1: Int
+    pushWStr("StageValue");
+    PushU8(vmad, 3u);  // Int
+    PushU8(vmad, 1u);  // status
+    PushI32(vmad, 42);
+    // Property 2: Object (objFormat=2: unused u16 + alias i16 + formId u32)
+    pushWStr("TargetRef");
+    PushU8(vmad, 1u);  // Object
+    PushU8(vmad, 1u);  // status
+    PushU16(vmad, 0u);
+    PushU16(vmad, 0xFFFFu); // alias -1
+    PushU32(vmad, 0x00123456u);
+
+    openck::EsmVmAd out;
+    Check(openck::EsmReader::ParseVmadSubrecord(vmad.data(), vmad.size(), "NPC_", out),
+          "ParseVmadSubrecord accepts Starfield VMAD v6 objFormat=2");
+    Check(out.present && out.version == 6u && out.objectFormat == 2u && out.scripts.size() == 1u,
+          "VMAD v6 header and script count match");
+    Check(out.scripts[0].name == "SQ_CompanionScript" && out.scripts[0].properties.size() == 2u,
+          "VMAD v6 script name and property count match");
+    Check(out.scripts[0].properties[0].intValue == 42 &&
+              out.scripts[0].properties[1].objectFormId == 0x00123456u,
+          "VMAD v6 Int and Object properties decode cleanly");
+
+    std::printf("M68 VMAD v6: objFormat=2 int+object=ok\n");
+}
+
 int main()
 {
     TestStarfieldCdb();
@@ -534,6 +626,8 @@ int main()
     TestBtdHeaderAndDownsample();
     TestMeshSkinWeights();
     TestStarfieldAnimReaders();
+    TestStarfieldNavmV17();
+    TestStarfieldVmadV6();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);
