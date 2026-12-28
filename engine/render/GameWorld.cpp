@@ -2808,14 +2808,17 @@ long long SpawnDroppedPickup(GameWorld &world, const EsmObject &base, Vec3 posit
     std::unordered_map<std::string, size_t> cache;
     for (size_t i = 0; i < world.models.size(); ++i)
         cache.emplace(LowerAscii(world.models[i].relativePath), i);
+    const size_t modelsBefore = world.models.size();
     size_t modelIndex = 0;
     std::string error;
     if (!LoadCachedModel(base.modelPath, world.manifest.dataDirPath, world, cache, modelIndex, error))
         return -1;
+    const bool modelAdded = world.models.size() > modelsBefore;
     cache[LowerAscii(base.modelPath)] = modelIndex;
     const GameModel &model = world.models[modelIndex];
     if (model.nif.vertices.empty()) {
-        world.models.pop_back();
+        if (modelAdded)
+            world.models.pop_back();
         return -1;
     }
     float mn[3] = {std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
@@ -2857,7 +2860,8 @@ long long SpawnDroppedPickup(GameWorld &world, const EsmObject &base, Vec3 posit
     settings.angularDamping = 0.2f;
     const BodyId id = world.physics.AddBox(halfExtents, settings);
     if (!id.IsValid()) {
-        world.models.pop_back();
+        if (modelAdded)
+            world.models.pop_back();
         return -1;
     }
     inst.body = id;

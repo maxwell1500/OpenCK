@@ -1021,7 +1021,10 @@ void main() {
     vec3 hdr = max(texture(uScene, vUV).rgb, vec3(0.0));
     vec3 bloom = max(texture(uBloom, vUV).rgb, vec3(0.0));
     float ao = (uSsaoEnabled != 0) ? computeSsao(vUV) : 1.0;
-    vec3 col = hdr * ao + bloom * 0.22;
+    // Fade SSAO out in bright directly-lit/emissive regions so it grounds shadows without darkening sun/glow.
+    float lum = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
+    float aoApply = mix(ao, 1.0, smoothstep(0.6, 2.2, lum));
+    vec3 col = hdr * aoApply + bloom * 0.22;
     vec3 mapped = acesToneMap(max(col, vec3(0.0)) * 0.72);
     // Gentle S-curve contrast lift in display space for crisp modern dynamic range.
     mapped = clamp(pow(max(mapped, vec3(0.0)), vec3(1.06)), 0.0, 1.0);

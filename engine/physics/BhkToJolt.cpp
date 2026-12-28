@@ -422,7 +422,8 @@ bool DecodeCompressedMeshData(const BhkBlockView &block, Vec3 scale, BhkShapeDes
     if (bigTriangleCount > kMaxVertices) {
         return Fail(error, "compressed mesh big triangle count out of range");
     }
-    if (!r.Has(size_t(bigTriangleCount) * 14u)) {
+    // Each big triangle is 3x u16 indices (6B) + u32 material (4B) + u16 welding (2B) = 12B.
+    if (!r.Has(size_t(bigTriangleCount) * 12u)) {
         return Fail(error, "truncated compressed mesh big triangles");
     }
     for (uint32_t i = 0; i < bigTriangleCount; ++i) {

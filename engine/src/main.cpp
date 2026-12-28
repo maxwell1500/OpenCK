@@ -2144,8 +2144,12 @@ namespace {
                                          soundEvent.volume * 0.9f, soundEvent.relative);
                     }
                 }
-                if (audioInitialized)
+                if (audioInitialized) {
                     audio.SetListenerPosition({st.position.x, st.position.y + 1.5f * session.PlayerScale(), st.position.z});
+                    const float cp = std::cos(pitch);
+                    audio.SetListenerOrientation({-std::sin(yaw) * cp, std::sin(pitch), -std::cos(yaw) * cp},
+                                                 {0.0f, 1.0f, 0.0f});
+                }
                 openck::RenderEnvironment environment = session.CurrentEnvironment();
                 openck::ApplyViewDistanceFog(environment.fogStart, environment.fogEnd, fogEndScale, viewDistanceMeters,
                                              environment.fogStart, environment.fogEnd);

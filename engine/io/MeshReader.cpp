@@ -308,8 +308,12 @@ bool MeshReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::str
             if (numTangents == numPositions) {
                 r.Skip(static_cast<size_t>(numTangents) * 4u);
             } else if (numTangents != 0) {
-                // Unexpected tangent count; do not attempt to read trailing skin weights.
-                weightsPerVertex = 0u;
+                // Unexpected tangent count: skip only if it fits cleanly so trailing skin weights survive.
+                const size_t skipBytes = static_cast<size_t>(numTangents) * 4u;
+                if (skipBytes <= r.Remaining())
+                    r.Skip(skipBytes);
+                else
+                    weightsPerVertex = 0u;
             }
         }
     }

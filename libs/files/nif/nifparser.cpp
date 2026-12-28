@@ -1754,10 +1754,11 @@ NifTriShape* parseTriShapeInline(QFile& file, const Header& h, quint32 index,
             data->uvs.append(uv);
         }
         if (hasNormal) {
+            // BSTriShape packed byte normals are unsigned biased [0..255] -> [-1..+1].
             NiPoint3 n;
-            n.x = static_cast<qint8>(p[normOff]) / 127.0f;
-            n.y = static_cast<qint8>(p[normOff + 1]) / 127.0f;
-            n.z = static_cast<qint8>(p[normOff + 2]) / 127.0f;
+            n.x = static_cast<quint8>(p[normOff]) / 255.0f * 2.0f - 1.0f;
+            n.y = static_cast<quint8>(p[normOff + 1]) / 255.0f * 2.0f - 1.0f;
+            n.z = static_cast<quint8>(p[normOff + 2]) / 255.0f * 2.0f - 1.0f;
             data->normals.append(n);
         }
         if (hasColor) {

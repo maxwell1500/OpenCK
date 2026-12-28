@@ -215,7 +215,8 @@ EsmPlugin::Format ClassifyTes4Format(size_t headerSize, uint16_t formVersion, fl
         return EsmPlugin::Fallout4;
     if (formVersion >= 44)
         return EsmPlugin::SkyrimSE;
-    if (formVersion == 43)
+    // Retail Skyrim LE uses formVersion 40..43 (HEDR 0.94).
+    if (formVersion >= 40 && formVersion <= 43)
         return EsmPlugin::SkyrimLE;
     if (hedrVersion >= 1.6f)
         return EsmPlugin::SkyrimLE;

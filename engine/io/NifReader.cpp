@@ -496,7 +496,7 @@ struct NodeHeader {
     float scale = 1.0f;
     std::vector<int32_t> properties; // NiAVObject property list (bsVersion <= 34)
     int32_t collisionObject = -1;
-    bool alphaTest = true;
+    bool alphaTest = false;
     float alphaThreshold = 0.33f;
 };
 
@@ -1330,9 +1330,10 @@ bool ParseSseVertexData(const uint8_t *buffer, size_t bufferSize, uint64_t desc,
             data.uvs[size_t(i) * 2u + 1u] = vv;
         }
         if (hasNormal) {
-            const float nx = std::max(-1.0f, std::min(1.0f, float(static_cast<int8_t>(v[normOff])) / 127.0f));
-            const float ny = std::max(-1.0f, std::min(1.0f, float(static_cast<int8_t>(v[normOff + 1])) / 127.0f));
-            const float nz = std::max(-1.0f, std::min(1.0f, float(static_cast<int8_t>(v[normOff + 2])) / 127.0f));
+            // BSTriShape packed byte normals are unsigned biased [0..255] -> [-1..+1].
+            const float nx = std::max(-1.0f, std::min(1.0f, float(v[normOff]) / 255.0f * 2.0f - 1.0f));
+            const float ny = std::max(-1.0f, std::min(1.0f, float(v[normOff + 1]) / 255.0f * 2.0f - 1.0f));
+            const float nz = std::max(-1.0f, std::min(1.0f, float(v[normOff + 2]) / 255.0f * 2.0f - 1.0f));
             data.normals[size_t(i) * 3u] = nx;
             data.normals[size_t(i) * 3u + 1u] = ny;
             data.normals[size_t(i) * 3u + 2u] = nz;

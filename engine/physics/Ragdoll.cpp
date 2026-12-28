@@ -72,21 +72,23 @@ std::string LowerBoneName(std::string s)
 bool HasLeftMarker(const std::string &name)
 {
     return name.find("left") != std::string::npos || name.find("_l") != std::string::npos ||
-           name.rfind("l", 0) == 0 || name.rfind("bip01l", 0) == 0 || name.find("lupperarm") != std::string::npos ||
+           name.rfind("l_", 0) == 0 || name.rfind("bip01l", 0) == 0 || name.find("lupperarm") != std::string::npos ||
            name.find("lforearm") != std::string::npos || name.find("lthigh") != std::string::npos ||
            name.find("lcalf") != std::string::npos || name.find("larm") != std::string::npos ||
            name.find("lleg") != std::string::npos || name.find("lhand") != std::string::npos ||
-           name.find("lfoot") != std::string::npos;
+           name.find("lfoot") != std::string::npos || name.find("lbiceps") != std::string::npos ||
+           name.find("lwrist") != std::string::npos || name.find("lclavicle") != std::string::npos;
 }
 
 bool HasRightMarker(const std::string &name)
 {
     return name.find("right") != std::string::npos || name.find("_r") != std::string::npos ||
-           name.rfind("r", 0) == 0 || name.rfind("bip01r", 0) == 0 || name.find("rupperarm") != std::string::npos ||
+           name.rfind("r_", 0) == 0 || name.rfind("bip01r", 0) == 0 || name.find("rupperarm") != std::string::npos ||
            name.find("rforearm") != std::string::npos || name.find("rthigh") != std::string::npos ||
            name.find("rcalf") != std::string::npos || name.find("rarm") != std::string::npos ||
            name.find("rleg") != std::string::npos || name.find("rhand") != std::string::npos ||
-           name.find("rfoot") != std::string::npos;
+           name.find("rfoot") != std::string::npos || name.find("rbiceps") != std::string::npos ||
+           name.find("rwrist") != std::string::npos || name.find("rclavicle") != std::string::npos;
 }
 
 // Maps the canonical ragdoll part names to Morrowind's "Bip01 ..." style bone names,
@@ -120,7 +122,7 @@ int32_t FindPartBone(const anim::Skeleton &skeleton, const std::string &partName
     const bool left = !partName.empty() && partName.back() == 'l';
     if (wanted.rfind("upperarm", 0) == 0)
         return match([&](const std::string &n) {
-            return (n.find("upperarm") != std::string::npos || n.find("upperarm") != std::string::npos) &&
+            return (n.find("upperarm") != std::string::npos || n.find("biceps") != std::string::npos) &&
                    (left ? HasLeftMarker(n) : HasRightMarker(n));
         });
     if (wanted.rfind("lowerarm", 0) == 0)
