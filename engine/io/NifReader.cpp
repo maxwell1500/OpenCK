@@ -2713,7 +2713,7 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
         // Starfield BSGeometry: boundingSphere(16) + boundMinMax(24) + skinRef(4) + shaderRef(4) + alphaRef(4)
         if (!c.Skip(40u))
             return Fail(error, "truncated BSGeometry bounds");
-        c.I32(); // skinRef
+        const int32_t skinRef = c.I32();
         const int32_t shaderRef = c.I32();
         const int32_t alphaRef = c.I32();
         if (!c.ok)
@@ -2758,6 +2758,15 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
             ns.localTranslation = {world.t[0], world.t[2], -world.t[1]};
             ns.localRotation = EngineQuatFromGame(GameQuatFromMatrix(flatM));
             ns.localScale = world.scale;
+
+            if (skinRef >= 0) {
+                NifSkinInfo sfSkinInfo;
+                std::string sfSkinErr;
+                if (ParseFo4SkinInstance(ctx.h, skinRef, sfSkinInfo, sfSkinErr)) {
+                    ns.skinInfoIndex = static_cast<int32_t>(ctx.model.skinInfos.size());
+                    ctx.model.skinInfos.push_back(std::move(sfSkinInfo));
+                }
+            }
 
             // Starfield SkinAttach extra data stores the ordered bone name table for .mesh weights.
             Cursor ec(block.data, block.size);
