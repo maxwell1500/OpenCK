@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -94,7 +95,7 @@ bool NavMesh::Bake(const std::vector<Vec3> &vertices, const std::vector<uint32_t
         SetError(error, "navmesh bake needs vertices and a non-empty multiple of 3 indices");
         return false;
     }
-    if (vertices.size() > 2000000 || indices.size() > 6000000) {
+    if (vertices.size() > 6000000 || indices.size() > 18000000) {
         SetError(error, "navmesh source geometry is too large");
         return false;
     }
@@ -165,6 +166,15 @@ bool NavMesh::Bake(const std::vector<Vec3> &vertices, const std::vector<uint32_t
     std::memcpy(cfg.bmin, bmin, sizeof(bmin));
     std::memcpy(cfg.bmax, bmax, sizeof(bmax));
     rcCalcGridSize(cfg.bmin, cfg.bmax, cfg.cs, &cfg.width, &cfg.height);
+    // Adapt voxel cell size automatically for large Starfield interiors/exteriors so
+    // Recast never rejects valid cells or explodes memory.
+    while ((cfg.width > 2048 || cfg.height > 2048) && cfg.cs < 4.0f) {
+        cfg.cs *= 1.5f;
+        cfg.walkableRadius = std::max(0, static_cast<int>(std::ceil(config.agentRadius / cfg.cs)));
+        cfg.maxEdgeLen = std::max(1, static_cast<int>(config.maxEdgeLength / cfg.cs));
+        cfg.detailSampleDist = cfg.cs * 6.0f;
+        rcCalcGridSize(cfg.bmin, cfg.bmax, cfg.cs, &cfg.width, &cfg.height);
+    }
     if (cfg.width <= 0 || cfg.height <= 0 || cfg.width > 4096 || cfg.height > 4096) {
         SetError(error, "navmesh voxel grid size is out of range");
         return false;
@@ -306,6 +316,11 @@ bool NavMesh::Bake(const std::vector<Vec3> &vertices, const std::vector<uint32_t
     mImpl->navMesh = nav;
     mImpl->query = query;
     mConfig = config;
+    mConfig.cellSize = cfg.cs;
+    std::fprintf(stderr,
+                 "openck_engine: navmesh baked: polys=%d verts=%d cs=%.3f bmin=(%.1f,%.1f,%.1f) bmax=(%.1f,%.1f,%.1f)\n",
+                 res.pmesh->npolys, res.pmesh->nverts, cfg.cs, cfg.bmin[0], cfg.bmin[1], cfg.bmin[2], cfg.bmax[0],
+                 cfg.bmax[1], cfg.bmax[2]);
     return true;
 }
 

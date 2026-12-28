@@ -2799,7 +2799,7 @@ bool GameSession::Impl::BuildNavMesh(std::string *error)
     std::vector<Vec3> vertices;
     std::vector<uint32_t> indices;
     bool hasCollisionBackedSource = false;
-    if (EsmPlugin::IsTes4Family(world->esm.format)) {
+    if (EsmPlugin::IsTes4Family(world->esm.format) && world->esm.format != EsmPlugin::Starfield) {
         for (const GameInstance &inst : world->cell.instances) {
             if (!world->cell.exterior && !world->IsInActiveCell(inst))
                 continue;
@@ -2831,6 +2831,24 @@ bool GameSession::Impl::BuildNavMesh(std::string *error)
         // Synthetic/collisionless cells keep the legacy visual-geometry fallback.
         if (hasCollisionBackedSource && !inst.isTerrain && (!model.nif.hasCollision || inst.baseType == "DOOR"))
             continue;
+        if (world->esm.format == EsmPlugin::Starfield && !inst.isTerrain) {
+            if (inst.baseType == "DOOR" || model.nif.indices.size() > 250000u)
+                continue;
+            // Skip tiny clutter props (cups, books, cutlery) that don't affect actor navigation.
+            Vec3 bmin = {model.nif.vertices[0].px, model.nif.vertices[0].py, model.nif.vertices[0].pz};
+            Vec3 bmax = bmin;
+            for (const NifVertex &v : model.nif.vertices) {
+                bmin.x = std::min(bmin.x, v.px); bmin.y = std::min(bmin.y, v.py); bmin.z = std::min(bmin.z, v.pz);
+                bmax.x = std::max(bmax.x, v.px); bmax.y = std::max(bmax.y, v.py); bmax.z = std::max(bmax.z, v.pz);
+            }
+            const float s = std::isfinite(inst.scale) && inst.scale > 0.0f ? inst.scale : 1.0f;
+            const float span = std::max({bmax.x - bmin.x, bmax.y - bmin.y, bmax.z - bmin.z}) * s;
+            if (span < 0.75f)
+                continue;
+            if (vertices.size() + model.nif.vertices.size() > 5500000u ||
+                indices.size() + model.nif.indices.size() > 16000000u)
+                continue;
+        }
         const float scale = std::isfinite(inst.scale) && inst.scale > 0.0f ? inst.scale : 1.0f;
         const uint32_t base = static_cast<uint32_t>(vertices.size());
         vertices.reserve(vertices.size() + model.nif.vertices.size());
@@ -2928,7 +2946,10 @@ bool GameSession::Impl::InitNpcs(std::string *error)
             entry.name = base->fullName.empty() ? base->editorId : base->fullName;
             entry.instanceIndex = instanceIndex;
             entry.initialInventory = ResolveInitialInventory(world->esm, *base, std::max(1, stats.level), rngState);
-            entry.config.startPosition = GameToEnginePoint(ref.position);
+            entry.config.startPosition = (world->esm.format == EsmPlugin::Starfield &&
+                                          instanceIndex < world->cell.instances.size())
+                                             ? world->cell.instances[instanceIndex].position
+                                             : GameToEnginePoint(ref.position);
             entry.editorPosition = entry.config.startPosition;
             entry.config.visionRange = 15.0f;
             entry.config.loseTargetRange = 25.0f;
@@ -3034,17 +3055,56 @@ bool GameSession::Impl::InitNpcs(std::string *error)
                 }
             }
             if (world->esm.format == EsmPlugin::Starfield && entry.config.patrolPoints.empty() &&
-                (entry.skyrimPackages.empty() || !navMesh.IsBaked()) &&
                 LowerAscii(entry.baseEditorId).find("mannequin") == std::string::npos) {
                 const Vec3 s = entry.config.startPosition;
                 const float r = 2.0f;
-                entry.config.patrolPoints = {
+                const std::vector<Vec3> candidates = {
                     s,
                     {s.x + r, s.y, s.z},
                     {s.x + r, s.y, s.z + r},
                     {s.x, s.y, s.z + r},
                 };
-                if (entry.aiPackage.empty() || entry.aiPackage == "None")
+                if (navMesh.IsBaked()) {
+                    std::vector<Vec3> snappedPatrol;
+                    int failNear = 0, failDy = 0, failDup = 0;
+                    for (const Vec3 &cand : candidates) {
+                        Vec3 snapped;
+                        if (!navMesh.FindNearestPoint(cand, snapped, 3.5f)) {
+                            ++failNear;
+                            continue;
+                        }
+                        if (std::fabs(snapped.y - s.y) > 2.5f) {
+                            ++failDy;
+                            continue;
+                        }
+                        bool duplicate = false;
+                        for (const Vec3 &existing : snappedPatrol) {
+                            const float dx = existing.x - snapped.x;
+                            const float dz = existing.z - snapped.z;
+                            if (dx * dx + dz * dz < 0.04f) {
+                                duplicate = true;
+                                break;
+                            }
+                        }
+                        if (duplicate) {
+                            ++failDup;
+                            continue;
+                        }
+                        snappedPatrol.push_back(snapped);
+                    }
+                    if (snappedPatrol.size() > 1) {
+                        entry.config.patrolPoints = std::move(snappedPatrol);
+                    } else if (world->esm.format == EsmPlugin::Starfield) {
+                        std::fprintf(stderr,
+                                     "openck_engine: sandbox snap failed for %s at (%.2f,%.2f,%.2f): ok=%zu near=%d dy=%d dup=%d\n",
+                                     entry.baseEditorId.c_str(), s.x, s.y, s.z, snappedPatrol.size(), failNear,
+                                     failDy, failDup);
+                    }
+                } else {
+                    entry.config.patrolPoints = candidates;
+                }
+                if (!entry.config.patrolPoints.empty() &&
+                    (entry.aiPackage.empty() || entry.aiPackage == "None"))
                     entry.aiPackage = "Sandbox";
             }
             entry.resist = BuildResistProfile(*base);
@@ -3141,7 +3201,8 @@ bool GameSession::Impl::InitNpcs(std::string *error)
                     entry.agent.SetTravelGoal(entry.packageGoal);
                 }
             }
-            if (!entry.skyrimPackages.empty() && entry.hasAgent && entry.alive) {
+            if (!entry.skyrimPackages.empty() && entry.hasAgent && entry.alive &&
+                !(world->esm.format == EsmPlugin::Starfield && !entry.config.patrolPoints.empty())) {
                 entry.skyrimScheduleStamp = std::numeric_limits<int>::min();
                 entry.skyrimPackageApplied = false;
                 UpdateSkyrimNpcPackageSchedule(entry);
@@ -3468,8 +3529,12 @@ bool GameSession::Impl::LoadCell(const std::string &cellId, std::string *error, 
     pendingDoor.active = false;
     RestoreOpenedDoors();
     RestoreDroppedPickups();
-    if (!BuildNavMesh(nullptr))
+    std::string navErr;
+    if (!BuildNavMesh(&navErr)) {
+        if (!navErr.empty())
+            std::fprintf(stderr, "openck_engine: navmesh bake skipped: %s\n", navErr.c_str());
         navMesh.Clear(); // NPC-free retail cells still play when navmesh baking has no walkable area
+    }
     if (!InitNpcs(error))
         return false;
     SyncObjectScripts();
@@ -11936,9 +12001,10 @@ void GameSession::Update(float deltaSeconds)
         if (!npc.alive || npc.movedAway || (npc.disabled && !npc.projected && npc.skyrimPackageIndex != -2) ||
             (npc.disabled && npc.skyrimPackages.empty()))
             continue;
-        if (!npc.skyrimPackages.empty())
+        if (!npc.skyrimPackages.empty() &&
+            !(mImpl->world->esm.format == EsmPlugin::Starfield && !npc.config.patrolPoints.empty()))
             mImpl->UpdateSkyrimNpcPackageSchedule(npc);
-        else
+        else if (mImpl->world->esm.format != EsmPlugin::Starfield)
             mImpl->UpdateNpcPackageSchedule(npc);
         if (npc.disabled)
             continue;
