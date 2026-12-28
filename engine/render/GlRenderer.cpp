@@ -99,6 +99,7 @@ struct GlApi {
     X(PFNGLGETUNIFORMLOCATIONPROC, glGetUniformLocation)                                                               \
     X(PFNGLUNIFORM1IPROC, glUniform1i)                                                                                 \
     X(PFNGLUNIFORM1FPROC, glUniform1f)                                                                                 \
+    X(PFNGLUNIFORM2FPROC, glUniform2f)                                                                                 \
     X(PFNGLUNIFORM3FPROC, glUniform3f)                                                                                 \
     X(PFNGLUNIFORM1IVPROC, glUniform1iv)                                                                               \
     X(PFNGLUNIFORM4FVPROC, glUniform4fv)                                                                               \
@@ -253,6 +254,16 @@ Mat4 ViewMatrix(Vec3 eye, Vec3 forward, Vec3 right, Vec3 up)
     return r;
 }
 
+#ifndef GL_RGBA16F
+#define GL_RGBA16F 0x881A
+#endif
+#ifndef GL_DEPTH_COMPONENT24
+#define GL_DEPTH_COMPONENT24 0x81A6
+#endif
+#ifndef GL_COLOR_ATTACHMENT0
+#define GL_COLOR_ATTACHMENT0 0x8CE0
+#endif
+
 const char *kLitVertexShader = R"GLSL(#version 330 core
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
@@ -352,6 +363,7 @@ uniform vec3 uShadowSplits;
 uniform int uPointLightCount;
 uniform vec4 uPointLightPosRadius[8];
 uniform vec4 uPointLightColor[8];
+uniform int uHdrOutput;
 out vec4 fragColor;
 
 vec3 toLinear(vec3 c) {
@@ -366,6 +378,8 @@ vec3 acesToneMap(vec3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 vec3 encodeDisplay(vec3 linearColor) {
+    if (uHdrOutput != 0)
+        return max(linearColor, vec3(0.0));
     vec3 mapped = acesToneMap(max(linearColor, vec3(0.0)) * 0.75);
     return pow(max(mapped, vec3(0.0)), vec3(1.0 / 2.2));
 }
@@ -597,6 +611,7 @@ uniform float uDayFactor;
 uniform float uCloudCover;
 uniform float uMoonRed;
 uniform float uTime;
+uniform int uHdrOutput;
 out vec4 fragColor;
 
 vec3 toLinear(vec3 c) {
@@ -611,6 +626,8 @@ vec3 acesToneMap(vec3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 vec3 encodeDisplay(vec3 linearColor) {
+    if (uHdrOutput != 0)
+        return max(linearColor, vec3(0.0));
     vec3 mapped = acesToneMap(max(linearColor, vec3(0.0)) * 0.75);
     return pow(max(mapped, vec3(0.0)), vec3(1.0 / 2.2));
 }
@@ -802,6 +819,7 @@ uniform vec3 uSunDir;
 uniform vec3 uSunColor;
 uniform float uTime;
 uniform float uCloudCover;
+uniform int uHdrOutput;
 out vec4 fragColor;
 
 vec3 toLinear(vec3 c) {
@@ -816,6 +834,8 @@ vec3 acesToneMap(vec3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 vec3 encodeDisplay(vec3 linearColor) {
+    if (uHdrOutput != 0)
+        return max(linearColor, vec3(0.0));
     vec3 mapped = acesToneMap(max(linearColor, vec3(0.0)) * 0.75);
     return pow(max(mapped, vec3(0.0)), vec3(1.0 / 2.2));
 }
@@ -894,10 +914,127 @@ void main() {
 
 } // namespace
 
+const char *kPostVertexShader = R"GLSL(#version 330 core
+out vec2 vUV;
+void main() {
+    vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+    vUV = p * 0.5 + 0.5;
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+)GLSL";
+
+const char *kBloomExtractFragmentShader = R"GLSL(#version 330 core
+in vec2 vUV;
+uniform sampler2D uScene;
+out vec4 fragColor;
+void main() {
+    vec3 col = max(texture(uScene, vUV).rgb, vec3(0.0));
+    float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float threshold = 1.05;
+    float knee = 0.5;
+    float soft = clamp(lum - threshold + knee, 0.0, 2.0 * knee);
+    soft = (soft * soft) / max(4.0 * knee, 1e-4);
+    float contrib = max(soft, lum - threshold) / max(lum, 1e-4);
+    fragColor = vec4(col * max(contrib, 0.0), 1.0);
+}
+)GLSL";
+
+const char *kBloomBlurFragmentShader = R"GLSL(#version 330 core
+in vec2 vUV;
+uniform sampler2D uTex;
+uniform vec2 uDir;
+out vec4 fragColor;
+void main() {
+    float w[5] = float[](0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);
+    vec3 sum = texture(uTex, vUV).rgb * w[0];
+    for (int i = 1; i < 5; ++i) {
+        vec2 off = uDir * float(i);
+        sum += texture(uTex, vUV + off).rgb * w[i];
+        sum += texture(uTex, vUV - off).rgb * w[i];
+    }
+    fragColor = vec4(sum, 1.0);
+}
+)GLSL";
+
+const char *kCompositeFragmentShader = R"GLSL(#version 330 core
+in vec2 vUV;
+uniform sampler2D uScene;
+uniform sampler2D uBloom;
+uniform sampler2D uDepth;
+uniform vec2 uTexelSize;
+uniform float uNear;
+uniform float uFar;
+uniform int uSsaoEnabled;
+out vec4 fragColor;
+
+float linearizeDepth(float d) {
+    float z = d * 2.0 - 1.0;
+    return (2.0 * uNear * uFar) / max(uFar + uNear - z * (uFar - uNear), 1e-4);
+}
+
+float computeSsao(vec2 uv) {
+    float rawD = texture(uDepth, uv).r;
+    if (rawD >= 0.9999) return 1.0;
+    float centerD = linearizeDepth(rawD);
+    if (centerD > 120.0) return 1.0;
+    vec2 dirs[8] = vec2[](
+        vec2( 1.0,  0.0), vec2(-1.0,  0.0), vec2( 0.0,  1.0), vec2( 0.0, -1.0),
+        vec2( 0.707,  0.707), vec2(-0.707,  0.707), vec2( 0.707, -0.707), vec2(-0.707, -0.707)
+    );
+    float radiusPx = clamp(24.0 / max(centerD, 1.5), 2.5, 14.0);
+    float occ = 0.0;
+    float count = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        float scale = (i < 4) ? 1.0 : 0.55;
+        vec2 suv = clamp(uv + dirs[i] * uTexelSize * radiusPx * scale, vec2(0.001), vec2(0.999));
+        float sd = linearizeDepth(texture(uDepth, suv).r);
+        float diff = centerD - sd;
+        float rangeCheck = smoothstep(0.0, 1.0, 1.8 / max(abs(diff), 0.001));
+        if (diff > 0.08 && diff < 2.2)
+            occ += rangeCheck;
+        count += 1.0;
+    }
+    float fade = 1.0 - smoothstep(60.0, 120.0, centerD);
+    return clamp(1.0 - (occ / max(count, 1.0)) * 0.55 * fade, 0.45, 1.0);
+}
+
+vec3 acesToneMap(vec3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+void main() {
+    vec3 hdr = max(texture(uScene, vUV).rgb, vec3(0.0));
+    vec3 bloom = max(texture(uBloom, vUV).rgb, vec3(0.0));
+    float ao = (uSsaoEnabled != 0) ? computeSsao(vUV) : 1.0;
+    vec3 col = hdr * ao + bloom * 0.22;
+    vec3 mapped = acesToneMap(max(col, vec3(0.0)) * 0.78);
+    // Subtle vignette for filmic grounding without crushing edges.
+    vec2 centered = vUV * 2.0 - 1.0;
+    float vig = clamp(1.0 - dot(centered, centered) * 0.08, 0.88, 1.0);
+    fragColor = vec4(pow(max(mapped * vig, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
+}
+)GLSL";
+
 struct GlRenderer::Impl {
     GlApi gl;
     unsigned int litProgram = 0;
     unsigned int shadowProgram = 0;
+    unsigned int bloomExtractProgram = 0;
+    unsigned int bloomBlurProgram = 0;
+    unsigned int compositeProgram = 0;
+    unsigned int hdrFbo = 0;
+    unsigned int hdrColorTex = 0;
+    unsigned int hdrDepthTex = 0;
+    unsigned int bloomFbo[2] = {0, 0};
+    unsigned int bloomTex[2] = {0, 0};
+    int hdrWidth = 0;
+    int hdrHeight = 0;
+    bool postProcessEnabled = true;
     unsigned int skyProgram = 0;
     unsigned int waterProgram = 0;
     unsigned int weatherProgram = 0;
@@ -942,6 +1079,10 @@ struct GlRenderer::Impl {
     int uWaterSkyZenith = -1, uWaterSkyHorizon = -1, uWaterSunDir = -1, uWaterSunColor = -1;
     int uWaterTime = -1, uWaterCloudCover = -1;
     int uWeatherViewProj = -1, uWeatherCamPos = -1, uWeatherTime = -1, uWeatherKind = -1, uWeatherIntensity = -1;
+    int uLitHdrOutput = -1, uSkyHdrOutput = -1, uWaterHdrOutput = -1;
+    int uBloomExtractScene = -1, uBloomBlurTex = -1, uBloomBlurDir = -1;
+    int uCompScene = -1, uCompBloom = -1, uCompDepth = -1, uCompTexelSize = -1;
+    int uCompNear = -1, uCompFar = -1, uCompSsaoEnabled = -1;
     int uVfxViewProj = -1;
     int uWeatherColor = -1;
 
@@ -1036,6 +1177,95 @@ struct GlRenderer::Impl {
         }
     }
 
+    void DeleteHdrResources()
+    {
+        if (hdrFbo != 0) {
+            gl.glDeleteFramebuffers(1, &hdrFbo);
+            hdrFbo = 0;
+        }
+        if (hdrColorTex != 0) {
+            glDeleteTextures(1, &hdrColorTex);
+            hdrColorTex = 0;
+        }
+        if (hdrDepthTex != 0) {
+            glDeleteTextures(1, &hdrDepthTex);
+            hdrDepthTex = 0;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (bloomFbo[i] != 0) {
+                gl.glDeleteFramebuffers(1, &bloomFbo[i]);
+                bloomFbo[i] = 0;
+            }
+            if (bloomTex[i] != 0) {
+                glDeleteTextures(1, &bloomTex[i]);
+                bloomTex[i] = 0;
+            }
+        }
+        hdrWidth = 0;
+        hdrHeight = 0;
+    }
+
+    bool EnsureHdrTargets(int w, int h)
+    {
+        if (!postProcessEnabled || w <= 0 || h <= 0)
+            return false;
+        if (hdrFbo != 0 && hdrWidth == w && hdrHeight == h)
+            return true;
+        DeleteHdrResources();
+
+        glGenTextures(1, &hdrColorTex);
+        glBindTexture(GL_TEXTURE_2D, hdrColorTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+        glGenTextures(1, &hdrDepthTex);
+        glBindTexture(GL_TEXTURE_2D, hdrDepthTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+        gl.glGenFramebuffers(1, &hdrFbo);
+        gl.glBindFramebuffer(GL_FRAMEBUFFER, hdrFbo);
+        gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, hdrColorTex, 0);
+        gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, hdrDepthTex, 0);
+        if (gl.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            DeleteHdrResources();
+            return false;
+        }
+
+        const int bw = std::max(1, w / 2);
+        const int bh = std::max(1, h / 2);
+        for (int i = 0; i < 2; ++i) {
+            glGenTextures(1, &bloomTex[i]);
+            glBindTexture(GL_TEXTURE_2D, bloomTex[i]);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, bw, bh, 0, GL_RGBA, GL_FLOAT, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+            gl.glGenFramebuffers(1, &bloomFbo[i]);
+            gl.glBindFramebuffer(GL_FRAMEBUFFER, bloomFbo[i]);
+            gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, bloomTex[i], 0);
+            if (gl.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                DeleteHdrResources();
+                return false;
+            }
+        }
+        gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        hdrWidth = w;
+        hdrHeight = h;
+        return true;
+    }
+
     void DeletePrograms()
     {
         auto del = [&](unsigned int &prog) {
@@ -1050,6 +1280,9 @@ struct GlRenderer::Impl {
         del(weatherProgram);
         del(vfxProgram);
         del(shadowProgram);
+        del(bloomExtractProgram);
+        del(bloomBlurProgram);
+        del(compositeProgram);
     }
 
     void DeleteCachedTexture(const std::string &key)
@@ -1517,10 +1750,15 @@ bool GlRenderer::Initialize(std::string &error)
         !mImpl->CompileProgram(kWaterVertexShader, kWaterFragmentShader, mImpl->waterProgram, error) ||
         !mImpl->CompileProgram(kWeatherVertexShader, kWeatherFragmentShader, mImpl->weatherProgram, error) ||
         !mImpl->CompileProgram(kVfxVertexShader, kVfxFragmentShader, mImpl->vfxProgram, error) ||
-        !mImpl->CompileProgram(kShadowVertexShader, kShadowFragmentShader, mImpl->shadowProgram, error)) {
+        !mImpl->CompileProgram(kShadowVertexShader, kShadowFragmentShader, mImpl->shadowProgram, error) ||
+        !mImpl->CompileProgram(kPostVertexShader, kBloomExtractFragmentShader, mImpl->bloomExtractProgram, error) ||
+        !mImpl->CompileProgram(kPostVertexShader, kBloomBlurFragmentShader, mImpl->bloomBlurProgram, error) ||
+        !mImpl->CompileProgram(kPostVertexShader, kCompositeFragmentShader, mImpl->compositeProgram, error)) {
         mImpl->DeletePrograms();
         return false;
     }
+    const char *noPost = std::getenv("OPENCK_NO_POSTPROCESS");
+    mImpl->postProcessEnabled = !(noPost != nullptr && noPost[0] != '\0' && noPost[0] != '0');
     for (int cascade = 0; cascade < GlRenderer::Impl::kShadowCascades; ++cascade) {
         const int sz = GlRenderer::Impl::kShadowSizes[cascade];
         glGenTextures(1, &mImpl->shadowDepthTex[cascade]);
@@ -1665,6 +1903,19 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uWeatherIntensity = mImpl->gl.glGetUniformLocation(mImpl->weatherProgram, "uIntensity");
     mImpl->uVfxViewProj = mImpl->gl.glGetUniformLocation(mImpl->vfxProgram, "uViewProj");
     mImpl->uWeatherColor = mImpl->gl.glGetUniformLocation(mImpl->weatherProgram, "uColor");
+    mImpl->uLitHdrOutput = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHdrOutput");
+    mImpl->uSkyHdrOutput = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uHdrOutput");
+    mImpl->uWaterHdrOutput = mImpl->gl.glGetUniformLocation(mImpl->waterProgram, "uHdrOutput");
+    mImpl->uBloomExtractScene = mImpl->gl.glGetUniformLocation(mImpl->bloomExtractProgram, "uScene");
+    mImpl->uBloomBlurTex = mImpl->gl.glGetUniformLocation(mImpl->bloomBlurProgram, "uTex");
+    mImpl->uBloomBlurDir = mImpl->gl.glGetUniformLocation(mImpl->bloomBlurProgram, "uDir");
+    mImpl->uCompScene = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uScene");
+    mImpl->uCompBloom = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uBloom");
+    mImpl->uCompDepth = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uDepth");
+    mImpl->uCompTexelSize = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uTexelSize");
+    mImpl->uCompNear = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uNear");
+    mImpl->uCompFar = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uFar");
+    mImpl->uCompSsaoEnabled = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uSsaoEnabled");
 
     // 1x1 white texture for untextured ranges.
     const uint8_t white[4] = {255, 255, 255, 255};
@@ -1724,6 +1975,7 @@ void GlRenderer::Shutdown()
     }
     mImpl->DeletePrograms();
     mImpl->DeleteShadowResources();
+    mImpl->DeleteHdrResources();
     mImpl->initialized = false;
 }
 
@@ -2101,6 +2353,8 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                   inst.position.z + offset.z * scale};
         radius = std::max(0.05f, mesh.boundsRadius * scale);
     };
+    const bool hdrActive = mImpl->EnsureHdrTargets(width, height);
+    mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, hdrActive ? mImpl->hdrFbo : 0);
     glViewport(0, 0, width, height);
     if (exteriorCell)
         glClearColor(env.fogColor.x, env.fogColor.y, env.fogColor.z, 1.0f);
@@ -2115,6 +2369,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         glDepthFunc(GL_LEQUAL);
         glDepthMask(GL_FALSE);
         mImpl->gl.glUseProgram(mImpl->skyProgram);
+        mImpl->gl.glUniform1i(mImpl->uSkyHdrOutput, hdrActive ? 1 : 0);
         mImpl->gl.glUniform3f(mImpl->uSkyForward, forward.x, forward.y, forward.z);
         mImpl->gl.glUniform3f(mImpl->uSkyRight, right.x, right.y, right.z);
         mImpl->gl.glUniform3f(mImpl->uSkyUp, up.x, up.y, up.z);
@@ -2253,7 +2508,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         }
         mImpl->gl.glUniform1i(mImpl->uShadowSkinned, 0);
         glDisable(GL_POLYGON_OFFSET_FILL);
-        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, hdrActive ? mImpl->hdrFbo : 0);
         glViewport(0, 0, width, height);
         shadowEnabled = true;
     }
@@ -2265,6 +2520,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     const Mat4 &viewProj = mainViewProj;
 
     mImpl->gl.glUseProgram(mImpl->litProgram);
+    mImpl->gl.glUniform1i(mImpl->uLitHdrOutput, hdrActive ? 1 : 0);
     mImpl->gl.glUniformMatrix4fv(mImpl->uLitViewProj, 1, GL_FALSE, viewProj.m);
     mImpl->gl.glUniformMatrix4fv(mImpl->uLitLightViewProj, Impl::kShadowCascades, GL_FALSE, shadowLightViewProj[0].m);
     mImpl->gl.glUniform3f(mImpl->uLitShadowSplits, shadowSplits[0], shadowSplits[1], shadowSplits[2]);
@@ -2553,6 +2809,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDepthMask(GL_FALSE);
         mImpl->gl.glUseProgram(mImpl->waterProgram);
+        mImpl->gl.glUniform1i(mImpl->uWaterHdrOutput, hdrActive ? 1 : 0);
         mImpl->gl.glUniformMatrix4fv(mImpl->uWaterViewProj, 1, GL_FALSE, viewProj.m);
         mImpl->gl.glUniform3f(mImpl->uWaterCenter, camera.eye.x, 0.0f, camera.eye.z);
         mImpl->gl.glUniform1f(mImpl->uWaterHalfExtent, 2048.0f);
@@ -2623,6 +2880,60 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         glDisable(GL_PROGRAM_POINT_SIZE);
         glDepthMask(GL_TRUE);
         glDisable(GL_BLEND);
+    }
+
+    if (hdrActive) {
+        const int bw = std::max(1, width / 2);
+        const int bh = std::max(1, height / 2);
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        glDisable(GL_BLEND);
+        mImpl->gl.glBindVertexArray(mImpl->skyVao);
+
+        // Pass 1: bright-pass bloom extract -> bloomFbo[0].
+        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->bloomFbo[0]);
+        glViewport(0, 0, bw, bh);
+        mImpl->gl.glUseProgram(mImpl->bloomExtractProgram);
+        mImpl->gl.glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, mImpl->hdrColorTex);
+        mImpl->gl.glUniform1i(mImpl->uBloomExtractScene, 0);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        // Pass 2: separable Gaussian blur (H: 0->1, V: 1->0).
+        mImpl->gl.glUseProgram(mImpl->bloomBlurProgram);
+        mImpl->gl.glUniform1i(mImpl->uBloomBlurTex, 0);
+        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->bloomFbo[1]);
+        glBindTexture(GL_TEXTURE_2D, mImpl->bloomTex[0]);
+        mImpl->gl.glUniform2f(mImpl->uBloomBlurDir, 1.0f / float(bw), 0.0f);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->bloomFbo[0]);
+        glBindTexture(GL_TEXTURE_2D, mImpl->bloomTex[1]);
+        mImpl->gl.glUniform2f(mImpl->uBloomBlurDir, 0.0f, 1.0f / float(bh));
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        // Pass 3: composite HDR + Bloom + depth-based SSAO + ACES tone map -> backbuffer.
+        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, width, height);
+        mImpl->gl.glUseProgram(mImpl->compositeProgram);
+        mImpl->gl.glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, mImpl->hdrColorTex);
+        mImpl->gl.glUniform1i(mImpl->uCompScene, 0);
+        mImpl->gl.glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, mImpl->bloomTex[0]);
+        mImpl->gl.glUniform1i(mImpl->uCompBloom, 1);
+        mImpl->gl.glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, mImpl->hdrDepthTex);
+        mImpl->gl.glUniform1i(mImpl->uCompDepth, 2);
+        mImpl->gl.glUniform2f(mImpl->uCompTexelSize, 1.0f / float(width), 1.0f / float(height));
+        mImpl->gl.glUniform1f(mImpl->uCompNear, kNearPlane);
+        mImpl->gl.glUniform1f(mImpl->uCompFar, mImpl->viewDistanceMeters);
+        mImpl->gl.glUniform1i(mImpl->uCompSsaoEnabled, 1);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        mImpl->gl.glActiveTexture(GL_TEXTURE0);
+        glDepthMask(GL_TRUE);
+        glEnable(GL_DEPTH_TEST);
     }
 
     mImpl->gl.glBindVertexArray(0);
