@@ -205,4 +205,16 @@ Live validation was run against real local installs on `C:\XboxGames` and `F:\Xb
 - Starfield `SCEN` records are now parsed into `EsmPlugin::scenes` across all 7,613 records, but active in-world `SCEN` playback/camera cuts are not triggered automatically during `--screenshot`.
 - Loading all 7,613 `SCEN` records increased `CityNewAtlantisLodgeInt` cold load time (3m32s vs ~43s prior) — a clear candidate for lazy offset indexing or trimming in **M71**.
 
+### M72 Whole-Game Multi-Scene Gate Results (`M64–M72` Complete)
+
+| Scene | World / Type | Exit | Time | `NAVM` (polys) | AI Moving | Player Avatar | Characters | Textured Terrain | GPU Tex (evict) | `model_errors` | Lit Pixels | FPS | RAM |
+| :--- | :--- | :---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: | ---: |
+| `CityNewAtlantisLodgeInt` | Jemison Interior | `0` | `131.3s` | `3` (`286`) | `9/9` (`4.20m`) | `116b` ok | `10` (`fb=0`) | n/a (`0`) | `1,401 MB` (`141`) | `0` | `449,437` | `66.1` | `3,987 MB` |
+| `NewAtlantisSpaceport` | Jemison Exterior | `0` | `117.6s` | `44` (`2,249`) | `7/7` (`3.05m`) | `116b` ok | `42` (`fb=0`) | **`60`** | `830 MB` (`87`) | `0` | `800,531` | `60.5` | `4,601 MB` |
+| `CityAkilaCityTheRock` | Akila Interior | `0` | `98.7s` | `1` (`198`) | `20/20` (`3.21m`) | `116b` ok | `20` (`fb=0`) | n/a (`0`) | `1,062 MB` (`174`) | `1` | `527,961` | `82.6` | `4,054 MB` |
+| `CityAkilaSpaceport01` | Akila Exterior | `0` | `89.9s` | `49` (`1,867`) | `7/7` (`3.08m`) | `116b` ok | `23` (`fb=0`) | **`76`** | `828 MB` (`88`) | `0` | `849,004` | `62.6` | `4,350 MB` |
+
+- Synthetic CTest regression gate: `test_engine_m64_sf_parity.exe` → **`66/66 checks passed`**.
+- Zero-Qt check: `dumpbin.exe /dependents .\build\bin\RelWithDebInfo\openck_engine.exe` → **`QT_DEPS=0`**.
+
 ---
