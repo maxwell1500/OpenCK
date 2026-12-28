@@ -679,10 +679,12 @@ set(FILES_HEADERS
 add_library(openck_files STATIC
     ${FILES_SOURCES}
     ${FILES_HEADERS}
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine/io/MaterialReader.cpp
 )
 
 target_include_directories(openck_files PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/files
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/files/data
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/files/log
     ${CMAKE_CURRENT_SOURCE_DIR}/libs/files/esm

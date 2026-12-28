@@ -3,6 +3,7 @@
 #include "../data/zipreader.hpp"
 #include "../filepaths.hpp"
 #include "matdatabase.hpp"
+#include "io/MaterialReader.hpp"
 
 #include <QFile>
 #include <QSaveFile>
@@ -126,6 +127,24 @@ bool g_contentResourcesTried = false;
 QString g_materialDatabasePath;
 MatDatabase* g_materialDatabase = nullptr;
 bool g_materialDatabaseTried = false;
+openck::StarfieldCdb g_sharedCdb;
+bool g_sharedCdbTried = false;
+
+openck::StarfieldCdb* sharedStarfieldCdb()
+{
+    if (!g_sharedCdbTried) {
+        g_sharedCdbTried = true;
+        if (!g_materialDatabasePath.isEmpty()) {
+            QFile f(g_materialDatabasePath);
+            if (f.open(QIODevice::ReadOnly)) {
+                const QByteArray bytes = f.readAll();
+                g_sharedCdb.Load(reinterpret_cast<const uint8_t*>(bytes.constData()),
+                                 static_cast<size_t>(bytes.size()), nullptr);
+            }
+        }
+    }
+    return g_sharedCdb.Loaded() ? &g_sharedCdb : nullptr;
+}
 
 ZipReader* contentResources()
 {
@@ -297,6 +316,8 @@ void MatFile::setMaterialDatabase(const QString& cdbPath)
         delete g_materialDatabase;
         g_materialDatabase = nullptr;
         g_materialDatabaseTried = false;
+        g_sharedCdb.Clear();
+        g_sharedCdbTried = false;
     }
 }
 
@@ -525,33 +546,52 @@ MatAppearance appearanceOf(const QVector<LayerInfo>& layers)
 MatAppearance resolveAppearance(const QString& materialPath, const QString& dataDir)
 {
     const QString mat = MatFile::findLoose(materialPath, dataDir);
-    if (mat.isEmpty())
-        return {};
-
-    const auto cached = g_appearanceCache.constFind(mat);
+    const QString cacheKey = mat.isEmpty() ? materialPath.toLower() : mat;
+    const auto cached = g_appearanceCache.constFind(cacheKey);
     if (cached != g_appearanceCache.constEnd())
         return cached.value();
 
-    QSet<QString> seen;
-    ObjectIndex ids;
-    QJsonArray rootObjects;
-    indexClosure(mat, dataDir, seen, ids, &rootObjects);
-
     MatAppearance out;
-    const QJsonObject root = findRoot(rootObjects);
-    const QVector<LayerInfo> layers = root.isEmpty() ? QVector<LayerInfo>() : layersOf(root, ids);
-    if (!layers.isEmpty()) {
-        out = appearanceOf(layers);
-    } else {
-        // No layer graph: a loose single-material file, or a texture set the
-        // compiled database synthesised. Read the texture sets directly.
-        // Slot 0 is the albedo map. See MatChannel for the full measured map
-        // and why no other slot may stand in for it.
-        const QMap<int, QString> slotsMap = MatFile::textureSlots(mat);
-        out.albedo = slotsMap.value(MatChannel_Albedo);
-        out.opacity = slotsMap.value(MatChannel_Opacity);
-        out.roughness = slotsMap.value(MatChannel_Roughness);
-        out.metalness = slotsMap.value(MatChannel_Metalness);
+    if (!mat.isEmpty()) {
+        QSet<QString> seen;
+        ObjectIndex ids;
+        QJsonArray rootObjects;
+        indexClosure(mat, dataDir, seen, ids, &rootObjects);
+
+        const QJsonObject root = findRoot(rootObjects);
+        const QVector<LayerInfo> layers = root.isEmpty() ? QVector<LayerInfo>() : layersOf(root, ids);
+        if (!layers.isEmpty()) {
+            out = appearanceOf(layers);
+        } else {
+            // No layer graph: a loose single-material file, or a texture set the
+            // compiled database synthesised. Read the texture sets directly.
+            // Slot 0 is the albedo map. See MatChannel for the full measured map
+            // and why no other slot may stand in for it.
+            const QMap<int, QString> slotsMap = MatFile::textureSlots(mat);
+            out.albedo = slotsMap.value(MatChannel_Albedo);
+            out.opacity = slotsMap.value(MatChannel_Opacity);
+            out.roughness = slotsMap.value(MatChannel_Roughness);
+            out.metalness = slotsMap.value(MatChannel_Metalness);
+        }
+    }
+    // Delegate to the shared zero-Qt StarfieldCdb reader (bidirectional mParents + mChildren
+    // BFS) whenever loose/.mat or legacy MatDatabase didn't resolve a diffuse/PBR texture.
+    if (out.albedo.isEmpty()) {
+        if (openck::StarfieldCdb* cdb = sharedStarfieldCdb()) {
+            openck::MaterialInfo info;
+            if (cdb->Resolve(materialPath.toStdString(), info)) {
+                if (out.albedo.isEmpty() && !info.diffuseTexture.empty())
+                    out.albedo = QString::fromStdString(info.diffuseTexture);
+                if (out.opacity.isEmpty() && !info.opacityTexture.empty())
+                    out.opacity = QString::fromStdString(info.opacityTexture);
+                if (out.roughness.isEmpty() && !info.roughnessTexture.empty())
+                    out.roughness = QString::fromStdString(info.roughnessTexture);
+                if (out.metalness.isEmpty() && !info.metalnessTexture.empty())
+                    out.metalness = QString::fromStdString(info.metalnessTexture);
+                if (!out.tint.isValid() && info.hasBaseTint)
+                    out.tint = QColor::fromRgbF(info.baseTint[0], info.baseTint[1], info.baseTint[2]);
+            }
+        }
     }
     if (!out.albedo.isEmpty())
         out.albedo = dataRelative(out.albedo);
@@ -562,7 +602,7 @@ MatAppearance resolveAppearance(const QString& materialPath, const QString& data
     if (!out.metalness.isEmpty())
         out.metalness = dataRelative(out.metalness);
 
-    g_appearanceCache.insert(mat, out);
+    g_appearanceCache.insert(cacheKey, out);
     return out;
 }
 
