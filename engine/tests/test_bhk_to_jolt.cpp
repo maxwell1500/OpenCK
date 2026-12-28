@@ -1145,6 +1145,94 @@ void TestMalformedAndUnsupported()
     std::printf("malformed/unsupported: %d checks so far\n", g_checks);
 }
 
+void TestM94ShapesAndDynamics()
+{
+    auto pushU16 = [](std::vector<uint8_t> &v, uint16_t x) {
+        v.push_back(static_cast<uint8_t>(x & 0xffu));
+        v.push_back(static_cast<uint8_t>((x >> 8) & 0xffu));
+    };
+    auto pushU32 = [](std::vector<uint8_t> &v, uint32_t x) {
+        for (int i = 0; i < 4; ++i)
+            v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xffu));
+    };
+    auto pushF32 = [&](std::vector<uint8_t> &v, float f) {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4);
+        pushU32(v, u);
+    };
+
+    // 1. bhkListShape wrapping a bhkBoxShape via bhkSimpleShapePhantom
+    std::vector<uint8_t> boxData;
+    pushU32(boxData, 0u); // material
+    pushF32(boxData, 0.01f); // radius
+    pushU32(boxData, 0u); pushU32(boxData, 0u); // unused
+    pushF32(boxData, 1.0f); pushF32(boxData, 2.0f); pushF32(boxData, 3.0f);
+    pushF32(boxData, 0.0f);
+
+    std::vector<uint8_t> listData;
+    pushU32(listData, 1u); // numSubShapes
+    pushU32(listData, 2u); // subShape[0] = box
+
+    std::vector<uint8_t> phantomData;
+    pushU32(phantomData, 1u); // shapeRef = list
+
+    std::vector<uint8_t> colObj;
+    pushU32(colObj, 0u); // target
+    pushU16(colObj, 0u); // flags
+    pushU32(colObj, 3u); // bodyRef = phantom
+
+    const BhkBlockView listBlocks[] = {
+        {"bhkCollisionObject", colObj.data(), colObj.size()},
+        {"bhkListShape", listData.data(), listData.size()},
+        {"bhkBoxShape", boxData.data(), boxData.size()},
+        {"bhkSimpleShapePhantom", phantomData.data(), phantomData.size()},
+    };
+    BhkBodyDesc desc;
+    std::string err;
+    CHECK(TranslateBhkCollisionObject(listBlocks, 4, 0, 83u, desc, err));
+    CHECK(desc.shape.kind == BhkShapeKind::Box && std::fabs(desc.shape.halfExtents.y - 2.0f) < 1e-4f);
+
+    // 2. bhkPackedNiTriStripsShape -> hkPackedNiTriStripsData
+    std::vector<uint8_t> stripsData;
+    pushU32(stripsData, 1u); // 1 tri
+    pushU16(stripsData, 0u); pushU16(stripsData, 1u); pushU16(stripsData, 2u);
+    pushU16(stripsData, 0u); pushF32(stripsData, 1.0f); // weld + normal
+    pushU32(stripsData, 3u); // 3 verts
+    pushF32(stripsData, 0.0f); pushF32(stripsData, 0.0f); pushF32(stripsData, 0.0f);
+    pushF32(stripsData, 1.0f); pushF32(stripsData, 0.0f); pushF32(stripsData, 0.0f);
+    pushF32(stripsData, 0.0f); pushF32(stripsData, 1.0f); pushF32(stripsData, 0.0f);
+
+    std::vector<uint8_t> packedShape;
+    pushU16(packedShape, 0u); // numSubShapes
+    pushU32(packedShape, 2u); // trailing dataRef = hkPackedNiTriStripsData
+
+    std::vector<uint8_t> phantom2;
+    pushU32(phantom2, 1u);
+    const BhkBlockView packedBlocks[] = {
+        {"bhkCollisionObject", colObj.data(), colObj.size()},
+        {"bhkPackedNiTriStripsShape", packedShape.data(), packedShape.size()},
+        {"hkPackedNiTriStripsData", stripsData.data(), stripsData.size()},
+        {"bhkSimpleShapePhantom", phantom2.data(), phantom2.size()},
+    };
+    CHECK(TranslateBhkCollisionObject(packedBlocks, 4, 0, 83u, desc, err));
+    CHECK(desc.shape.kind == BhkShapeKind::Mesh && desc.shape.points.size() == 3u && desc.shape.indices.size() == 3u);
+
+    // 3. gravityFactor == 0 keeps dynamic body floating
+    PhysicsWorld world;
+    BodySettings s;
+    s.dynamic = true;
+    s.position = {0.0f, 5.0f, 0.0f};
+    s.mass = 10.0f;
+    s.gravityFactor = 0.0f;
+    const BodyId floating = world.AddSphere(0.5f, s);
+    CHECK(floating.IsValid());
+    for (int i = 0; i < 10; ++i)
+        world.StepFixed();
+    const Vec3 pos = world.GetPosition(floating);
+    CHECK(std::fabs(pos.y - 5.0f) < 1e-3f);
+    std::printf("M94 list/packed/phantom/gravity: ok\n");
+}
+
 } // namespace
 
 int main()
@@ -1158,6 +1246,7 @@ int main()
     TestHknpConvex();
     TestMoppAndLegacyLayouts();
     TestMalformedAndUnsupported();
+    TestM94ShapesAndDynamics();
     PhysicsWorld::ShutdownJolt();
 
     if (g_failures != 0) {

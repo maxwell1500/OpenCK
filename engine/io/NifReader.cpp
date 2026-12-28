@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <unordered_map>
 #include <utility>
@@ -3856,7 +3857,47 @@ bool BuildImmGeometry(ImmBuildContext &ctx, uint32_t blockIndex, const Xform &pa
 
     if (block.kind == ImmBlock::Kind::Node) {
         if (block.rootCollision) {
-            // RootCollisionNode holds invisible collision hulls; visual geometry comes from the other branches.
+            // RootCollisionNode holds invisible Morrowind collision hulls; extract child
+            // NiTriShape meshes into model.collision instead of adding them as visual shapes.
+            if (!ctx.model.hasCollision) {
+                BhkBodyDesc colBody;
+                colBody.dynamic = false;
+                colBody.shape.kind = BhkShapeKind::Mesh;
+                std::function<void(uint32_t, const Xform &, int)> collectCol =
+                    [&](uint32_t idx, const Xform &xfParent, int d) {
+                        if (d > 16 || idx >= ctx.blocks.size())
+                            return;
+                        const ImmBlock &cb = ctx.blocks[idx];
+                        const Xform xfWorld = MulXform(xfParent, cb.xform);
+                        if (cb.kind == ImmBlock::Kind::Node) {
+                            for (int32_t ch : cb.children) {
+                                if (ch >= 0)
+                                    collectCol(static_cast<uint32_t>(ch), xfWorld, d + 1);
+                            }
+                        } else if (cb.kind == ImmBlock::Kind::Shape && cb.dataRef >= 0 &&
+                                   static_cast<size_t>(cb.dataRef) < ctx.blocks.size()) {
+                            const ImmShapeData &sd = ctx.blocks[static_cast<size_t>(cb.dataRef)].data;
+                            if (sd.positions.empty() || sd.indices.empty() || (sd.indices.size() % 3u) != 0u)
+                                return;
+                            const uint32_t base = static_cast<uint32_t>(colBody.shape.points.size());
+                            for (size_t vi = 0; vi + 2 < sd.positions.size(); vi += 3) {
+                                float gx = 0.0f, gy = 0.0f, gz = 0.0f;
+                                TransformPoint(xfWorld, sd.positions[vi], sd.positions[vi + 1], sd.positions[vi + 2],
+                                               gx, gy, gz);
+                                colBody.shape.points.push_back(
+                                    {gx * kNifGameUnitToMeters, gz * kNifGameUnitToMeters,
+                                     -gy * kNifGameUnitToMeters});
+                            }
+                            for (uint32_t ii : sd.indices)
+                                colBody.shape.indices.push_back(base + ii);
+                        }
+                    };
+                collectCol(blockIndex, parent, depth);
+                if (!colBody.shape.points.empty() && !colBody.shape.indices.empty()) {
+                    ctx.model.collision = std::move(colBody);
+                    ctx.model.hasCollision = true;
+                }
+            }
             ctx.state[blockIndex] = 2;
             return true;
         }

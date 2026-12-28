@@ -1071,7 +1071,7 @@ bool ValidateBodyDesc(const BhkBodyDesc &body, std::string &error) {
         return Fail(error, "non-finite body rotation");
     }
     if (!IsFinite(body.friction) || !IsFinite(body.restitution) || !IsFinite(body.linearDamping) ||
-        !IsFinite(body.angularDamping) || !IsFinite(body.mass)) {
+        !IsFinite(body.angularDamping) || !IsFinite(body.mass) || !IsFinite(body.gravityFactor)) {
         return Fail(error, "non-finite body property");
     }
     if (body.friction < 0.0f || body.restitution < 0.0f || body.linearDamping < 0.0f ||
@@ -1173,6 +1173,21 @@ bool TranslateBhkCollisionObject(const BhkBlockView *blocks, size_t blockCount, 
     const BhkBlockView *bodyBlock = BlockAt(blocks, blockCount, bodyRef, "collision body", error);
     if (bodyBlock == nullptr) {
         return false;
+    }
+    if (bodyBlock->type != nullptr && std::strcmp(bodyBlock->type, "bhkSimpleShapePhantom") == 0) {
+        // Oblivion/FO3/FNV phantom trigger/volume: shapeRef is the first u32 field.
+        if (bodyBlock->size < 4u)
+            return Fail(error, "truncated bhkSimpleShapePhantom");
+        Reader pr(bodyBlock->data, bodyBlock->size);
+        const uint32_t shapeRef = pr.U32();
+        out = BhkBodyDesc{};
+        out.dynamic = false;
+        out.gravityFactor = 0.0f;
+        if (!TranslateShape(blocks, blockCount, shapeRef, bsVersion, out.shape, error, 0)) {
+            out = BhkBodyDesc{};
+            return false;
+        }
+        return true;
     }
     if (!TranslateRigidBody(blocks, blockCount, bodyRef, bsVersion, out, error)) {
         out = BhkBodyDesc{};
