@@ -52,6 +52,7 @@ private:
     };
     bool mLoaded = false;
     std::unordered_map<uint64_t, ObjEntry> mObjects;
+    std::unordered_map<uint32_t, uint32_t> mParents;
     std::unordered_map<uint32_t, std::vector<uint32_t>> mChildren;
     std::unordered_map<uint32_t, OidTextures> mOidTextures;
 };

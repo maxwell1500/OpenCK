@@ -73,8 +73,11 @@ struct RenderMesh {
         unsigned int indexCount = 0;
         unsigned int texture = 0;          // 0 = vertex colors only
         unsigned int normalTexture = 0;    // 0 = no tangent-space normal map
-        unsigned int roughnessTexture = 0; // 0 = default roughness
-        unsigned int emissiveTexture = 0;  // 0 = no emissive map
+        unsigned int roughnessTexture = 0; // 0 = default roughness (unit 4)
+        unsigned int metalnessTexture = 0; // 0 = dielectric (unit 5)
+        unsigned int aoTexture = 0;        // 0 = unoccluded (unit 6)
+        unsigned int emissiveTexture = 0;  // 0 = no emissive map (unit 7)
+        unsigned int opacityTexture = 0;   // 0 = use diffuse alpha (unit 8)
         bool alphaTest = true;    // NIF cutouts use diffuse alpha; terrain/opaque meshes skip it
         float alphaCutoff = 0.33f;
         bool alphaBlend = false;  // terrain detail overlays blend with vertex alpha

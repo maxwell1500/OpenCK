@@ -1956,10 +1956,14 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                     shape.roughnessTexture = matInfo.roughnessTexture;
                 if (shape.metalnessTexture.empty() && !matInfo.metalnessTexture.empty())
                     shape.metalnessTexture = matInfo.metalnessTexture;
+                if (shape.aoTexture.empty() && !matInfo.aoTexture.empty())
+                    shape.aoTexture = matInfo.aoTexture;
                 if (shape.emissiveTexture.empty() && !matInfo.emissiveTexture.empty())
                     shape.emissiveTexture = matInfo.emissiveTexture;
-                if (shape.opacityTexture.empty() && !matInfo.opacityTexture.empty())
+                if (shape.opacityTexture.empty() && !matInfo.opacityTexture.empty()) {
                     shape.opacityTexture = matInfo.opacityTexture;
+                    shape.alphaBlend = true;
+                }
                 if (matInfo.alphaTest) {
                     shape.alphaTest = true;
                     if (matInfo.alphaRef > 0.0f)

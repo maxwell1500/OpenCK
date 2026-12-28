@@ -71,6 +71,7 @@ struct NifShape {
     std::string normalTexture; // BSShaderTextureSet slot 1 (BC5 _n.dds), optional
     std::string roughnessTexture; // optional PBR roughness map (Starfield _rough.dds)
     std::string metalnessTexture; // optional PBR metalness map (Starfield _metal.dds)
+    std::string aoTexture;        // optional PBR ambient occlusion map (Starfield _ao.dds)
     std::string emissiveTexture;  // optional PBR emissive map (Starfield _emissive.dds)
     std::string opacityTexture;   // optional opacity map (Starfield _opacity.dds)
     std::string materialPath; // FO4 BSLightingShaderProperty root material (.bgsm/.bgem), recorded only

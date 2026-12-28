@@ -702,6 +702,7 @@ void StarfieldCdb::Clear()
 {
     mLoaded = false;
     mObjects.clear();
+    mParents.clear();
     mChildren.clear();
     mOidTextures.clear();
 }
@@ -754,6 +755,8 @@ bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
         const uint32_t parentId = CdbU32(e + 16);
         const uint64_t key = (uint64_t(dirHash) << 32) | uint64_t(fileHash);
         mObjects.emplace(key, ObjEntry{ownId, parentId});
+        if (ownId != 0 && parentId != 0 && ownId != parentId)
+            mParents.emplace(ownId, parentId);
     }
 
     mChildren.reserve(edgeCnt / 2 + 1);
@@ -888,10 +891,26 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
         }
     };
 
-    bfs(it->second.ownId);
-    if (out.diffuseTexture.empty())
-        bfs(it->second.parentId);
-    return !out.diffuseTexture.empty() || !out.normalTexture.empty();
+    // Walk own DBID -> parent -> grandparent (up to 8 inheritance hops) to collect
+    // full PBR slots across Starfield layered/inherited materials (MATERIAL_LAYER_0/1).
+    uint32_t curRoot = it->second.ownId != 0 ? it->second.ownId : it->second.parentId;
+    for (int hop = 0; hop < 8 && curRoot != 0; ++hop) {
+        bfs(curRoot);
+        if (!out.diffuseTexture.empty() && !out.normalTexture.empty() && !out.roughnessTexture.empty())
+            break;
+        if (hop == 0 && curRoot == it->second.ownId && it->second.parentId != 0 &&
+            it->second.parentId != curRoot) {
+            curRoot = it->second.parentId;
+            continue;
+        }
+        const auto pIt = mParents.find(curRoot);
+        if (pIt == mParents.end() || pIt->second == curRoot)
+            break;
+        curRoot = pIt->second;
+    }
+    return !out.diffuseTexture.empty() || !out.normalTexture.empty() ||
+           !out.roughnessTexture.empty() || !out.emissiveTexture.empty() ||
+           !out.opacityTexture.empty();
 }
 
 } // namespace openck
