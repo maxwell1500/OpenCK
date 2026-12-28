@@ -2312,9 +2312,13 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                 glEnable(GL_BLEND);
                 glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
                 glDepthMask(GL_FALSE);
+                // Bias alpha-blended overlays/decals slightly toward the camera to prevent Z-fighting.
+                glEnable(GL_POLYGON_OFFSET_FILL);
+                glPolygonOffset(-1.0f, -2.0f);
             } else {
                 glDisable(GL_BLEND);
                 glDepthMask(GL_TRUE);
+                glDisable(GL_POLYGON_OFFSET_FILL);
             }
             mImpl->gl.glUniform1i(mImpl->uLitAlphaTest, range.alphaTest ? 1 : 0);
             mImpl->gl.glUniform1f(mImpl->uLitAlphaCutoff, range.alphaCutoff);
@@ -2393,6 +2397,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
             glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
                            reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
         }
+        glDisable(GL_POLYGON_OFFSET_FILL);
         glDisable(GL_BLEND);
         glDepthMask(GL_TRUE);
     };

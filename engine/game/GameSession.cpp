@@ -1411,6 +1411,8 @@ struct GameSession::Impl {
     bool wasOnGround = true;
     bool airborne = false;
     float fallPeakY = 0.0f;
+    bool hasSafePlayerPos = false;
+    Vec3 lastSafePlayerPos{};
     std::map<std::string, std::vector<EsmSpellEffect>> customPotionEffects;
     std::map<std::string, std::string> customItemNames;
     std::map<std::string, EsmObject> customSpells;
@@ -9220,6 +9222,7 @@ void GameSession::Impl::UpdateVampireAndHazards(float deltaSeconds)
         drownWarned = false;
     }
     // Fall damage on landing, reduced by Acrobatics and SlowFall.
+    // Also recover the player if they fall through a floor/terrain seam into the void.
     if (!st.onGround) {
         if (!airborne) {
             airborne = true;
@@ -9227,8 +9230,19 @@ void GameSession::Impl::UpdateVampireAndHazards(float deltaSeconds)
         } else {
             fallPeakY = std::max(fallPeakY, st.position.y);
         }
+        if (hasSafePlayerPos && (lastSafePlayerPos.y - st.position.y) > 45.0f &&
+            (!world->hasWater || st.position.y < world->waterLevel - 20.0f)) {
+            const Vec3 recover{lastSafePlayerPos.x, lastSafePlayerPos.y + 0.5f, lastSafePlayerPos.z};
+            world->physics.SetCharacterPosition(world->player, recover);
+            airborne = false;
+            fallPeakY = recover.y;
+            if (owner != nullptr)
+                owner->ShowMessage("Recovered from terrain seam");
+        }
     } else if (airborne) {
         airborne = false;
+        lastSafePlayerPos = st.position;
+        hasSafePlayerPos = true;
         const float fallen = fallPeakY - st.position.y;
         if (fallen > 3.0f) {
             float damage = (fallen - 3.0f) * 6.0f;
@@ -9243,6 +9257,8 @@ void GameSession::Impl::UpdateVampireAndHazards(float deltaSeconds)
         }
         fallPeakY = st.position.y;
     } else {
+        lastSafePlayerPos = st.position;
+        hasSafePlayerPos = true;
         fallPeakY = st.position.y;
     }
     if (rpgRules && deltaSeconds > 0.0f && !stats.dead) {

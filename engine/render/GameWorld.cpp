@@ -1275,7 +1275,7 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                         rawHeights[i] = hdr.minHeight + (static_cast<float>(rawH[i]) / 65535.0f) * hSpan;
                     hasBtdTextures = world.starfieldBtd.LoadCellQuadrantLtex(gridX, gridY, btdQuadLtex, nullptr) &&
                                      btdRawTex.size() == BtdReader::kCellSampleCount;
-                    constexpr int kBtdMeshGrid = 33;
+                    constexpr int kBtdMeshGrid = 65;
                     land = EsmLandData{};
                     land.gridX = gridX;
                     land.gridY = gridY;
