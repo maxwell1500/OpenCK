@@ -857,7 +857,7 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
         std::unordered_map<uint32_t, bool> seen;
         queue.push_back(startId);
         seen[startId] = true;
-        for (size_t qi = 0; qi < queue.size() && qi < 512u; ++qi) {
+        for (size_t qi = 0; qi < queue.size() && qi < 1024u; ++qi) {
             const uint32_t cur = queue[qi];
             const auto texIt = mOidTextures.find(cur);
             if (texIt != mOidTextures.end()) {
@@ -887,6 +887,14 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
                         queue.push_back(ch);
                     }
                 }
+            }
+            // Follow inheritance parent links from child MATERIAL_LAYER / MATERIAL_OBJECT nodes
+            // (e.g. own->ch->ch->ch->par) so layered Starfield materials resolve their base
+            // diffuse/normal/roughness maps instead of rendering flat white.
+            const auto pIt = mParents.find(cur);
+            if (pIt != mParents.end() && pIt->second != cur && seen.find(pIt->second) == seen.end()) {
+                seen[pIt->second] = true;
+                queue.push_back(pIt->second);
             }
         }
     };
