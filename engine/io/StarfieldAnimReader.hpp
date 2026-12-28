@@ -68,9 +68,34 @@ struct StarfieldAfInfo {
     bool validTrackLayout = false; // true iff tracks reached exact EOF
 };
 
+struct StarfieldAfRotKey {
+    uint8_t frame = 0;
+    float qx = 0.0f;
+    float qy = 0.0f;
+    float qz = 0.0f;
+    float qw = 1.0f;
+};
+
+struct StarfieldAfPosKey {
+    uint8_t frame = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+};
+
+struct StarfieldAfDecodedTrack {
+    uint16_t boneSlot = 0;
+    std::vector<StarfieldAfRotKey> rotKeys;
+    std::vector<StarfieldAfPosKey> posKeys;
+};
+
 bool ParseStarfieldAfx(const uint8_t *data, size_t size, StarfieldAfxInfo &out, std::string *error = nullptr);
 bool ParseStarfieldAgx(const uint8_t *data, size_t size, StarfieldAgxInfo &out, std::string *error = nullptr);
 bool ParseStarfieldRig(const uint8_t *data, size_t size, StarfieldRigInfo &out, std::string *error = nullptr);
 bool ParseStarfieldAf(const uint8_t *data, size_t size, StarfieldAfInfo &out, std::string *error = nullptr);
+// Decodes verified single-block .af v5 rotation (1/65536 smallest-three + RLE) and
+// position (1/8192 24-bit fixed-point + RLE) keyframes from raw bytes.
+bool DecodeStarfieldAfTracks(const uint8_t *data, size_t size, const StarfieldAfInfo &info,
+                             std::vector<StarfieldAfDecodedTrack> &outTracks, std::string *error = nullptr);
 
 } // namespace openck
