@@ -200,4 +200,9 @@ Live validation was run against real local installs on `C:\XboxGames` and `F:\Xb
 - Minor C4457 shadow warning (`info` hides parameter `info`) in `openck/engine/render/GameWorld.cpp:1320`; no errors.
 - `test_engine_m64_sf_parity` was not extended with a synthetic `BtdReader::LoadCellQuadrantLtex` check (verified live on `NewAtlantisSpaceport`).
 
+### Known Tech Debt (Post-M70)
+- The player avatar currently reuses an assembled human rig present in the cell rather than loading a dedicated player-customization preset from `0x00000007` (`Player` `NPC_`), and is positioned at `spawnPosition` at load time (continuous per-frame camera-mode sync for toggling 1st/3rd person view is still future polish).
+- Starfield `SCEN` records are now parsed into `EsmPlugin::scenes` across all 7,613 records, but active in-world `SCEN` playback/camera cuts are not triggered automatically during `--screenshot`.
+- Loading all 7,613 `SCEN` records increased `CityNewAtlantisLodgeInt` cold load time (3m32s vs ~43s prior) — a clear candidate for lazy offset indexing or trimming in **M71**.
+
 ---
