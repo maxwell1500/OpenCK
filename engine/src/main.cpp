@@ -477,6 +477,40 @@ namespace {
             openck::PhysicsWorld::ShutdownJolt();
             return 1;
         }
+        if (!screenshotPath.empty() && !session.Npcs().empty()) {
+            const auto &initialNpcs = session.Npcs();
+            std::vector<openck::Vec3> startPos(initialNpcs.size());
+            size_t withPkg = 0;
+            for (size_t i = 0; i < initialNpcs.size(); ++i) {
+                startPos[i] = initialNpcs[i].position;
+                if (!initialNpcs[i].aiPackage.empty() && initialNpcs[i].aiPackage != "None")
+                    ++withPkg;
+            }
+            for (int tick = 0; tick < 90; ++tick)
+                session.Update(1.0f / 30.0f);
+            const auto &afterNpcs = session.Npcs();
+            size_t moved = 0;
+            float maxDisp = 0.0f;
+            for (size_t i = 0; i < std::min(startPos.size(), afterNpcs.size()); ++i) {
+                const float dx = afterNpcs[i].position.x - startPos[i].x;
+                const float dy = afterNpcs[i].position.y - startPos[i].y;
+                const float dz = afterNpcs[i].position.z - startPos[i].z;
+                const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (d > 0.05f)
+                    ++moved;
+                if (d > maxDisp)
+                    maxDisp = d;
+            }
+            std::printf("ai_verify: navmesh_baked=%d npcs=%zu with_packages=%zu moved=%zu max_disp=%.3fm\n",
+                        session.IsNavMeshBaked() ? 1 : 0, afterNpcs.size(), withPkg, moved, maxDisp);
+            for (size_t i = 0; i < std::min<size_t>(5, afterNpcs.size()); ++i) {
+                std::printf("  npc[%zu]: id=%s pkg=%s alive=%d state=%d start=(%.2f,%.2f,%.2f) end=(%.2f,%.2f,%.2f)\n",
+                            i, afterNpcs[i].baseEditorId.c_str(), afterNpcs[i].aiPackage.c_str(),
+                            afterNpcs[i].alive ? 1 : 0, static_cast<int>(afterNpcs[i].state),
+                            startPos[i].x, startPos[i].y, startPos[i].z,
+                            afterNpcs[i].position.x, afterNpcs[i].position.y, afterNpcs[i].position.z);
+            }
+        }
         worldOptions.hasSpawn = false;
         if (cli.hasYaw || cli.hasPitch)
             session.SetPlayerAim(cli.hasYaw ? cli.yaw : session.PlayerYaw(),

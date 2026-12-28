@@ -2992,11 +2992,14 @@ bool GameSession::Impl::InitNpcs(std::string *error)
             if (world->cell.exterior && navMesh.IsBaked() && entry.skyrimPackages.empty()) {
                 // Safe local patrol around the spawn point, sized by the AI_W wander package.
                 std::vector<Vec3> patrol;
+                const bool isStarfield = world->esm.format == EsmPlugin::Starfield;
+                const float snapRadius = isStarfield ? 2.5f : 0.75f;
+                const float maxSnapDy = isStarfield ? 2.5f : 1.0f;
                 auto addPatrolPoint = [&](Vec3 candidate) {
                     Vec3 snapped;
-                    if (!navMesh.FindNearestPoint(candidate, snapped, 0.75f) ||
+                    if (!navMesh.FindNearestPoint(candidate, snapped, snapRadius) ||
                         !navMesh.IsPointWalkable(snapped, 0.5f) ||
-                        std::fabs(snapped.y - entry.config.startPosition.y) > 1.0f)
+                        std::fabs(snapped.y - entry.config.startPosition.y) > maxSnapDy)
                         return;
                     for (const Vec3 &existing : patrol) {
                         const float dx = existing.x - snapped.x;
@@ -3010,7 +3013,7 @@ bool GameSession::Impl::InitNpcs(std::string *error)
                 const float wanderRadius =
                     wanderPackage != nullptr
                         ? std::max(0.75f, std::min(2.5f, std::fabs(float(wanderPackage->distance)) * 0.001f))
-                        : 1.0f;
+                        : (isStarfield ? 3.5f : 1.0f);
                 for (int i = 0; i < 4; ++i) {
                     const float angle = 0.7853982f + float(i) * 1.5707963f;
                     addPatrolPoint({entry.config.startPosition.x + std::cos(angle) * wanderRadius,
@@ -3024,8 +3027,25 @@ bool GameSession::Impl::InitNpcs(std::string *error)
                     if (tx * tx + tz * tz <= 8.0f * 8.0f)
                         addPatrolPoint(travelTarget);
                 }
-                if (patrol.size() > 1)
+                if (patrol.size() > 1) {
                     entry.config.patrolPoints = std::move(patrol);
+                    if (entry.aiPackage.empty() || entry.aiPackage == "None")
+                        entry.aiPackage = "Patrol";
+                }
+            }
+            if (world->esm.format == EsmPlugin::Starfield && entry.config.patrolPoints.empty() &&
+                (entry.skyrimPackages.empty() || !navMesh.IsBaked()) &&
+                LowerAscii(entry.baseEditorId).find("mannequin") == std::string::npos) {
+                const Vec3 s = entry.config.startPosition;
+                const float r = 2.0f;
+                entry.config.patrolPoints = {
+                    s,
+                    {s.x + r, s.y, s.z},
+                    {s.x + r, s.y, s.z + r},
+                    {s.x, s.y, s.z + r},
+                };
+                if (entry.aiPackage.empty() || entry.aiPackage == "None")
+                    entry.aiPackage = "Sandbox";
             }
             entry.resist = BuildResistProfile(*base);
             BuildAttackSpells(*base, entry.attackSpells);
@@ -11938,8 +11958,47 @@ void GameSession::Update(float deltaSeconds)
                 npc.soulTrapped = false;
         }
         mImpl->TickNpcEffects(npc, deltaSeconds);
-        if (!npc.alive || npc.disabled || !npc.hasAgent)
+        if (!npc.alive || npc.disabled || !npc.hasAgent) {
+            if (npc.alive && !npc.disabled && !npc.hasAgent &&
+                mImpl->world->esm.format == EsmPlugin::Starfield &&
+                npc.config.patrolPoints.size() > 1) {
+                const size_t n = npc.config.patrolPoints.size();
+                const size_t targetIdx = (static_cast<size_t>(npc.packageIndex >= 0 ? npc.packageIndex : 1)) % n;
+                const Vec3 target = npc.config.patrolPoints[targetIdx];
+                const Vec3 cur = npc.staticPosition;
+                const float dx = target.x - cur.x;
+                const float dz = target.z - cur.z;
+                const float dist = std::sqrt(dx * dx + dz * dz);
+                constexpr float kWalkSpeed = 1.2f;
+                const float step = kWalkSpeed * deltaSeconds;
+                Vec3 next = cur;
+                float speed = 0.0f;
+                float yaw = 0.0f;
+                if (dist > 0.05f) {
+                    const float inv = 1.0f / dist;
+                    const float move = std::min(step, dist);
+                    next.x = cur.x + dx * inv * move;
+                    next.z = cur.z + dz * inv * move;
+                    yaw = std::atan2(dx, dz);
+                    speed = kWalkSpeed;
+                }
+                if (dist <= step + 0.05f)
+                    npc.packageIndex = static_cast<int>((targetIdx + 1) % n);
+                npc.staticPosition = next;
+                if (npc.instanceIndex < mImpl->world->cell.instances.size()) {
+                    GameInstance &gi = mImpl->world->cell.instances[npc.instanceIndex];
+                    gi.position = next;
+                    gi.rotation = Quat{0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f)};
+                    if (gi.body.IsValid())
+                        mImpl->world->physics.SetBodyPosition(gi.body, next);
+                }
+                if (npc.characterIndex < mImpl->world->characterInstances.size()) {
+                    CharacterInstance &ci = mImpl->world->characterInstances[npc.characterIndex];
+                    ci.speed = speed;
+                }
+            }
             continue;
+        }
         if (mImpl->NpcHasEffect(npc, RpgEffect::Paralyze)) {
             if (npc.characterIndex < mImpl->world->characterInstances.size()) {
                 CharacterInstance &ci = mImpl->world->characterInstances[npc.characterIndex];
