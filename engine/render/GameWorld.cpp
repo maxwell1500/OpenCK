@@ -2461,6 +2461,54 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     world.player = world.physics.AddCharacter(character);
     if (!world.player.IsValid())
         return Fail(error, "character spawn failed: " + world.physics.GetLastError());
+    world.playerAvatarInstance = -1;
+    if (world.esm.format == EsmPlugin::Starfield && !world.characterModels.empty()) {
+        size_t avatarModelIdx = world.characterModels.size();
+        // Prefer an assembled human rig (matching the Player NPC) when available.
+        for (size_t i = 0; i < world.characterModels.size(); ++i) {
+            if (LowerAscii(world.characterModels[i].skeletonKind).find("human") != std::string::npos) {
+                avatarModelIdx = i;
+                break;
+            }
+        }
+        if (avatarModelIdx >= world.characterModels.size())
+            avatarModelIdx = 0;
+        const CharacterModel &cm = world.characterModels[avatarModelIdx];
+        GameInstance inst;
+        inst.modelIndex = 0;
+        inst.refEditorId = "PLAYER_AVATAR";
+        inst.baseEditorId = "Player";
+        inst.baseType = "NPC_";
+        inst.cellExterior = world.cell.exterior;
+        inst.cellGridX = world.cell.gridX;
+        inst.cellGridY = world.cell.gridY;
+        inst.position = spawnPosition;
+        inst.rotation = Quat{};
+        inst.scale = 1.0f;
+        inst.assembledCharacter = true;
+        inst.characterIndex = static_cast<int>(world.characterInstances.size());
+        CharacterInstance ci;
+        ci.modelIndex = avatarModelIdx;
+        ci.refEditorId = "PLAYER_AVATAR";
+        ci.baseEditorId = "Player";
+        ci.cellExterior = world.cell.exterior;
+        ci.cellGridX = world.cell.gridX;
+        ci.cellGridY = world.cell.gridY;
+        ci.scale = 1.0f;
+        int hasIdle = 0, hasWalk = 0;
+        size_t boneCount = 0;
+        if (const auto ait = world.characterAnimSets.find(cm.skeletonKind); ait != world.characterAnimSets.end()) {
+            hasIdle = ait->second.hasIdle ? 1 : 0;
+            hasWalk = ait->second.hasWalk ? 1 : 0;
+            boneCount = ait->second.skeleton.bones.size();
+        }
+        ci.anim = CreateCharacterAnimator(world, cm);
+        world.playerAvatarInstance = static_cast<int>(world.characterInstances.size());
+        world.characterInstances.push_back(std::move(ci));
+        world.cell.instances.push_back(std::move(inst));
+        std::fprintf(stderr, "openck_engine: player_avatar: spawned=1 skeleton=%s bones=%zu idle=%d walk=%d\n",
+                     cm.skeletonKind.c_str(), boneCount, hasIdle, hasWalk);
+    }
     return true;
 }
 

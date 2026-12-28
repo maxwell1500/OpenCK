@@ -202,6 +202,7 @@ struct GameWorld {
     std::vector<StreamedCell> streamedCells; // loaded cells (1 interior or up to 9 exterior)
     PhysicsWorld physics;
     CharacterId player;
+    int playerAvatarInstance = -1; // index into characterInstances for third-person player avatar (Starfield)
     // Active-cell ref counts (single-cell compatible).
     size_t esmRefCount = 0;
     size_t resolvedRefCount = 0;

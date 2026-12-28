@@ -1481,7 +1481,7 @@ bool IsTes4RefType(const std::string &type)
 bool IsKnownTes4Record(const std::string &type)
 {
     return type == "CELL" || type == "WRLD" || type == "LTEX" || type == "TXST" || type == "DIAL" ||
-           type == "INFO" || IsTes4RefType(type) || IsTes4ObjectType(type);
+           type == "INFO" || type == "SCEN" || IsTes4RefType(type) || IsTes4ObjectType(type);
 }
 
 void ParseTes5AlternateTextures(const uint8_t *body, size_t size, std::vector<EsmSkyrimAltTexture> &out)

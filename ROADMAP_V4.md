@@ -195,4 +195,9 @@ Live validation was run against real local installs on `C:\XboxGames` and `F:\Xb
 - Non-ref `PACK` location types (e.g. cell/editor-loc/keyword `PLDT` types) still fall back to `Sandbox`/`Patrol` on the real `NAVM`.
 - `FindExteriorCell(sc.gridX, sc.gridY)` does not yet filter by `worldspaceFormId` when collecting streamed exterior `NAVM`s (harmless on New Atlantis where `BTD` terrain bridges outside the 44 loaded town `NAVM`s).
 
+### Known Tech Debt (Post-M69)
+- Splat transitions are currently hard per-quad (`32×32` grid) grouped by dominant texture (`rawTex & 0x7`) rather than smooth per-pixel alpha-blended multi-layer terrain splatting.
+- Minor C4457 shadow warning (`info` hides parameter `info`) in `openck/engine/render/GameWorld.cpp:1320`; no errors.
+- `test_engine_m64_sf_parity` was not extended with a synthetic `BtdReader::LoadCellQuadrantLtex` check (verified live on `NewAtlantisSpaceport`).
+
 ---
