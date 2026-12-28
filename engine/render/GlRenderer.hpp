@@ -328,12 +328,14 @@ public:
     // Static meshes built by CreateModelMesh keep uSkinned = 0 and are unaffected.
     bool CreateSkinnedMesh(const std::vector<SkinnedVertex> &vertices, const std::vector<uint32_t> &indices,
                            const std::string &diffuseTexture, const std::string &dataDir, RenderMesh &out,
-                           std::string &error, const std::vector<BsaReader> *bsaArchives = nullptr);
+                           std::string &error, const std::vector<BsaReader> *bsaArchives = nullptr,
+                           const std::vector<Ba2Reader> *ba2Archives = nullptr);
     // Multi-material skinned mesh: one VAO/VBO/EBO with a texture range per body-part/equipment batch.
     bool CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertices, const std::vector<uint32_t> &indices,
                                 const std::vector<SkinnedMeshRange> &ranges, const std::string &dataDir,
                                 RenderMesh &out, std::string &error,
-                                const std::vector<BsaReader> *bsaArchives = nullptr);
+                                const std::vector<BsaReader> *bsaArchives = nullptr,
+                                const std::vector<Ba2Reader> *ba2Archives = nullptr);
     // Re-uploads skinned vertex positions (used for per-frame head morph targets).
     bool UpdateSkinnedMeshVertices(RenderMesh &mesh, const std::vector<SkinnedVertex> &vertices);
     void DestroyMesh(RenderMesh &mesh);

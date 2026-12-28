@@ -302,6 +302,17 @@ bool DecodeDds(const uint8_t *data, size_t size, RgbaImage &out, std::string &er
                 return Fail(error, "truncated DDS DX10 header");
             const uint32_t dxgiFormat = LeU32(data + 128);
             switch (dxgiFormat) {
+            case 28u: // R8G8B8A8_UNORM
+            case 29u: // R8G8B8A8_UNORM_SRGB
+            {
+                const size_t pixelBytes = size_t(width) * size_t(height) * 4u;
+                if (size < 148u + pixelBytes)
+                    return Fail(error, "truncated DDS RGBA8 payload");
+                out.width = width;
+                out.height = height;
+                out.pixels.assign(data + 148u, data + 148u + pixelBytes);
+                return true;
+            }
             case 71u: // BC1_UNORM
             case 72u: // BC1_UNORM_SRGB
                 return DecodeDdsBlocks(data, size, 148, DdsBlockFormat::Dxt1, width, height, out, error);

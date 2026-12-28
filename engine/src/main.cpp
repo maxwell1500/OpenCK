@@ -676,7 +676,7 @@ namespace {
                     openck::RenderMesh mesh;
                     if (!renderer.CreateSkinnedModelMesh(skinnedVertices, model.mesh.indices,
                                                          makeCharacterRanges(model), world.manifest.dataDirPath, mesh,
-                                                         meshError, &world.bsaArchives)) {
+                                                         meshError, &world.bsaArchives, &world.ba2Archives)) {
                         std::fprintf(stderr, "openck_engine: character mesh upload failed for '%s': %s\n",
                                      model.key.c_str(), meshError.c_str());
                         meshes.clear();
@@ -801,7 +801,7 @@ namespace {
                             if (renderer.CreateSkinnedModelMesh(
                                     characterBaseSkinned[ci->modelIndex], characterModel.mesh.indices,
                                     makeCharacterRanges(characterModel), world.manifest.dataDirPath, entry.mesh,
-                                    morphError, &world.bsaArchives)) {
+                                    morphError, &world.bsaArchives, &world.ba2Archives)) {
                                 entry.modelKey = characterModel.key;
                             }
                         }

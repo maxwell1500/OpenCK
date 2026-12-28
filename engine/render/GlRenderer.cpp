@@ -1793,20 +1793,22 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
 
 bool GlRenderer::CreateSkinnedMesh(const std::vector<SkinnedVertex> &vertices, const std::vector<uint32_t> &indices,
                                    const std::string &diffuseTexture, const std::string &dataDir, RenderMesh &out,
-                                   std::string &error, const std::vector<BsaReader> *bsaArchives)
+                                   std::string &error, const std::vector<BsaReader> *bsaArchives,
+                                   const std::vector<Ba2Reader> *ba2Archives)
 {
     SkinnedMeshRange range;
     range.firstIndex = 0;
     range.indexCount = static_cast<uint32_t>(indices.size());
     range.diffuseTexture = diffuseTexture;
-    return CreateSkinnedModelMesh(vertices, indices, {range}, dataDir, out, error, bsaArchives);
+    return CreateSkinnedModelMesh(vertices, indices, {range}, dataDir, out, error, bsaArchives, ba2Archives);
 }
 
 bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertices,
                                         const std::vector<uint32_t> &indices,
                                         const std::vector<SkinnedMeshRange> &ranges, const std::string &dataDir,
                                         RenderMesh &out, std::string &error,
-                                        const std::vector<BsaReader> *bsaArchives)
+                                        const std::vector<BsaReader> *bsaArchives,
+                                        const std::vector<Ba2Reader> *ba2Archives)
 {
     out = RenderMesh{};
     error.clear();
@@ -1889,7 +1891,7 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
         range.firstIndex = srcRange.firstIndex;
         range.indexCount = std::min<unsigned int>(
             srcRange.indexCount, static_cast<unsigned int>(indices.size() - srcRange.firstIndex));
-        range.texture = mImpl->ResolveTexture(srcRange.diffuseTexture, dataDir, bsaArchives);
+        range.texture = mImpl->ResolveTexture(srcRange.diffuseTexture, dataDir, bsaArchives, ba2Archives);
         range.alphaTest = srcRange.alphaTest;
         range.alphaCutoff = srcRange.alphaCutoff;
         if (range.texture != 0)

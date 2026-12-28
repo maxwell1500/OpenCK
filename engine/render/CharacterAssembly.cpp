@@ -125,6 +125,7 @@ bool LoadPartModelIndex(GameWorld &world, const std::string &modelPath, size_t &
         error = modelPath + ": " + parseError;
         return false;
     }
+    ResolveModelExternalRefs(world, world.manifest.dataDirPath, nif);
     outIndex = world.partModels.size();
     world.partModels.push_back(std::move(nif));
     world.partModelCache[key] = outIndex;
@@ -1063,6 +1064,13 @@ void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape 
     NifShape outShape;
     outShape.name = shape.name;
     outShape.diffuseTexture = textureOverride.empty() ? shape.diffuseTexture : textureOverride;
+    outShape.normalTexture = shape.normalTexture;
+    outShape.roughnessTexture = shape.roughnessTexture;
+    outShape.metalnessTexture = shape.metalnessTexture;
+    outShape.aoTexture = shape.aoTexture;
+    outShape.emissiveTexture = shape.emissiveTexture;
+    outShape.opacityTexture = shape.opacityTexture;
+    outShape.alphaBlend = shape.alphaBlend;
     outShape.alphaTest = shape.alphaTest;
     outShape.alphaThreshold = shape.alphaThreshold;
     outShape.firstVertex = baseVertex;
@@ -1346,6 +1354,8 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
                     continue;
                 size_t partIndex = 0;
                 if (!LoadPartModelIndex(world, modelPath, partIndex, failure)) {
+                    if (world.esm.format == EsmPlugin::Starfield)
+                        continue;
                     out.clear();
                     return false;
                 }
@@ -1396,6 +1406,23 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
         if (error != nullptr)
             *error = failure;
         return -1;
+    }
+    if (baseSkinParts.empty() && armorParts.empty() && world.esm.format == EsmPlugin::Starfield) {
+        const char *bodyRel = female ? "meshes/actors/human/mesh/naked_body/naked_f.nif"
+                                     : "meshes/actors/human/mesh/naked_body/naked_m.nif";
+        const char *headRel = female ? "meshes/actors/human/characterassets/female/femalehead.nif"
+                                     : "meshes/actors/human/characterassets/male/malehead.nif";
+        for (const char *rel : {bodyRel, headRel}) {
+            size_t partIndex = 0;
+            std::string sfErr;
+            if (LoadPartModelIndex(world, rel, partIndex, sfErr) && partIndex < world.partModels.size()) {
+                SkyrimPart part;
+                part.partIndex = partIndex;
+                part.modelPath = rel;
+                baseSkinParts.push_back(std::move(part));
+                usedModelPaths.push_back(rel);
+            }
+        }
     }
     if (baseSkinParts.empty() && armorParts.empty()) {
         if (error != nullptr)
