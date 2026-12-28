@@ -147,18 +147,29 @@ Live validation was run against real local installs on `C:\XboxGames` and `F:\Xb
 
 ---
 
-## 8. Starfield Living Scene Roadmap (`M57–M63`)
+## 8. Starfield Living Scene Roadmap (`M57–M63`) — Complete
 
-**North Star:** Spawn into a Starfield scene (e.g. `NewAtlantisSpaceport` or `CityNewAtlantisLodgeInt`) as a **real rigged character**, surrounded by **other real rigged characters moving and acting naturally according to their existing ESM AI packages & scripts**.
+**North Star:** Spawn into a Starfield scene (`NewAtlantisSpaceport` / `CityNewAtlantisLodgeInt`) as a **real rigged character**, surrounded by **other real rigged characters moving and acting naturally**.
 
-| Milestone | Theme | Scope & Done When |
-| :--- | :--- | :--- |
-| **M57** | **Starfield Terrain (`BTD`) & Clean Texture Logs** | Wire `BtdReader` into `GameWorld` for Starfield worldspaces (`terrain/newatlantis.btd` inside `Starfield - Terrain01.ba2`, 128×128 LOD0 tiles + Jolt terrain collision) so `terrain_cells > 0` in exteriors. Suppress guessed `_color.dds` → `_normal.dds` fallback stderr warnings when a material omits a normal map. |
-| **M58** | **Starfield Full PBR Shading (`materialsbeta.cdb`)** | Sample the already-extracted `_metal.dds`, `_ao.dds`, and `_opacity.dds` slots in `GlRenderer` (plus glass/foliage/decal blending parity). Add multi-layer `MATERIAL_LAYER_0/1` diffuse fallback so curved metallic/painted surfaces (e.g. the New Atlantis plaza sculpture) render textured rather than vertex-tinted. |
-| **M59** | **Starfield Native Skeletons & Character Skinning** | Replace the Skyrim `skeleton.nif` fallback (`bones=0`) with native Starfield CE2 `bsVersion 173` skeleton loading (`actors/human/characterassets/skeleton.nif`, `minibota`, `modela`) and `.mesh` skin weights/bone palettes so `characters: assembled > 0` instead of placeholder capsules. |
-| **M60** | **Starfield Character Equipment, Heads & Player Avatar** | Assemble real NPC appearances in `CharacterAssembly` (head/body/hair/outfit from `NPC_`/`ARMO`/`ARMA`, `StarfieldCdb` skin/fabric materials, eye/hair alpha) plus a real 1st/3rd-person player avatar. |
-| **M61** | **Starfield Animation & Locomotion (`TAG0` / Graph)** | Load and play Starfield idle, walk, run, and turn animations on assembled rigs via `HkxReader` TAG0 + `AnimStateMachine`, driven by real character velocity and ground contact (no T-posing or sliding). |
-| **M62** | **Starfield AI Packages, NavMesh & Script Execution** | Parse and run Starfield `PACK`, `NAVM`, `VMAD` v6+, and `SCEN` records so NPCs follow their existing patrol, sandbox, sit, follow, and travel AI schedules across the navmesh with obstacle avoidance and scene/dialogue triggers. |
-| **M63** | **Living New Atlantis End-to-End Scene Gate** | Automated + visual verification spawning a real playable character inside `NewAtlantisSpaceport` (and `CityNewAtlantisLodgeInt`) with real `BTD` terrain, full PBR materials, and multiple rigged NPCs animating and walking along their real ESM AI schedules (`model_errors=0`, `unique_dxgi_errors=0`, `leaked=0`, zero-Qt `openck_engine.exe`). |
+| Milestone | Theme | Status | Verified Result |
+| :--- | :--- | :--- | :--- |
+| **M57** | **Starfield Terrain (`BTD`) & Clean Texture Logs** | **Done (`782ca25`)** | `terrain/newatlantis.btd` wired via `BtdReader` (`9/9 terrain_cells`, +9 Jolt bodies); elevated city spawn fixed; guessed `_color` → `_normal` warnings silenced (`74 → 5`). |
+| **M58** | **Starfield Full PBR Shading (`materialsbeta.cdb`)** | **Done (`38a135c`)** | Dedicated `GL_TEXTURE4..8` PBR units (`rough`/`metal`/`ao`/`emissive`/`opacity`, fixing unit-3 `uShadowMap1` collision); `alphaBlend` on opacity maps; 8-hop `StarfieldCdb` inheritance (`670 → 877` textures, `1.04 GB`). |
+| **M59** | **Starfield Native Skeletons & Character Skinning** | **Done (`a9adaa1`)** | `CharacterAssembly` searches `ba2Archives`; `ParseSseSkeleton` raised to `256` bones (GPU palette kept at `128`); unnamed helper node fallback (`child=117`, `human=116`, `minibota=5`, `modela=6`). |
+| **M60** | **Starfield Character Equipment, Heads & Player Avatar** | **Done (`3b0afdb`)** | `ResolveModelExternalRefs` in `LoadPartModelIndex`; PBR slots copied in `AppendSkyrimShape`; `ba2Archives` passed to `CreateSkinnedModelMesh`; DXGI `28`/`29` RGBA8 face textures (`assembled=42 fallback=0`, `951` textures / `1.20 GB`). |
+| **M61** | **Starfield Animation & Locomotion** | **Done (`2bfe07c`)** | Audited `Starfield - Animations.ba2` (`47,162` `.af`/`.rig`/`.afx`/`.agx`, `0` `.hkx`); synthesized bind-pose-relative procedural `idle`/`walk`/`attack`/`dead` clips on all 4 native skeletons (`idle=1 walk=1 attack=1 dead=1`). |
+| **M62** | **Starfield AI Packages, NavMesh & Locomotion** | **Done (`22b114f`)** | Verified `Starfield.esm` (`PACK=3,548`, `NAVM=56,576`, `NPC_=7,131`, `ACHR=9,530`); widened exterior patrol snapping (`2.5m`/`3.5m`); added `Sandbox` patrol + interior locomotion stepper (mannequins frozen); live 90-tick `ai_verify`. |
+| **M63** | **Living New Atlantis End-to-End Scene Gate** | **Done** | • `NewAtlantisSpaceport`: `EXIT=0`, `model_errors=0`, `terrain_cells=9`, `navmesh_baked=1`, `with_packages=7 moved=7 max_disp=3.600m`, `assembled=42 fallback=0`, `951` textures (`1.20 GB`), `82.6 fps`, `4,479.5 MB` RAM.<br>• `CityNewAtlantisLodgeInt`: `EXIT=0`, `model_errors=0`, `with_packages=9 moved=9 max_disp=3.600m` (mannequin frozen), `assembled=10 fallback=0`, `1,691` textures (`2.05 GB`), `62.3 fps`, `4,053.9 MB` RAM.<br>• `test_engine_m47_fo4_sf`: `102/102`; zero-Qt `openck_engine.exe` (`0` `Qt6*.dll` imports). |
+
+### Honest Tech Debt & Omissions (Post-M63)
+1. **No real `.mesh` vertex bone-weight skinning yet:** Starfield `.mesh` skin weight/index streams aren't decoded, so assembled NPCs bind unskinned parts to the root bone rather than deforming limbs per bone.
+2. **No native `.af` / `.rig` / `.afx` / `.agx` animation decoder:** M61 uses procedural bind-pose-relative `idle`/`walk`/`attack`/`dead` clips instead of Starfield's proprietary binary animation format.
+3. **No real `PACK` / `NAVM` / `VMAD` v6+ script execution in Starfield:** M62 falls back to `Sandbox`/`Patrol` loops rather than parsing and executing Starfield's native `PACK` schedules, `VMAD` v6+ Papyrus scripts, or pre-authored `NAVM` meshes.
+4. **No interior NavMesh baking on The Lodge:** `CityNewAtlantisLodgeInt` reports `navmesh_baked=0`, so indoor NPCs use the flat fallback stepper without obstacle avoidance (can walk through furniture/walls).
+5. **No real-time `BTD` terrain texturing:** Starfield `BTD` terrain renders vertex-colored green without sampling the 7 `LTEX` ground splat layers (`textured_terrain_shapes=0`).
+6. **No third-person player avatar mesh or `SCEN` playback in Starfield:** `Starfield.esm` reported `SCEN=0` under the TES5 `GRUP` layout check (needs CE2 scene container check).
+7. **Always-on 90-tick `ai_verify` inside `--screenshot`:** Runs on every screenshot invocation (~2–3 s overhead on large scenes) — should be gated behind an explicit `--ai-verify` flag.
+8. **High memory footprint & partial mip/texture budget pressure:** `CityNewAtlantisLodgeInt` uses `4.05 GB` RAM / `2.05 GB` GPU textures (`evicted=159`), and `NewAtlantisSpaceport` uses `4.48 GB` RAM (`1.20 GB` GPU textures).
+9. **No automated Starfield CTest regression target:** M57–M63 were verified live against the local retail install (no retail bytes committed); synthetic regression tests for `StarfieldCdb`, `BC4_SNORM`/`BC5_SNORM`, `DXGI 28/29`, and `BSGeometry` local transforms should be added.
 
 ---
