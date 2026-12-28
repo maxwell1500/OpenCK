@@ -39,13 +39,33 @@ struct StarfieldRigInfo {
     std::vector<std::string> boneNames;
 };
 
+struct StarfieldAfTrackInfo {
+    uint8_t nRotA = 0;
+    uint8_t nRotB = 0;
+    uint8_t nPosA = 0;
+    uint8_t nPosB = 0;
+    uint8_t nScaleA = 0;
+    uint8_t nScaleB = 0;
+    size_t dataOffset = 0;      // offset of 6-byte track header within buffer
+    size_t totalBytes = 0;      // exact byte length of this track record
+    std::vector<uint8_t> rotAFrames;
+    std::vector<uint8_t> posAFrames;
+    std::vector<uint8_t> scaleAFrames;
+};
+
 struct StarfieldAfInfo {
     uint32_t version = 0;
+    uint32_t flags = 0;         // @0x24: 0=u8 idx, 4=u16 idx (>255 frames), 8=scale channel present
     uint16_t numBones = 0;
     uint16_t numFrames = 0;
+    uint16_t sectionCount = 0;  // @0x2E: even count (2 = single bone-track block)
+    uint16_t preBlockSize = 0;  // @0x32: byte size of pre-bone section at 0x40
+    uint8_t skippedBones = 0;   // @0x40+preBlockSize when single-block tracks parsed
     float duration = 0.0f;
     Vec3 rootDelta{}; // engine Y-up metres extracted from header
+    std::vector<StarfieldAfTrackInfo> tracks;
     bool validHeader = false;
+    bool validTrackLayout = false; // true iff tracks reached exact EOF
 };
 
 bool ParseStarfieldAfx(const uint8_t *data, size_t size, StarfieldAfxInfo &out, std::string *error = nullptr);
