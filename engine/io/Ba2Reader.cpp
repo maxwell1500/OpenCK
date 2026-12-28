@@ -240,8 +240,10 @@ bool ParseArchive(Source &source, uint32_t &version, uint32_t &format, bool &use
         return Fail(error, "not a BA2 (BTDX) archive");
     version = LeU32(header + 4);
     format = LeU32(header + 8);
-    if (version != 1u && version != 2u && version != 3u)
-        return Fail(error, "unsupported BA2 version " + std::to_string(version) + " (expected 1, 2, or 3)");
+    // Versions 7 and 8 are Fallout 4 Next-Gen archives with the exact same
+    // 24-byte header and GNRL/DX10 entry table layout as version 1.
+    if (version != 1u && version != 2u && version != 3u && version != 7u && version != 8u)
+        return Fail(error, "unsupported BA2 version " + std::to_string(version) + " (expected 1, 2, 3, 7, or 8)");
     if (format != kTypeGnrl && format != kTypeDx10)
         return Fail(error, "unsupported BA2 archive type (expected GNRL or DX10)");
     uint64_t hdrSize = 24u;

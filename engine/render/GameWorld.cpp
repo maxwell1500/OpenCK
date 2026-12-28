@@ -374,8 +374,8 @@ std::string SummarizeModelError(const std::string &error)
     if (error.find("missing NIF for model") != std::string::npos)
         return "missing NIF file";
     std::string summary = error;
-    if (summary.size() > 110)
-        summary = summary.substr(0, 107) + "...";
+    if (summary.size() > 300)
+        summary = summary.substr(0, 297) + "...";
     return summary;
 }
 

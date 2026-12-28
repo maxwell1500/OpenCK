@@ -269,6 +269,13 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
         if (!c.Skip(len))
             return Fail(error, "truncated NIF export info");
     }
+    // Fallout 4 (bsVersion 130+) includes a fourth short string (maxFilePath / source path)
+    // right before the block type count.
+    if (h.bsVersion >= kNifBsVersionFallout4) {
+        const uint8_t len = c.U8();
+        if (!c.ok || !c.Skip(len))
+            return Fail(error, "truncated NIF export path");
+    }
 
     // Block type table.
     const uint16_t typeCount = c.U16();
@@ -1168,6 +1175,7 @@ bool AppendParsedShape(BuildContext &ctx, const NodeHeader &shape, const ParsedS
 
     NifShape outShape;
     outShape.name = shape.name;
+    outShape.isLod = (shape.flags & 0x08000000u) != 0;
     outShape.diffuseTexture = diffuse;
     if (materialPath != nullptr)
         outShape.materialPath = *materialPath;
@@ -2237,6 +2245,55 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
             if (!ReadNifString(c, h, text, error))
                 return false;
         }
+        return true;
+    }
+    if (type == "bhkConvexVerticesShape") {
+        // bhkShape (material u32) + bhkConvexShape (radius f32) + unknown6Floats (24B)
+        if (!c.Skip(4u + 4u + 24u))
+            return Fail(error, "truncated bhkConvexVerticesShape header");
+        const uint32_t numVertices = c.U32();
+        if (!c.ok || numVertices > 100000u || !c.Skip(size_t(numVertices) * 16u))
+            return Fail(error, "truncated bhkConvexVerticesShape vertices");
+        const uint32_t numNormals = c.U32();
+        if (!c.ok || numNormals > 100000u || !c.Skip(size_t(numNormals) * 16u))
+            return Fail(error, "truncated bhkConvexVerticesShape normals");
+        return true;
+    }
+    if (type == "hkPackedNiTriStripsData") {
+        const uint32_t numTriangles = c.U32();
+        // Oblivion 20.0.0.5 TriangleData: 3x u16 indices + u16 weldInfo + 3x f32 normal = 20B
+        if (!c.ok || numTriangles > 500000u || !c.Skip(size_t(numTriangles) * 20u))
+            return Fail(error, "truncated hkPackedNiTriStripsData triangles");
+        const uint32_t numVertices = c.U32();
+        if (!c.ok || numVertices > 500000u || !c.Skip(size_t(numVertices) * 12u))
+            return Fail(error, "truncated hkPackedNiTriStripsData vertices");
+        return true;
+    }
+    if (type == "bhkPackedNiTriStripsShape") {
+        const uint16_t numSubShapes = c.U16();
+        // Oblivion 20.0.0.5 OblivionSubShape (12B each): u8 layer, u8 colFilter, u16 unk, u32 numVertices, u32 material
+        if (!c.ok || numSubShapes > 4096u || !c.Skip(size_t(numSubShapes) * 12u))
+            return Fail(error, "truncated bhkPackedNiTriStripsShape subshapes");
+        // userData(4) + unused1(4) + radius(4) + unused2(4) + scale(16) + radiusCopy(4) + scaleCopy(16) + dataRef(4) = 56B
+        if (!c.Skip(56u))
+            return Fail(error, "truncated bhkPackedNiTriStripsShape body");
+        return true;
+    }
+    if (type == "bhkMoppBvTreeShape") {
+        // shapeRef(4) + material(4) + unused(32) + approxScale(4) + moppDataSize(4) + origin(12) + scale(4) + bytes
+        if (!c.Skip(4u + 4u + 32u + 4u))
+            return Fail(error, "truncated bhkMoppBvTreeShape header");
+        const uint32_t moppDataSize = c.U32();
+        if (!c.Skip(12u + 4u))
+            return Fail(error, "truncated bhkMoppBvTreeShape origin/scale");
+        if (!c.ok || moppDataSize > 16u * 1024u * 1024u || !c.Skip(moppDataSize))
+            return Fail(error, "truncated bhkMoppBvTreeShape mopp data");
+        return true;
+    }
+    if (type == "bhkSimpleShapePhantom") {
+        // bhkWorldObject: shapeRef(4) + layer(4) + unkBytes(4) + unused(8) + transform(28) = 48 + numPhantom? check real
+        if (!c.Skip(4u + 4u + 4u + 28u + 8u + 4u))
+            return Fail(error, "truncated bhkSimpleShapePhantom");
         return true;
     }
     return Fail(error, "unsupported legacy NIF block type '" + type + "'");
