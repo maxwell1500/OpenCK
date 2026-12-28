@@ -320,6 +320,9 @@ uniform vec3 uSunDir;
 uniform vec3 uSunColor;
 uniform vec3 uAmbient;
 uniform vec3 uFogColor;
+uniform vec3 uSkyZenith;
+uniform vec3 uSkyHorizon;
+uniform vec3 uGroundColor;
 uniform float uFogStart;
 uniform float uFogEnd;
 uniform sampler2D uDiffuse;
@@ -365,6 +368,49 @@ vec3 acesToneMap(vec3 x) {
 vec3 encodeDisplay(vec3 linearColor) {
     vec3 mapped = acesToneMap(max(linearColor, vec3(0.0)) * 0.75);
     return pow(max(mapped, vec3(0.0)), vec3(1.0 / 2.2));
+}
+
+float distributionGGX(float NdotH, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float d = (NdotH * NdotH) * (a2 - 1.0) + 1.0;
+    return a2 / max(3.14159265 * d * d, 1e-5);
+}
+
+float geometrySchlickGGX(float NdotX, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) * 0.125;
+    return NdotX / max(NdotX * (1.0 - k) + k, 1e-5);
+}
+
+float geometrySmith(float NdotV, float NdotL, float roughness) {
+    return geometrySchlickGGX(NdotV, roughness) * geometrySchlickGGX(NdotL, roughness);
+}
+
+vec3 fresnelSchlick(float cosTheta, vec3 F0) {
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec3 fresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness) {
+    return F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec3 sampleProceduralIBL(vec3 dir, float roughness, vec3 sunDir, vec3 sunCol) {
+    vec3 zenith = toLinear(uSkyZenith);
+    vec3 horizon = toLinear(uSkyHorizon);
+    vec3 ground = toLinear(uGroundColor);
+    float up = clamp(dir.y, -1.0, 1.0);
+    vec3 envCol = up >= 0.0
+        ? mix(horizon, zenith, pow(up, 0.6))
+        : mix(horizon * 0.85, ground, clamp(-up * 2.0, 0.0, 1.0));
+    // Soft sun lobe in reflections that widens with roughness.
+    float sunDot = max(dot(dir, sunDir), 0.0);
+    float lobeExp = mix(220.0, 6.0, roughness * roughness);
+    float lobeStrength = mix(1.6, 0.12, roughness);
+    envCol += sunCol * pow(sunDot, lobeExp) * lobeStrength;
+    // Rougher surfaces average toward the hemisphere mean.
+    vec3 avgEnv = mix(ground, (zenith + horizon) * 0.5, 0.55);
+    return mix(envCol, avgEnv, clamp(roughness * roughness * 0.85, 0.0, 0.85));
 }
 
 float sampleShadowCascade0(vec3 worldPos, float ndl) {
@@ -464,26 +510,40 @@ void main() {
     }
     float ao = uHasAoMap != 0 ? clamp(texture(uAoMap, vUV).r, 0.15, 1.0) : 1.0;
     float metal = uHasMetalnessMap != 0 ? clamp(texture(uMetalnessMap, vUV).r, 0.0, 1.0) : 0.0;
+    float rough = uHasRoughnessMap != 0 ? clamp(texture(uRoughnessMap, vUV).r, 0.06, 1.0) : 0.68;
+    vec3 toCam = uCameraPos - vWorldPos;
+    float vLen = length(toCam);
+    vec3 V = vLen > 1e-5 ? (toCam / vLen) : vec3(0.0, 0.0, 1.0);
+    float NdotV = max(dot(N, V), 0.001);
+    vec3 F0 = mix(vec3(0.04), albedoLin, metal);
     vec3 fogLin = toLinear(uFogColor);
     vec3 hemi = mix(vec3(0.68, 0.70, 0.76), vec3(1.0, 1.0, 1.0), N.y * 0.5 + 0.5);
     float shadowFill = mix(0.25, 1.0, shadow);
-    vec3 diffColor = albedoLin * (1.0 - metal * 0.65);
-    vec3 light = uAmbient * hemi * 1.45 * ao + uSunColor * ndl * shadowFill;
-    vec3 color = diffColor * light;
-    if ((uHasNormalMap != 0 || uHasRoughnessMap != 0 || uHasMetalnessMap != 0) && ndl > 0.0) {
-        vec3 toCam = uCameraPos - vWorldPos;
-        float vLen = length(toCam);
-        vec3 V = vLen > 1e-5 ? (toCam / vLen) : vec3(0.0, 0.0, 1.0);
-        vec3 H = normalize(L + V);
-        float rough = uHasRoughnessMap != 0 ? clamp(texture(uRoughnessMap, vUV).r, 0.05, 1.0) : 0.65;
-        float shininess = mix(96.0, 8.0, rough);
-        float specStrength = mix(0.35, 0.05, rough);
-        vec3 f0 = mix(vec3(0.04), albedoLin, metal);
-        float spec = pow(max(dot(N, H), 0.0), shininess) * specStrength * shadow;
-        color += uSunColor * mix(vec3(1.0), f0 * 3.0, metal) * spec;
-    }
+
+    // Direct sun: Cook-Torrance GGX microfacet BRDF with energy-conserving diffuse/specular split.
+    vec3 H = normalize(L + V);
+    float NdotH = max(dot(N, H), 0.0);
+    float HdotV = max(dot(H, V), 0.0);
+    float D = distributionGGX(NdotH, rough);
+    float G = geometrySmith(NdotV, max(ndl, 0.001), rough);
+    vec3 F = fresnelSchlick(HdotV, F0);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metal);
+    vec3 directDiff = kD * albedoLin * ndl * shadowFill;
+    vec3 directSpec = (D * G * F) / max(4.0 * NdotV * max(ndl, 0.001), 0.001) * ndl * shadow;
+    vec3 color = (directDiff + directSpec * 0.85) * uSunColor;
+
+    // Ambient hemisphere irradiance + procedural sky IBL reflection.
+    vec3 F_ibl = fresnelSchlickRoughness(NdotV, F0, rough);
+    vec3 kD_ibl = (vec3(1.0) - F_ibl) * (1.0 - metal);
+    vec3 R = reflect(-V, N);
+    vec3 iblRefl = sampleProceduralIBL(R, rough, L, uSunColor);
+    float specOcc = clamp(ao * 0.85 + 0.15, 0.15, 1.0);
+    vec3 envDiff = kD_ibl * albedoLin * uAmbient * hemi * 1.38 * ao;
+    vec3 envSpec = iblRefl * F_ibl * mix(0.65, 0.12, rough) * specOcc;
+    color += envDiff + envSpec;
+
     if (uHasEmissiveMap != 0) {
-        color += toLinear(texture(uEmissiveMap, vUV).rgb) * 1.25;
+        color += toLinear(texture(uEmissiveMap, vUV).rgb) * 1.35;
     }
     for (int i = 0; i < 8; ++i) {
         if (i >= uPointLightCount) break;
@@ -494,8 +554,16 @@ void main() {
         float x2 = x * x;
         float window = clamp(1.0 - x2 * x2, 0.0, 1.0);
         float att = (window * window) / (1.0 + 0.35 * ld * ld);
-        float pndl = max(dot(N, toLight / max(ld, 0.001)), 0.0);
-        color += albedoLin * uPointLightColor[i].rgb * att * (0.25 + 0.75 * pndl);
+        vec3 pL = toLight / max(ld, 0.001);
+        float pndl = max(dot(N, pL), 0.0);
+        vec3 pH = normalize(pL + V);
+        vec3 pF = fresnelSchlick(max(dot(pH, V), 0.0), F0);
+        vec3 pKD = (vec3(1.0) - pF) * (1.0 - metal);
+        float pSpec = distributionGGX(max(dot(N, pH), 0.0), rough) *
+                      geometrySmith(NdotV, max(pndl, 0.001), rough) /
+                      max(4.0 * NdotV * max(pndl, 0.001), 0.001);
+        vec3 pContrib = pKD * albedoLin * (0.25 + 0.75 * pndl) + pF * pSpec * pndl * 0.45;
+        color += pContrib * uPointLightColor[i].rgb * att;
     }
     float fog = clamp((camDist - uFogStart) / max(uFogEnd - uFogStart, 0.001), 0.0, 1.0);
     color = mix(color, fogLin, fog * fog * (3.0 - 2.0 * fog));
@@ -853,7 +921,8 @@ struct GlRenderer::Impl {
     size_t lightCacheSize = 0;
 
     int uLitModel = -1, uLitViewProj = -1, uLitCameraPos = -1, uLitSunDir = -1, uLitSunColor = -1, uLitAmbient = -1;
-    int uLitFogColor = -1, uLitFogStart = -1, uLitFogEnd = -1, uLitDiffuse = -1, uLitHasDiffuse = -1, uLitNormalMap = -1, uLitHasNormalMap = -1, uLitNormalMapSigned = -1;
+    int uLitFogColor = -1, uLitSkyZenith = -1, uLitSkyHorizon = -1, uLitGroundColor = -1;
+    int uLitFogStart = -1, uLitFogEnd = -1, uLitDiffuse = -1, uLitHasDiffuse = -1, uLitNormalMap = -1, uLitHasNormalMap = -1, uLitNormalMapSigned = -1;
     int uLitRoughnessMap = -1, uLitHasRoughnessMap = -1, uLitMetalnessMap = -1, uLitHasMetalnessMap = -1;
     int uLitAoMap = -1, uLitHasAoMap = -1, uLitEmissiveMap = -1, uLitHasEmissiveMap = -1;
     int uLitOpacityMap = -1, uLitHasOpacityMap = -1;
@@ -1521,6 +1590,9 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitSunColor = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSunColor");
     mImpl->uLitAmbient = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAmbient");
     mImpl->uLitFogColor = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uFogColor");
+    mImpl->uLitSkyZenith = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSkyZenith");
+    mImpl->uLitSkyHorizon = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSkyHorizon");
+    mImpl->uLitGroundColor = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uGroundColor");
     mImpl->uLitFogStart = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uFogStart");
     mImpl->uLitFogEnd = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uFogEnd");
     mImpl->uLitDiffuse = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uDiffuse");
@@ -2215,6 +2287,16 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     mImpl->gl.glUniform3f(mImpl->uLitSunColor, env.sunColor.x, env.sunColor.y, env.sunColor.z);
     mImpl->gl.glUniform3f(mImpl->uLitAmbient, env.ambient.x, env.ambient.y, env.ambient.z);
     mImpl->gl.glUniform3f(mImpl->uLitFogColor, env.fogColor.x, env.fogColor.y, env.fogColor.z);
+    const Vec3 iblZenith =
+        exteriorCell ? env.skyZenith
+                     : Vec3{env.ambient.x * 1.1f, env.ambient.y * 1.1f, env.ambient.z * 1.15f};
+    const Vec3 iblHorizon = exteriorCell ? env.skyHorizon : env.ambient;
+    const Vec3 iblGround =
+        exteriorCell ? env.groundColor
+                     : Vec3{env.ambient.x * 0.6f, env.ambient.y * 0.6f, env.ambient.z * 0.62f};
+    mImpl->gl.glUniform3f(mImpl->uLitSkyZenith, iblZenith.x, iblZenith.y, iblZenith.z);
+    mImpl->gl.glUniform3f(mImpl->uLitSkyHorizon, iblHorizon.x, iblHorizon.y, iblHorizon.z);
+    mImpl->gl.glUniform3f(mImpl->uLitGroundColor, iblGround.x, iblGround.y, iblGround.z);
     mImpl->gl.glUniform1f(mImpl->uLitFogStart, env.fogStart);
     mImpl->gl.glUniform1f(mImpl->uLitFogEnd, env.fogEnd);
     mImpl->gl.glUniform1i(mImpl->uLitDiffuse, 0);
