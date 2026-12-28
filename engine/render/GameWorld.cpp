@@ -1004,8 +1004,41 @@ bool LoadLodTerrainTile(GameWorld &world, int32_t gridX, int32_t gridY)
 {
     EsmLandData land;
     std::string landError;
-    if (!EsmReader::LoadLand(world.esm, world.exteriorWorldspaceFormId, gridX, gridY, land, &landError))
-        return false;
+    if (!EsmReader::LoadLand(world.esm, world.exteriorWorldspaceFormId, gridX, gridY, land, &landError)) {
+        if (world.esm.format != EsmPlugin::Starfield || !world.starfieldBtd.IsLoaded())
+            return false;
+        std::vector<float> rawHeights;
+        if (!world.starfieldBtd.LoadCellHeights(gridX, gridY, rawHeights, nullptr) ||
+            rawHeights.size() != BtdReader::kCellSampleCount) {
+            return false;
+        }
+        constexpr int kBtdLodGrid = 17;
+        land = EsmLandData{};
+        land.gridX = gridX;
+        land.gridY = gridY;
+        land.gridSize = kBtdLodGrid;
+        land.tes4 = false;
+        land.hasHeights = true;
+        land.heights.resize(size_t(kBtdLodGrid) * size_t(kBtdLodGrid));
+        float minH = rawHeights[0];
+        float maxH = rawHeights[0];
+        for (int iy = 0; iy < kBtdLodGrid; ++iy) {
+            const uint32_t sy = std::min<uint32_t>(
+                BtdReader::kCellGridSize - 1u,
+                static_cast<uint32_t>((iy * (BtdReader::kCellGridSize - 1u)) / (kBtdLodGrid - 1)));
+            for (int ix = 0; ix < kBtdLodGrid; ++ix) {
+                const uint32_t sx = std::min<uint32_t>(
+                    BtdReader::kCellGridSize - 1u,
+                    static_cast<uint32_t>((ix * (BtdReader::kCellGridSize - 1u)) / (kBtdLodGrid - 1)));
+                const float h = rawHeights[size_t(sy) * BtdReader::kCellGridSize + size_t(sx)];
+                land.heights[size_t(iy) * kBtdLodGrid + size_t(ix)] = h;
+                minH = std::min(minH, h);
+                maxH = std::max(maxH, h);
+            }
+        }
+        land.minHeight = minH;
+        land.maxHeight = maxH;
+    }
     const int gridSize = land.gridSize > 1 ? land.gridSize : EsmLandData::kSize;
     if (!land.hasHeights || land.heights.size() != size_t(gridSize) * size_t(gridSize))
         return false;

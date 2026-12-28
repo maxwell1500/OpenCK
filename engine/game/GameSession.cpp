@@ -10528,6 +10528,26 @@ RenderEnvironment GameSession::CurrentEnvironment() const
         if (t < 0.5f)
             env.weatherKind = previous.weatherKind;
     }
+    // Scale outdoor fog appropriately per Gamebryo/Creation Engine generation so
+    // Morrowind keeps its classic close haze while newer/larger-world games stay clear.
+    if (mImpl && mImpl->world) {
+        const EsmPlugin::Format fmt = mImpl->world->esm.format;
+        if (fmt == EsmPlugin::Starfield) {
+            if (mImpl->weather == WeatherType::Clear || mImpl->weather == WeatherType::Cloudy) {
+                env.fogStart = 220.0f;
+                env.fogEnd = 420.0f;
+            } else {
+                env.fogStart *= 4.0f;
+                env.fogEnd *= 4.0f;
+            }
+        } else if (fmt == EsmPlugin::Fallout4) {
+            env.fogStart *= 3.0f;
+            env.fogEnd *= 3.0f;
+        } else if (EsmPlugin::IsTes4Family(fmt)) {
+            env.fogStart *= 2.5f;
+            env.fogEnd *= 2.5f;
+        }
+    }
     if (mImpl != nullptr) {
         const float nightEye = std::max(0.0f, RpgSystem::ActiveEffectMagnitude(mImpl->rpg, RpgEffect::NightEye));
         const float spellLight = std::max(0.0f, RpgSystem::ActiveEffectMagnitude(mImpl->rpg, RpgEffect::Light));
