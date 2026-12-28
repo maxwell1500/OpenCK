@@ -469,7 +469,8 @@ void main() {
     }
     if (uHasNormalMap != 0) {
         vec2 nraw = texture(uNormalMap, vUV).rg;
-        vec2 tnxy = (uNormalMapSigned != 0) ? nraw : (nraw * 2.0 - 1.0);
+        // Starfield BC5 (_normal.dds, signed) uses DirectX Y-down tangent normals.
+        vec2 tnxy = (uNormalMapSigned != 0) ? vec2(nraw.x, -nraw.y) : (nraw * 2.0 - 1.0);
         float tnz = sqrt(clamp(1.0 - dot(tnxy, tnxy), 0.0, 1.0));
         vec3 mapN = vec3(tnxy, tnz);
         vec3 dp1 = dFdx(vWorldPos);
@@ -531,10 +532,17 @@ void main() {
     float NdotV = max(dot(N, V), 0.001);
     vec3 F0 = mix(vec3(0.04), albedoLin, metal);
     vec3 fogLin = toLinear(uFogColor);
-    vec3 hemi = mix(vec3(0.68, 0.70, 0.76), vec3(1.0, 1.0, 1.0), N.y * 0.5 + 0.5);
-    float shadowFill = mix(0.25, 1.0, shadow);
+    vec3 skyZenLin = toLinear(uSkyZenith);
+    vec3 skyHorLin = toLinear(uSkyHorizon);
+    vec3 groundLin = toLinear(uGroundColor);
+    float upFactor = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
+    // Warm bounce from ground, cool sky fill from zenith -> real sunlight vs shadow separation.
+    vec3 skyIrradiance = mix(groundLin * 0.55 + uAmbient * 0.35,
+                             mix(skyHorLin, skyZenLin, 0.45) * 0.65 + uAmbient * 0.45,
+                             upFactor);
+    vec3 sunHdr = uSunColor * 2.15;
 
-    // Direct sun: Cook-Torrance GGX microfacet BRDF with energy-conserving diffuse/specular split.
+    // Direct sun: Cook-Torrance GGX microfacet BRDF with zero sun leak inside cast shadows.
     vec3 H = normalize(L + V);
     float NdotH = max(dot(N, H), 0.0);
     float HdotV = max(dot(H, V), 0.0);
@@ -542,18 +550,18 @@ void main() {
     float G = geometrySmith(NdotV, max(ndl, 0.001), rough);
     vec3 F = fresnelSchlick(HdotV, F0);
     vec3 kD = (vec3(1.0) - F) * (1.0 - metal);
-    vec3 directDiff = kD * albedoLin * ndl * shadowFill;
+    vec3 directDiff = kD * albedoLin * ndl * shadow;
     vec3 directSpec = (D * G * F) / max(4.0 * NdotV * max(ndl, 0.001), 0.001) * ndl * shadow;
-    vec3 color = (directDiff + directSpec * 0.85) * uSunColor;
+    vec3 color = (directDiff + directSpec * 1.1) * sunHdr;
 
-    // Ambient hemisphere irradiance + procedural sky IBL reflection.
+    // Sky hemisphere irradiance + procedural sky IBL reflection.
     vec3 F_ibl = fresnelSchlickRoughness(NdotV, F0, rough);
     vec3 kD_ibl = (vec3(1.0) - F_ibl) * (1.0 - metal);
     vec3 R = reflect(-V, N);
-    vec3 iblRefl = sampleProceduralIBL(R, rough, L, uSunColor);
+    vec3 iblRefl = sampleProceduralIBL(R, rough, L, sunHdr * 0.5);
     float specOcc = clamp(ao * 0.85 + 0.15, 0.15, 1.0);
-    vec3 envDiff = kD_ibl * albedoLin * uAmbient * hemi * 1.38 * ao;
-    vec3 envSpec = iblRefl * F_ibl * mix(0.65, 0.12, rough) * specOcc;
+    vec3 envDiff = kD_ibl * albedoLin * skyIrradiance * ao;
+    vec3 envSpec = iblRefl * F_ibl * mix(0.85, 0.10, rough) * specOcc;
     color += envDiff + envSpec;
 
     if (uHasEmissiveMap != 0) {
@@ -994,8 +1002,8 @@ float computeSsao(vec2 uv) {
             occ += rangeCheck;
         count += 1.0;
     }
-    float fade = 1.0 - smoothstep(60.0, 120.0, centerD);
-    return clamp(1.0 - (occ / max(count, 1.0)) * 0.55 * fade, 0.45, 1.0);
+    float fade = 1.0 - smoothstep(50.0, 110.0, centerD);
+    return clamp(1.0 - (occ / max(count, 1.0)) * 0.72 * fade, 0.30, 1.0);
 }
 
 vec3 acesToneMap(vec3 x) {
@@ -1012,7 +1020,9 @@ void main() {
     vec3 bloom = max(texture(uBloom, vUV).rgb, vec3(0.0));
     float ao = (uSsaoEnabled != 0) ? computeSsao(vUV) : 1.0;
     vec3 col = hdr * ao + bloom * 0.22;
-    vec3 mapped = acesToneMap(max(col, vec3(0.0)) * 0.78);
+    vec3 mapped = acesToneMap(max(col, vec3(0.0)) * 0.72);
+    // Gentle S-curve contrast lift in display space for crisp modern dynamic range.
+    mapped = clamp(pow(max(mapped, vec3(0.0)), vec3(1.06)), 0.0, 1.0);
     // Subtle vignette for filmic grounding without crushing edges.
     vec2 centered = vUV * 2.0 - 1.0;
     float vig = clamp(1.0 - dot(centered, centered) * 0.08, 0.88, 1.0);
@@ -1757,8 +1767,19 @@ bool GlRenderer::Initialize(std::string &error)
         mImpl->DeletePrograms();
         return false;
     }
+    bool disablePost = false;
+#ifdef _WIN32
+    char *noPostBuf = nullptr;
+    size_t noPostLen = 0;
+    if (_dupenv_s(&noPostBuf, &noPostLen, "OPENCK_NO_POSTPROCESS") == 0 && noPostBuf != nullptr) {
+        disablePost = (noPostBuf[0] != '\0' && noPostBuf[0] != '0');
+        std::free(noPostBuf);
+    }
+#else
     const char *noPost = std::getenv("OPENCK_NO_POSTPROCESS");
-    mImpl->postProcessEnabled = !(noPost != nullptr && noPost[0] != '\0' && noPost[0] != '0');
+    disablePost = (noPost != nullptr && noPost[0] != '\0' && noPost[0] != '0');
+#endif
+    mImpl->postProcessEnabled = !disablePost;
     for (int cascade = 0; cascade < GlRenderer::Impl::kShadowCascades; ++cascade) {
         const int sz = GlRenderer::Impl::kShadowSizes[cascade];
         glGenTextures(1, &mImpl->shadowDepthTex[cascade]);
