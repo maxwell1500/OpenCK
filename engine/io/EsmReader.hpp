@@ -709,6 +709,13 @@ struct EsmScene {
     std::vector<EsmSceneAction> actions;
 };
 
+struct EsmSceneRef {
+    uint32_t formId = 0;
+    uint64_t fileOffset = 0;
+    uint32_t payloadSize = 0;
+    uint32_t flags = 0;
+};
+
 struct EsmNavMeshRef {
     uint32_t formId = 0;
     uint32_t cellFormId = 0;
@@ -781,6 +788,8 @@ struct EsmPlugin {
     std::unordered_map<std::string, std::vector<size_t>> pathgridIndex; // lowercase cell/region name -> PGRD objects
     std::vector<EsmNavMeshRef> navMeshes; // lazy file-offset index for Starfield NAVM records
     std::unordered_map<uint32_t, std::vector<size_t>> navMeshCellIndex; // cellFormId -> indices into navMeshes
+    std::vector<EsmSceneRef> sceneRefs; // lazy file-offset index for Starfield SCEN records
+    std::unordered_map<uint32_t, size_t> sceneRefFormIndex; // formId -> index into sceneRefs
     std::string sourcePath; // set by LoadFile() for lazy LAND/INFO reads
     std::vector<std::string> masterNames; // MAST entries resolved by LoadWithOverlay()
     size_t overlayObjectsOverridden = 0;
@@ -844,6 +853,9 @@ public:
     // Lazy-loads and parses all indexed NAVM records belonging to cellFormId from plugin.sourcePath.
     static bool LoadCellNavMeshes(const EsmPlugin &plugin, uint32_t cellFormId, std::vector<EsmNavMeshData> &out,
                                   std::string *error = nullptr);
+    // Loads a SCEN record by formId (from eager scenes or Starfield's lazy sceneRefs index).
+    static bool LoadScene(const EsmPlugin &plugin, uint32_t formId, EsmScene &out,
+                          std::string *error = nullptr);
     // Public wrapper around ParseVmad for unit testing VMAD v6+ records.
     static bool ParseVmadSubrecord(const uint8_t *data, size_t size, const std::string &recordType, EsmVmAd &out);
     // Parses one INFO record payload (INAM/PNAM/NNAM/DATA/SCVR/ONAM/...).

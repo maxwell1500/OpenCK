@@ -2805,7 +2805,10 @@ bool GameSession::Impl::BuildNavMesh(std::string *error)
             for (const StreamedCell &sc : world->streamedCells) {
                 if (!sc.exterior)
                     continue;
-                if (const EsmCell *c = world->esm.FindExteriorCell(sc.gridX, sc.gridY); c != nullptr && c->formId != 0)
+                const EsmCell *c = world->exteriorWorldspaceFormId != 0
+                                       ? world->esm.FindExteriorCell(world->exteriorWorldspaceFormId, sc.gridX, sc.gridY)
+                                       : world->esm.FindExteriorCell(sc.gridX, sc.gridY);
+                if (c != nullptr && c->formId != 0)
                     cellIds.push_back(c->formId);
             }
         }

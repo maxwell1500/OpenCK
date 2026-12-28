@@ -2781,6 +2781,20 @@ class DiskParser {
                 pos = payloadOffset + dataSize;
                 continue;
             }
+            if (type == "SCEN" && out.format == EsmPlugin::Starfield) {
+                const uint32_t formId = LeU32(header.data() + 12);
+                if (formId != 0) {
+                    EsmSceneRef ref;
+                    ref.formId = formId;
+                    ref.fileOffset = payloadOffset;
+                    ref.payloadSize = dataSize;
+                    ref.flags = flags;
+                    out.sceneRefFormIndex[formId] = out.sceneRefs.size();
+                    out.sceneRefs.push_back(ref);
+                }
+                pos = payloadOffset + dataSize;
+                continue;
+            }
             if (!IsKnownTes4Record(type)) {
                 ++out.unknownRecordCount;
                 out.unknownRecordTypes.insert(type);
@@ -3933,6 +3947,64 @@ bool EsmReader::ParseStarfieldNvnm(const uint8_t *data, size_t size, EsmNavMeshD
         out.indices.push_back(v1);
         out.indices.push_back(v2);
     }
+    return true;
+}
+
+bool EsmReader::LoadScene(const EsmPlugin &plugin, uint32_t formId, EsmScene &out, std::string *error)
+{
+    out = EsmScene{};
+    if (error != nullptr)
+        error->clear();
+    if (const EsmScene *eager = plugin.FindSceneByFormId(formId); eager != nullptr) {
+        out = *eager;
+        return true;
+    }
+    const auto it = plugin.sceneRefFormIndex.find(formId);
+    if (it == plugin.sceneRefFormIndex.end() || it->second >= plugin.sceneRefs.size()) {
+        if (error != nullptr)
+            *error = "SCEN formId not found";
+        return false;
+    }
+    if (plugin.sourcePath.empty()) {
+        if (error != nullptr)
+            *error = "ESM plugin has no sourcePath for lazy SCEN read";
+        return false;
+    }
+    const EsmSceneRef &ref = plugin.sceneRefs[it->second];
+    if (ref.payloadSize == 0 || ref.payloadSize > 16u * 1024u * 1024u) {
+        if (error != nullptr)
+            *error = "SCEN payload size out of range";
+        return false;
+    }
+    std::ifstream file(plugin.sourcePath, std::ios::binary);
+    if (!file) {
+        if (error != nullptr)
+            *error = "failed to open plugin for lazy SCEN read";
+        return false;
+    }
+    file.seekg(static_cast<std::streamoff>(ref.fileOffset));
+    std::vector<uint8_t> payload(ref.payloadSize);
+    if (!file.read(reinterpret_cast<char *>(payload.data()), static_cast<std::streamsize>(payload.size()))) {
+        if (error != nullptr)
+            *error = "failed to read lazy SCEN payload";
+        return false;
+    }
+    EsmPlugin scratch;
+    scratch.format = plugin.format;
+    Parser parser{nullptr, 0, scratch, false};
+    std::string parseError;
+    if (!parser.ParseRecord(payload.data(), payload.size(), "SCEN", ref.flags, ref.formId, Tes4Context{},
+                            parseError)) {
+        if (error != nullptr)
+            *error = parseError;
+        return false;
+    }
+    if (scratch.scenes.empty()) {
+        if (error != nullptr)
+            *error = "lazy SCEN parse produced no scene";
+        return false;
+    }
+    out = std::move(scratch.scenes.front());
     return true;
 }
 
