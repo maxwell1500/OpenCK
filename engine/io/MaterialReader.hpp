@@ -51,6 +51,10 @@ private:
         std::string emissiveDds;
         std::string opacityDds;
         std::string aoDds;
+        bool hasColor = false;
+        float colorR = 1.0f;
+        float colorG = 1.0f;
+        float colorB = 1.0f;
     };
     bool mLoaded = false;
     std::unordered_map<uint64_t, ObjEntry> mObjects;

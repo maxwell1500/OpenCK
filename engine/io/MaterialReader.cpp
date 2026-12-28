@@ -812,7 +812,42 @@ bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
         const bool isDiff = std::memcmp(hdr, "DIFF", 4) == 0;
         const bool isObjt = std::memcmp(hdr, "OBJT", 4) == 0;
         if (isDiff || isObjt) {
-            if (isDiff && sz >= 18) {
+            if (isDiff && sz == 34u && std::memcmp(hdr + 8, "\x5a\x02\x00\x00", 4) == 0) {
+                const uint8_t *ch = hdr + 8;
+                const uint16_t t0 = static_cast<uint16_t>(ch[6] | (uint16_t(ch[7]) << 8));
+                const uint16_t t1 = static_cast<uint16_t>(ch[12] | (uint16_t(ch[13]) << 8));
+                const uint16_t t2 = static_cast<uint16_t>(ch[18] | (uint16_t(ch[19]) << 8));
+                const uint16_t t3 = static_cast<uint16_t>(ch[24] | (uint16_t(ch[25]) << 8));
+                if (t0 == 0u && t1 == 1u && t2 == 2u && t3 == 3u && ch[32] == 0xFFu && ch[33] == 0xFFu) {
+                    auto rdF32 = [](const uint8_t *p) {
+                        const uint32_t raw = CdbU32(p);
+                        float v = 0.0f;
+                        std::memcpy(&v, &raw, sizeof(v));
+                        return v;
+                    };
+                    const float cr = rdF32(ch + 8);
+                    const float cg = rdF32(ch + 14);
+                    const float cb = rdF32(ch + 20);
+                    const float cw = rdF32(ch + 26);
+                    const bool finite = std::isfinite(cr) && std::isfinite(cg) &&
+                                        std::isfinite(cb) && std::isfinite(cw);
+                    const bool unsetBlack = (cw == 0.0f && cr == 0.0f && cg == 0.0f && cb == 0.0f);
+                    if (finite && !unsetBlack) {
+                        const uint32_t oid = CdbU32(data + compOff + compIdx * 8u);
+                        OidTextures &slot = mOidTextures[oid];
+                        if (!slot.hasColor) {
+                            const float s = (cw > 0.0f && cw <= 1.0f) ? cw : 1.0f;
+                            auto mixC = [&](float c) {
+                                return std::max(0.0f, std::min(1.0f, 1.0f + (c - 1.0f) * s));
+                            };
+                            slot.hasColor = true;
+                            slot.colorR = mixC(cr);
+                            slot.colorG = mixC(cg);
+                            slot.colorB = mixC(cb);
+                        }
+                    }
+                }
+            } else if (isDiff && sz >= 18) {
                 const uint32_t oid = CdbU32(data + compOff + compIdx * 8u);
                 std::string dds = FindDdsInChunk(hdr + 8, sz);
                 if (!dds.empty()) {
@@ -914,6 +949,12 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
                     out.opacityTexture = texIt->second.opacityDds;
                 if (out.aoTexture.empty() && !texIt->second.aoDds.empty())
                     out.aoTexture = texIt->second.aoDds;
+                if (!out.hasBaseTint && texIt->second.hasColor) {
+                    out.hasBaseTint = true;
+                    out.baseTint[0] = texIt->second.colorR;
+                    out.baseTint[1] = texIt->second.colorG;
+                    out.baseTint[2] = texIt->second.colorB;
+                }
                 if (!out.diffuseTexture.empty() && !out.normalTexture.empty() &&
                     !out.roughnessTexture.empty())
                     return;
@@ -957,7 +998,7 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
     }
     return !out.diffuseTexture.empty() || !out.normalTexture.empty() ||
            !out.roughnessTexture.empty() || !out.emissiveTexture.empty() ||
-           !out.opacityTexture.empty();
+           !out.opacityTexture.empty() || out.hasBaseTint;
 }
 
 } // namespace openck
