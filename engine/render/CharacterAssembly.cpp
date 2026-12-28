@@ -222,9 +222,9 @@ bool BuildSkeletonFromNif(const NifModel &nif, anim::Skeleton &outSkeleton, std:
             *error = "NIF has no skeleton nodes";
         return false;
     }
-    if (nif.skeleton.size() > 128) {
+    if (nif.skeleton.size() > 240) {
         if (error != nullptr)
-            *error = "skeleton exceeds 128 bones";
+            *error = "skeleton exceeds 240 bones";
         return false;
     }
     anim::Skeleton skel;
@@ -799,6 +799,7 @@ bool MergePartModel(GameWorld &world, const CharacterAnimSet &animSet, const std
         outShape.aoTexture = shape.aoTexture;
         outShape.emissiveTexture = shape.emissiveTexture;
         outShape.opacityTexture = shape.opacityTexture;
+        outShape.alphaBlend = shape.alphaBlend;
         outShape.alphaTest = shape.alphaTest;
         outShape.alphaThreshold = shape.alphaThreshold;
         outShape.firstIndex = static_cast<uint32_t>(cm.mesh.indices.size());
@@ -980,8 +981,8 @@ bool IsHairLikeShape(const NifShape &shape)
     const std::string name = LowerAscii(shape.name);
     const std::string tex = LowerAscii(shape.diffuseTexture);
     auto has = [](const std::string &value, const char *needle) { return value.find(needle) != std::string::npos; };
-    return has(name, "hair") || has(name, "brow") || has(name, "beard") || has(tex, "hair") ||
-           has(tex, "brow") || has(tex, "beard");
+    return has(name, "hair") || has(name, "brow") || has(name, "beard") || has(name, "lash") ||
+           has(tex, "hair") || has(tex, "brow") || has(tex, "beard") || has(tex, "lash");
 }
 
 void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape &shape,
@@ -1054,10 +1055,10 @@ void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape 
             }
         }
     }
-    // Check if this shape is a single-bone head/visor attachment stored in head-local coordinates
+    // Check if this Starfield shape is a single-bone head/visor attachment stored in head-local coordinates
     // (e.g. UC Police Visor: y=[-0.09, 0.17], single bone = C_Head/Head) and lift it into head bind space.
     Vec3 headLocalOffset{};
-    if (shapeSkin != nullptr && shapeSkin->boneNames.size() == 1u) {
+    if (FindBoneIndexCI(skeleton, "C_Head") >= 0 && shapeSkin != nullptr && shapeSkin->boneNames.size() == 1u) {
         const std::string onlyBone = LowerAscii(shapeSkin->boneNames[0]);
         if (onlyBone.find("head") != std::string::npos) {
             float minY = 1e9f, maxY = -1e9f;
@@ -1292,6 +1293,13 @@ bool AppendSkyrimAttachmentModel(CharacterModel &cm, const NifModel &part, const
         NifShape outShape;
         outShape.name = shape.name;
         outShape.diffuseTexture = texture;
+        outShape.normalTexture = shape.normalTexture;
+        outShape.roughnessTexture = shape.roughnessTexture;
+        outShape.metalnessTexture = shape.metalnessTexture;
+        outShape.aoTexture = shape.aoTexture;
+        outShape.emissiveTexture = shape.emissiveTexture;
+        outShape.opacityTexture = shape.opacityTexture;
+        outShape.alphaBlend = shape.alphaBlend;
         outShape.alphaTest = shape.alphaTest;
         outShape.alphaThreshold = shape.alphaThreshold;
         outShape.firstVertex = baseVertex;
@@ -1586,12 +1594,17 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
             AppendSkyrimShape(cm, part, shape, animSet->skeleton, hidden, armorShapeTexture(armorPart, shape));
         CollectSkyrimDismemberParts(part, claimedBodyParts);
     }
-    for (const SkyrimPart &basePart : baseSkinParts) {
-        if (basePart.partIndex >= world.partModels.size())
-            continue;
-        const NifModel &part = world.partModels[basePart.partIndex];
-        for (const NifShape &shape : part.shapes)
-            AppendSkyrimShape(cm, part, shape, animSet->skeleton, claimedBodyParts, armorShapeTexture(basePart, shape));
+    // Starfield armor meshes do not carry BOD2 dismember partitions, so skip the naked base body
+    // when armor/clothing parts are equipped to avoid base skin clipping through outfits.
+    if (!(world.esm.format == EsmPlugin::Starfield && !armorParts.empty())) {
+        for (const SkyrimPart &basePart : baseSkinParts) {
+            if (basePart.partIndex >= world.partModels.size())
+                continue;
+            const NifModel &part = world.partModels[basePart.partIndex];
+            for (const NifShape &shape : part.shapes)
+                AppendSkyrimShape(cm, part, shape, animSet->skeleton, claimedBodyParts,
+                                  armorShapeTexture(basePart, shape));
+        }
     }
     bool faceGenLoaded = false;
     {
@@ -1675,7 +1688,23 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
         const bool hairPart = entry.first == 3 || entry.first == 4 || entry.first == 6; // hair, beard, brows
         for (const NifShape &shape : part.shapes) {
             const float *shapeTint = (hasHairTint && (hairPart || IsHairLikeShape(shape))) ? hairTint : nullptr;
-            AppendSkyrimShape(cm, part, shape, animSet->skeleton, claimedBodyParts, textureOverride, shapeTint);
+            std::string shapeTexOverride = textureOverride;
+            if (entry.first == 1 && !shapeTexOverride.empty()) {
+                const std::string sn = LowerAscii(shape.name);
+                const std::string st = LowerAscii(shape.diffuseTexture);
+                auto hasPart = [](const std::string &s, const char *needle) {
+                    return s.find(needle) != std::string::npos;
+                };
+                const bool nonSkinFaceShape =
+                    hasPart(sn, "eye") || hasPart(sn, "lash") || hasPart(sn, "brow") ||
+                    hasPart(sn, "teeth") || hasPart(sn, "mouth") || hasPart(sn, "hair") ||
+                    hasPart(sn, "beard") || hasPart(st, "eye") || hasPart(st, "lash") ||
+                    hasPart(st, "brow") || hasPart(st, "teeth") || hasPart(st, "mouth") ||
+                    hasPart(st, "hair") || hasPart(st, "beard");
+                if (nonSkinFaceShape)
+                    shapeTexOverride.clear();
+            }
+            AppendSkyrimShape(cm, part, shape, animSet->skeleton, claimedBodyParts, shapeTexOverride, shapeTint);
         }
         usedModelPaths.push_back(hp->modelPath);
     }
@@ -1711,7 +1740,8 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
             const EsmObject *armaObj = esm.FindObject(armaFormId);
             if (armaObj == nullptr || armaObj->type != "ARMA" || !armaObj->skyrimArmature.present)
                 continue;
-            if (!SkyrimArmatureAppliesToRace(armaObj->skyrimArmature, raceFormId))
+            if (!SkyrimArmatureAppliesToRace(armaObj->skyrimArmature, raceFormId,
+                                              world.esm.format == EsmPlugin::Starfield))
                 continue;
             const std::string modelPath = SkyrimArmatureModel(armaObj->skyrimArmature, female);
             if (modelPath.empty())
@@ -2041,8 +2071,6 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
                             StarfieldAfInfo afInfo;
                             if (!ParseStarfieldAf(afBytes.data(), afBytes.size(), afInfo, nullptr))
                                 return false;
-                            if (afInfo.duration >= 0.25f && afInfo.duration <= 15.0f)
-                                outDur = afInfo.duration;
                             if (!afInfo.validTrackLayout || rigInfo.bones.empty() ||
                                 rigInfo.animatedBones != afInfo.numBones ||
                                 rigInfo.bones.size() < afInfo.numBones) {
@@ -2051,6 +2079,8 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
                             std::vector<StarfieldAfDecodedTrack> decoded;
                             if (!DecodeStarfieldAfTracks(afBytes.data(), afBytes.size(), afInfo, decoded, nullptr))
                                 return false;
+                            if (afInfo.duration >= 0.25f && afInfo.duration <= 15.0f)
+                                outDur = afInfo.duration;
                             outClip = anim::AnimationClip{};
                             outClip.name = clipName;
                             outClip.loop = true;
@@ -2059,9 +2089,11 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
                                 if (dt.boneSlot >= rigInfo.bones.size())
                                     continue;
                                 const std::string &boneName = rigInfo.bones[dt.boneSlot].name;
-                                // Skip root/anim-object translation so NPC stays locked to its physics capsule.
-                                if (boneName == "Root" || boneName.rfind("AnimObject", 0) == 0)
+                                if (boneName.rfind("AnimObject", 0) == 0)
                                     continue;
+                                // Skip root translation so NPC stays locked to its physics capsule,
+                                // while preserving root rotation/scale curves.
+                                const bool skipTranslation = (boneName == "Root");
                                 const int32_t bi = FindBoneIndexCI(set.skeleton, boneName);
                                 if (bi < 0)
                                     continue;
@@ -2074,14 +2106,20 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
                                     const Quat dq{rk.qx, rk.qz, -rk.qy, rk.qw};
                                     track.rotation.push_back({t, mulQuat(bind.rotation, dq)});
                                 }
-                                // Convert all bone local position deltas from game Z-up (x, y, z) -> engine Y-up (x, z, -y).
-                                for (const StarfieldAfPosKey &pk : dt.posKeys) {
-                                    const float t = static_cast<float>(pk.frame) / 30.0f;
-                                    const Vec3 dp{pk.x, pk.z, -pk.y};
-                                    track.translation.push_back(
-                                        {t, {bind.translation.x + dp.x, bind.translation.y + dp.y, bind.translation.z + dp.z}});
+                                if (!skipTranslation) {
+                                    // Convert all bone local position deltas from game Z-up (x, y, z) -> engine Y-up (x, z, -y).
+                                    for (const StarfieldAfPosKey &pk : dt.posKeys) {
+                                        const float t = static_cast<float>(pk.frame) / 30.0f;
+                                        const Vec3 dp{pk.x, pk.z, -pk.y};
+                                        track.translation.push_back(
+                                            {t, {bind.translation.x + dp.x, bind.translation.y + dp.y, bind.translation.z + dp.z}});
+                                    }
                                 }
-                                if (!track.rotation.empty() || !track.translation.empty())
+                                for (const StarfieldAfScaleKey &sk : dt.scaleKeys) {
+                                    const float t = static_cast<float>(sk.frame) / 30.0f;
+                                    track.scale.push_back({t, {sk.scale, sk.scale, sk.scale}});
+                                }
+                                if (!track.rotation.empty() || !track.translation.empty() || !track.scale.empty())
                                     outClip.tracks.push_back(std::move(track));
                             }
                             if (outClip.tracks.empty())
@@ -2857,8 +2895,7 @@ void ApplyTalkingPose(const anim::Skeleton &skeleton, std::vector<anim::Transfor
         r.z = a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w;
         localPose[static_cast<size_t>(index)].rotation = anim::NormalizeQuat(r);
     };
-    const bool starfieldHead = head >= 0 && LowerAscii(skeleton.bones[static_cast<size_t>(head)].name) == "c_head";
-    const Vec3 nodAxis = starfieldHead ? Vec3{0.0f, 1.0f, 0.0f} : Vec3{1.0f, 0.0f, 0.0f};
+    const Vec3 nodAxis{1.0f, 0.0f, 0.0f};
     if (head >= 0)
         rotateLocal(head, Quat::FromAxisAngle(nodAxis, nod));
     if (jaw >= 0)

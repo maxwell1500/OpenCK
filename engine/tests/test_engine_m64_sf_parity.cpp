@@ -940,12 +940,12 @@ void TestM91AndM92Parity()
     {
         openck::RgbaImage img;
         std::string err;
-        // DXGI 31: SNORM {0, 127, -127, 127} -> UNORM {128, 255, 0, 255}
-        const auto d31 = makeDx10Dds(31u, {0u, 127u, 129u, 127u});
+        // DXGI 31: SNORM {0, -127, 127, 127} -> Y-flipped OpenGL UNORM {128, 255, 255, 255}
+        const auto d31 = makeDx10Dds(31u, {0u, 129u, 127u, 127u});
         Check(openck::DecodeDds(d31.data(), d31.size(), img, err) && img.width == 1u && img.height == 1u &&
                   img.pixels[0] >= 127u && img.pixels[0] <= 128u && img.pixels[1] == 255u &&
-                  img.pixels[2] == 0u && img.pixels[3] == 255u,
-              "DecodeDds decodes DXGI 31 (R8G8B8A8_SNORM)");
+                  img.pixels[2] == 255u && img.pixels[3] == 255u,
+              "DecodeDds decodes DXGI 31 (R8G8B8A8_SNORM) with DirectX Y-flip");
 
         // DXGI 61: R8_UNORM {200} -> RGBA {200, 200, 200, 255}
         const auto d61 = makeDx10Dds(61u, {200u});

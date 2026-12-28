@@ -425,6 +425,7 @@ bool ParseTes3Cell(const uint8_t *payload, size_t size, EsmPlugin &out, uint32_t
     bool sawName = false;
     bool refActive = false;
     bool refHasData = false;
+    bool refDeleted = false;
     uint32_t refNum = 0;
     size_t refOrdinal = 0;
     EsmRef cur;
@@ -432,7 +433,7 @@ bool ParseTes3Cell(const uint8_t *payload, size_t size, EsmPlugin &out, uint32_t
     auto finishRef = [&]() {
         if (!refActive)
             return;
-        if (!cur.baseEditorId.empty()) {
+        if (!refDeleted && !cur.baseEditorId.empty()) {
             const uint32_t suffix = refNum != 0 ? refNum : static_cast<uint32_t>(++refOrdinal);
             cur.editorId = cur.baseEditorId + "#" + std::to_string(suffix);
             cell.refs.push_back(cur);
@@ -440,6 +441,7 @@ bool ParseTes3Cell(const uint8_t *payload, size_t size, EsmPlugin &out, uint32_t
         cur = EsmRef{};
         refActive = false;
         refHasData = false;
+        refDeleted = false;
         refNum = 0;
     };
 
@@ -523,6 +525,8 @@ bool ParseTes3Cell(const uint8_t *payload, size_t size, EsmPlugin &out, uint32_t
                 cur.keyEditorId = ZString(body, subSize);
             } else if (std::memcmp(tag, "TNAM", 4) == 0) {
                 cur.trapEditorId = ZString(body, subSize);
+            } else if (std::memcmp(tag, "DELE", 4) == 0) {
+                refDeleted = true;
             }
         }
     }
@@ -2517,6 +2521,8 @@ struct Parser {
             return true;
         }
         if (isRefr) {
+            if ((flags & 0x00000020u) != 0u || (flags & 0x00001000u) != 0u)
+                return true; // Deleted (0x20) or Ignored (0x1000) reference.
             ++out.refRecordCount;
             const uint32_t cellFormId = context.activeCell ? context.activeCell : context.parentCell;
             if (cellFormId == 0) {
@@ -2862,6 +2868,10 @@ struct Parser {
             const uint32_t flags = LeU32(data + pos + 8);
             const uint32_t formId = LeU32(data + pos + 12);
             if (type == "LAND") {
+                if ((flags & 0x00000020u) != 0u || (flags & 0x00001000u) != 0u) {
+                    pos += recordHeaderSize + dataSize;
+                    continue;
+                }
                 const uint32_t cellFormId = current.activeCell ? current.activeCell : current.parentCell;
                 const auto cellIt = out.cellIndex.find(cellFormId);
                 if (cellIt != out.cellIndex.end() && cellIt->second < out.cells.size() &&
@@ -2960,6 +2970,10 @@ class DiskParser {
                 return Fail(error, "record extends past its container");
             const uint32_t flags = LeU32(header.data() + 8);
             if (type == "LAND") {
+                if ((flags & 0x00000020u) != 0u || (flags & 0x00001000u) != 0u) {
+                    pos += recordHeaderSize + dataSize;
+                    continue;
+                }
                 const uint32_t cellFormId = current.activeCell ? current.activeCell : current.parentCell;
                 const auto cellIt = out.cellIndex.find(cellFormId);
                 if (cellIt != out.cellIndex.end() && cellIt->second < out.cells.size() &&

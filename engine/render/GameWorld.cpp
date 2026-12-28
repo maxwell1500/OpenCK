@@ -83,7 +83,7 @@ Quat EngineQuatFromGameEuler(Vec3 r)
     const Quat qx = Quat::FromAxisAngle({1.0f, 0.0f, 0.0f}, -r.x);
     const Quat qy = Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, -r.y);
     const Quat qz = Quat::FromAxisAngle({0.0f, 0.0f, 1.0f}, -r.z);
-    const Quat qg = Multiply(qz, Multiply(qy, qx));
+    const Quat qg = Multiply(qx, Multiply(qy, qz));
     const Quat qe{qg.x, qg.z, -qg.y, qg.w};
     const float len = std::sqrt(qe.x * qe.x + qe.y * qe.y + qe.z * qe.z + qe.w * qe.w);
     if (len <= 1.0e-8f)
@@ -324,8 +324,8 @@ bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, Ga
     } else {
         std::vector<uint8_t> bytes;
         bool found = false;
-        // Morrowind ESM MODL paths are relative to Meshes/; BSAs store them as meshes/<path>.
-        for (const BsaReader &archive : world.bsaArchives) {
+        // Check BA2 before BSA (matches TryLoadAssetBytes and AssetExistsInWorld).
+        for (const Ba2Reader &archive : world.ba2Archives) {
             for (const std::string &candidate : {rel, std::string("meshes/") + rel}) {
                 if (archive.Extract(candidate, bytes, nullptr)) {
                     found = true;
@@ -337,7 +337,7 @@ bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, Ga
                 break;
         }
         if (!found) {
-            for (const Ba2Reader &archive : world.ba2Archives) {
+            for (const BsaReader &archive : world.bsaArchives) {
                 for (const std::string &candidate : {rel, std::string("meshes/") + rel}) {
                     if (archive.Extract(candidate, bytes, nullptr)) {
                         found = true;
@@ -410,18 +410,25 @@ bool LoadBsaArchives(GameWorld &world)
     }
     // Parse optional game INI [Archive] lists in the parent directory of Data/ so archives
     // follow retail load order (sResourceStartUpArchiveList, sResourceArchiveList,
-    // sResourceArchiveList2, sResourceIndexFileList).
+    // sResourceArchiveList2, sResourceIndexFileList). Custom INIs append higher-priority ranks.
     std::unordered_map<std::string, int> iniOrder;
     {
         const std::filesystem::path dataPath = std::filesystem::u8path(world.manifest.dataDirPath);
         const std::filesystem::path rootDir = dataPath.parent_path();
-        const std::vector<std::string> iniNames = {
-            "Starfield.ini", "Fallout4.ini", "Skyrim.ini", "Oblivion.ini", "Fallout.ini"};
+        const std::vector<std::pair<std::string, std::string>> iniPairs = {
+            {"Starfield.ini", "StarfieldCustom.ini"},
+            {"Fallout4.ini", "Fallout4Custom.ini"},
+            {"Skyrim.ini", "SkyrimCustom.ini"},
+            {"Oblivion.ini", ""},
+            {"Fallout.ini", ""},
+        };
         int nextRank = 0;
-        for (const std::string &iniName : iniNames) {
+        auto parseIni = [&](const std::string &iniName) {
+            if (iniName.empty())
+                return false;
             std::ifstream iniFile(rootDir / iniName);
             if (!iniFile)
-                continue;
+                return false;
             std::string line;
             bool inArchive = false;
             while (std::getline(iniFile, line)) {
@@ -458,58 +465,55 @@ bool LoadBsaArchives(GameWorld &world)
                         item.pop_back();
                     if (s < item.size()) {
                         const std::string lowerItem = LowerAscii(item.substr(s));
-                        if (iniOrder.find(lowerItem) == iniOrder.end())
-                            iniOrder.emplace(lowerItem, nextRank++);
+                        iniOrder[lowerItem] = nextRank++; // last-wins: later entries get higher rank
                     }
                     if (comma == std::string::npos)
                         break;
                     p = comma + 1;
                 }
             }
-            break;
+            return true;
+        };
+        for (const auto &pair : iniPairs) {
+            const bool foundBase = parseIni(pair.first);
+            const bool foundCustom = parseIni(pair.second);
+            if (foundBase || foundCustom)
+                break;
         }
     }
-    auto archiveRank = [&](const std::string &name) {
-        if (const auto it = iniOrder.find(name); it != iniOrder.end())
-            return it->second;
-        const int baseOffset = 1000;
-        if (name == "morrowind.bsa")
-            return baseOffset + 0;
-        if (name.rfind("skyrim - meshes", 0) == 0)
-            return baseOffset + 1;
-        if (name.rfind("skyrim - textures", 0) == 0)
-            return baseOffset + 2;
-        if (name.rfind("skyrim - voices", 0) == 0 || name.rfind("skyrim - sounds", 0) == 0)
-            return baseOffset + 4;
-        return baseOffset + 3;
-    };
-    std::sort(paths.begin(), paths.end(), [&](const std::filesystem::path &a, const std::filesystem::path &b) {
+    // Sort archives in override-first order (highest priority at index 0) because every
+    // lookup iterates forward and returns the first match:
+    //   1. "*patch*" archives first (descending, so Patch02 overrides Patch01 overrides base)
+    //   2. Unlisted non-base archives (DLC/mod overrides) before INI-listed base archives
+    //   3. Higher INI rank before lower INI rank (Creation Engine INI lists are last-wins)
+    //   4. Reverse alphabetical fallback
+    auto isPatchName = [](const std::string &name) { return name.find("patch") != std::string::npos; };
+    auto overrideFirst = [&](const std::filesystem::path &a, const std::filesystem::path &b) {
         const std::string an = LowerAscii(a.filename().u8string());
         const std::string bn = LowerAscii(b.filename().u8string());
-        const int ar = archiveRank(an);
-        const int br = archiveRank(bn);
-        if (ar != br)
-            return ar < br;
-        return an < bn;
-    });
+        const bool aPatch = isPatchName(an);
+        const bool bPatch = isPatchName(bn);
+        if (aPatch != bPatch)
+            return aPatch;
+        if (aPatch && bPatch)
+            return an > bn;
+        const auto ait = iniOrder.find(an);
+        const auto bit = iniOrder.find(bn);
+        const bool aListed = (ait != iniOrder.end());
+        const bool bListed = (bit != iniOrder.end());
+        if (aListed != bListed)
+            return !aListed; // unlisted DLC/mod overrides beat base INI entries
+        if (aListed && bListed && ait->second != bit->second)
+            return ait->second > bit->second; // higher INI rank overrides earlier entries
+        return an > bn;
+    };
+    std::sort(paths.begin(), paths.end(), overrideFirst);
     for (const std::filesystem::path &path : paths) {
         BsaReader reader;
         if (reader.LoadFile(path.u8string(), nullptr))
             world.bsaArchives.push_back(std::move(reader));
     }
-    std::sort(ba2Paths.begin(), ba2Paths.end(), [&](const std::filesystem::path &a, const std::filesystem::path &b) {
-        const std::string an = LowerAscii(a.filename().u8string());
-        const std::string bn = LowerAscii(b.filename().u8string());
-        const auto ait = iniOrder.find(an);
-        const auto bit = iniOrder.find(bn);
-        if (ait != iniOrder.end() && bit != iniOrder.end())
-            return ait->second < bit->second;
-        if (ait != iniOrder.end())
-            return true;
-        if (bit != iniOrder.end())
-            return false;
-        return an < bn;
-    });
+    std::sort(ba2Paths.begin(), ba2Paths.end(), overrideFirst);
     for (const std::filesystem::path &path : ba2Paths) {
         Ba2Reader reader;
         if (reader.LoadFile(path.u8string(), nullptr))
@@ -2292,7 +2296,11 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                 const bool applyXform = shape.hasLocalTransform;
                 const Quat q = shape.localRotation;
                 const Vec3 t = shape.localTranslation;
-                const float sc = shape.localScale;
+                const Vec3 sc = shape.localScale;
+                const float invSx = std::fabs(sc.x) > 1.0e-6f ? (1.0f / sc.x) : 1.0f;
+                const float invSy = std::fabs(sc.y) > 1.0e-6f ? (1.0f / sc.y) : 1.0f;
+                const float invSz = std::fabs(sc.z) > 1.0e-6f ? (1.0f / sc.z) : 1.0f;
+                const bool flipWinding = (sc.x * sc.y * sc.z) < 0.0f;
                 auto rotVec = [&](Vec3 v) -> Vec3 {
                     const Vec3 u{q.x, q.y, q.z};
                     const Vec3 uv{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
@@ -2302,11 +2310,18 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                 };
                 for (NifVertex v : externalMesh.vertices) {
                     if (applyXform) {
-                        const Vec3 p = rotVec({v.px * sc, v.py * sc, v.pz * sc});
+                        const Vec3 p = rotVec({v.px * sc.x, v.py * sc.y, v.pz * sc.z});
                         v.px = p.x + t.x;
                         v.py = p.y + t.y;
                         v.pz = p.z + t.z;
-                        const Vec3 n = rotVec({v.nx, v.ny, v.nz});
+                        Vec3 ns{v.nx * invSx, v.ny * invSy, v.nz * invSz};
+                        const float nlen = std::sqrt(ns.x * ns.x + ns.y * ns.y + ns.z * ns.z);
+                        if (nlen > 1.0e-6f) {
+                            ns.x /= nlen;
+                            ns.y /= nlen;
+                            ns.z /= nlen;
+                        }
+                        const Vec3 n = rotVec(ns);
                         v.nx = n.x;
                         v.ny = n.y;
                         v.nz = n.z;
@@ -2314,8 +2329,16 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                     model.vertices.push_back(v);
                 }
                 model.indices.reserve(model.indices.size() + externalMesh.indices.size());
-                for (uint32_t idx : externalMesh.indices)
-                    model.indices.push_back(baseVertex + idx);
+                if (applyXform && flipWinding) {
+                    for (size_t ii = 0; ii + 2 < externalMesh.indices.size(); ii += 3) {
+                        model.indices.push_back(baseVertex + externalMesh.indices[ii]);
+                        model.indices.push_back(baseVertex + externalMesh.indices[ii + 2]);
+                        model.indices.push_back(baseVertex + externalMesh.indices[ii + 1]);
+                    }
+                } else {
+                    for (uint32_t idx : externalMesh.indices)
+                        model.indices.push_back(baseVertex + idx);
+                }
                 shape.firstVertex = baseVertex;
                 shape.vertexCount = static_cast<uint32_t>(externalMesh.vertices.size());
                 shape.firstIndex = baseIndex;
@@ -2343,9 +2366,31 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
             std::string matSource;
             MaterialInfo matInfo;
             bool resolvedMat = false;
-            if (TryLoadAssetBytes(shape.materialPath, "materials", dataDir, world, matBytes, matSource)) {
+            const std::string lowMatPath = LowerAscii(shape.materialPath);
+            const bool isStarfieldMat = EndsWithInsensitive(lowMatPath, ".mat");
+            if (isStarfieldMat && world.starfieldCdb.Loaded()) {
+                // Fast-path Starfield .mat straight to CDB to avoid thousands of loose/BA2 probes.
+                resolvedMat = world.starfieldCdb.Resolve(shape.materialPath, matInfo);
+            }
+            if (!resolvedMat && TryLoadAssetBytes(shape.materialPath, "materials", dataDir, world, matBytes, matSource)) {
                 resolvedMat = ParseMaterial(shape.materialPath, matBytes.data(), matBytes.size(), matInfo, nullptr);
-            } else if (world.starfieldCdb.Loaded()) {
+                if (world.starfieldCdb.Loaded()) {
+                    MaterialInfo cdbInfo;
+                    if (world.starfieldCdb.Resolve(shape.materialPath, cdbInfo)) {
+                        if (matInfo.diffuseTexture.empty()) matInfo.diffuseTexture = cdbInfo.diffuseTexture;
+                        if (matInfo.normalTexture.empty()) matInfo.normalTexture = cdbInfo.normalTexture;
+                        if (matInfo.roughnessTexture.empty()) matInfo.roughnessTexture = cdbInfo.roughnessTexture;
+                        if (matInfo.metalnessTexture.empty()) matInfo.metalnessTexture = cdbInfo.metalnessTexture;
+                        if (matInfo.aoTexture.empty()) matInfo.aoTexture = cdbInfo.aoTexture;
+                        if (matInfo.emissiveTexture.empty()) matInfo.emissiveTexture = cdbInfo.emissiveTexture;
+                        if (matInfo.opacityTexture.empty()) matInfo.opacityTexture = cdbInfo.opacityTexture;
+                        if (!matInfo.hasBaseTint && cdbInfo.hasBaseTint) {
+                            matInfo.hasBaseTint = true;
+                            std::memcpy(matInfo.baseTint, cdbInfo.baseTint, sizeof(matInfo.baseTint));
+                        }
+                    }
+                }
+            } else if (!resolvedMat && world.starfieldCdb.Loaded()) {
                 resolvedMat = world.starfieldCdb.Resolve(shape.materialPath, matInfo);
             }
             if (resolvedMat) {
@@ -2373,6 +2418,11 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                                               lowMat.find("beard") != std::string::npos ||
                                               lowMat.find("eyebrow") != std::string::npos ||
                                               lowMat.find("eyelash") != std::string::npos ||
+                                              lowMat.find("lash") != std::string::npos ||
+                                              lowMat.find("fence") != std::string::npos ||
+                                              lowMat.find("grate") != std::string::npos ||
+                                              lowMat.find("grille") != std::string::npos ||
+                                              lowMat.find("chain") != std::string::npos ||
                                               lowMat.find("foliage") != std::string::npos ||
                                               lowMat.find("tree") != std::string::npos ||
                                               lowMat.find("bush") != std::string::npos ||
@@ -2675,7 +2725,12 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
                 const int32_t gy = activeGridY + dy;
                 const EsmCell *c = world.esm.FindExteriorCell(world.exteriorWorldspaceFormId, gx, gy);
                 const bool hasLand = world.esm.FindLandRef(world.exteriorWorldspaceFormId, gx, gy) != nullptr;
-                if (c == nullptr && !hasLand)
+                const bool hasBtd = world.starfieldBtd.IsLoaded() &&
+                                    gx >= world.starfieldBtd.Header().minCellX &&
+                                    gx <= world.starfieldBtd.Header().maxCellX &&
+                                    gy >= world.starfieldBtd.Header().minCellY &&
+                                    gy <= world.starfieldBtd.Header().maxCellY;
+                if (c == nullptr && !hasLand && !hasBtd)
                     continue;
                 StreamedCell info;
                 if (!LoadCellIntoWorld(world, c, gx, gy, true, modelCache, info, error))
@@ -2857,7 +2912,12 @@ bool StreamExteriorWindow(GameWorld &world, int32_t centerGridX, int32_t centerG
                 continue;
             const EsmCell *c = world.esm.FindExteriorCell(world.exteriorWorldspaceFormId, gx, gy);
             const bool hasLand = world.esm.FindLandRef(world.exteriorWorldspaceFormId, gx, gy) != nullptr;
-            if (c == nullptr && !hasLand)
+            const bool hasBtd = world.starfieldBtd.IsLoaded() &&
+                                gx >= world.starfieldBtd.Header().minCellX &&
+                                gx <= world.starfieldBtd.Header().maxCellX &&
+                                gy >= world.starfieldBtd.Header().minCellY &&
+                                gy <= world.starfieldBtd.Header().maxCellY;
+            if (c == nullptr && !hasLand && !hasBtd)
                 continue;
             StreamedCell info;
             if (!LoadCellIntoWorld(world, c, gx, gy, true, modelCache, info, error))

@@ -2763,11 +2763,42 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
             if (!ParseAlphaProperty(ctx.h, alphaRef, hasAlpha, alphaFlags, alphaThreshold, error))
                 error.clear();
         }
+        if (meshPath.empty()) {
+            for (const std::string &lod : lodMeshPaths) {
+                if (!lod.empty()) {
+                    meshPath = lod;
+                    break;
+                }
+            }
+        }
         if (!meshPath.empty()) {
             const Xform world = MulXform(parent, LocalXform(shape));
-            const float flatM[9] = {world.m[0][0], world.m[0][1], world.m[0][2],
-                                    world.m[1][0], world.m[1][1], world.m[1][2],
-                                    world.m[2][0], world.m[2][1], world.m[2][2]};
+            float sx = std::sqrt(world.m[0][0] * world.m[0][0] + world.m[1][0] * world.m[1][0] +
+                                 world.m[2][0] * world.m[2][0]);
+            float sy = std::sqrt(world.m[0][1] * world.m[0][1] + world.m[1][1] * world.m[1][1] +
+                                 world.m[2][1] * world.m[2][1]);
+            float sz = std::sqrt(world.m[0][2] * world.m[0][2] + world.m[1][2] * world.m[1][2] +
+                                 world.m[2][2] * world.m[2][2]);
+            const float det =
+                world.m[0][0] * (world.m[1][1] * world.m[2][2] - world.m[1][2] * world.m[2][1]) -
+                world.m[0][1] * (world.m[1][0] * world.m[2][2] - world.m[1][2] * world.m[2][0]) +
+                world.m[0][2] * (world.m[1][0] * world.m[2][1] - world.m[1][1] * world.m[2][0]);
+            if (det < 0.0f)
+                sx = -sx;
+            const float invSx = std::fabs(sx) > 1.0e-6f ? (1.0f / sx) : 0.0f;
+            const float invSy = std::fabs(sy) > 1.0e-6f ? (1.0f / sy) : 0.0f;
+            const float invSz = std::fabs(sz) > 1.0e-6f ? (1.0f / sz) : 0.0f;
+            const float flatM[9] = {
+                invSx != 0.0f ? world.m[0][0] * invSx : 1.0f,
+                invSy != 0.0f ? world.m[0][1] * invSy : 0.0f,
+                invSz != 0.0f ? world.m[0][2] * invSz : 0.0f,
+                invSx != 0.0f ? world.m[1][0] * invSx : 0.0f,
+                invSy != 0.0f ? world.m[1][1] * invSy : 1.0f,
+                invSz != 0.0f ? world.m[1][2] * invSz : 0.0f,
+                invSx != 0.0f ? world.m[2][0] * invSx : 0.0f,
+                invSy != 0.0f ? world.m[2][1] * invSy : 0.0f,
+                invSz != 0.0f ? world.m[2][2] * invSz : 1.0f,
+            };
             NifShape ns;
             ns.name = meshPath;
             ns.lodMeshPaths = std::move(lodMeshPaths);
@@ -2780,7 +2811,9 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
             // engine Y-up metres (no 0.01 cm->m scale).
             ns.localTranslation = {world.t[0], world.t[2], -world.t[1]};
             ns.localRotation = EngineQuatFromGame(GameQuatFromMatrix(flatM));
-            ns.localScale = world.scale;
+            ns.localScale = {std::fabs(sx) > 1.0e-6f ? sx : 1.0f,
+                             std::fabs(sz) > 1.0e-6f ? sz : 1.0f,
+                             std::fabs(sy) > 1.0e-6f ? sy : 1.0f};
 
             if (skinRef >= 0) {
                 NifSkinInfo sfSkinInfo;
@@ -2796,6 +2829,7 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
             ec.I32(); // nameIdx
             const uint32_t numExtra = ec.U32();
             if (ec.ok && numExtra <= 64u) {
+                bool foundSkinAttach = false;
                 for (uint32_t ei = 0; ei < numExtra; ++ei) {
                     const int32_t exRef = ec.I32();
                     if (!ec.ok || exRef < 0 || static_cast<size_t>(exRef) >= ctx.h.blocks.size())
@@ -2832,7 +2866,7 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
                         }
                         continue;
                     }
-                    if (exBlock.type != "SkinAttach")
+                    if (exBlock.type != "SkinAttach" || foundSkinAttach)
                         continue;
                     Cursor sc(exBlock.data, exBlock.size);
                     sc.I32(); // extraData nameIdx ("SkinBMP")
@@ -2854,7 +2888,7 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
                     if (namesOk && !skin.boneNames.empty()) {
                         ns.skinIndex = static_cast<int32_t>(ctx.model.shapeSkins.size());
                         ctx.model.shapeSkins.push_back(std::move(skin));
-                        break;
+                        foundSkinAttach = true;
                     }
                 }
             }

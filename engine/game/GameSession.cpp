@@ -1794,7 +1794,7 @@ void GameSession::Impl::UpdateSwimming()
     } else if (st.position.y > surface + 0.15f) {
         swimming = false;
     }
-    world->physics.SetCharacterSwimming(world->player, swimming);
+    world->physics.SetCharacterSwimming(world->player, swimming, surface);
 }
 
 DialogueActor GameSession::Impl::MakeDialogueActor(const NpcEntry &npc) const

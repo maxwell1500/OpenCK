@@ -298,12 +298,14 @@ void main() {
 
 const char *kShadowVertexShader = R"GLSL(#version 330 core
 layout(location = 0) in vec3 aPos;
+layout(location = 3) in vec2 aUV;
 layout(location = 4) in ivec4 aBoneIndices;
 layout(location = 5) in vec4 aBoneWeights;
 uniform mat4 uModel;
 uniform mat4 uLightViewProj;
 uniform mat4 uBonePalette[240];
 uniform int uSkinned;
+out vec2 vUV;
 void main() {
     mat4 skinMatrix = mat4(1.0);
     if (uSkinned != 0) {
@@ -313,12 +315,30 @@ void main() {
                      uBonePalette[aBoneIndices.w] * aBoneWeights.w;
     }
     vec4 world = uModel * (skinMatrix * vec4(aPos, 1.0));
+    vUV = aUV;
     gl_Position = uLightViewProj * world;
 }
 )GLSL";
 
 const char *kShadowFragmentShader = R"GLSL(#version 330 core
-void main() {}
+in vec2 vUV;
+uniform sampler2D uDiffuse;
+uniform int uHasDiffuse;
+uniform sampler2D uOpacityMap;
+uniform int uHasOpacityMap;
+uniform int uAlphaTest;
+uniform float uAlphaCutoff;
+void main() {
+    if (uAlphaTest != 0) {
+        float op = 1.0;
+        if (uHasOpacityMap != 0) {
+            op = texture(uOpacityMap, vUV).r;
+        } else if (uHasDiffuse != 0) {
+            op = texture(uDiffuse, vUV).a;
+        }
+        if (op < uAlphaCutoff) discard;
+    }
+}
 )GLSL";
 
 const char *kLitFragmentShader = R"GLSL(#version 330 core
@@ -490,7 +510,6 @@ void main() {
     vec4 base = vColor;
     if (uHasDiffuse != 0) {
         vec4 texel = texture(uDiffuse, vUV);
-        if (uAlphaTest != 0 && texel.a < uAlphaCutoff) discard;
         base.rgb *= texel.rgb;
         base.a *= texel.a;
     }
@@ -518,7 +537,9 @@ void main() {
     vec3 albedoLin = toLinear(base.rgb);
     float opacity = base.a;
     if (uHasOpacityMap != 0) {
-        opacity *= texture(uOpacityMap, vUV).r;
+        // Dedicated opacity maps supersede diffuse alpha so a dummy/zero alpha channel in _color.dds
+        // does not prematurely discard alpha-tested hair, lashes, brows, or signage.
+        opacity = vColor.a * texture(uOpacityMap, vUV).r;
     }
     if (uAlphaTest != 0 && opacity < uAlphaCutoff) {
         discard;
@@ -1084,6 +1105,8 @@ struct GlRenderer::Impl {
     int uLitLightViewProj = -1, uLitShadowMap0 = -1, uLitShadowMap1 = -1, uLitShadowEnabled = -1;
     int uLitShadowTexel0 = -1, uLitShadowTexel1 = -1, uLitShadowSplits = -1;
     int uShadowModel = -1, uShadowLightViewProj = -1, uShadowBones = -1, uShadowSkinned = -1;
+    int uShadowDiffuse = -1, uShadowHasDiffuse = -1, uShadowOpacityMap = -1, uShadowHasOpacityMap = -1;
+    int uShadowAlphaTest = -1, uShadowAlphaCutoff = -1;
     int uLitPointCount = -1, uLitPointPosRadius = -1, uLitPointColor = -1;
     int uSkyForward = -1, uSkyRight = -1, uSkyUp = -1, uSkyTanHalfFov = -1, uSkyAspect = -1;
     int uSkyZenith = -1, uSkyHorizon = -1, uSkyGround = -1, uSkyFogColor = -1;
@@ -1305,8 +1328,9 @@ struct GlRenderer::Impl {
         const auto it = textureCache.find(key);
         if (it == textureCache.end())
             return;
-        if (it->second != 0)
-            glDeleteTextures(1, &it->second);
+        const unsigned int tex = it->second;
+        if (tex != 0)
+            glDeleteTextures(1, &tex);
         const auto bytesIt = textureBytes.find(key);
         if (bytesIt != textureBytes.end()) {
             textureBytesTotal = textureBytesTotal >= bytesIt->second ? textureBytesTotal - bytesIt->second : 0;
@@ -1314,6 +1338,7 @@ struct GlRenderer::Impl {
         }
         textureCache.erase(it);
         textureLastUse.erase(key);
+        textureIsSigned.erase(tex);
         ++evictedTextureCount;
     }
 
@@ -1533,6 +1558,7 @@ struct GlRenderer::Impl {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
         glBindTexture(GL_TEXTURE_2D, 0);
+        textureIsSigned[tex] = false;
         const uint64_t baseBytes = uint64_t(image.width) * uint64_t(image.height) * 4u;
         outBytes = baseBytes + baseBytes / 3u;
         return tex;
@@ -1650,8 +1676,9 @@ struct GlRenderer::Impl {
                 break;
             }
         }
-        if (!loaded && bsaArchives != nullptr) {
-            for (const BsaReader &archive : *bsaArchives) {
+    // Match TryLoadAssetBytes/AssetExistsInWorld order: BA2 before BSA.
+        if (!loaded && ba2Archives != nullptr) {
+            for (const Ba2Reader &archive : *ba2Archives) {
                 for (const std::string &candidate : candidates) {
                     std::vector<uint8_t> bytes;
                     if (!archive.Extract(candidate, bytes, nullptr))
@@ -1665,8 +1692,8 @@ struct GlRenderer::Impl {
                     break;
             }
         }
-        if (!loaded && ba2Archives != nullptr) {
-            for (const Ba2Reader &archive : *ba2Archives) {
+        if (!loaded && bsaArchives != nullptr) {
+            for (const BsaReader &archive : *bsaArchives) {
                 for (const std::string &candidate : candidates) {
                     std::vector<uint8_t> bytes;
                     if (!archive.Extract(candidate, bytes, nullptr))
@@ -1895,6 +1922,12 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uShadowLightViewProj = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uLightViewProj");
     mImpl->uShadowBones = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uBonePalette[0]");
     mImpl->uShadowSkinned = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uSkinned");
+    mImpl->uShadowDiffuse = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uDiffuse");
+    mImpl->uShadowHasDiffuse = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uHasDiffuse");
+    mImpl->uShadowOpacityMap = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uOpacityMap");
+    mImpl->uShadowHasOpacityMap = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uHasOpacityMap");
+    mImpl->uShadowAlphaTest = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uAlphaTest");
+    mImpl->uShadowAlphaCutoff = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uAlphaCutoff");
     mImpl->uLitPointCount = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uPointLightCount");
     mImpl->uLitPointPosRadius = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uPointLightPosRadius[0]");
     mImpl->uLitPointColor = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uPointLightColor[0]");
@@ -2307,6 +2340,22 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
         DestroyMesh(out);
         return false;
     }
+    // Compute conservative animation-padded bounding sphere for skinned frustum culling.
+    {
+        float minX = sanitized[0].vertex.px, maxX = minX;
+        float minY = sanitized[0].vertex.py, maxY = minY;
+        float minZ = sanitized[0].vertex.pz, maxZ = minZ;
+        for (const SkinnedVertex &v : sanitized) {
+            minX = std::min(minX, v.vertex.px); maxX = std::max(maxX, v.vertex.px);
+            minY = std::min(minY, v.vertex.py); maxY = std::max(maxY, v.vertex.py);
+            minZ = std::min(minZ, v.vertex.pz); maxZ = std::max(maxZ, v.vertex.pz);
+        }
+        out.boundsCenter = {0.5f * (minX + maxX), 0.5f * (minY + maxY), 0.5f * (minZ + maxZ)};
+        const float hx = 0.5f * (maxX - minX);
+        const float hy = 0.5f * (maxY - minY);
+        const float hz = 0.5f * (maxZ - minZ);
+        out.boundsRadius = std::sqrt(hx * hx + hy * hy + hz * hz) + 0.5f;
+    }
     out.skinned = true;
     out.maxBoneIndex = maxBoneIndex;
     return true;
@@ -2559,6 +2608,21 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                 for (const RenderMesh::Range &range : mesh.ranges) {
                     if (range.alphaBlend)
                         continue;
+                    if (range.alphaTest && (range.opacityTexture != 0 || range.texture != 0)) {
+                        mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 1);
+                        mImpl->gl.glUniform1f(mImpl->uShadowAlphaCutoff, range.alphaCutoff);
+                        mImpl->gl.glActiveTexture(GL_TEXTURE0);
+                        glBindTexture(GL_TEXTURE_2D, range.texture != 0 ? range.texture : mImpl->whiteTexture);
+                        mImpl->gl.glUniform1i(mImpl->uShadowDiffuse, 0);
+                        mImpl->gl.glUniform1i(mImpl->uShadowHasDiffuse, range.texture != 0 ? 1 : 0);
+                        mImpl->gl.glActiveTexture(GL_TEXTURE1);
+                        glBindTexture(GL_TEXTURE_2D, range.opacityTexture != 0 ? range.opacityTexture : mImpl->whiteTexture);
+                        mImpl->gl.glUniform1i(mImpl->uShadowOpacityMap, 1);
+                        mImpl->gl.glUniform1i(mImpl->uShadowHasOpacityMap, range.opacityTexture != 0 ? 1 : 0);
+                        mImpl->gl.glActiveTexture(GL_TEXTURE0);
+                    } else {
+                        mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 0);
+                    }
                     glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
                                    reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
                 }
@@ -2579,11 +2643,29 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                 mImpl->gl.glUniform1i(mImpl->uShadowSkinned, 1);
                 mImpl->gl.glBindVertexArray(draw.mesh->vao);
                 for (const RenderMesh::Range &range : draw.mesh->ranges) {
+                    if (range.alphaBlend)
+                        continue;
+                    if (range.alphaTest && (range.opacityTexture != 0 || range.texture != 0)) {
+                        mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 1);
+                        mImpl->gl.glUniform1f(mImpl->uShadowAlphaCutoff, range.alphaCutoff);
+                        mImpl->gl.glActiveTexture(GL_TEXTURE0);
+                        glBindTexture(GL_TEXTURE_2D, range.texture != 0 ? range.texture : mImpl->whiteTexture);
+                        mImpl->gl.glUniform1i(mImpl->uShadowDiffuse, 0);
+                        mImpl->gl.glUniform1i(mImpl->uShadowHasDiffuse, range.texture != 0 ? 1 : 0);
+                        mImpl->gl.glActiveTexture(GL_TEXTURE1);
+                        glBindTexture(GL_TEXTURE_2D, range.opacityTexture != 0 ? range.opacityTexture : mImpl->whiteTexture);
+                        mImpl->gl.glUniform1i(mImpl->uShadowOpacityMap, 1);
+                        mImpl->gl.glUniform1i(mImpl->uShadowHasOpacityMap, range.opacityTexture != 0 ? 1 : 0);
+                        mImpl->gl.glActiveTexture(GL_TEXTURE0);
+                    } else {
+                        mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 0);
+                    }
                     glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
                                    reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
                 }
             }
         }
+        mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 0);
         mImpl->gl.glUniform1i(mImpl->uShadowSkinned, 0);
         glDisable(GL_POLYGON_OFFSET_FILL);
         mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, hdrActive ? mImpl->hdrFbo : 0);
@@ -2722,101 +2804,113 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         mImpl->gl.glUniform4fv(mImpl->uLitPointColor, pointLightCount, pointColors);
     }
 
-    auto drawMeshRanges = [&](const RenderMesh &mesh) {
+    struct PendingBlendDraw {
+        const RenderMesh *mesh = nullptr;
+        const RenderMesh::Range *range = nullptr;
+        Mat4 model{};
+        bool skinned = false;
+        bool shadowEnabled = false;
+        const std::vector<anim::Mat4> *bonePalette = nullptr;
+        float distSq = 0.0f;
+    };
+    std::vector<PendingBlendDraw> pendingBlends;
+    pendingBlends.reserve(64);
+
+    auto bindAndDrawRange = [&](const RenderMesh::Range &range) {
+        mImpl->gl.glUniform1i(mImpl->uLitAlphaTest, range.alphaTest ? 1 : 0);
+        mImpl->gl.glUniform1f(mImpl->uLitAlphaCutoff, range.alphaCutoff);
+        if (range.texture != 0) {
+            glBindTexture(GL_TEXTURE_2D, range.texture);
+            mImpl->gl.glUniform1i(mImpl->uLitHasDiffuse, 1);
+        } else {
+            glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
+            mImpl->gl.glUniform1i(mImpl->uLitHasDiffuse, 0);
+        }
+        mImpl->gl.glActiveTexture(GL_TEXTURE2);
+        if (range.normalTexture != 0) {
+            glBindTexture(GL_TEXTURE_2D, range.normalTexture);
+            mImpl->gl.glUniform1i(mImpl->uLitHasNormalMap, 1);
+            mImpl->gl.glUniform1i(mImpl->uLitNormalMap, 2);
+            const auto sIt = mImpl->textureIsSigned.find(range.normalTexture);
+            mImpl->gl.glUniform1i(mImpl->uLitNormalMapSigned,
+                                  (sIt != mImpl->textureIsSigned.end() && sIt->second) ? 1 : 0);
+        } else {
+            glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
+            mImpl->gl.glUniform1i(mImpl->uLitHasNormalMap, 0);
+            mImpl->gl.glUniform1i(mImpl->uLitNormalMap, 2);
+            mImpl->gl.glUniform1i(mImpl->uLitNormalMapSigned, 0);
+        }
+        mImpl->gl.glActiveTexture(GL_TEXTURE4);
+        if (range.roughnessTexture != 0) {
+            glBindTexture(GL_TEXTURE_2D, range.roughnessTexture);
+            mImpl->gl.glUniform1i(mImpl->uLitHasRoughnessMap, 1);
+            mImpl->gl.glUniform1i(mImpl->uLitRoughnessMap, 4);
+        } else {
+            glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
+            mImpl->gl.glUniform1i(mImpl->uLitHasRoughnessMap, 0);
+            mImpl->gl.glUniform1i(mImpl->uLitRoughnessMap, 4);
+        }
+        mImpl->gl.glActiveTexture(GL_TEXTURE5);
+        if (range.metalnessTexture != 0) {
+            glBindTexture(GL_TEXTURE_2D, range.metalnessTexture);
+            mImpl->gl.glUniform1i(mImpl->uLitHasMetalnessMap, 1);
+            mImpl->gl.glUniform1i(mImpl->uLitMetalnessMap, 5);
+        } else {
+            glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
+            mImpl->gl.glUniform1i(mImpl->uLitHasMetalnessMap, 0);
+            mImpl->gl.glUniform1i(mImpl->uLitMetalnessMap, 5);
+        }
+        mImpl->gl.glActiveTexture(GL_TEXTURE6);
+        if (range.aoTexture != 0) {
+            glBindTexture(GL_TEXTURE_2D, range.aoTexture);
+            mImpl->gl.glUniform1i(mImpl->uLitHasAoMap, 1);
+            mImpl->gl.glUniform1i(mImpl->uLitAoMap, 6);
+        } else {
+            glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
+            mImpl->gl.glUniform1i(mImpl->uLitHasAoMap, 0);
+            mImpl->gl.glUniform1i(mImpl->uLitAoMap, 6);
+        }
+        mImpl->gl.glActiveTexture(GL_TEXTURE7);
+        if (range.emissiveTexture != 0) {
+            glBindTexture(GL_TEXTURE_2D, range.emissiveTexture);
+            mImpl->gl.glUniform1i(mImpl->uLitHasEmissiveMap, 1);
+            mImpl->gl.glUniform1i(mImpl->uLitEmissiveMap, 7);
+        } else {
+            glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
+            mImpl->gl.glUniform1i(mImpl->uLitHasEmissiveMap, 0);
+            mImpl->gl.glUniform1i(mImpl->uLitEmissiveMap, 7);
+        }
+        mImpl->gl.glActiveTexture(GL_TEXTURE8);
+        if (range.opacityTexture != 0) {
+            glBindTexture(GL_TEXTURE_2D, range.opacityTexture);
+            mImpl->gl.glUniform1i(mImpl->uLitHasOpacityMap, 1);
+            mImpl->gl.glUniform1i(mImpl->uLitOpacityMap, 8);
+        } else {
+            glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
+            mImpl->gl.glUniform1i(mImpl->uLitHasOpacityMap, 0);
+            mImpl->gl.glUniform1i(mImpl->uLitOpacityMap, 8);
+        }
+        mImpl->gl.glActiveTexture(GL_TEXTURE0);
+        glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
+                       reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
+    };
+
+    auto drawMeshOpaqueOrQueueBlend = [&](const RenderMesh &mesh, const Mat4 &model, bool skinned,
+                                           bool useShadow, const std::vector<anim::Mat4> *bonePalette, float distSq) {
         for (const RenderMesh::Range &range : mesh.ranges) {
             if (range.alphaBlend) {
-                glEnable(GL_BLEND);
-                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-                glDepthMask(GL_FALSE);
-                // Bias alpha-blended overlays/decals slightly toward the camera to prevent Z-fighting.
-                glEnable(GL_POLYGON_OFFSET_FILL);
-                glPolygonOffset(-3.0f, -6.0f);
-            } else {
-                glDisable(GL_BLEND);
-                glDepthMask(GL_TRUE);
-                glDisable(GL_POLYGON_OFFSET_FILL);
+                pendingBlends.push_back(
+                    PendingBlendDraw{&mesh, &range, model, skinned, useShadow, bonePalette, distSq});
+                continue;
             }
-            mImpl->gl.glUniform1i(mImpl->uLitAlphaTest, range.alphaTest ? 1 : 0);
-            mImpl->gl.glUniform1f(mImpl->uLitAlphaCutoff, range.alphaCutoff);
-            if (range.texture != 0) {
-                glBindTexture(GL_TEXTURE_2D, range.texture);
-                mImpl->gl.glUniform1i(mImpl->uLitHasDiffuse, 1);
-            } else {
-                glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
-                mImpl->gl.glUniform1i(mImpl->uLitHasDiffuse, 0);
-            }
-            mImpl->gl.glActiveTexture(GL_TEXTURE2);
-            if (range.normalTexture != 0) {
-                glBindTexture(GL_TEXTURE_2D, range.normalTexture);
-                mImpl->gl.glUniform1i(mImpl->uLitHasNormalMap, 1);
-                mImpl->gl.glUniform1i(mImpl->uLitNormalMap, 2);
-                const auto sIt = mImpl->textureIsSigned.find(range.normalTexture);
-                mImpl->gl.glUniform1i(mImpl->uLitNormalMapSigned,
-                                      (sIt != mImpl->textureIsSigned.end() && sIt->second) ? 1 : 0);
-            } else {
-                glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
-                mImpl->gl.glUniform1i(mImpl->uLitHasNormalMap, 0);
-                mImpl->gl.glUniform1i(mImpl->uLitNormalMap, 2);
-                mImpl->gl.glUniform1i(mImpl->uLitNormalMapSigned, 0);
-            }
-            mImpl->gl.glActiveTexture(GL_TEXTURE4);
-            if (range.roughnessTexture != 0) {
-                glBindTexture(GL_TEXTURE_2D, range.roughnessTexture);
-                mImpl->gl.glUniform1i(mImpl->uLitHasRoughnessMap, 1);
-                mImpl->gl.glUniform1i(mImpl->uLitRoughnessMap, 4);
-            } else {
-                glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
-                mImpl->gl.glUniform1i(mImpl->uLitHasRoughnessMap, 0);
-                mImpl->gl.glUniform1i(mImpl->uLitRoughnessMap, 4);
-            }
-            mImpl->gl.glActiveTexture(GL_TEXTURE5);
-            if (range.metalnessTexture != 0) {
-                glBindTexture(GL_TEXTURE_2D, range.metalnessTexture);
-                mImpl->gl.glUniform1i(mImpl->uLitHasMetalnessMap, 1);
-                mImpl->gl.glUniform1i(mImpl->uLitMetalnessMap, 5);
-            } else {
-                glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
-                mImpl->gl.glUniform1i(mImpl->uLitHasMetalnessMap, 0);
-                mImpl->gl.glUniform1i(mImpl->uLitMetalnessMap, 5);
-            }
-            mImpl->gl.glActiveTexture(GL_TEXTURE6);
-            if (range.aoTexture != 0) {
-                glBindTexture(GL_TEXTURE_2D, range.aoTexture);
-                mImpl->gl.glUniform1i(mImpl->uLitHasAoMap, 1);
-                mImpl->gl.glUniform1i(mImpl->uLitAoMap, 6);
-            } else {
-                glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
-                mImpl->gl.glUniform1i(mImpl->uLitHasAoMap, 0);
-                mImpl->gl.glUniform1i(mImpl->uLitAoMap, 6);
-            }
-            mImpl->gl.glActiveTexture(GL_TEXTURE7);
-            if (range.emissiveTexture != 0) {
-                glBindTexture(GL_TEXTURE_2D, range.emissiveTexture);
-                mImpl->gl.glUniform1i(mImpl->uLitHasEmissiveMap, 1);
-                mImpl->gl.glUniform1i(mImpl->uLitEmissiveMap, 7);
-            } else {
-                glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
-                mImpl->gl.glUniform1i(mImpl->uLitHasEmissiveMap, 0);
-                mImpl->gl.glUniform1i(mImpl->uLitEmissiveMap, 7);
-            }
-            mImpl->gl.glActiveTexture(GL_TEXTURE8);
-            if (range.opacityTexture != 0) {
-                glBindTexture(GL_TEXTURE_2D, range.opacityTexture);
-                mImpl->gl.glUniform1i(mImpl->uLitHasOpacityMap, 1);
-                mImpl->gl.glUniform1i(mImpl->uLitOpacityMap, 8);
-            } else {
-                glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
-                mImpl->gl.glUniform1i(mImpl->uLitHasOpacityMap, 0);
-                mImpl->gl.glUniform1i(mImpl->uLitOpacityMap, 8);
-            }
-            mImpl->gl.glActiveTexture(GL_TEXTURE0);
-            glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
-                           reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
+            bindAndDrawRange(range);
         }
-        glDisable(GL_POLYGON_OFFSET_FILL);
-        glDisable(GL_BLEND);
-        glDepthMask(GL_TRUE);
     };
+
+    // Pass 1: all opaque and alpha-tested geometry with depth writes enabled.
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_POLYGON_OFFSET_FILL);
 
     for (const GameInstance &inst : world.cell.instances) {
         if (inst.collected || inst.disabled || inst.modelIndex >= meshes.size() || inst.assembledCharacter)
@@ -2824,8 +2918,8 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         const RenderMesh &mesh = meshes[inst.modelIndex];
         if (mesh.vao == 0 || mesh.skinned)
             continue;
+        Vec3 center = inst.position;
         if (mesh.boundsRadius > 0.0f) {
-            Vec3 center{};
             float radius = 0.0f;
             instanceSphere(inst, mesh, center, radius);
             if (!FrustumIntersectsSphere(mainFrustum, center.x, center.y, center.z, radius)) {
@@ -2833,10 +2927,14 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                 continue;
             }
         }
+        const float dx = center.x - camera.eye.x;
+        const float dy = center.y - camera.eye.y;
+        const float dz = center.z - camera.eye.z;
+        const float distSq = dx * dx + dy * dy + dz * dz;
         const Mat4 model = ModelMatrix(inst.position, inst.rotation, inst.scale);
         mImpl->gl.glUniformMatrix4fv(mImpl->uLitModel, 1, GL_FALSE, model.m);
         mImpl->gl.glBindVertexArray(mesh.vao);
-        drawMeshRanges(mesh);
+        drawMeshOpaqueOrQueueBlend(mesh, model, false, shadowEnabled, nullptr, distSq);
     }
 
     // Distant terrain LOD ring: skip shadows, render vertex-colored with distance fog.
@@ -2856,10 +2954,14 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                 ++mImpl->lastCulledInstances;
                 continue;
             }
+            const float dx = mesh.boundsCenter.x - camera.eye.x;
+            const float dy = mesh.boundsCenter.y - camera.eye.y;
+            const float dz = mesh.boundsCenter.z - camera.eye.z;
+            const float distSq = dx * dx + dy * dy + dz * dz;
             const Mat4 model = ModelMatrix({0.0f, 0.0f, 0.0f}, Quat{}, 1.0f);
             mImpl->gl.glUniformMatrix4fv(mImpl->uLitModel, 1, GL_FALSE, model.m);
             mImpl->gl.glBindVertexArray(mesh.vao);
-            drawMeshRanges(mesh);
+            drawMeshOpaqueOrQueueBlend(mesh, model, false, false, nullptr, distSq);
         }
         mImpl->gl.glUniform1i(mImpl->uLitShadowEnabled, shadowEnabled ? 1 : 0);
     }
@@ -2872,14 +2974,65 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
             static_cast<size_t>(draw.mesh->maxBoneIndex) >= draw.bonePalette.size())
             continue;
         const Mat4 model = ModelMatrix(draw.position, draw.rotation, draw.scale);
+        Vec3 center = draw.position;
+        if (draw.mesh->boundsRadius > 0.0f) {
+            const Vec3 &bc = draw.mesh->boundsCenter;
+            center.x = model.m[0] * bc.x + model.m[4] * bc.y + model.m[8] * bc.z + model.m[12];
+            center.y = model.m[1] * bc.x + model.m[5] * bc.y + model.m[9] * bc.z + model.m[13];
+            center.z = model.m[2] * bc.x + model.m[6] * bc.y + model.m[10] * bc.z + model.m[14];
+            const float wr = draw.mesh->boundsRadius * std::fabs(draw.scale);
+            if (!FrustumIntersectsSphere(mainFrustum, center.x, center.y, center.z, wr)) {
+                ++mImpl->lastCulledInstances;
+                continue;
+            }
+        }
+        const float dx = center.x - camera.eye.x;
+        const float dy = center.y - camera.eye.y;
+        const float dz = center.z - camera.eye.z;
+        const float distSq = dx * dx + dy * dy + dz * dz;
         mImpl->gl.glUniformMatrix4fv(mImpl->uLitModel, 1, GL_FALSE, model.m);
         mImpl->gl.glUniformMatrix4fv(mImpl->uLitBones, GLsizei(draw.bonePalette.size()), GL_FALSE,
                                      &draw.bonePalette[0].m[0]);
         mImpl->gl.glUniform1i(mImpl->uLitSkinned, 1);
         mImpl->gl.glBindVertexArray(draw.mesh->vao);
-        drawMeshRanges(*draw.mesh);
+        drawMeshOpaqueOrQueueBlend(*draw.mesh, model, true, shadowEnabled, &draw.bonePalette, distSq);
     }
     mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
+
+    // Pass 2: deferred back-to-front sorted alpha-blended geometry (depth test on, depth write off).
+    if (!pendingBlends.empty()) {
+        std::stable_sort(pendingBlends.begin(), pendingBlends.end(),
+                         [](const PendingBlendDraw &a, const PendingBlendDraw &b) {
+                             return a.distSq > b.distSq;
+                         });
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_FALSE);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(-2.0f, -4.0f);
+        GLuint boundVao = 0;
+        for (const PendingBlendDraw &item : pendingBlends) {
+            mImpl->gl.glUniform1i(mImpl->uLitShadowEnabled, item.shadowEnabled ? 1 : 0);
+            mImpl->gl.glUniformMatrix4fv(mImpl->uLitModel, 1, GL_FALSE, item.model.m);
+            if (item.skinned && item.bonePalette != nullptr && !item.bonePalette->empty()) {
+                mImpl->gl.glUniformMatrix4fv(mImpl->uLitBones, GLsizei(item.bonePalette->size()), GL_FALSE,
+                                             &(*item.bonePalette)[0].m[0]);
+                mImpl->gl.glUniform1i(mImpl->uLitSkinned, 1);
+            } else {
+                mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
+            }
+            if (item.mesh->vao != boundVao) {
+                mImpl->gl.glBindVertexArray(item.mesh->vao);
+                boundVao = item.mesh->vao;
+            }
+            bindAndDrawRange(*item.range);
+        }
+        mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
+        mImpl->gl.glUniform1i(mImpl->uLitShadowEnabled, shadowEnabled ? 1 : 0);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glDisable(GL_BLEND);
+        glDepthMask(GL_TRUE);
+    }
 
     if (exteriorCell && world.hasWater) {
         // Exterior sea level: game z = 0 -> engine y = 0, depth-tested against terrain and refs.

@@ -230,7 +230,7 @@ bool DecodeDdsBlocks(const uint8_t *data, size_t size, size_t dataOffset, DdsBlo
                 }
                 for (int i = 0; i < 16; ++i) {
                     pixels[i][0] = red[i];
-                    pixels[i][1] = green[i];
+                    pixels[i][1] = (format == DdsBlockFormat::Bc5Snorm) ? static_cast<uint8_t>(255u - green[i]) : green[i];
                     pixels[i][2] = 0;
                     pixels[i][3] = 255;
                 }
@@ -425,7 +425,11 @@ bool DecodeDds(const uint8_t *data, size_t size, RgbaImage &out, std::string &er
                 out.pixels.resize(pixelBytes);
                 const uint8_t *src = data + 148u;
                 for (size_t i = 0; i < pixelBytes; ++i) {
-                    const float sn = std::clamp(static_cast<float>(static_cast<int8_t>(src[i])) / 127.0f, -1.0f, 1.0f);
+                    float sn = std::clamp(static_cast<float>(static_cast<int8_t>(src[i])) / 127.0f, -1.0f, 1.0f);
+                    // Starfield DXGI 31 face/character normal maps use DirectX Y-down tangent space;
+                    // negate G when converting to OpenGL Y-up UNORM so they match BC5_SNORM shaders.
+                    if ((i & 3u) == 1u)
+                        sn = -sn;
                     out.pixels[i] = static_cast<uint8_t>(std::lround((sn * 0.5f + 0.5f) * 255.0f));
                 }
                 return true;

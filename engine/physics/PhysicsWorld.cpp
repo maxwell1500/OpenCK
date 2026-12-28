@@ -35,6 +35,7 @@
 #include <atomic>
 #include <cmath>
 #include <thread>
+#include <unordered_map>
 
 namespace openck {
 
@@ -127,6 +128,7 @@ struct CharacterEntry {
     CharacterInput input;
     bool crouching = false;
     bool swimming = false;
+    float waterLevel = 0.0f;
 };
 
 } // namespace
@@ -140,6 +142,7 @@ struct PhysicsWorld::Impl {
     JPH::PhysicsSystem system;
     std::vector<JPH::Ref<JPH::Constraint>> constraints;
     std::vector<std::unique_ptr<CharacterEntry>> characters;
+    std::unordered_map<uint32_t, JPH::ObjectLayer> disabledLayers;
     double accumulator = 0.0;
     std::string lastError;
 
@@ -232,7 +235,7 @@ void StepCharacter(PhysicsWorld::Impl &impl, CharacterEntry &entry) {
         const JPH::Vec3 up = character.GetUp();
         const JPH::Vec3 currentVelocity = character.GetLinearVelocity();
         const float y = character.GetPosition().GetY();
-        const float buoyancy = std::max(-0.8f, std::min(1.2f, -y * 2.0f));
+        const float buoyancy = std::max(-0.8f, std::min(1.2f, (entry.waterLevel - y) * 2.0f));
         const float verticalTarget = buoyancy + (input.jump ? 2.2f : 0.0f) - (input.crouch ? 2.2f : 0.0f);
         float verticalSpeed = currentVelocity.Dot(up);
         const float blend = std::min(1.0f, 8.0f * PhysicsWorld::FixedDeltaSeconds);
@@ -482,6 +485,7 @@ void PhysicsWorld::RemoveBody(BodyId body) {
     if (!IsAdded(*mImpl, body)) {
         return;
     }
+    mImpl->disabledLayers.erase(body.value);
     RemoveConstraintsForBody(*mImpl, body);
     JPH::BodyInterface &bodies = mImpl->system.GetBodyInterface();
     bodies.RemoveBody(JPH::BodyID(body.value));
@@ -494,12 +498,20 @@ bool PhysicsWorld::SetBodyEnabled(BodyId body, bool enabled) {
     JPH::BodyInterface &bodies = mImpl->system.GetBodyInterface();
     const JPH::BodyID id(body.value);
     if (enabled) {
-        const JPH::ObjectLayer layer =
+        JPH::ObjectLayer layer =
             bodies.GetMotionType(id) == JPH::EMotionType::Dynamic ? kLayerMoving : kLayerStatic;
+        const auto savedIt = mImpl->disabledLayers.find(body.value);
+        if (savedIt != mImpl->disabledLayers.end()) {
+            layer = savedIt->second;
+            mImpl->disabledLayers.erase(savedIt);
+        }
         bodies.SetObjectLayer(id, layer);
         if (bodies.GetMotionType(id) == JPH::EMotionType::Dynamic)
             bodies.ActivateBody(id);
     } else {
+        const JPH::ObjectLayer currentLayer = bodies.GetObjectLayer(id);
+        if (currentLayer != kLayerDisabled)
+            mImpl->disabledLayers[body.value] = currentLayer;
         if (bodies.GetMotionType(id) == JPH::EMotionType::Dynamic)
             bodies.DeactivateBody(id);
         bodies.SetObjectLayer(id, kLayerDisabled);
@@ -767,11 +779,13 @@ void PhysicsWorld::SetCharacterPosition(CharacterId character, Vec3 position) {
     entry.input.velocity = {};
 }
 
-void PhysicsWorld::SetCharacterSwimming(CharacterId character, bool swimming) {
+void PhysicsWorld::SetCharacterSwimming(CharacterId character, bool swimming, float waterLevel) {
     if (!character.IsValid() || character.value >= mImpl->characters.size()) {
         return;
     }
-    mImpl->characters[character.value]->swimming = swimming;
+    CharacterEntry &entry = *mImpl->characters[character.value];
+    entry.swimming = swimming;
+    entry.waterLevel = waterLevel;
 }
 
 bool PhysicsWorld::IsCharacterSwimming(CharacterId character) const {
@@ -807,11 +821,18 @@ void PhysicsWorld::Advance(float deltaSeconds) {
     if (deltaSeconds <= 0.0f) {
         return;
     }
-    mImpl->accumulator += double(deltaSeconds);
+    constexpr int kMaxSubsteps = 8;
+    const double clampedDelta = std::min(double(deltaSeconds), 0.25);
+    mImpl->accumulator += clampedDelta;
+    int steps = 0;
     // 1e-9 absorbs binary rounding of 1/60 so 1.0 s runs 60 ticks, not 59.
-    while (mImpl->accumulator + 1.0e-9 >= kFixedDelta) {
+    while (mImpl->accumulator + 1.0e-9 >= kFixedDelta && steps < kMaxSubsteps) {
         mImpl->accumulator = std::max(0.0, mImpl->accumulator - kFixedDelta);
         StepFixed();
+        ++steps;
+    }
+    if (steps >= kMaxSubsteps) {
+        mImpl->accumulator = 0.0;
     }
 }
 

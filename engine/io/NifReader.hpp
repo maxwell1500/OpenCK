@@ -78,7 +78,7 @@ struct NifShape {
     bool hasLocalTransform = false; // Starfield BSGeometry deferred world transform (applied on .mesh load)
     Vec3 localTranslation{};
     Quat localRotation{};
-    float localScale = 1.0f;
+    Vec3 localScale{1.0f, 1.0f, 1.0f};
     uint32_t firstIndex = 0;
     uint32_t indexCount = 0;
     uint32_t firstVertex = 0;

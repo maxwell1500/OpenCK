@@ -147,13 +147,12 @@ public:
     void SetCharacterPosition(CharacterId character, Vec3 position);
     bool SetCharacterScale(CharacterId character, float scale);
     CharacterState GetCharacterState(CharacterId character) const;
-    // Swim mode: buoyancy toward y=0 with damped horizontal speed; jump ascends, crouch dives.
-    void SetCharacterSwimming(CharacterId character, bool swimming);
+    // Swim mode: buoyancy toward waterLevel with damped horizontal speed; jump ascends, crouch dives.
+    void SetCharacterSwimming(CharacterId character, bool swimming, float waterLevel = 0.0f);
     bool IsCharacterSwimming(CharacterId character) const;
 
     void StepFixed();
-    // Feeds a variable frame delta into the fixed 1/60 s accumulator.
-    // shortcut: accumulator is uncapped; clamp delta when frame hitches matter.
+    // Feeds a variable frame delta into the fixed 1/60 s accumulator (clamped to prevent spiral-of-death).
     void Advance(float deltaSeconds);
 
     // Live rigid bodies (Jolt PhysicsSystem::GetNumBodies) and bodies left in any
