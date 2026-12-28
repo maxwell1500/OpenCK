@@ -275,4 +275,16 @@ Live validation was run against real local installs on `C:\XboxGames` and `F:\Xb
 
 ---
 
+## 12. Modern PBR Rendering, Post-Processing & CE2 Material Fidelity (`M84–M88`)
+
+Goal: bring `openck_engine.exe` visually closer to retail Starfield (and benefit Skyrim/FO4/Oblivion/Morrowind with game-appropriate tuning) without breaking OpenGL 3.3 Core compatibility or zero-Qt status.
+
+| Milestone | Theme | Scope & Done When |
+| :--- | :--- | :--- |
+| **M84** | **Cook-Torrance GGX PBR & Sky IBL Reflections** | Replace the Blinn-Phong specular lobe in `GlRenderer.cpp` with physically based **GGX normal distribution, Smith geometry shadowing, Schlick Fresnel**, energy-conserving diffuse/specular split, and a **procedural sky/hemisphere IBL reflection term** (driven by `uSkyZenith`, `uSkyHorizon`, `uGroundColor`, roughness, and metalness) so glass, brushed steel, painted hulls, and concrete catch realistic sky highlights. |
+| **M85** | **HDR Tone Mapping (ACES), Bloom & Color Grading** | Upgrade the main lighting pass to an offscreen HDR framebuffer (`GL_RGBA16F`), add a multi-tap **bloom** extract/blur pass for emissive signs, lamps, and engines, and apply **ACES filmic tone mapping** with subtle exposure/contrast tuning and optional `--postprocess` toggle / quality guardrails. |
+| **M86** | **Screen-Space Ambient Occlusion (SSAO)** | Add a lightweight **depth/normal-based SSAO pass** (with bilateral blur) into the post-process pipeline to ground props, deepen architectural corners, and eliminate the flat "floating" look on evenly lit interior and exterior surfaces. |
+| **M87** | **Smooth `BTD` Terrain Splatting & `MATERIAL_LAYER` Blending** | Replace hard per-quad (`64×64`) `BTD` terrain texture transitions with **smooth multi-layer alpha-blended splatting** (using `ATXT`-style vertex-alpha overlays or a splat-weight texture in the terrain shader), and add initial **Starfield `MATERIAL_LAYER_0` / `MATERIAL_LAYER_1` blend mask support** so concrete, grime, and weathered trim regain micro-detail instead of flat single-layer color. |
+| **M88** | **Expanded Lighting, Atmospheric Scattering & Visual Gate** | Raise the local point-light limit (or per-object light sorting/selection beyond 8 global lights), add soft **volumetric/height-based horizon haze & sun glow** tuned per Gamebryo generation, and verify New Atlantis, Lodge Interior, Akila City, and legacy titles with PNG captures, FPS checks, `test_editor_engine_parity`, `test_engine_m64_sf_parity`, and `QT_DEPS=0`. |
+
 ---
