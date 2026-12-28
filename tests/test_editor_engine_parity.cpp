@@ -7,12 +7,16 @@
 #include "esmreader.hpp"
 #include "common.hpp"
 #include "logger.hpp"
+#include "model/tools/btdterrain.hpp"
 
 #include "io/BsaReader.hpp"
+#include "io/BtdReader.hpp"
+#include "io/MaterialReader.hpp"
 #include "io/NifReader.hpp"
 #include "render/ImageLoader.hpp"
 
 #include <lz4frame.h>
+#include <zlib.h>
 
 #include <QByteArray>
 #include <QFile>
@@ -610,6 +614,233 @@ void TestBsa105Parity()
 }
 
 // ---------------------------------------------------------------------------
+// Starfield Material Color baseTint + BTDB parity
+// ---------------------------------------------------------------------------
+
+void TestStarfieldMaterialParity()
+{
+    auto parseMat = [](const std::string &json, openck::MaterialInfo &out, std::string &err) {
+        return openck::ParseStarfieldMat(reinterpret_cast<const uint8_t *>(json.data()), json.size(), out, &err);
+    };
+
+    // Painted color with explicit weight w = 0.5: mix(c) = 1.0 + (c - 1.0) * 0.5
+    {
+        openck::MaterialInfo mat;
+        std::string err;
+        const std::string json = R"({"Color":{"r":0.2,"g":0.5,"b":0.8,"w":0.5}})";
+        CHECK(parseMat(json, mat, err));
+        CHECK(mat.hasBaseTint);
+        CHECK_NEAR(mat.baseTint[0], 0.6f, 1e-4f);
+        CHECK_NEAR(mat.baseTint[1], 0.75f, 1e-4f);
+        CHECK_NEAR(mat.baseTint[2], 0.9f, 1e-4f);
+    }
+
+    // Painted color with w = 0.0 (falls back to full weight s = 1.0 when rgb != 0)
+    {
+        openck::MaterialInfo mat;
+        std::string err;
+        const std::string json = R"({"Color":{"r":0.25,"g":0.5,"b":0.75,"w":0.0}})";
+        CHECK(parseMat(json, mat, err));
+        CHECK(mat.hasBaseTint);
+        CHECK_NEAR(mat.baseTint[0], 0.25f, 1e-4f);
+        CHECK_NEAR(mat.baseTint[1], 0.5f, 1e-4f);
+        CHECK_NEAR(mat.baseTint[2], 0.75f, 1e-4f);
+    }
+
+    // Unset black (r=g=b=w=0) must NOT set hasBaseTint.
+    {
+        openck::MaterialInfo mat;
+        std::string err;
+        const std::string json = R"({"Color":{"r":0.0,"g":0.0,"b":0.0,"w":0.0}})";
+        CHECK(parseMat(json, mat, err));
+        CHECK(!mat.hasBaseTint);
+        CHECK_NEAR(mat.baseTint[0], 1.0f, 1e-4f);
+        CHECK_NEAR(mat.baseTint[1], 1.0f, 1e-4f);
+        CHECK_NEAR(mat.baseTint[2], 1.0f, 1e-4f);
+    }
+
+    // Painted via baseTint alias with full weight w = 1.0
+    {
+        openck::MaterialInfo mat;
+        std::string err;
+        const std::string json = R"({"baseTint":{"r":0.9,"g":0.1,"b":0.3,"w":1.0}})";
+        CHECK(parseMat(json, mat, err));
+        CHECK(mat.hasBaseTint);
+        CHECK_NEAR(mat.baseTint[0], 0.9f, 1e-4f);
+        CHECK_NEAR(mat.baseTint[1], 0.1f, 1e-4f);
+        CHECK_NEAR(mat.baseTint[2], 0.3f, 1e-4f);
+    }
+
+    std::printf("  Starfield MAT baseTint: painted_w0.5=ok painted_w0=ok unset_black=ok alias_w1=ok\n");
+}
+
+void TestStarfieldBtdParity()
+{
+    // Minimal synthetic Starfield BTDB v6: 256x256 -> 2x2 cells ([-1..0] x [-1..0]).
+    constexpr uint32_t kRes = 256u;
+    constexpr uint32_t kCellsX = 2u;
+    constexpr uint32_t kCellsY = 2u;
+    constexpr uint32_t kCellCount = kCellsX * kCellsY;
+    constexpr uint32_t kLod4Samples = kCellCount * 64u; // 128 bytes/cell = 64 u16/cell
+    constexpr uint32_t kLtexIds[2] = {0x00123456u, 0x00ABCDEFu};
+
+    Bytes btd;
+    btd.Str("BTDB");
+    btd.U32(6u);      // version
+    btd.F32(-10.0f);  // minHeight
+    btd.F32(90.0f);   // maxHeight
+    btd.U32(kRes);    // resX
+    btd.U32(kRes);    // resY
+    btd.I32(0);       // minCellX (0 => Starfield variant)
+    btd.I32(0);       // minCellY
+    btd.I32(0);       // maxCellX
+    btd.I32(0);       // maxCellY
+    btd.U32(2u);      // ltexCount
+    btd.U32(kLtexIds[0]);
+    btd.U32(kLtexIds[1]);
+
+    // Per-cell min/max height map (8 bytes/cell).
+    btd.Zeros(size_t(kCellCount) * 8u);
+
+    // Per-quadrant LTEX indices (32 bytes/cell).
+    std::vector<uint8_t> expectedQuad(size_t(kCellCount) * 32u);
+    for (size_t c = 0; c < kCellCount; ++c) {
+        for (size_t i = 0; i < 32u; ++i)
+            expectedQuad[c * 32u + i] = static_cast<uint8_t>((c * 17u + i) & 0xFFu);
+    }
+    btd.Raw(expectedQuad.data(), expectedQuad.size());
+
+    // LOD4 height and land-texture maps (128 bytes/cell each).
+    std::vector<uint16_t> expectedLod4H(kLod4Samples);
+    std::vector<uint16_t> expectedLod4T(kLod4Samples);
+    for (uint32_t i = 0; i < kLod4Samples; ++i) {
+        expectedLod4H[i] = static_cast<uint16_t>((i * 197u + 13u) & 0xFFFFu);
+        expectedLod4T[i] = static_cast<uint16_t>((i * 31u + 7u) & 0xFFFFu);
+    }
+    for (uint16_t v : expectedLod4H)
+        btd.U16(v);
+    for (uint16_t v : expectedLod4T)
+        btd.U16(v);
+
+    // LOD3 (1x1), LOD2 (1x1), LOD1 (1x1) block tables (8 bytes each).
+    btd.Zeros(3u * 8u);
+
+    // Prepare zlib-compressed LOD0 block for cell (-1, -1) (index 0).
+    constexpr size_t kSamples = openck::BtdReader::kCellSampleCount;
+    std::vector<uint16_t> expectedCellH(kSamples);
+    std::vector<uint16_t> expectedCellT(kSamples);
+    std::vector<uint8_t> rawLod0(kSamples * 4u);
+    for (size_t i = 0; i < kSamples; ++i) {
+        expectedCellH[i] = static_cast<uint16_t>((i * 13u + 5u) & 0xFFFFu);
+        expectedCellT[i] = static_cast<uint16_t>((i * 3u + 1u) & 0x00FFu);
+        rawLod0[i * 2u] = static_cast<uint8_t>(expectedCellH[i] & 0xFFu);
+        rawLod0[i * 2u + 1u] = static_cast<uint8_t>((expectedCellH[i] >> 8) & 0xFFu);
+        rawLod0[32768u + i * 2u] = static_cast<uint8_t>(expectedCellT[i] & 0xFFu);
+        rawLod0[32768u + i * 2u + 1u] = static_cast<uint8_t>((expectedCellT[i] >> 8) & 0xFFu);
+    }
+    uLongf compBound = compressBound(static_cast<uLong>(rawLod0.size()));
+    std::vector<uint8_t> compLod0(static_cast<size_t>(compBound));
+    const int zrc = compress2(reinterpret_cast<Bytef *>(compLod0.data()), &compBound,
+                              reinterpret_cast<const Bytef *>(rawLod0.data()),
+                              static_cast<uLong>(rawLod0.size()), Z_DEFAULT_COMPRESSION);
+    CHECK(zrc == Z_OK);
+    compLod0.resize(static_cast<size_t>(compBound));
+
+    // LOD0 block table (4 entries * 8 bytes). Only cell 0 is populated.
+    btd.U32(0u);
+    btd.U32(static_cast<uint32_t>(compLod0.size()));
+    btd.Zeros(3u * 8u);
+    btd.Raw(compLod0.data(), compLod0.size());
+
+    // Engine read via openck::BtdReader
+    openck::BtdReader engineReader;
+    std::string engineErr;
+    CHECK(engineReader.LoadMemory(btd.b.data(), btd.b.size(), &engineErr));
+    const openck::BtdHeader &eh = engineReader.Header();
+    CHECK(eh.isStarfield);
+    CHECK(eh.version == 6u);
+    CHECK_NEAR(eh.minHeight, -10.0f, 1e-4f);
+    CHECK_NEAR(eh.maxHeight, 90.0f, 1e-4f);
+    CHECK(eh.resX == kRes && eh.resY == kRes);
+    CHECK(eh.minCellX == -1 && eh.minCellY == -1);
+    CHECK(eh.maxCellX == 0 && eh.maxCellY == 0);
+    CHECK(eh.cellCountX == kCellsX && eh.cellCountY == kCellsY);
+    CHECK(eh.ltexCount == 2u);
+    CHECK(eh.ltexFormIds.size() == 2u && eh.ltexFormIds[0] == kLtexIds[0] && eh.ltexFormIds[1] == kLtexIds[1]);
+
+    std::vector<uint16_t> engineLod4H, engineLod4T;
+    CHECK(engineReader.LoadLod4Maps(engineLod4H, engineLod4T, &engineErr));
+    CHECK(engineLod4H == expectedLod4H);
+    CHECK(engineLod4T == expectedLod4T);
+
+    bool quadMatch = true;
+    for (uint32_t cy = 0; cy < kCellsY; ++cy) {
+        for (uint32_t cx = 0; cx < kCellsX; ++cx) {
+            uint8_t quad[32] = {};
+            CHECK(engineReader.LoadCellQuadrantLtex(eh.minCellX + int32_t(cx),
+                                                     eh.minCellY + int32_t(cy), quad, &engineErr));
+            const size_t base = (size_t(cy) * kCellsX + size_t(cx)) * 32u;
+            if (std::memcmp(quad, expectedQuad.data() + base, 32u) != 0)
+                quadMatch = false;
+        }
+    }
+    CHECK(quadMatch);
+
+    std::vector<uint16_t> engineCellH, engineCellT;
+    CHECK(engineReader.LoadCellRaw(eh.minCellX, eh.minCellY, engineCellH, engineCellT, &engineErr));
+    CHECK(engineCellH == expectedCellH);
+    CHECK(engineCellT == expectedCellT);
+
+    // Editor read via BtdTerrain::read
+    const QByteArray qbytes(reinterpret_cast<const char *>(btd.b.data()), static_cast<int>(btd.b.size()));
+    const BtdTerrain editor = BtdTerrain::read(qbytes);
+    CHECK(editor.ok);
+    CHECK(editor.version == eh.version);
+    CHECK_NEAR(editor.worldHeightMin, eh.minHeight, 1e-4f);
+    CHECK_NEAR(editor.worldHeightMax, eh.maxHeight, 1e-4f);
+    CHECK(editor.resX == eh.resX && editor.resY == eh.resY);
+    CHECK(editor.cellMinX == eh.minCellX && editor.cellMinY == eh.minCellY);
+    CHECK(editor.cellMaxX == eh.maxCellX && editor.cellMaxY == eh.maxCellY);
+    CHECK(editor.nCellsX == eh.cellCountX && editor.nCellsY == eh.cellCountY);
+    CHECK(editor.ltexCount == eh.ltexCount);
+    CHECK(editor.ltexFormIds.size() == 2 && editor.ltexFormIds[0] == eh.ltexFormIds[0] &&
+          editor.ltexFormIds[1] == eh.ltexFormIds[1]);
+
+    CHECK(editor.heightMapLOD4.size() == static_cast<int>(engineLod4H.size()));
+    CHECK(editor.landTexturesLOD4.size() == static_cast<int>(engineLod4T.size()));
+    bool lod4Match = (editor.heightMapLOD4.size() == static_cast<int>(engineLod4H.size()) &&
+                      editor.landTexturesLOD4.size() == static_cast<int>(engineLod4T.size()));
+    if (lod4Match) {
+        for (size_t i = 0; i < engineLod4H.size(); ++i) {
+            if (editor.heightMapLOD4[static_cast<int>(i)] != engineLod4H[i] ||
+                editor.landTexturesLOD4[static_cast<int>(i)] != engineLod4T[i]) {
+                lod4Match = false;
+                break;
+            }
+        }
+    }
+    CHECK(lod4Match);
+
+    CHECK(editor.cellHeightMap.size() == static_cast<int>(engineCellH.size()));
+    CHECK(editor.cellLandTextures.size() == static_cast<int>(engineCellT.size()));
+    bool lod0Match = (editor.cellHeightMap.size() == static_cast<int>(engineCellH.size()) &&
+                      editor.cellLandTextures.size() == static_cast<int>(engineCellT.size()));
+    if (lod0Match) {
+        for (size_t i = 0; i < engineCellH.size(); ++i) {
+            if (editor.cellHeightMap[static_cast<int>(i)] != engineCellH[i] ||
+                editor.cellLandTextures[static_cast<int>(i)] != engineCellT[i]) {
+                lod0Match = false;
+                break;
+            }
+        }
+    }
+    CHECK(lod0Match);
+
+    std::printf("  Starfield BTDB v6: header_match=1 quad_ltex_match=%d lod4_match=%d lod0_match=%d\n",
+                quadMatch ? 1 : 0, lod4Match ? 1 : 0, lod0Match ? 1 : 0);
+}
+
+// ---------------------------------------------------------------------------
 // Conditional live smoke (read-only over real installs)
 // ---------------------------------------------------------------------------
 
@@ -827,6 +1058,8 @@ int main()
     TestDdsBc7Parity();
     TestNifParity();
     TestBsa105Parity();
+    TestStarfieldMaterialParity();
+    TestStarfieldBtdParity();
     TestLiveSmoke();
 
     if (g_failures != 0) {

@@ -597,6 +597,43 @@ endforeach()
 # the upstream examples before adding the source tree.
 add_subdirectory(external/ads)
 
+# ─── Shared zero-Qt I/O core: openck_io_core ──────────────────────────────
+# Compiled once and linked by both the editor (openck_files, openck_model)
+# and the zero-Qt engine (openck_world).
+include(FetchContent)
+# zlib 1.3.1 (zlib license) - shared by openck_io_core (BtdReader) and engine/.
+FetchContent_Declare(zlib
+    GIT_REPOSITORY https://github.com/madler/zlib.git
+    GIT_TAG v1.3.1
+    GIT_SHALLOW TRUE
+)
+# zlib's example/minigzip binaries are unused and their CTest entry cannot find
+# the globally placed executable; skip its install rules too so portable staging
+# never tries to write into Program Files.
+set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(zlib)
+
+add_library(openck_io_core STATIC
+    engine/io/MaterialReader.cpp
+    engine/io/MaterialReader.hpp
+    engine/io/BtdReader.cpp
+    engine/io/BtdReader.hpp
+)
+
+target_include_directories(openck_io_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine
+)
+
+target_link_libraries(openck_io_core PRIVATE zlibstatic)
+
+if(WIN32)
+    target_compile_definitions(openck_io_core PRIVATE NOMINMAX)
+    if(MSVC)
+        target_compile_options(openck_io_core PRIVATE /FS)
+    endif()
+endif()
+
 # ─── Library: openck_files ─────────────────────────────────────────────────
 # NIF/BA2 parsing, data export/import, logging
 set(FILES_SOURCES
@@ -679,7 +716,6 @@ set(FILES_HEADERS
 add_library(openck_files STATIC
     ${FILES_SOURCES}
     ${FILES_HEADERS}
-    ${CMAKE_CURRENT_SOURCE_DIR}/engine/io/MaterialReader.cpp
 )
 
 target_include_directories(openck_files PUBLIC
@@ -698,6 +734,7 @@ target_include_directories(openck_files PUBLIC
 
 target_link_libraries(openck_files PUBLIC
     openck_esm
+    openck_io_core
     Qt6::Core
     Qt6::Gui
     Qt6::Xml
@@ -1022,7 +1059,6 @@ target_compile_definitions(openck_security PRIVATE NOMINMAX)
 add_library(openck_model STATIC
     ${MODEL_SOURCES}
     ${MODEL_HEADERS}
-    ${CMAKE_CURRENT_SOURCE_DIR}/engine/io/BtdReader.cpp
 )
 
 target_include_directories(openck_model PUBLIC
@@ -1036,6 +1072,7 @@ target_include_directories(openck_model PUBLIC
 
 target_link_libraries(openck_model PUBLIC
     openck_files
+    openck_io_core
     openck_security
     Qt6::Widgets
     Qt6::Network

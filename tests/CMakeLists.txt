@@ -1299,7 +1299,7 @@ openck_add_test(test_piecontroller)
 
 # M36: Editor (Qt) <-> Engine (zero-Qt) loader parity.
 add_executable(test_editor_engine_parity test_editor_engine_parity.cpp)
-target_link_libraries(test_editor_engine_parity PRIVATE openck_files test_stubs openck_world openck_lz4 Qt6::Core Qt6::Gui)
+target_link_libraries(test_editor_engine_parity PRIVATE openck_model openck_files test_stubs openck_world openck_lz4 Qt6::Core Qt6::Gui)
 target_include_directories(test_editor_engine_parity PRIVATE ${TEST_INCLUDE_DIRS})
 if(WIN32)
     target_compile_definitions(test_editor_engine_parity PRIVATE NOMINMAX)

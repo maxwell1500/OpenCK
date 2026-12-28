@@ -51,18 +51,9 @@ FetchContent_Declare(lua
 )
 FetchContent_MakeAvailable(lua)
 
-# zlib 1.3.1 (zlib license) and LZ4 1.10.0 (BSD-2-Clause).
-FetchContent_Declare(zlib
-    GIT_REPOSITORY https://github.com/madler/zlib.git
-    GIT_TAG v1.3.1
-    GIT_SHALLOW TRUE
-)
-# zlib's example/minigzip binaries are unused and their CTest entry cannot find
-# the globally placed executable; skip its install rules too so portable staging
-# never tries to write into Program Files.
-set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(zlib)
+# zlib 1.3.1 is declared in top-level CMakeLists.txt so openck_io_core and
+# engine/ share a single target without Qt dependencies.
+# LZ4 1.10.0 (BSD-2-Clause).
 FetchContent_Declare(lz4
     GIT_REPOSITORY https://github.com/lz4/lz4.git
     GIT_TAG v1.10.0
@@ -200,8 +191,6 @@ add_library(openck_world STATIC
     io/MeshReader.cpp
     io/HkxReader.cpp
     io/GameManifest.cpp
-    io/MaterialReader.cpp
-    io/BtdReader.cpp
     script/MwScript.cpp
     render/ImageLoader.cpp
     render/GameWorld.cpp
@@ -209,7 +198,7 @@ add_library(openck_world STATIC
 )
 target_include_directories(openck_world PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(openck_world PRIVATE NOMINMAX)
-target_link_libraries(openck_world PUBLIC openck_physics openck_anim zlibstatic openck_lz4)
+target_link_libraries(openck_world PUBLIC openck_io_core openck_physics openck_anim zlibstatic openck_lz4)
 
 target_link_libraries(openck_engine PRIVATE openck_world openck_anim openck_ai openck_audio openck_game openck_script openck_physics openck_security SDL2::SDL2-static OpenGL::GL)
 if(WIN32)
