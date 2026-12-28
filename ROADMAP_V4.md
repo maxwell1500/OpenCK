@@ -173,3 +173,21 @@ Live validation was run against real local installs on `C:\XboxGames` and `F:\Xb
 9. **No automated Starfield CTest regression target:** M57–M63 were verified live against the local retail install (no retail bytes committed); synthetic regression tests for `StarfieldCdb`, `BC4_SNORM`/`BC5_SNORM`, `DXGI 28/29`, and `BSGeometry` local transforms should be added.
 
 ---
+
+## 9. Whole-Game Starfield Parity Roadmap (`M64–M72`)
+
+**Scope Rule:** Every milestone below must work generically across **any** Starfield cell, interior, exterior worldspace, NPC, or scene — never special-cased to New Atlantis.
+
+| Milestone | Theme | Debt # | Scope & Done When |
+| :--- | :--- | :---: | :--- |
+| **M64** | **`--ai-verify` Flag & Starfield Synthetic CTest Suite** | #7, #9 | Gate the 90-tick `ai_verify` probe behind an explicit `--ai-verify <ticks>` CLI flag (restoring clean, fast `--screenshot`). Add `test_engine_m64_sf_parity` covering `StarfieldCdb` (8-hop inheritance + PBR slots), `BC4_SNORM`/`BC5_SNORM` (`81`/`84`), `DXGI 28/29`, `BSGeometry` local transforms, and `BtdReader` downsampling with synthetic fixtures. |
+| **M65** | **Native `.mesh` Vertex Bone-Weight Skinning** | #1 | Decode CE2 `.mesh` bone-index and bone-weight streams in `MeshReader` and wire them into `CharacterAssembly` / `NifShapeSkin` across all Starfield human, child, creature, and robot rigs so limbs deform per bone instead of binding rigidly to the root bone. |
+| **M66** | **Native `.rig` / `.af` / `.afx` / `.agx` Animation Decoder** | #2 | Replace M61's procedural clip fallback with clean-room decoding of Starfield's `.rig` skeleton bindings, `.af` animation tracks, and `.afx`/`.agx` state graphs from `Starfield - Animations.ba2` for any actor rig. |
+| **M67** | **General Starfield Interior NavMesh Baking** | #4 | Fix interior Recast/Detour baking (`navmesh_baked=0`) across Starfield interiors (collision-backed filtering, dynamic tile/bound sizing, multi-story floor support) so indoor NPCs path around walls and furniture instead of walking through them. |
+| **M68** | **Native Starfield `PACK`, `NAVM` & `VMAD` v6+ Execution** | #3 | Parse and execute Starfield's real `PACK` schedules, pre-authored `NAVM` meshes (`56,576` records), and `VMAD` v6+ Papyrus script bindings/properties across all NPCs, replacing `Sandbox`/`Patrol` fallback loops with authentic AI behavior. |
+| **M69** | **`BTD` Terrain `LTEX` Ground Splat Texturing** | #5 | Resolve `BtdReader` `ltexFormIds` + per-sample texture indices to `StarfieldCdb` / `Textures*.ba2` diffuse/normal maps across any planetary worldspace so exterior terrain renders textured (`textured_terrain_shapes > 0`) instead of vertex-colored green. |
+| **M70** | **Third-Person Player Avatar & CE2 `SCEN` Playback** | #6 | Spawn a real rigged/textured third-person player avatar mesh on Starfield (using the native skeleton + skinning) and inspect/wire Starfield's CE2 `SCEN` record container layout so authored scenes play back generically. |
+| **M71** | **Memory, Streaming & GPU Texture Budget Optimization** | #8 | Reduce Starfield RAM and GPU texture eviction pressure (currently `4.05–4.48 GB` RAM, `1.20–2.05 GB` GPU textures, `evicted=98–159`) via streaming mip/resolution caps, PBR texture deduplication, and unused asset pruning across dense cities and interiors. |
+| **M72** | **Whole-Game Multi-Scene End-to-End Gate** | All | Verify multiple distinct Starfield scenes — **not just New Atlantis** (e.g. `NewAtlantisSpaceport`, `CityNewAtlantisLodgeInt`, plus other cities/interiors such as Akila City, Cydonia, Neon, or orbital stations) — all passing with `model_errors=0`, `unique_dxgi_errors=0`, real skinning, obstacle-avoiding navmesh AI, textured `BTD` terrain, `leaked=0`, and zero-Qt `openck_engine.exe`. |
+
+---
