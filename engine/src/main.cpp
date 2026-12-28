@@ -341,11 +341,13 @@ namespace {
             return a.first < b.first;
         });
         std::printf("model_errors: unique=%zu skipped_no_model_refs=%zu\n", errors.size(), world.skippedNoModelRefs);
-        const size_t shown = std::min<size_t>(errors.size(), 8);
-        for (size_t i = 0; i < shown; ++i)
-            std::printf("  error[%zu] x%zu: %s\n", i + 1, errors[i].second, errors[i].first.c_str());
-        if (errors.size() > shown)
-            std::printf("  ... %zu more error types omitted\n", errors.size() - shown);
+        if (!errors.empty()) {
+            const size_t shown = std::min<size_t>(errors.size(), 10);
+            for (size_t i = 0; i < shown; ++i)
+                std::printf("  error[%zu] x%zu: %s\n", i + 1, errors[i].second, errors[i].first.c_str());
+            if (errors.size() > shown)
+                std::printf("  ... %zu more error types omitted\n", errors.size() - shown);
+        }
     }
 
     int RunHeadlessLoad(const std::string &gameJson, const std::string &cellOverride,
