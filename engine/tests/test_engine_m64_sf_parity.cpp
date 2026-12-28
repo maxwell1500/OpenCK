@@ -375,11 +375,11 @@ void TestStarfieldBsGeometryTransform()
         Check(s.materialPath == "Materials\\Test\\Panel.mat", "BSGeometry captures .mat path");
         Check(s.vertexCount == 0u && s.indexCount == 0u, "BSGeometry defers geometry until .mesh load");
         Check(s.hasLocalTransform, "BSGeometry records composed world transform");
-        // Game (11, 22, 33) * 0.01 -> Engine Y-up (0.11, 0.33, -0.22)
-        Check(std::fabs(s.localTranslation.x - 0.11f) < 1e-4f &&
-                  std::fabs(s.localTranslation.y - 0.33f) < 1e-4f &&
-                  std::fabs(s.localTranslation.z + 0.22f) < 1e-4f,
-              "BSGeometry composed transform matches engine Y-up coordinates");
+        // Starfield BSGeometry / .mesh translations are already in Z-up metres -> Engine Y-up (11, 33, -22)
+        Check(std::fabs(s.localTranslation.x - 11.0f) < 1e-4f &&
+                  std::fabs(s.localTranslation.y - 33.0f) < 1e-4f &&
+                  std::fabs(s.localTranslation.z + 22.0f) < 1e-4f,
+              "BSGeometry composed transform matches engine Y-up metre coordinates");
     }
 
     std::printf("M64 BSGeometry bs173: mesh+mat+composed_xform=ok\n");

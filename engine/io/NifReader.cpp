@@ -2753,7 +2753,9 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
             ns.alphaTest = hasAlpha && (alphaFlags & 0x0200u) != 0 && ((alphaFlags >> 10) & 0x7u) != 0;
             ns.alphaThreshold = float(alphaThreshold) / 255.0f;
             ns.hasLocalTransform = true;
-            ns.localTranslation = GameToEnginePoint(world.t[0], world.t[1], world.t[2]);
+            // Starfield CE2 .mesh / BSGeometry translations are already in Z-up metres ->
+            // engine Y-up metres (no 0.01 cm->m scale).
+            ns.localTranslation = {world.t[0], world.t[2], -world.t[1]};
             ns.localRotation = EngineQuatFromGame(GameQuatFromMatrix(flatM));
             ns.localScale = world.scale;
 
