@@ -46,6 +46,19 @@ struct RenderEnvironment {
     Vec3 dalcColors[6]{}; // [0]+X, [1]-X, [2]+Y, [3]-Y, [4]+Z(down/floor), [5]-Z(up/ceiling)
     Vec3 dalcSpecular{};
     float dalcFresnelPower = 1.0f;
+    // Starfield IMGS post-processing grading (applied in kCompositeFragmentShader).
+    bool hasImageSpace = false;
+    float imgSaturation = 1.0f;
+    float imgBrightness = 1.0f;
+    float imgContrast = 1.0f;
+    float imgBloomScale = 0.22f;
+    Vec3 imgTintColor{1.0f, 1.0f, 1.0f};
+    float imgTintAmount = 0.0f;
+    // Starfield VOLI volumetric fog/scatter settings (applied in kLitFragmentShader).
+    bool hasVolumetricLighting = false;
+    float voliFogDensity = 0.0f;
+    Vec3 voliAlbedo{1.0f, 1.0f, 1.0f};
+    float voliAnisotropy = 0.0f;
 };
 
 struct GameModel {

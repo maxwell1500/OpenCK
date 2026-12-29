@@ -4,6 +4,7 @@
 #include "ai/NavMesh.hpp"
 #include "ai/NpcAgent.hpp"
 #include "io/Ba2Reader.hpp"
+#include "io/BethReflection.hpp"
 #include "io/BtdReader.hpp"
 #include "render/GameWorld.hpp"
 #include "io/EsmReader.hpp"
@@ -2763,6 +2764,165 @@ void TestBatch4CubemapAndLerpTint()
     std::printf("Batch 4 cubemap/LerpTint/EnvMap/MSN: ok\n");
 }
 
+void TestStage4BethReflectionAndMultiLayer()
+{
+    // 1. Minimal synthetic BETH reflection OBJT blob (IMGS CinematicSettings)
+    std::vector<uint8_t> strt;
+    auto addS = [&](const char *s) -> uint32_t {
+        const uint32_t off = static_cast<uint32_t>(strt.size());
+        strt.insert(strt.end(), s, s + std::strlen(s) + 1u);
+        return off;
+    };
+    const uint32_t sRoot = addS("TESImageSpace");
+    const uint32_t sSat = addS("Saturation");
+    const uint32_t sBri = addS("Brightness");
+    const uint32_t sCon = addS("Contrast");
+    std::vector<uint8_t> b;
+    PushRaw(b, "BETH", 4);
+    PushU32(b, 8u); PushU32(b, 4u); PushU32(b, 0u);
+    PushRaw(b, "STRT", 4); PushU32(b, static_cast<uint32_t>(strt.size()));
+    b.insert(b.end(), strt.begin(), strt.end());
+    PushRaw(b, "CLAS", 4); PushU32(b, 12u + 3u * 12u);
+    PushU32(b, sRoot); PushU32(b, 0u); PushU16(b, 0u); PushU16(b, 3u);
+    for (uint32_t fn : {sSat, sBri, sCon}) {
+        PushU32(b, fn); PushU32(b, 0xffffff11u); PushU16(b, 0u); PushU16(b, 4u);
+    }
+    PushRaw(b, "OBJT", 4); PushU32(b, 16u);
+    PushU32(b, sRoot);
+    PushF32(b, 1.25f); PushF32(b, 0.90f); PushF32(b, 1.15f);
+
+    openck::BethValue root;
+    std::string clsName;
+    Check(openck::ParseBethReflection(b.data(), b.size(), root, &clsName) &&
+              clsName == "TESImageSpace",
+          "ParseBethReflection decodes synthetic BETH OBJT root class");
+    float sat = 0.0f, bri = 0.0f, con = 0.0f;
+    Check(root.Find("Saturation") != nullptr && root.Find("Saturation")->GetFloat(sat) &&
+              root.Find("Brightness") != nullptr && root.Find("Brightness")->GetFloat(bri) &&
+              root.Find("Contrast") != nullptr && root.Find("Contrast")->GetFloat(con) &&
+              std::fabs(sat - 1.25f) < 1e-4f && std::fabs(bri - 0.90f) < 1e-4f &&
+              std::fabs(con - 1.15f) < 1e-4f,
+          "ParseBethReflection decodes Saturation/Brightness/Contrast floats");
+
+    // Bad magic rejected
+    uint8_t bad[24] = {};
+    Check(!openck::ParseBethReflection(bad, sizeof(bad), root),
+          "ParseBethReflection rejects non-BETH input");
+
+    // 2. Synthetic BETH CDB with LayerID[0] + LayerID[1] + BlenderID[0] + Offset
+    {
+        std::vector<uint8_t> cs;
+        auto aS = [&](const char *s) -> uint32_t {
+            const uint32_t off = static_cast<uint32_t>(cs.size());
+            cs.insert(cs.end(), s, s + std::strlen(s) + 1u);
+            return off;
+        };
+        const uint32_t sIdS = aS("BSComponentDB2::ID");
+        const uint32_t sVal = aS("Value");
+        const uint32_t sLay = aS("BSMaterial::LayerID");
+        const uint32_t sBld = aS("BSMaterial::BlenderID");
+        const uint32_t sMat = aS("BSMaterial::MaterialID");
+        const uint32_t sTs = aS("BSMaterial::TextureSetID");
+        const uint32_t sUv = aS("BSMaterial::UVStreamID");
+        const uint32_t sID = aS("ID");
+        const uint32_t sMr = aS("BSMaterial::MRTextureFile");
+        const uint32_t sFn = aS("FileName");
+        const uint32_t sV2 = aS("XMFLOAT2");
+        const uint32_t sX = aS("x"), sY = aS("y");
+        const uint32_t sOff = aS("BSMaterial::Offset");
+
+        constexpr size_t kObj = 3040;
+        constexpr size_t kComp = 12510;
+        std::vector<uint8_t> c;
+        PushRaw(c, "BETH", 4); PushU32(c, 8u); PushU32(c, 4u); PushU32(c, 0u);
+        PushRaw(c, "STRT", 4); PushU32(c, static_cast<uint32_t>(cs.size()));
+        c.insert(c.end(), cs.begin(), cs.end());
+        PushRaw(c, "TYPE", 4); PushU32(c, 4u); PushU32(c, 9u);
+        auto pC = [&](uint32_t no, const std::vector<std::pair<uint32_t, uint32_t>> &flds) {
+            PushRaw(c, "CLAS", 4); PushU32(c, static_cast<uint32_t>(12u + flds.size() * 12u));
+            PushU32(c, no); PushU32(c, 0u); PushU16(c, 0u); PushU16(c, static_cast<uint16_t>(flds.size()));
+            for (const auto &f : flds) {
+                PushU32(c, f.first); PushU32(c, f.second); PushU16(c, 0u); PushU16(c, 4u);
+            }
+        };
+        pC(sIdS, {{sVal, 0xffffff0du}});
+        pC(sLay, {{sID, sIdS}});
+        pC(sBld, {{sID, sIdS}});
+        pC(sMat, {{sID, sIdS}});
+        pC(sTs, {{sID, sIdS}});
+        pC(sUv, {{sID, sIdS}});
+        pC(sMr, {{sFn, 0xffffff02u}});
+        pC(sV2, {{sX, 0xffffff11u}, {sY, 0xffffff11u}});
+        pC(sOff, {{sVal, sV2}});
+
+        PushRaw(c, "USER", 4); PushU32(c, 1000000u); c.resize(c.size() + 1000000u, 0u);
+        PushRaw(c, "LIST", 4); PushU32(c, static_cast<uint32_t>(8u + kObj * 33u));
+        PushU32(c, 0u); PushU32(c, static_cast<uint32_t>(kObj));
+        const size_t oStart = c.size(); c.resize(c.size() + kObj * 33u, 0u);
+        {
+            uint8_t *p = c.data() + oStart;
+            const uint32_t fh = BethesdaCrc32("layered");
+            const uint32_t dh = BethesdaCrc32("materials\\ml");
+            std::memcpy(p + 0, &fh, 4); std::memcpy(p + 4, "mat\0", 4);
+            std::memcpy(p + 8, &dh, 4);
+            uint32_t own = 100u; std::memcpy(p + 12, &own, 4);
+        }
+        PushRaw(c, "LIST", 4); PushU32(c, static_cast<uint32_t>(8u + kComp * 8u));
+        PushU32(c, 0u); PushU32(c, static_cast<uint32_t>(kComp));
+        const size_t cStart = c.size(); c.resize(c.size() + kComp * 8u, 0u);
+        size_t cw = 0;
+        auto pushC = [&](uint32_t oid, uint16_t cidx, const std::vector<uint8_t> &pl) {
+            uint8_t *p = c.data() + cStart + cw * 8u;
+            std::memcpy(p + 0, &oid, 4); std::memcpy(p + 4, &cidx, 2); ++cw;
+            PushRaw(c, "DIFF", 4); PushU32(c, static_cast<uint32_t>(pl.size()));
+            c.insert(c.end(), pl.begin(), pl.end());
+        };
+        auto dId = [&](uint32_t co, uint32_t idv) {
+            std::vector<uint8_t> pl; PushU32(pl, co); PushU16(pl, 0u); PushU16(pl, 0u);
+            PushU32(pl, idv); PushU16(pl, 0xFFFFu); PushU16(pl, 0xFFFFu); return pl;
+        };
+        auto dStr = [&](uint32_t co, const std::string &s) {
+            std::vector<uint8_t> pl; PushU32(pl, co); PushU16(pl, 0u);
+            PushU16(pl, static_cast<uint16_t>(s.size() + 1u));
+            pl.insert(pl.end(), s.begin(), s.end()); pl.push_back(0u);
+            PushU16(pl, 0xFFFFu); return pl;
+        };
+        auto dOff = [&](float u, float v) {
+            std::vector<uint8_t> pl; PushU32(pl, sOff); PushU16(pl, 0u);
+            PushU16(pl, 0u); PushF32(pl, u); PushU16(pl, 1u); PushF32(pl, v);
+            PushU16(pl, 0xFFFFu); PushU16(pl, 0xFFFFu); return pl;
+        };
+        pushC(100u, 0u, dId(sLay, 100u));
+        pushC(100u, 1u, dId(sLay, 200u));
+        pushC(100u, 0u, dId(sBld, 300u));
+        pushC(100u, 0u, dId(sMat, 100u));
+        pushC(100u, 0u, dId(sTs, 100u));
+        pushC(100u, 0u, dStr(sMr, "textures/base_color.dds"));
+        pushC(200u, 0u, dId(sMat, 200u));
+        pushC(200u, 0u, dId(sUv, 201u));
+        pushC(200u, 0u, dId(sTs, 200u));
+        pushC(200u, 0u, dStr(sMr, "textures/overlay_color.dds"));
+        pushC(201u, 0u, dOff(0.25f, 0.50f));
+        pushC(300u, 0u, dStr(sMr, "textures/blend_mask.dds"));
+
+        openck::StarfieldCdb cdb;
+        std::string err;
+        Check(cdb.Load(c.data(), c.size(), &err), "Synthetic multi-layer CDB loads");
+        openck::MaterialInfo info;
+        Check(cdb.Resolve("materials/ml/layered.mat", info) &&
+                  info.diffuseTexture == "textures/base_color.dds" &&
+                  info.hasLayer1 &&
+                  info.layer1Diffuse == "textures/overlay_color.dds" &&
+                  info.blendMaskTexture == "textures/blend_mask.dds" &&
+                  info.layer1BlendMode == 5u &&
+                  std::fabs(info.layer1UvOffset[0] - 0.25f) < 1e-4f &&
+                  std::fabs(info.layer1UvOffset[1] - 0.50f) < 1e-4f,
+              "CDB resolves LayerID[1], BlenderID[0] mask, and UV Offset");
+    }
+
+    std::printf("Stage 4 BethReflection + multi-layer: ok\n");
+}
+
 int main()
 {
     TestStarfieldCdb();
@@ -2784,6 +2944,7 @@ int main()
     TestGeometryErrorFixes();
     TestBatch3BinaryParsers();
     TestBatch4CubemapAndLerpTint();
+    TestStage4BethReflectionAndMultiLayer();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

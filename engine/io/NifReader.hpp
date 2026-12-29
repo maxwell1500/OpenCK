@@ -83,6 +83,15 @@ struct NifShape {
     bool baseTintIsLerp = false;
     float baseTint[3] = {1.0f, 1.0f, 1.0f};
     float baseTintWeight = 1.0f;
+    // Optional Starfield secondary material layer (LayerID[1] + BlenderID[0]).
+    bool hasLayer1 = false;
+    std::string layer1Diffuse;
+    std::string layer1Normal;
+    std::string layer1Roughness;
+    std::string blendMaskTexture;
+    float layer1UvScale[2] = {1.0f, 1.0f};
+    float layer1UvOffset[2] = {0.0f, 0.0f};
+    uint8_t layer1BlendMode = 0; // 0=none, 4=vcolA, 5=mask
     std::string materialPath; // FO4 BSLightingShaderProperty root material (.bgsm/.bgem), recorded only
     bool hasLocalTransform = false; // Starfield BSGeometry deferred world transform (applied on .mesh load)
     Vec3 localTranslation{};

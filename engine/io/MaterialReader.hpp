@@ -33,6 +33,19 @@ struct MaterialInfo {
     float baseTintWeight = 1.0f; // Lerp weight in [0, 1]; always 1.0 for pre-weighted Multiply
     bool hasUvScale = false;
     float uvScale[2] = {1.0f, 1.0f};
+    // Optional Starfield secondary material layer (LayerID[1] + BlenderID[0]).
+    bool hasLayer1 = false;
+    std::string layer1Diffuse;
+    std::string layer1Normal;
+    std::string layer1Roughness;
+    float layer1UvScale[2] = {1.0f, 1.0f};
+    float layer1UvOffset[2] = {0.0f, 0.0f};
+    bool layer1HasTint = false;
+    bool layer1TintIsLerp = false;
+    float layer1Tint[3] = {1.0f, 1.0f, 1.0f};
+    float layer1TintWeight = 1.0f;
+    uint8_t layer1BlendMode = 0; // 0=none, 1=vcolR, 2=vcolG, 3=vcolB, 4=vcolA, 5=mask
+    std::string blendMaskTexture;
 };
 
 // Lightweight zero-Qt index for Starfield's compiled material database (materialsbeta.cdb).
@@ -53,6 +66,7 @@ private:
     };
     struct OidNode {
         std::array<uint32_t, 6> layerIds{};
+        std::array<uint32_t, 5> blenderIds{};
         uint32_t materialId = 0;
         uint32_t textureSetId = 0;
         uint32_t uvStreamId = 0;
@@ -73,6 +87,9 @@ private:
         bool hasUvScale = false;
         float uvScaleU = 1.0f;
         float uvScaleV = 1.0f;
+        bool hasUvOffset = false;
+        float uvOffsetU = 0.0f;
+        float uvOffsetV = 0.0f;
         int8_t hasOpacity = -1; // -1 unset, 0 false, 1 true
         bool hasAlphaThreshold = false;
         float alphaThreshold = 0.0f;

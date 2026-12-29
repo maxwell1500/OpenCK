@@ -377,6 +377,9 @@ uniform vec3 uSkyHorizon;
 uniform vec3 uGroundColor;
 uniform float uFogStart;
 uniform float uFogEnd;
+uniform int uVoliEnabled;
+uniform vec3 uVoliAlbedo;
+uniform float uVoliAniso;
 uniform sampler2D uDiffuse;
 uniform int uHasDiffuse;
 uniform sampler2D uNormalMap;
@@ -400,6 +403,10 @@ uniform int uHasEnvMaskMap;
 uniform float uEnvMapScale;
 uniform vec4 uBaseTint;
 uniform int uBaseTintMode;
+uniform int uLayer1BlendMode;
+uniform vec4 uLayer1UvScaleOffset;
+uniform sampler2D uLayer1Diffuse;
+uniform sampler2D uBlendMask;
 uniform int uAlphaTest;
 uniform float uAlphaCutoff;
 uniform sampler2D uShadowMap0;
@@ -565,6 +572,12 @@ void main() {
     } else if (uBaseTintMode == 2) {
         base.rgb = mix(base.rgb, uBaseTint.rgb, clamp(uBaseTint.a, 0.0, 1.0));
     }
+    if (uLayer1BlendMode != 0) {
+        vec2 uv1 = vUV * uLayer1UvScaleOffset.xy + uLayer1UvScaleOffset.zw;
+        float w1 = (uLayer1BlendMode == 5) ? texture(uBlendMask, vUV).r : clamp(vColor.a, 0.0, 1.0);
+        vec3 l1 = texture(uLayer1Diffuse, uv1).rgb;
+        base.rgb = mix(base.rgb, l1, w1);
+    }
     float sunLen = length(uSunDir);
     vec3 L = sunLen > 1e-5 ? (uSunDir / sunLen) : vec3(0.35, 0.80, 0.45);
     float ndl = max(dot(N, L), 0.0);
@@ -678,8 +691,10 @@ void main() {
         color += pContrib * uPointLightColor[i].rgb * att;
     }
     float fog = clamp((camDist - uFogStart) / max(uFogEnd - uFogStart, 0.001), 0.0, 1.0);
-    float mie = pow(max(dot(-V, L), 0.0), 6.0);
-    vec3 atmFog = mix(fogLin, toLinear(uSunColor) * 0.95 + fogLin * 0.35, mie * 0.38);
+    float mieExp = (uVoliEnabled != 0) ? mix(2.0, 12.0, clamp(uVoliAniso, 0.0, 0.9)) : 6.0;
+    float mie = pow(max(dot(-V, L), 0.0), mieExp);
+    vec3 fogBase = (uVoliEnabled != 0) ? (fogLin * mix(vec3(1.0), toLinear(uVoliAlbedo), 0.45)) : fogLin;
+    vec3 atmFog = mix(fogBase, toLinear(uSunColor) * 0.95 + fogBase * 0.35, mie * 0.38);
     color = mix(color, atmFog, fog * fog * (3.0 - 2.0 * fog));
     fragColor = vec4(encodeDisplay(color), opacity);
 }
@@ -1064,6 +1079,10 @@ uniform sampler2D uDepth;
 uniform vec2 uTexelSize;
 uniform float uNear;
 uniform float uFar;
+uniform float uBloomScale;
+uniform int uImgHasGrading;
+uniform vec3 uImgSatBrightContrast;
+uniform vec4 uImgTint; // rgb + amount
 uniform int uSsaoEnabled;
 out vec4 fragColor;
 
@@ -1114,10 +1133,19 @@ void main() {
     // Fade SSAO out in bright directly-lit/emissive regions so it grounds shadows without darkening sun/glow.
     float lum = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
     float aoApply = mix(ao, 1.0, smoothstep(0.6, 2.2, lum));
-    vec3 col = hdr * aoApply + bloom * 0.22;
+    float bScale = (uImgHasGrading != 0) ? uBloomScale : 0.22;
+    vec3 col = hdr * aoApply + bloom * bScale;
     vec3 mapped = acesToneMap(max(col, vec3(0.0)) * 0.72);
     // Gentle S-curve contrast lift in display space for crisp modern dynamic range.
-    mapped = clamp(pow(max(mapped, vec3(0.0)), vec3(1.06)), 0.0, 1.0);
+    float contrastPow = (uImgHasGrading != 0) ? clamp(uImgSatBrightContrast.z, 0.5, 2.0) : 1.06;
+    mapped = clamp(pow(max(mapped, vec3(0.0)), vec3(contrastPow)), 0.0, 1.0);
+    if (uImgHasGrading != 0) {
+        float l = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
+        mapped = mix(vec3(l), mapped, clamp(uImgSatBrightContrast.x, 0.0, 2.5));
+        mapped *= clamp(uImgSatBrightContrast.y, 0.25, 2.5);
+        mapped = mix(mapped, uImgTint.rgb, clamp(uImgTint.a, 0.0, 0.85));
+        mapped = clamp(mapped, 0.0, 1.0);
+    }
     // Subtle vignette for filmic grounding without crushing edges.
     vec2 centered = vUV * 2.0 - 1.0;
     float vig = clamp(1.0 - dot(centered, centered) * 0.08, 0.88, 1.0);
@@ -1167,6 +1195,7 @@ struct GlRenderer::Impl {
     int uLitHasDalc = -1, uLitDalcColors = -1;
     int uLitFogColor = -1, uLitSkyZenith = -1, uLitSkyHorizon = -1, uLitGroundColor = -1;
     int uLitFogStart = -1, uLitFogEnd = -1, uLitDiffuse = -1, uLitHasDiffuse = -1, uLitNormalMap = -1, uLitHasNormalMap = -1, uLitNormalMapSigned = -1, uLitNormalMapModelSpace = -1;
+    int uLitVoliEnabled = -1, uLitVoliAlbedo = -1, uLitVoliAniso = -1;
     int uLitRoughnessMap = -1, uLitHasRoughnessMap = -1, uLitMetalnessMap = -1, uLitHasMetalnessMap = -1;
     int uLitAoMap = -1, uLitHasAoMap = -1, uLitEmissiveMap = -1, uLitHasEmissiveMap = -1;
     int uLitOpacityMap = -1, uLitHasOpacityMap = -1;
@@ -1174,6 +1203,7 @@ struct GlRenderer::Impl {
     int uLitEnvMaskMap = -1, uLitHasEnvMaskMap = -1;
     int uLitEnvMapScale = -1;
     int uLitBaseTint = -1, uLitBaseTintMode = -1;
+    int uLitLayer1BlendMode = -1, uLitLayer1UvScaleOffset = -1, uLitLayer1Diffuse = -1, uLitBlendMask = -1;
     int uLitAlphaTest = -1,
         uLitAlphaCutoff = -1;
     int uLitBones = -1, uLitSkinned = -1;
@@ -1196,6 +1226,7 @@ struct GlRenderer::Impl {
     int uBloomExtractScene = -1, uBloomBlurTex = -1, uBloomBlurDir = -1;
     int uCompScene = -1, uCompBloom = -1, uCompDepth = -1, uCompTexelSize = -1;
     int uCompNear = -1, uCompFar = -1, uCompSsaoEnabled = -1;
+    int uCompBloomScale = -1, uCompImgHasGrading = -1, uCompImgSatBrightContrast = -1, uCompImgTint = -1;
     int uVfxViewProj = -1;
     int uWeatherColor = -1;
 
@@ -2111,6 +2142,9 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitGroundColor = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uGroundColor");
     mImpl->uLitFogStart = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uFogStart");
     mImpl->uLitFogEnd = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uFogEnd");
+    mImpl->uLitVoliEnabled = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uVoliEnabled");
+    mImpl->uLitVoliAlbedo = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uVoliAlbedo");
+    mImpl->uLitVoliAniso = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uVoliAniso");
     mImpl->uLitDiffuse = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uDiffuse");
     mImpl->uLitHasDiffuse = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasDiffuse");
     mImpl->uLitNormalMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uNormalMap");
@@ -2134,6 +2168,10 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitEnvMapScale = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uEnvMapScale");
     mImpl->uLitBaseTint = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBaseTint");
     mImpl->uLitBaseTintMode = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBaseTintMode");
+    mImpl->uLitLayer1BlendMode = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLayer1BlendMode");
+    mImpl->uLitLayer1UvScaleOffset = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLayer1UvScaleOffset");
+    mImpl->uLitLayer1Diffuse = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLayer1Diffuse");
+    mImpl->uLitBlendMask = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBlendMask");
     mImpl->uLitAlphaTest = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaTest");
     mImpl->uLitAlphaCutoff = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaCutoff");
     mImpl->uLitBones = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBonePalette[0]");
@@ -2208,6 +2246,10 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uCompNear = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uNear");
     mImpl->uCompFar = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uFar");
     mImpl->uCompSsaoEnabled = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uSsaoEnabled");
+    mImpl->uCompBloomScale = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uBloomScale");
+    mImpl->uCompImgHasGrading = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uImgHasGrading");
+    mImpl->uCompImgSatBrightContrast = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uImgSatBrightContrast");
+    mImpl->uCompImgTint = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uImgTint");
 
     // 1x1 white texture for untextured ranges.
     const uint8_t white[4] = {255, 255, 255, 255};
@@ -2464,6 +2506,23 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
         range.baseTint[2] = shape.baseTint[2];
         range.baseTintWeight = shape.baseTintWeight;
         range.baseTintMode = shape.hasBaseTint ? (shape.baseTintIsLerp ? 2 : 1) : 0;
+        if (shape.hasLayer1 && !shape.layer1Diffuse.empty()) {
+            range.layer1Diffuse = mImpl->ResolveTexture(shape.layer1Diffuse, dataDir, bsaArchives, ba2Archives);
+            if (range.layer1Diffuse != 0)
+                ++mImpl->textureRefs[range.layer1Diffuse];
+            if (!shape.blendMaskTexture.empty()) {
+                range.blendMask = mImpl->ResolveTexture(shape.blendMaskTexture, dataDir, bsaArchives, ba2Archives);
+                if (range.blendMask != 0)
+                    ++mImpl->textureRefs[range.blendMask];
+            }
+            if (range.layer1Diffuse != 0) {
+                range.layer1BlendMode = (range.blendMask != 0) ? 5u : 4u;
+                range.layer1UvScaleOffset[0] = shape.layer1UvScale[0];
+                range.layer1UvScaleOffset[1] = shape.layer1UvScale[1];
+                range.layer1UvScaleOffset[2] = shape.layer1UvOffset[0];
+                range.layer1UvScaleOffset[3] = shape.layer1UvOffset[1];
+            }
+        }
         range.alphaTest = shape.name.rfind("terrain_", 0) == 0 ? false : shape.alphaTest;
         range.alphaCutoff = shape.alphaThreshold;
         range.alphaBlend = shape.alphaBlend;
@@ -3259,6 +3318,11 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     mImpl->gl.glUniform3f(mImpl->uLitGroundColor, iblGround.x, iblGround.y, iblGround.z);
     mImpl->gl.glUniform1f(mImpl->uLitFogStart, env.fogStart);
     mImpl->gl.glUniform1f(mImpl->uLitFogEnd, env.fogEnd);
+    mImpl->gl.glUniform1i(mImpl->uLitVoliEnabled, env.hasVolumetricLighting ? 1 : 0);
+    if (env.hasVolumetricLighting) {
+        mImpl->gl.glUniform3f(mImpl->uLitVoliAlbedo, env.voliAlbedo.x, env.voliAlbedo.y, env.voliAlbedo.z);
+        mImpl->gl.glUniform1f(mImpl->uLitVoliAniso, env.voliAnisotropy);
+    }
     mImpl->gl.glUniform1i(mImpl->uLitDiffuse, 0);
     mImpl->gl.glUniform1i(mImpl->uLitNormalMap, 2);
     mImpl->gl.glUniform1i(mImpl->uLitRoughnessMap, 4);
@@ -3268,6 +3332,8 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     mImpl->gl.glUniform1i(mImpl->uLitOpacityMap, 8);
     mImpl->gl.glUniform1i(mImpl->uLitEnvCubeMap, 9);
     mImpl->gl.glUniform1i(mImpl->uLitEnvMaskMap, 10);
+    mImpl->gl.glUniform1i(mImpl->uLitLayer1Diffuse, 11);
+    mImpl->gl.glUniform1i(mImpl->uLitBlendMask, 14);
     mImpl->gl.glUniform1i(mImpl->uLitAlphaTest, 1);
     mImpl->gl.glUniform1f(mImpl->uLitAlphaCutoff, 0.33f);
     mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
@@ -3390,15 +3456,16 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     std::vector<PendingBlendDraw> pendingBlends;
     pendingBlends.reserve(64);
 
-    GLuint boundTex[11] = {0, mImpl->shadowDepthTex[0], 0, mImpl->shadowDepthTex[1], 0, 0, 0, 0, 0, 0, 0};
+    GLuint boundTex[15] = {0, mImpl->shadowDepthTex[0], 0, mImpl->shadowDepthTex[1], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     int lastAlphaTest = 1;
     float lastAlphaCutoff = 0.33f;
-    int lastHas[11] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    int lastHas[15] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     int lastNormalSigned = -1;
     int lastNormalModelSpace = -1;
     float lastEnvMapScale = -1.0f;
     int lastBaseTintMode = -1;
     float lastBaseTint[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+    int lastLayer1Mode = -1;
     GLuint boundVao = 0;
 
     auto bindSlot = [&](int unit, unsigned int tex, int hasLoc, int hasVal) {
@@ -3472,6 +3539,25 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
             lastBaseTint[1] = range.baseTint[1];
             lastBaseTint[2] = range.baseTint[2];
             lastBaseTint[3] = range.baseTintWeight;
+        }
+        const int wantL1Mode = (range.layer1Diffuse != 0) ? int(range.layer1BlendMode) : 0;
+        if (lastLayer1Mode != wantL1Mode) {
+            mImpl->gl.glUniform1i(mImpl->uLitLayer1BlendMode, wantL1Mode);
+            lastLayer1Mode = wantL1Mode;
+        }
+        if (wantL1Mode != 0) {
+            mImpl->gl.glUniform4fv(mImpl->uLitLayer1UvScaleOffset, 1, range.layer1UvScaleOffset);
+            if (boundTex[11] != range.layer1Diffuse) {
+                mImpl->gl.glActiveTexture(GL_TEXTURE0 + 11);
+                glBindTexture(GL_TEXTURE_2D, range.layer1Diffuse);
+                boundTex[11] = range.layer1Diffuse;
+            }
+            const GLuint maskTarget = range.blendMask != 0 ? range.blendMask : mImpl->whiteTexture;
+            if (boundTex[14] != maskTarget) {
+                mImpl->gl.glActiveTexture(GL_TEXTURE0 + 14);
+                glBindTexture(GL_TEXTURE_2D, maskTarget);
+                boundTex[14] = maskTarget;
+            }
         }
         glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
                        reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
@@ -3783,6 +3869,14 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         mImpl->gl.glUniform1f(mImpl->uCompNear, kNearPlane);
         mImpl->gl.glUniform1f(mImpl->uCompFar, mImpl->viewDistanceMeters);
         mImpl->gl.glUniform1i(mImpl->uCompSsaoEnabled, 1);
+        mImpl->gl.glUniform1i(mImpl->uCompImgHasGrading, env.hasImageSpace ? 1 : 0);
+        if (env.hasImageSpace) {
+            mImpl->gl.glUniform1f(mImpl->uCompBloomScale, env.imgBloomScale);
+            mImpl->gl.glUniform3f(mImpl->uCompImgSatBrightContrast,
+                                  env.imgSaturation, env.imgBrightness, env.imgContrast);
+            const float tv[4] = {env.imgTintColor.x, env.imgTintColor.y, env.imgTintColor.z, env.imgTintAmount};
+            mImpl->gl.glUniform4fv(mImpl->uCompImgTint, 1, tv);
+        }
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
         mImpl->gl.glActiveTexture(GL_TEXTURE0);

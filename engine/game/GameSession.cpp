@@ -10782,12 +10782,68 @@ RenderEnvironment GameSession::CurrentEnvironment() const
                                                       mImpl ? mImpl->weather : WeatherType::Clear);
     if (mImpl && mImpl->world) {
         const EsmObject *wobj = nullptr;
+        const EsmObject *wthsObj = nullptr;
         if (mImpl->selectedWeatherFormId != 0) {
             const EsmObject *cand = mImpl->world->esm.FindObject(mImpl->selectedWeatherFormId);
             if (cand != nullptr && cand->type == "WTHR" && cand->weather.skyColors.size() >= 36u)
                 wobj = cand;
+            else if (cand != nullptr && cand->type == "WTHS" && cand->weatherSettings.present)
+                wthsObj = cand;
         }
-        if (wobj == nullptr)
+        if (wthsObj != nullptr) {
+            auto applyWths = [&](const EsmWeatherSettingsData &ws) {
+                auto validRgb = [](const float c[3]) {
+                    return std::isfinite(c[0]) && std::isfinite(c[1]) && std::isfinite(c[2]) &&
+                           (c[0] > 0.001f || c[1] > 0.001f || c[2] > 0.001f);
+                };
+                if (ws.hasFogFar && validRgb(ws.fogFarColor)) {
+                    env.fogColor = Mix(env.fogColor, {ws.fogFarColor[0], ws.fogFarColor[1], ws.fogFarColor[2]}, 0.65f);
+                    env.skyHorizon = Mix(env.skyHorizon, {ws.fogFarColor[0], ws.fogFarColor[1], ws.fogFarColor[2]}, 0.55f);
+                }
+                if (ws.hasSunlightColor && validRgb(ws.sunlightColor))
+                    env.sunColor = Mix(env.sunColor, {ws.sunlightColor[0], ws.sunlightColor[1], ws.sunlightColor[2]}, 0.60f);
+                else if (ws.hasSunColor && validRgb(ws.sunColor))
+                    env.sunColor = Mix(env.sunColor, {ws.sunColor[0], ws.sunColor[1], ws.sunColor[2]}, 0.60f);
+            };
+            const EsmWeatherSettingsData &ws = wthsObj->weatherSettings;
+            uint32_t imgId = ws.imageSpaceFormId;
+            uint32_t voliId = ws.volumetricLightingFormId;
+            if (ws.isDiff && ws.parentFormId != 0) {
+                if (const EsmObject *par = mImpl->world->esm.FindObject(ws.parentFormId);
+                    par != nullptr && par->type == "WTHS" && par->weatherSettings.present) {
+                    applyWths(par->weatherSettings);
+                    if (imgId == 0) imgId = par->weatherSettings.imageSpaceFormId;
+                    if (voliId == 0) voliId = par->weatherSettings.volumetricLightingFormId;
+                }
+            }
+            applyWths(ws);
+            if (imgId != 0) {
+                if (const EsmObject *io = mImpl->world->esm.FindObject(imgId);
+                    io != nullptr && io->type == "IMGS" && io->imageSpace.hasStarfieldSettings) {
+                    const auto &im = io->imageSpace;
+                    env.hasImageSpace = true;
+                    env.imgSaturation = std::clamp(im.saturation, 0.0f, 2.5f);
+                    env.imgBrightness = std::clamp(im.brightness, 0.25f, 2.5f);
+                    env.imgContrast = std::clamp(im.contrast, 0.5f, 2.0f);
+                    env.imgBloomScale = std::clamp(im.bloomScale, 0.0f, 1.5f);
+                    if (im.hasTintColor) {
+                        env.imgTintColor = {im.tintColorRgb[0], im.tintColorRgb[1], im.tintColorRgb[2]};
+                        env.imgTintAmount = std::clamp(im.tintBlendAmount, 0.0f, 0.85f);
+                    }
+                }
+            }
+            if (voliId != 0) {
+                if (const EsmObject *vo = mImpl->world->esm.FindObject(voliId);
+                    vo != nullptr && vo->type == "VOLI" && vo->volumetricLighting.present) {
+                    const auto &vl = vo->volumetricLighting;
+                    env.hasVolumetricLighting = true;
+                    env.voliFogDensity = std::max(vl.minFogDensity, vl.maxFogDensity);
+                    env.voliAlbedo = {vl.albedo[0], vl.albedo[1], vl.albedo[2]};
+                    env.voliAnisotropy = std::clamp(vl.anisotropy, -0.9f, 0.9f);
+                }
+            }
+        }
+        if (wobj == nullptr && wthsObj == nullptr)
             wobj = findWeatherObject(mImpl->weather);
         if (wobj != nullptr) {
             const auto &sc = wobj->weather.skyColors;

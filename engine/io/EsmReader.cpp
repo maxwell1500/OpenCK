@@ -1,4 +1,5 @@
 #include "io/EsmReader.hpp"
+#include "io/BethReflection.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1965,6 +1966,12 @@ struct ParsedSubrecords {
     bool hasXesp = false;
     uint32_t xespParent = 0;
     uint32_t xespFlags = 0;
+    // Starfield BETH reflection payloads (WTHS / IMGS / VOLI)
+    const uint8_t *refl = nullptr;
+    size_t reflSize = 0;
+    const uint8_t *rdif = nullptr;
+    size_t rdifSize = 0;
+    uint32_t rfdp = 0;
     // TES5 dialog / VMAD / cell location / CLFM / GLOB captures.
     const uint8_t *cnam = nullptr;
     size_t cnamSize = 0;
@@ -2167,6 +2174,17 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
         } else if (recordType == "WATR" && std::memcmp(type, "ANAM", 4) == 0) {
             out.anamRaw = body;
             out.anamRawSize = size;
+        } else if ((recordType == "WTHS" || recordType == "IMGS" || recordType == "VOLI") &&
+                   std::memcmp(type, "REFL", 4) == 0) {
+            out.refl = body;
+            out.reflSize = size;
+        } else if ((recordType == "WTHS" || recordType == "IMGS" || recordType == "VOLI") &&
+                   std::memcmp(type, "RDIF", 4) == 0) {
+            out.rdif = body;
+            out.rdifSize = size;
+        } else if ((recordType == "WTHS" || recordType == "IMGS" || recordType == "VOLI") &&
+                   std::memcmp(type, "RFDP", 4) == 0 && size >= 4) {
+            out.rfdp = LeU32(body);
         }
         if (recordType == "NPC_") {
             if (std::memcmp(type, "ACBS", 4) == 0) {
@@ -3110,6 +3128,128 @@ struct Parser {
             if (sub.tnamRaw != nullptr && sub.tnamRawSize >= 16) {
                 obj.imageSpace.tintAmount = LeF32(sub.tnamRaw);
                 obj.imageSpace.tintColor = LeU32(sub.tnamRaw + 4);
+            }
+            const uint8_t *bPtr = sub.refl != nullptr ? sub.refl : sub.rdif;
+            const size_t bSz = sub.refl != nullptr ? sub.reflSize : sub.rdifSize;
+            if (bPtr != nullptr && bSz >= 24) {
+                BethValue root;
+                if (ParseBethReflection(bPtr, bSz, root)) {
+                    obj.imageSpace.hasStarfieldSettings = true;
+                    obj.imageSpace.parentFormId = sub.rfdp;
+                    if (const BethValue *settings = root.Find("Settings")) {
+                        if (const BethValue *bloom = settings->Find("Bloom")) {
+                            if (const BethValue *bs = bloom->Find("BloomScale"))
+                                bs->GetFloat(obj.imageSpace.bloomScale);
+                        }
+                        if (const BethValue *cin = settings->Find("Cinematic")) {
+                            if (const BethValue *v = cin->Find("Saturation"))
+                                v->GetFloat(obj.imageSpace.saturation);
+                            if (const BethValue *v = cin->Find("Brightness"))
+                                v->GetFloat(obj.imageSpace.brightness);
+                            if (const BethValue *v = cin->Find("Contrast"))
+                                v->GetFloat(obj.imageSpace.contrast);
+                            if (const BethValue *tv = cin->Find("TintColorValue")) {
+                                float amt = 0.0f;
+                                if (const BethValue *ba = tv->Find("BlendAmount"))
+                                    ba->GetFloat(amt);
+                                if (const BethValue *col = tv->Find("Value")) {
+                                    float r = 1.0f, g = 1.0f, b = 1.0f;
+                                    const bool ok = col->Find("r") && col->Find("r")->GetFloat(r) &&
+                                                    col->Find("g") && col->Find("g")->GetFloat(g) &&
+                                                    col->Find("b") && col->Find("b")->GetFloat(b);
+                                    if (ok) {
+                                        obj.imageSpace.hasTintColor = true;
+                                        obj.imageSpace.tintColorRgb[0] = r;
+                                        obj.imageSpace.tintColorRgb[1] = g;
+                                        obj.imageSpace.tintColorRgb[2] = b;
+                                        obj.imageSpace.tintBlendAmount = amt;
+                                    }
+                                }
+                            }
+                        }
+                        if (const BethValue *fog = settings->Find("Fog")) {
+                            if (const BethValue *v = fog->Find("FogScaleValue"))
+                                v->GetFloat(obj.imageSpace.fogScale);
+                        }
+                        if (const BethValue *ao = settings->Find("AmbientOcclusion")) {
+                            if (const BethValue *v = ao->Find("IntensityValue"))
+                                v->GetFloat(obj.imageSpace.aoIntensity);
+                        }
+                    }
+                }
+            }
+        } else if (type == "WTHS") {
+            const uint8_t *bPtr = sub.refl != nullptr ? sub.refl : sub.rdif;
+            const size_t bSz = sub.refl != nullptr ? sub.reflSize : sub.rdifSize;
+            if (bPtr != nullptr && bSz >= 24) {
+                BethValue root;
+                if (ParseBethReflection(bPtr, bSz, root)) {
+                    auto &ws = obj.weatherSettings;
+                    ws.present = true;
+                    ws.isDiff = (sub.refl == nullptr);
+                    ws.parentFormId = sub.rfdp;
+                    if (const BethValue *v = root.Find("pImageSpace"))
+                        v->GetUint32(ws.imageSpaceFormId);
+                    if (const BethValue *v = root.Find("pImageSpaceNight"))
+                        v->GetUint32(ws.imageSpaceNightFormId);
+                    if (const BethValue *v = root.Find("pVolumeticLighting"))
+                        v->GetUint32(ws.volumetricLightingFormId);
+                    if (const BethValue *cols = root.Find("Colors")) {
+                        auto readColor = [&](const char *name, bool &has, float dst[3]) {
+                            const BethValue *cv = cols->Find(name);
+                            if (cv == nullptr) return;
+                            const BethValue *val = cv->Find("Value");
+                            if (val == nullptr) val = cv;
+                            float r = 0.0f, g = 0.0f, b = 0.0f;
+                            auto rf = val->Find("r");
+                            auto gf = val->Find("g");
+                            auto bf = val->Find("b");
+                            if (rf && gf && bf && rf->GetFloat(r) && gf->GetFloat(g) && bf->GetFloat(b)) {
+                                has = true;
+                                dst[0] = r; dst[1] = g; dst[2] = b;
+                            }
+                        };
+                        readColor("FogNear", ws.hasFogNear, ws.fogNearColor);
+                        readColor("FogFar", ws.hasFogFar, ws.fogFarColor);
+                        readColor("Sun", ws.hasSunColor, ws.sunColor);
+                        readColor("Sunlight", ws.hasSunlightColor, ws.sunlightColor);
+                        readColor("Moonlight", ws.hasMoonlightColor, ws.moonlightColor);
+                        readColor("EffectLighting", ws.hasEffectColor, ws.effectColor);
+                    }
+                }
+            }
+        } else if (type == "VOLI") {
+            const uint8_t *bPtr = sub.refl != nullptr ? sub.refl : sub.rdif;
+            const size_t bSz = sub.refl != nullptr ? sub.reflSize : sub.rdifSize;
+            if (bPtr != nullptr && bSz >= 24) {
+                BethValue root;
+                if (ParseBethReflection(bPtr, bSz, root)) {
+                    auto &vl = obj.volumetricLighting;
+                    vl.present = true;
+                    if (const BethValue *settings = root.Find("Settings")) {
+                        if (const BethValue *ext = settings->Find("Exterior")) {
+                            if (const BethValue *fd = ext->Find("FogDensity")) {
+                                if (const BethValue *v = fd->Find("MinFogDensity")) v->GetFloat(vl.minFogDensity);
+                                if (const BethValue *v = fd->Find("MaxFogDensity")) v->GetFloat(vl.maxFogDensity);
+                                if (const BethValue *v = fd->Find("DensityStartDistance")) v->GetFloat(vl.densityStartDist);
+                                if (const BethValue *v = fd->Find("DensityFullDistance")) v->GetFloat(vl.densityFullDist);
+                            }
+                            if (const BethValue *fm = ext->Find("FogMap")) {
+                                if (const BethValue *v = fm->Find("HeightAboveTerrain")) v->GetFloat(vl.heightAboveTerrain);
+                                if (const BethValue *v = fm->Find("HeightFalloffExponent")) v->GetFloat(vl.heightFalloff);
+                                if (const BethValue *v = fm->Find("Anisotropy")) v->GetFloat(vl.anisotropy);
+                                if (const BethValue *al = fm->Find("Albedo")) {
+                                    float r = 1.0f, g = 1.0f, b = 1.0f;
+                                    if (al->Find("r") && al->Find("r")->GetFloat(r) &&
+                                        al->Find("g") && al->Find("g")->GetFloat(g) &&
+                                        al->Find("b") && al->Find("b")->GetFloat(b)) {
+                                        vl.albedo[0] = r; vl.albedo[1] = g; vl.albedo[2] = b;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         } else if (type == "WATR") {
             obj.water.present = true;

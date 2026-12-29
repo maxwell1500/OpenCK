@@ -86,6 +86,12 @@ struct RenderMesh {
         float baseTint[3] = {1.0f, 1.0f, 1.0f};
         float baseTintWeight = 1.0f;
         uint8_t baseTintMode = 0; // 0 = none, 1 = Multiply, 2 = Lerp
+        unsigned int layer1Diffuse = 0; // unit 11
+        unsigned int layer1Normal = 0;  // unit 12
+        unsigned int layer1Rough = 0;   // unit 13
+        unsigned int blendMask = 0;     // unit 14
+        float layer1UvScaleOffset[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+        uint8_t layer1BlendMode = 0; // 0=none, 4=vcolA, 5=mask
         bool alphaTest = true;    // NIF cutouts use diffuse alpha; terrain/opaque meshes skip it
         float alphaCutoff = 0.33f;
         bool alphaBlend = false;  // terrain detail overlays blend with vertex alpha

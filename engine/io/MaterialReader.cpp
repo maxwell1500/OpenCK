@@ -771,6 +771,7 @@ namespace {
 enum class CdbClassKind : uint8_t {
     Other = 0,
     LayerID,
+    BlenderID,
     MaterialID,
     TextureSetID,
     UVStreamID,
@@ -779,6 +780,7 @@ enum class CdbClassKind : uint8_t {
     Color,
     OverrideColorType,
     Scale,
+    Offset,
     AlphaSettings,
     EffectSettings,
     DecalSettings,
@@ -799,6 +801,7 @@ struct CdbClassDef {
 CdbClassKind ClassifyCdbClass(const std::string &name)
 {
     if (name == "BSMaterial::LayerID") return CdbClassKind::LayerID;
+    if (name == "BSMaterial::BlenderID") return CdbClassKind::BlenderID;
     if (name == "BSMaterial::MaterialID") return CdbClassKind::MaterialID;
     if (name == "BSMaterial::TextureSetID") return CdbClassKind::TextureSetID;
     if (name == "BSMaterial::UVStreamID") return CdbClassKind::UVStreamID;
@@ -807,6 +810,7 @@ CdbClassKind ClassifyCdbClass(const std::string &name)
     if (name == "BSMaterial::Color") return CdbClassKind::Color;
     if (name == "BSMaterial::MaterialOverrideColorTypeComponent") return CdbClassKind::OverrideColorType;
     if (name == "BSMaterial::Scale") return CdbClassKind::Scale;
+    if (name == "BSMaterial::Offset") return CdbClassKind::Offset;
     if (name == "BSMaterial::AlphaSettingsComponent") return CdbClassKind::AlphaSettings;
     if (name == "BSMaterial::EffectSettingsComponent") return CdbClassKind::EffectSettings;
     if (name == "BSMaterial::DecalSettingsComponent") return CdbClassKind::DecalSettings;
@@ -1149,6 +1153,14 @@ bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
                                 return true;
                             }
                             break;
+                        case CdbClassKind::BlenderID:
+                            if (fidx == 0u) {
+                                uint32_t id = 0;
+                                if (!CdbReadIdWrapper(cur, end, ft, isDiff, classes, id)) return false;
+                                if (cidx < slot.blenderIds.size()) slot.blenderIds[cidx] = id;
+                                return true;
+                            }
+                            break;
                         case CdbClassKind::MaterialID:
                             if (fidx == 0u) {
                                 uint32_t id = 0;
@@ -1203,6 +1215,20 @@ bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
                                     slot.hasUvScale = true;
                                     slot.uvScaleU = uv[0];
                                     slot.uvScaleV = uv[1];
+                                }
+                                return true;
+                            }
+                            break;
+                        case CdbClassKind::Offset:
+                            if (fidx == 0u) {
+                                float uv[2] = {0.0f, 0.0f};
+                                uint32_t mask = 0;
+                                if (!CdbReadFloatVec(cur, end, ft, isDiff, classes, uv, 2, mask)) return false;
+                                if ((mask & 3u) == 3u && std::isfinite(uv[0]) && std::isfinite(uv[1]) &&
+                                    !slot.hasUvOffset) {
+                                    slot.hasUvOffset = true;
+                                    slot.uvOffsetU = uv[0];
+                                    slot.uvOffsetV = uv[1];
                                 }
                                 return true;
                             }
@@ -1365,6 +1391,7 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
 
     const uint32_t startOid = it->second.ownId != 0 ? it->second.ownId : it->second.parentId;
     std::array<uint32_t, 6> layerIds{};
+    std::array<uint32_t, 5> blenderIds{};
     int8_t hasOpacity = -1;
     bool hasAlphaThreshold = false;
     float alphaThreshold = 0.0f;
@@ -1380,6 +1407,10 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
         for (size_t li = 0; li < layerIds.size(); ++li) {
             if (layerIds[li] == 0 && n.layerIds[li] != 0)
                 layerIds[li] = n.layerIds[li];
+        }
+        for (size_t bi = 0; bi < blenderIds.size(); ++bi) {
+            if (blenderIds[bi] == 0 && n.blenderIds[bi] != 0)
+                blenderIds[bi] = n.blenderIds[bi];
         }
         if (hasOpacity < 0 && n.hasOpacity >= 0) hasOpacity = n.hasOpacity;
         if (!hasAlphaThreshold && n.hasAlphaThreshold) {
@@ -1479,6 +1510,75 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
             resolveLayer(layerIds[li]);
             if (!out.diffuseTexture.empty())
                 break;
+        }
+    } else if (layerIds[1] != 0 && blenderIds[0] != 0) {
+        // Resolve secondary overlay layer (LayerID[1] + BlenderID[0]) for multi-layer blending.
+        uint32_t mat1 = 0, uv1 = 0;
+        int8_t l1Oct = -1;
+        walkChain(layerIds[1], [&](const OidNode &n) {
+            if (mat1 == 0 && n.materialId != 0) mat1 = n.materialId;
+            if (uv1 == 0 && n.uvStreamId != 0) uv1 = n.uvStreamId;
+            if (l1Oct < 0 && n.overrideColorType >= 0) l1Oct = n.overrideColorType;
+        });
+        if (mat1 != 0) {
+            uint32_t ts1 = 0;
+            int8_t m1Oct = -1;
+            float r1 = 1.0f, g1 = 1.0f, b1 = 1.0f, w1 = 1.0f;
+            bool hasC1 = false;
+            walkChain(mat1, [&](const OidNode &n) {
+                if (ts1 == 0 && n.textureSetId != 0) ts1 = n.textureSetId;
+                if (m1Oct < 0 && n.overrideColorType >= 0) m1Oct = n.overrideColorType;
+                if (!hasC1 && n.hasColor) {
+                    hasC1 = true;
+                    r1 = n.colorR; g1 = n.colorG; b1 = n.colorB; w1 = n.colorW;
+                }
+            });
+            if (ts1 != 0) {
+                walkChain(ts1, [&](const OidNode &n) {
+                    if (out.layer1Diffuse.empty() && !n.colorDds.empty()) out.layer1Diffuse = n.colorDds;
+                    if (out.layer1Normal.empty() && !n.normalDds.empty()) out.layer1Normal = n.normalDds;
+                    if (out.layer1Roughness.empty() && !n.roughDds.empty()) out.layer1Roughness = n.roughDds;
+                });
+            }
+            if (hasC1) {
+                const int8_t eff = (m1Oct >= 0) ? m1Oct : ((l1Oct >= 0) ? l1Oct : rootOverrideColorType);
+                auto c01 = [](float v) { return std::max(0.0f, std::min(1.0f, v)); };
+                out.layer1HasTint = true;
+                if (eff == 1) {
+                    out.layer1TintIsLerp = true;
+                    out.layer1Tint[0] = c01(r1); out.layer1Tint[1] = c01(g1); out.layer1Tint[2] = c01(b1);
+                    out.layer1TintWeight = c01(w1);
+                } else {
+                    const float s = (w1 > 0.0f && w1 <= 1.0f) ? w1 : 1.0f;
+                    out.layer1TintIsLerp = false;
+                    out.layer1Tint[0] = c01(1.0f + (r1 - 1.0f) * s);
+                    out.layer1Tint[1] = c01(1.0f + (g1 - 1.0f) * s);
+                    out.layer1Tint[2] = c01(1.0f + (b1 - 1.0f) * s);
+                    out.layer1TintWeight = 1.0f;
+                }
+            }
+        }
+        if (uv1 != 0) {
+            walkChain(uv1, [&](const OidNode &n) {
+                if (n.hasUvScale) {
+                    out.layer1UvScale[0] = n.uvScaleU;
+                    out.layer1UvScale[1] = n.uvScaleV;
+                }
+                if (n.hasUvOffset) {
+                    out.layer1UvOffset[0] = n.uvOffsetU;
+                    out.layer1UvOffset[1] = n.uvOffsetV;
+                }
+            });
+        }
+        walkChain(blenderIds[0], [&](const OidNode &n) {
+            if (out.blendMaskTexture.empty() && !n.colorDds.empty())
+                out.blendMaskTexture = n.colorDds;
+            if (out.blendMaskTexture.empty() && !n.opacityDds.empty())
+                out.blendMaskTexture = n.opacityDds;
+        });
+        if (!out.layer1Diffuse.empty() && !out.blendMaskTexture.empty()) {
+            out.hasLayer1 = true;
+            out.layer1BlendMode = 5u; // mask-driven blend only; never stomp Layer0 with default vColor.a=1.0
         }
     }
 

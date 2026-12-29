@@ -2775,6 +2775,18 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                     std::memcpy(shape.baseTint, matInfo.baseTint, sizeof(shape.baseTint));
                     shape.baseTintWeight = matInfo.baseTintWeight;
                 }
+                if (matInfo.hasLayer1 && !matInfo.layer1Diffuse.empty()) {
+                    shape.hasLayer1 = true;
+                    shape.layer1Diffuse = matInfo.layer1Diffuse;
+                    shape.layer1Normal = matInfo.layer1Normal;
+                    shape.layer1Roughness = matInfo.layer1Roughness;
+                    shape.blendMaskTexture = matInfo.blendMaskTexture;
+                    shape.layer1UvScale[0] = matInfo.layer1UvScale[0];
+                    shape.layer1UvScale[1] = matInfo.layer1UvScale[1];
+                    shape.layer1UvOffset[0] = matInfo.layer1UvOffset[0];
+                    shape.layer1UvOffset[1] = matInfo.layer1UvOffset[1];
+                    shape.layer1BlendMode = matInfo.layer1BlendMode;
+                }
                 if (matInfo.hasUvScale && world.esm.format == EsmPlugin::Starfield && shape.skinIndex < 0) {
                     const uint32_t vStart = shape.firstVertex;
                     const uint32_t vEnd = std::min<uint32_t>(

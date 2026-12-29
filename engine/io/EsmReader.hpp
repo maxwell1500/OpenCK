@@ -534,6 +534,51 @@ struct EsmImageSpaceData {
     std::vector<float> cinematic; // CNAM
     float tintAmount = 0.0f;      // TNAM[0]
     uint32_t tintColor = 0;       // TNAM rgb
+    // Starfield BETH REFL/RDIF parsed fields
+    bool hasStarfieldSettings = false;
+    uint32_t parentFormId = 0;
+    float bloomScale = 0.22f;
+    float saturation = 1.0f;
+    float brightness = 1.0f;
+    float contrast = 1.0f;
+    bool hasTintColor = false;
+    float tintColorRgb[3] = {1.0f, 1.0f, 1.0f};
+    float tintBlendAmount = 0.0f;
+    float fogScale = 1.0f;
+    float aoIntensity = 1.0f;
+};
+
+struct EsmWeatherSettingsData {
+    bool present = false;
+    bool isDiff = false;
+    uint32_t parentFormId = 0;
+    uint32_t imageSpaceFormId = 0;
+    uint32_t imageSpaceNightFormId = 0;
+    uint32_t volumetricLightingFormId = 0;
+    bool hasFogNear = false;
+    float fogNearColor[3] = {0.6f, 0.65f, 0.72f};
+    bool hasFogFar = false;
+    float fogFarColor[3] = {0.6f, 0.65f, 0.72f};
+    bool hasSunColor = false;
+    float sunColor[3] = {1.0f, 0.96f, 0.90f};
+    bool hasSunlightColor = false;
+    float sunlightColor[3] = {1.0f, 0.96f, 0.90f};
+    bool hasMoonlightColor = false;
+    float moonlightColor[3] = {0.5f, 0.6f, 0.8f};
+    bool hasEffectColor = false;
+    float effectColor[3] = {1.0f, 1.0f, 1.0f};
+};
+
+struct EsmVolumetricLightingData {
+    bool present = false;
+    float minFogDensity = 0.0f;
+    float maxFogDensity = 0.0f;
+    float densityStartDist = 0.0f;
+    float densityFullDist = 0.0f;
+    float heightAboveTerrain = 0.0f;
+    float heightFalloff = 1.0f;
+    float albedo[3] = {1.0f, 1.0f, 1.0f};
+    float anisotropy = 0.0f;
 };
 
 struct EsmWaterData {
@@ -645,6 +690,8 @@ struct EsmObject {
     std::vector<uint32_t> skyrimItems; // OTFT INAM form ids
     EsmSkyrimColor skyrimColor;        // CLFM CNAM color
     EsmVmAd vmad;                      // TES5 VMAD scripts and fragments
+    EsmWeatherSettingsData weatherSettings;       // Starfield WTHS (BETH REFL/RDIF)
+    EsmVolumetricLightingData volumetricLighting; // Starfield VOLI (BETH REFL)
 };
 
 struct EsmBodyPart {
