@@ -203,7 +203,8 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
         return Fail(error, "custom NNIF container rejected: only real Gamebryo 20.0.0.x/20.2.0.7 and NetImmerse 4.0.0.2 NIF files are supported");
     if (size < 16)
         return Fail(error, "empty or truncated NIF file");
-    if (std::memcmp(data, "NetImmerse File Format", 22) == 0)
+    if (std::memcmp(data, "NetImmerse File Format", 22) == 0 &&
+        !(size >= 39 && std::memcmp(data, "NetImmerse File Format, Version 10.0.1.", 39) == 0))
         return Fail(error, "legacy NetImmerse NIF rejected: expected NetImmerse 4.0.0.2");
 
     size_t lineEnd = 0;
@@ -212,10 +213,20 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
     if (lineEnd >= size || lineEnd >= 256)
         return Fail(error, "missing Gamebryo version line");
     const std::string line(reinterpret_cast<const char *>(data), lineEnd);
-    const std::string linePrefix = "Gamebryo File Format, Version ";
-    if (line.rfind(linePrefix, 0) != 0)
+    const std::string gbPrefix = "Gamebryo File Format, Version ";
+    const std::string niPrefix = "NetImmerse File Format, Version ";
+    std::string versionText;
+    bool isNi1001 = false;
+    if (line.rfind(gbPrefix, 0) == 0) {
+        versionText = line.substr(gbPrefix.size());
+    } else if (line.rfind(niPrefix, 0) == 0) {
+        versionText = line.substr(niPrefix.size());
+        isNi1001 = (versionText == "10.0.1.0" || versionText == "10.0.1.2");
+        if (!isNi1001)
+            return Fail(error, "unsupported NetImmerse version line '" + line + "'");
+    } else {
         return Fail(error, "not a Gamebryo NIF (missing 'Gamebryo File Format' header)");
-    const std::string versionText = line.substr(linePrefix.size());
+    }
     uint32_t expectedVersion = 0;
     if (versionText == "20.2.0.7")
         expectedVersion = kNifVersion20207;
@@ -225,17 +236,27 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
         expectedVersion = kNifVersion20004;
     else if (versionText == "10.2.0.0")
         expectedVersion = kNifVersion10200;
+    else if (versionText == "10.0.1.0")
+        expectedVersion = 0x0A000100u;
+    else if (versionText == "10.0.1.2")
+        expectedVersion = 0x0A000102u;
     else
         return Fail(error, "unsupported Gamebryo version line '" + line +
-                               "' (expected 20.2.0.7, 20.0.0.5, 20.0.0.4 or 10.2.0.0)");
+                               "' (expected 20.2.0.7, 20.0.0.5, 20.0.0.4, 10.2.0.0 or 10.0.1.x)");
 
     Cursor c(data, size);
     c.pos = lineEnd + 1;
     h.version = c.U32();
     const uint8_t endian = (h.version >= kNifVersion20004) ? c.U8() : 1u;
-    h.userVersion = c.U32();
-    h.blockCount = c.U32();
-    h.bsVersion = c.U32();
+    if (isNi1001) {
+        h.userVersion = 10u;
+        h.blockCount = c.U32();
+        h.bsVersion = 1u;
+    } else {
+        h.userVersion = c.U32();
+        h.blockCount = c.U32();
+        h.bsVersion = c.U32();
+    }
     if (!c.ok)
         return Fail(error, "truncated NIF header");
     if (h.version != expectedVersion)
@@ -247,7 +268,7 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
 
     const bool legacy = h.version < kNifVersionBlockSizeTable;
     if (legacy) {
-        const bool bsOk = (h.version == kNifVersion10200)
+        const bool bsOk = (h.version <= kNifVersion10200)
                               ? (h.bsVersion >= 1u && h.bsVersion <= kNifBsVersionOblivion)
                               : (h.bsVersion == kNifBsVersionOblivion);
         if (!bsOk)
@@ -275,13 +296,15 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
         }
     }
 
-    // Export info: three length-prefixed NUL-terminated strings.
-    for (int i = 0; i < 3; ++i) {
-        const uint8_t len = c.U8();
-        if (!c.ok || len == 0)
-            return Fail(error, "malformed NIF export info");
-        if (!c.Skip(len))
-            return Fail(error, "truncated NIF export info");
+    // Export info: three length-prefixed NUL-terminated strings (absent in 10.0.1.x).
+    if (!isNi1001) {
+        for (int i = 0; i < 3; ++i) {
+            const uint8_t len = c.U8();
+            if (!c.ok || len == 0)
+                return Fail(error, "malformed NIF export info");
+            if (!c.Skip(len))
+                return Fail(error, "truncated NIF export info");
+        }
     }
     // Fallout 4 (bsVersion 130+) includes a fourth short string (maxFilePath / source path)
     // right before the block type count.
@@ -342,6 +365,8 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
         }
     }
 
+    if (isNi1001 && !c.Skip(4u))
+        return Fail(error, "truncated 10.0.1.x header unknown int");
     const uint32_t numGroups = c.U32();
     if (!c.ok)
         return Fail(error, "truncated NIF groups field");
@@ -2496,7 +2521,7 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
             return Fail(error, "truncated bhkCapsuleShape");
         return true;
     }
-    if (type == "bhkConvexTransformShape") {
+    if (type == "bhkConvexTransformShape" || type == "bhkTransformShape") {
         // shapeRef(4) + material(4) + radius(4) + unused(8) + transform(64) = 84B
         if (!c.Skip(84u))
             return Fail(error, "truncated bhkConvexTransformShape");
@@ -2781,6 +2806,12 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         // dimmer(4) + ambient(12) + diffuse(12) + specular(12) = 40B
         if (!c.Skip(40u))
             return Fail(error, "truncated " + type + " light fields");
+        return true;
+    }
+    if (type == "bhkConvexSweepShape") {
+        // shape(4) + unknown(4) + material(4) + radius(4) + unused(12) = 28B (binary-verified on HandScythe01.NIF)
+        if (!c.Skip(28u))
+            return Fail(error, "truncated bhkConvexSweepShape");
         return true;
     }
     if (type == "bhkMultiSphereShape") {
@@ -5301,7 +5332,7 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
     error.clear();
     if (data != nullptr && size >= 4 && std::memcmp(data, "NNIF", 4) == 0)
         return Fail(error, "custom NNIF container rejected: only real Gamebryo 20.2.0.7 and NetImmerse 4.0.0.2 NIF files are supported");
-    if (data != nullptr && size >= 22 && std::memcmp(data, "NetImmerse File Format", 22) == 0)
+    if (data != nullptr && size >= 34 && std::memcmp(data, "NetImmerse File Format, Version 4.", 34) == 0)
         return ParseNetImmerse4(data, size, out, error);
     Header h;
     if (!ParseHeader(data, size, h, error))
