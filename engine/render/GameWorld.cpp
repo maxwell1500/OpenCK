@@ -330,6 +330,8 @@ bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, Ga
     const std::string key = LowerAscii(modelRel);
     auto it = cache.find(key);
     if (it != cache.end()) {
+        if (it->second == std::numeric_limits<size_t>::max())
+            return Fail(error, "cached missing/invalid model '" + modelRel + "'");
         outIndex = it->second;
         return true;
     }
@@ -586,6 +588,7 @@ bool LoadBsaArchives(GameWorld &world, double *outBa2Ms = nullptr, double *outCd
                 world.ba2Archives.push_back(std::move(loaded[i]));
         }
     }
+    const auto tBa2LoadDone = std::chrono::steady_clock::now();
     {
         size_t totalBsaEntries = 0;
         for (const BsaReader &a : world.bsaArchives)
@@ -598,15 +601,22 @@ bool LoadBsaArchives(GameWorld &world, double *outBa2Ms = nullptr, double *outCd
         size_t totalBa2Entries = 0;
         for (const Ba2Reader &a : world.ba2Archives)
             totalBa2Entries += a.EntryCount();
-        world.ba2Index.reserve(totalBa2Entries);
+        world.ba2Index.reserve(totalBa2Entries + totalBa2Entries / 4u + 8u);
         for (size_t i = 0; i < world.ba2Archives.size(); ++i) {
             for (const Ba2Reader::Entry &e : world.ba2Archives[i].Entries())
-                world.ba2Index.emplace(LowerAscii(e.normalized), static_cast<uint32_t>(i));
+                world.ba2Index.emplace(e.normalized, static_cast<uint32_t>(i));
         }
     }
     const auto tBa2Done = std::chrono::steady_clock::now();
-    if (outBa2Ms != nullptr)
+    if (outBa2Ms != nullptr) {
         *outBa2Ms = std::chrono::duration<double, std::milli>(tBa2Done - tStart).count();
+        if (!world.ba2Archives.empty()) {
+            std::fprintf(stderr, "openck_engine: ba2_detail: load=%.0fms index=%.0fms archives=%zu entries=%zu\n",
+                         std::chrono::duration<double, std::milli>(tBa2LoadDone - tStart).count(),
+                         std::chrono::duration<double, std::milli>(tBa2Done - tBa2LoadDone).count(),
+                         world.ba2Archives.size(), world.ba2Index.size());
+        }
+    }
     const auto tCdbStart = tBa2Done;
     if (!world.starfieldCdb.Loaded()) {
         std::vector<uint8_t> cdbBytes;
@@ -2002,6 +2012,7 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
             std::string modelError;
             if (!LoadCachedModel(base->modelPath, world.manifest.dataDirPath, world, modelCache, modelIndex,
                                  modelError)) {
+                modelCache[LowerAscii(base->modelPath)] = std::numeric_limits<size_t>::max();
                 RecordModelError(world, modelError);
                 if (world.directPlugin) {
                     ++info.skippedRefCount;
@@ -2706,7 +2717,7 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                         if (matInfo.opacityTexture.empty()) matInfo.opacityTexture = fileMat.opacityTexture;
                     }
                 }
-                if (world.starfieldCdb.Loaded()) {
+                if (!isStarfieldMat && world.starfieldCdb.Loaded()) {
                     MaterialInfo cdbInfo;
                     if (world.starfieldCdb.Resolve(shape.materialPath, cdbInfo)) {
                         if (matInfo.diffuseTexture.empty()) matInfo.diffuseTexture = cdbInfo.diffuseTexture;

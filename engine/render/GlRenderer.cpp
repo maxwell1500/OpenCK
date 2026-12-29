@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -2770,17 +2772,24 @@ void GlRenderer::PrefetchTextures(const std::vector<std::string> &texturePaths, 
     };
 
     const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
-    constexpr size_t kBatchSize = 64;
-    for (size_t batchStart = 0; batchStart < unique.size(); batchStart += kBatchSize) {
-        if (mImpl->textureBytesTotal >= mImpl->textureBudgetBytes)
-            break;
-        const size_t batchEnd = std::min(unique.size(), batchStart + kBatchSize);
-        const size_t count = batchEnd - batchStart;
-        std::vector<PrefetchedTex> results(count);
-        const size_t workers = std::min<size_t>({size_t(8), hw, count});
-        auto work = [&](size_t localIdx) {
-            PrefetchedTex &res = results[localIdx];
-            const std::string &texPath = unique[batchStart + localIdx].first;
+    const size_t workers = std::min<size_t>({size_t(8), hw, unique.size()});
+    std::atomic<size_t> next{0};
+    std::atomic<bool> stopWorkers{false};
+    std::mutex readyMutex;
+    std::condition_variable readyCv;
+    std::vector<std::pair<size_t, PrefetchedTex>> readyQueue;
+    readyQueue.reserve(workers * 4);
+    size_t workersDone = 0;
+
+    auto workerFn = [&]() {
+        for (;;) {
+            if (stopWorkers.load(std::memory_order_relaxed))
+                break;
+            const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= unique.size())
+                break;
+            PrefetchedTex res;
+            const std::string &texPath = unique[idx].first;
             auto tryDecode = [&](const std::vector<uint8_t> &bytes, const std::string &label, std::string &errOut) -> bool {
                 std::string parseError;
                 if (ParseCompressedDds(bytes.data(), bytes.size(), res.compressed, parseError) &&
@@ -2802,32 +2811,44 @@ void GlRenderer::PrefetchTextures(const std::vector<std::string> &texturePaths, 
                                                          res.bytes, res.label, res.error, tryDecode);
             if (res.isRgba)
                 std::vector<uint8_t>().swap(res.bytes);
-        };
-        if (workers <= 1) {
-            for (size_t i = 0; i < count; ++i)
-                work(i);
-        } else {
-            std::atomic<size_t> next{0};
-            std::vector<std::thread> threads;
-            threads.reserve(workers);
-            for (size_t t = 0; t < workers; ++t) {
-                threads.emplace_back([&]() {
-                    for (;;) {
-                        const size_t i = next.fetch_add(1, std::memory_order_relaxed);
-                        if (i >= count)
-                            break;
-                        work(i);
-                    }
-                });
+            {
+                std::lock_guard<std::mutex> lock(readyMutex);
+                readyQueue.emplace_back(idx, std::move(res));
             }
-            for (std::thread &th : threads)
-                th.join();
+            readyCv.notify_one();
         }
-        // Main GL thread uploads decoded textures into the cache without evicting unpinned entries.
-        for (size_t i = 0; i < count; ++i) {
-            PrefetchedTex &res = results[i];
-            const std::string &texPath = unique[batchStart + i].first;
-            const std::string &key = unique[batchStart + i].second;
+        {
+            std::lock_guard<std::mutex> lock(readyMutex);
+            ++workersDone;
+        }
+        readyCv.notify_one();
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (size_t t = 0; t < workers; ++t)
+        threads.emplace_back(workerFn);
+
+    // Main GL thread continuously drains decoded textures and overlaps uploads with worker I/O.
+    std::vector<std::pair<size_t, PrefetchedTex>> localBatch;
+    localBatch.reserve(64);
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(readyMutex);
+            readyCv.wait(lock, [&]() { return !readyQueue.empty() || workersDone == workers; });
+            if (readyQueue.empty() && workersDone == workers)
+                break;
+            localBatch.swap(readyQueue);
+        }
+        for (auto &item : localBatch) {
+            if (mImpl->textureBytesTotal >= mImpl->textureBudgetBytes) {
+                stopWorkers.store(true, std::memory_order_relaxed);
+                break;
+            }
+            const size_t idx = item.first;
+            PrefetchedTex &res = item.second;
+            const std::string &texPath = unique[idx].first;
+            const std::string &key = unique[idx].second;
             if (mImpl->textureCache.find(key) != mImpl->textureCache.end())
                 continue;
             unsigned int tex = 0;
@@ -2860,7 +2881,13 @@ void GlRenderer::PrefetchTextures(const std::vector<std::string> &texturePaths, 
             }
             mImpl->textureLastUse[key] = ++mImpl->textureClock;
         }
+        localBatch.clear();
+        if (stopWorkers.load(std::memory_order_relaxed))
+            break;
     }
+    stopWorkers.store(true, std::memory_order_relaxed);
+    for (std::thread &th : threads)
+        th.join();
 }
 void GlRenderer::SetViewDistanceMeters(float meters)
 {

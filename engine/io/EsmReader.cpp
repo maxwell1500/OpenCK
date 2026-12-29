@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <zlib.h>
@@ -1510,10 +1513,47 @@ bool IsTes4RefType(const std::string &type)
     return type == "REFR" || type == "ACHR" || type == "ACRE";
 }
 
+uint32_t FourCc(const char *s)
+{
+    return uint32_t(uint8_t(s[0])) | (uint32_t(uint8_t(s[1])) << 8) |
+           (uint32_t(uint8_t(s[2])) << 16) | (uint32_t(uint8_t(s[3])) << 24);
+}
+
+bool IsKnownTes4Sig(uint32_t sig)
+{
+    static const std::unordered_set<uint32_t> kKnown = []() {
+        static const char *const tags[] = {
+            // Core / non-object
+            "CELL", "WRLD", "LTEX", "TXST", "DIAL", "INFO", "SCEN", "PGRD",
+            "REFR", "ACHR", "ACRE",
+            // Supported object types
+            "STAT", "NPC_", "DOOR", "CONT", "WEAP", "ARMO", "ALCH", "AMMO", "MISC", "BOOK",
+            "INGR", "LIGH", "ACTI", "CLOT", "APPA", "LOCK", "PROB", "REPA", "CREA", "RACE",
+            "CLAS", "SKIL", "FACT", "SPEL", "ENCH", "MGEF", "REGN", "BSGN", "GLOB", "GMST",
+            "LEVI", "LEVC", "SNDG", "SOUN",
+            // Extra TES4/TES5/FO4/SF object types
+            "ACHI", "ACBS", "ARTO", "ASPC", "ASTP", "AWPM", "CUIS", "ESHP", "EXPB", "FLTS",
+            "HAZD", "IDLM", "KEYM", "LVLN", "LVLQ", "LVLI", "MACT", "MSWP", "PAPF", "RFCT",
+            "TACT", "NAVI", "CLMT", "RGDL", "DOBJ", "EQUP", "MSTT", "FURN", "FLOR", "TREE",
+            "SLGM", "SCRL", "PROJ", "ARMA", "HDPT", "OTFT", "PACK", "QUST", "CLFM", "WTHR",
+            "WTHS", "IMGS", "IMAD", "WATR", "LGTM", "GRAS", "SNDR", "SNCT", "MUSC", "MUST",
+            "FLST", "KYWD", "SHOU", "PERK", "DLBR", "DLVW", "MESG", "VOLI", "LENS", "GDRY",
+            "FOGV", "ATMO", "BIOM", "PNDT", "STDT", "SUNP", "PDCL", "MATO",
+        };
+        std::unordered_set<uint32_t> s;
+        s.reserve(sizeof(tags) / sizeof(tags[0]) * 2u);
+        for (const char *t : tags)
+            s.insert(FourCc(t));
+        return s;
+    }();
+    return kKnown.find(sig) != kKnown.end();
+}
+
 bool IsKnownTes4Record(const std::string &type)
 {
-    return type == "CELL" || type == "WRLD" || type == "LTEX" || type == "TXST" || type == "DIAL" ||
-           type == "INFO" || type == "SCEN" || type == "PGRD" || IsTes4RefType(type) || IsTes4ObjectType(type);
+    if (type.size() != 4)
+        return false;
+    return IsKnownTes4Sig(FourCc(type.data()));
 }
 
 void ParseTes5AlternateTextures(const uint8_t *body, size_t size, std::vector<EsmSkyrimAltTexture> &out)
@@ -3180,21 +3220,92 @@ struct Parser {
 };
 
 class DiskParser {
+    static constexpr size_t kBufSize = 16u * 1024u * 1024u;
     std::ifstream file;
+    uint64_t fileSize = 0;
+    std::vector<uint8_t> buf;
+    uint64_t bufStart = 0;
+    size_t bufLen = 0;
+    std::vector<uint8_t> payloadScratch;
+    std::unordered_set<uint32_t> seenUnknownSigs;
+    std::string reusableType = "    ";
+    double refParseMs = 0.0;
+    double otherParseMs = 0.0;
+    double readMs = 0.0;
+    size_t refCount = 0;
+    size_t otherCount = 0;
     EsmPlugin &out;
     bool localized = false;
     size_t recordHeaderSize = kTes4RecordHeaderSize;
     bool header20 = false;
 
-    bool ReadAt(uint64_t offset, size_t size, std::vector<uint8_t> &bytes, std::string &error)
+    bool RefillAt(uint64_t offset, size_t minBytes, std::string &error)
     {
+        if (offset >= fileSize)
+            return Fail(error, "ESM read past EOF");
+        const uint64_t avail = fileSize - offset;
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(std::max<size_t>(kBufSize, minBytes), avail));
+        if (buf.size() < want)
+            buf.resize(want);
+        file.clear();
         file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
         if (!file)
             return Fail(error, "ESM seek failed");
-        bytes.resize(size);
-        if (size > 0 && !file.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(size)))
-            return Fail(error, "ESM read failed");
+        const auto tR0 = std::chrono::steady_clock::now();
+        if (!file.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(want))) {
+            const std::streamsize got = file.gcount();
+            readMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tR0).count();
+            if (got < static_cast<std::streamsize>(minBytes))
+                return Fail(error, "ESM read failed");
+            bufStart = offset;
+            bufLen = static_cast<size_t>(got);
+            return true;
+        }
+        readMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tR0).count();
+        bufStart = offset;
+        bufLen = want;
         return true;
+    }
+
+    // Returns a pointer valid until the next ReadSpan/ReadExact call. Zero-copy when inside buf.
+    bool ReadSpan(uint64_t offset, size_t size, const uint8_t *&ptr, std::string &error)
+    {
+        if (size == 0) {
+            ptr = nullptr;
+            return true;
+        }
+        if (offset >= bufStart && offset + size <= bufStart + bufLen) {
+            ptr = buf.data() + (offset - bufStart);
+            return true;
+        }
+        if (size <= kBufSize) {
+            if (!RefillAt(offset, size, error))
+                return false;
+            ptr = buf.data();
+            return true;
+        }
+        payloadScratch.resize(size);
+        file.clear();
+        file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+        if (!file || !file.read(reinterpret_cast<char *>(payloadScratch.data()), static_cast<std::streamsize>(size)))
+            return Fail(error, "ESM read failed");
+        ptr = payloadScratch.data();
+        return true;
+    }
+
+    bool ReadHeader(uint64_t offset, uint8_t outHdr[24], std::string &error)
+    {
+        const uint8_t *p = nullptr;
+        if (!ReadSpan(offset, recordHeaderSize, p, error))
+            return false;
+        std::memcpy(outHdr, p, recordHeaderSize);
+        return true;
+    }
+
+    static constexpr uint32_t Tag(char a, char b, char c, char d)
+    {
+        return uint32_t(uint8_t(a)) | (uint32_t(uint8_t(b)) << 8) |
+               (uint32_t(uint8_t(c)) << 16) | (uint32_t(uint8_t(d)) << 24);
     }
 
     bool WalkRange(uint64_t start, uint64_t end, const Tes4Context &context, int depth, std::string &error)
@@ -3205,18 +3316,18 @@ class DiskParser {
             return Fail(error, "ESM container is out of range");
         uint64_t pos = start;
         Tes4Context current = context;
+        uint8_t header[24]{};
         while (pos <= end && end - pos >= recordHeaderSize) {
-            std::vector<uint8_t> header;
-            if (!ReadAt(pos, recordHeaderSize, header, error))
+            if (!ReadHeader(pos, header, error))
                 return false;
-            const std::string type(reinterpret_cast<const char *>(header.data()), 4);
-            const uint32_t dataSize = LeU32(header.data() + 4);
-            if (type == "GRUP") {
+            const uint32_t sig = LeU32(header);
+            const uint32_t dataSize = LeU32(header + 4);
+            if (sig == Tag('G', 'R', 'U', 'P')) {
                 if (dataSize < recordHeaderSize || uint64_t(dataSize) > end - pos)
                     return Fail(error, "GRUP extends past its container");
-                const int32_t groupType = static_cast<int32_t>(LeU32(header.data() + 12));
+                const int32_t groupType = static_cast<int32_t>(LeU32(header + 12));
                 Tes4Context next = current;
-                EnterTes4Group(groupType, header.data(), next);
+                EnterTes4Group(groupType, header, next);
                 if (!WalkRange(pos + recordHeaderSize, pos + dataSize, next, depth + 1, error))
                     return false;
                 pos += dataSize;
@@ -3225,8 +3336,8 @@ class DiskParser {
             const uint64_t payloadOffset = pos + recordHeaderSize;
             if (uint64_t(dataSize) > end - payloadOffset)
                 return Fail(error, "record extends past its container");
-            const uint32_t flags = LeU32(header.data() + 8);
-            if (type == "LAND") {
+            const uint32_t flags = LeU32(header + 8);
+            if (sig == Tag('L', 'A', 'N', 'D')) {
                 if ((flags & 0x00000020u) != 0u || (flags & 0x00001000u) != 0u) {
                     pos += recordHeaderSize + dataSize;
                     continue;
@@ -3241,10 +3352,10 @@ class DiskParser {
                         uint32_t effectiveFlags = flags;
                         if (header20 && (effectiveFlags & kRecordFlagCompressed) != 0) {
                             if (dataSize >= 6) {
-                                std::vector<uint8_t> peek;
-                                if (!ReadAt(payloadOffset, 6, peek, error))
+                                const uint8_t *peek = nullptr;
+                                if (!ReadSpan(payloadOffset, 6, peek, error))
                                     return false;
-                                if (!LooksLikeCompressedPayload(peek.data(), peek.size()))
+                                if (!LooksLikeCompressedPayload(peek, 6))
                                     effectiveFlags &= ~kRecordFlagCompressed;
                             } else {
                                 effectiveFlags &= ~kRecordFlagCompressed;
@@ -3264,8 +3375,8 @@ class DiskParser {
                 pos = payloadOffset + dataSize;
                 continue;
             }
-            if (type == "NAVM" && out.format == EsmPlugin::Starfield) {
-                const uint32_t formId = LeU32(header.data() + 12);
+            if (sig == Tag('N', 'A', 'V', 'M') && out.format == EsmPlugin::Starfield) {
+                const uint32_t formId = LeU32(header + 12);
                 const uint32_t cellFormId = current.activeCell ? current.activeCell : current.parentCell;
                 if (cellFormId != 0) {
                     EsmNavMeshRef ref;
@@ -3280,8 +3391,8 @@ class DiskParser {
                 pos = payloadOffset + dataSize;
                 continue;
             }
-            if (type == "SCEN" && out.format == EsmPlugin::Starfield) {
-                const uint32_t formId = LeU32(header.data() + 12);
+            if (sig == Tag('S', 'C', 'E', 'N') && out.format == EsmPlugin::Starfield) {
+                const uint32_t formId = LeU32(header + 12);
                 if (formId != 0) {
                     EsmSceneRef ref;
                     ref.formId = formId;
@@ -3294,28 +3405,39 @@ class DiskParser {
                 pos = payloadOffset + dataSize;
                 continue;
             }
-            if (!IsKnownTes4Record(type)) {
+            if (!IsKnownTes4Sig(sig)) {
                 ++out.unknownRecordCount;
-                out.unknownRecordTypes.insert(type);
+                if (seenUnknownSigs.insert(sig).second)
+                    out.unknownRecordTypes.insert(std::string(reinterpret_cast<const char *>(header), 4));
                 pos = payloadOffset + dataSize;
                 continue;
             }
+            std::memcpy(reusableType.data(), header, 4);
             if (dataSize > kMaxKnownRecordBytes)
-                return Fail(error, type + ": record payload is too large");
-            std::vector<uint8_t> payload;
-            if (!ReadAt(payloadOffset, dataSize, payload, error))
+                return Fail(error, reusableType + ": record payload is too large");
+            const uint8_t *payloadPtr = nullptr;
+            if (!ReadSpan(payloadOffset, dataSize, payloadPtr, error))
                 return false;
-            const uint32_t formId = LeU32(header.data() + 12);
+            const uint32_t formId = LeU32(header + 12);
             Parser parser{nullptr, 0, out, localized};
             parser.recordHeaderSize = recordHeaderSize;
             parser.header20 = header20;
-            if (!parser.ParseRecord(payload.data(), payload.size(), type, flags, formId, current, error))
+            const auto tP0 = std::chrono::steady_clock::now();
+            if (!parser.ParseRecord(payloadPtr, dataSize, reusableType, flags, formId, current, error))
                 return false;
-            if (type == "DIAL") {
+            const double pMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tP0).count();
+            if (sig == Tag('R', 'E', 'F', 'R') || sig == Tag('A', 'C', 'H', 'R') || sig == Tag('A', 'C', 'R', 'E')) {
+                refParseMs += pMs;
+                ++refCount;
+            } else {
+                otherParseMs += pMs;
+                ++otherCount;
+            }
+            if (sig == Tag('D', 'I', 'A', 'L')) {
                 const auto dialogueIt = out.dialogueFormIndex.find(formId);
                 if (dialogueIt != out.dialogueFormIndex.end())
                     current.activeDialogue = dialogueIt->second;
-            } else if (type == "CELL") {
+            } else if (sig == Tag('C', 'E', 'L', 'L')) {
                 current.activeCell = formId;
                 const auto cellIt = out.cellIndex.find(formId);
                 if (cellIt != out.cellIndex.end() && cellIt->second < out.cells.size()) {
@@ -3338,13 +3460,28 @@ public:
           header20(recordHeader == kTes4OblivionRecordHeaderSize)
     {
         file = std::ifstream(std::filesystem::u8path(path), std::ios::binary);
+        if (file) {
+            file.seekg(0, std::ios::end);
+            const std::streamoff len = file.tellg();
+            if (len > 0)
+                fileSize = static_cast<uint64_t>(len);
+            file.seekg(0, std::ios::beg);
+            buf.reserve(std::min<size_t>(kBufSize, static_cast<size_t>(fileSize > 0 ? fileSize : 1)));
+        }
     }
 
     bool Run(uint64_t start, uint64_t end, std::string &error)
     {
         if (!file)
             return Fail(error, "cannot open ESM for streaming");
-        return WalkRange(start, end, Tes4Context{}, 0, error);
+        if (end > fileSize)
+            fileSize = end;
+        const bool ok = WalkRange(start, end, Tes4Context{}, 0, error);
+        if (ok && out.format == EsmPlugin::Starfield) {
+            std::fprintf(stderr, "openck_engine: esm_walk_detail: read=%.0fms refr=%.0fms(%zu) other=%.0fms(%zu)\n",
+                         readMs, refParseMs, refCount, otherParseMs, otherCount);
+        }
+        return ok;
     }
 };
 
@@ -3408,6 +3545,7 @@ bool LoadPluginFile(const std::string &path, EsmPlugin &out, std::string &error,
     out.localized = (LeU32(header.data() + 8) & 0x80u) != 0;
     if (out.localized)
         EsmReader::LoadStringsForPlugin(path, "en", out.stringsTable);
+    const auto tWalkStart = std::chrono::steady_clock::now();
     {
         DiskParser parser(path, out, out.localized, headerSize);
         if (!parser.Run(firstGroup, static_cast<uint64_t>(length), error)) {
@@ -3415,12 +3553,23 @@ bool LoadPluginFile(const std::string &path, EsmPlugin &out, std::string &error,
             return false;
         }
     }
+    const auto tWalkDone = std::chrono::steady_clock::now();
     if (requireCells && out.cells.empty()) {
         error = path + ": ESM contains no CELL records";
         return false;
     }
     FinalizeTes4LandTexturePaths(out);
+    const auto tLandDone = std::chrono::steady_clock::now();
     FinalizeTes4ReferenceIndex(out);
+    const auto tRefsDone = std::chrono::steady_clock::now();
+    if (out.format == EsmPlugin::Starfield) {
+        const auto ms = [](auto a, auto b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        std::fprintf(stderr, "openck_engine: esm_timing: walk=%.0fms land=%.0fms refs=%.0fms objs=%zu cells=%zu\n",
+                     ms(tWalkStart, tWalkDone), ms(tWalkDone, tLandDone), ms(tLandDone, tRefsDone),
+                     out.objects.size(), out.cells.size());
+    }
     out.sourcePath = path;
     return true;
 }

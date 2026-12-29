@@ -13,6 +13,13 @@
 #include <lz4.h>
 #include <zlib.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace openck {
 namespace {
 
@@ -223,6 +230,33 @@ bool InflateLz4(const uint8_t *body, size_t bodySize, uint32_t expected, std::ve
     return true;
 }
 
+bool DecompressBa2PayloadInto(const uint8_t *body, size_t bodySize, uint8_t *dst, uint32_t expected,
+                              bool useLz4, std::string &error)
+{
+    if (expected > kMaxUncompressedBytes)
+        return Fail(error, "BA2 uncompressed size is implausible");
+    if (expected == 0)
+        return true;
+    if (useLz4) {
+        if (bodySize > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+            expected > static_cast<uint32_t>(std::numeric_limits<int>::max()))
+            return Fail(error, "BA2 LZ4 block exceeds codec size limit");
+        const int decoded = LZ4_decompress_safe(reinterpret_cast<const char *>(body),
+                                                reinterpret_cast<char *>(dst),
+                                                static_cast<int>(bodySize),
+                                                static_cast<int>(expected));
+        if (decoded < 0 || static_cast<uint32_t>(decoded) != expected)
+            return Fail(error, "invalid LZ4 BA2 block");
+        return true;
+    }
+    uLongf destination = expected;
+    const int rc = uncompress(reinterpret_cast<Bytef *>(dst), &destination,
+                              reinterpret_cast<const Bytef *>(body), static_cast<uLong>(bodySize));
+    if (rc != Z_OK || destination != expected)
+        return Fail(error, "invalid zlib BA2 stream");
+    return true;
+}
+
 bool DecompressBa2Payload(const uint8_t *body, size_t bodySize, uint32_t expected, bool useLz4,
                           std::vector<uint8_t> &out, std::string &error)
 {
@@ -423,13 +457,28 @@ void Ba2Reader::SetEntries(std::vector<Entry> entries)
     mNames.clear();
     mLookup.clear();
     mNames.reserve(mEntries.size());
-    mLookup.reserve(mEntries.size());
+    mLookup.reserve(mEntries.size() + mEntries.size() / 4u + 8u);
     for (size_t i = 0; i < mEntries.size(); ++i) {
         mNames.push_back(mEntries[i].name);
-        const std::string key = LookupKey(mEntries[i].normalized);
-        if (mLookup.find(key) == mLookup.end())
-            mLookup.emplace(key, i);
+        std::string &norm = mEntries[i].normalized;
+        for (char &ch : norm) {
+            if (ch == '\\')
+                ch = '/';
+            else
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (mLookup.find(norm) == mLookup.end())
+            mLookup.emplace(norm, i);
     }
+}
+
+Ba2Reader::OsHandle::~OsHandle()
+{
+#ifdef _WIN32
+    if (handle != nullptr && handle != INVALID_HANDLE_VALUE)
+        CloseHandle(static_cast<HANDLE>(handle));
+#endif
+    handle = nullptr;
 }
 
 void Ba2Reader::Clear()
@@ -439,6 +488,7 @@ void Ba2Reader::Clear()
     if (mFile.is_open())
         mFile.close();
     mFileMutex.reset();
+    mOsHandle.reset();
     mFileSize = 0;
     mFileBacked = false;
     mEntries.clear();
@@ -477,6 +527,18 @@ bool Ba2Reader::LoadFile(const std::string &path, std::string *error)
     mPath = path;
     mFile = std::move(source.file);
     mFileMutex = std::make_unique<std::mutex>();
+#ifdef _WIN32
+    {
+        const std::wstring wpath = std::filesystem::u8path(path).wstring();
+        HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            mOsHandle = std::make_unique<OsHandle>();
+            mOsHandle->handle = h;
+            mFile.close(); // lock-free positional ReadFile replaces shared ifstream
+        }
+    }
+#endif
     mFileSize = source.size;
     mFileBacked = true;
     mVersion = version;
@@ -535,15 +597,48 @@ bool Ba2Reader::Extract(const std::string &relativePath, std::vector<uint8_t> &o
     const auto it = mLookup.find(LookupKey(relativePath));
     if (it == mLookup.end())
         return Fail(err, "BA2 entry not found: '" + relativePath + "'");
-    const Entry &entry = mEntries[it->second];
+    return ExtractByIndex(it->second, out, error, maxTextureDim);
+}
 
-    auto readStored = [&](uint64_t offset, uint64_t size, std::vector<uint8_t> &dst) -> bool {
+bool Ba2Reader::ExtractByIndex(size_t entryIndex, std::vector<uint8_t> &out, std::string *error,
+                               uint32_t maxTextureDim) const
+{
+    out.clear();
+    if (error != nullptr)
+        error->clear();
+    std::string localError;
+    std::string &err = error != nullptr ? *error : localError;
+    if (!mLoaded || entryIndex >= mEntries.size())
+        return Fail(err, "BA2 entry index out of range");
+    const Entry &entry = mEntries[entryIndex];
+
+    auto readStoredInto = [&](uint64_t offset, uint64_t size, uint8_t *dst) -> bool {
         if (offset > mFileSize || size > mFileSize - offset)
             return Fail(err, "BA2 entry payload is out of range");
-        dst.resize(static_cast<size_t>(size));
         if (size == 0)
             return true;
         if (mFileBacked) {
+#ifdef _WIN32
+            if (mOsHandle && mOsHandle->handle != nullptr && mOsHandle->handle != INVALID_HANDLE_VALUE) {
+                HANDLE h = static_cast<HANDLE>(mOsHandle->handle);
+                uint64_t curOff = offset;
+                uint64_t remaining = size;
+                uint8_t *curDst = dst;
+                while (remaining > 0) {
+                    const DWORD want = static_cast<DWORD>(std::min<uint64_t>(remaining, 0x40000000ull));
+                    OVERLAPPED ov{};
+                    ov.Offset = static_cast<DWORD>(curOff & 0xffffffffull);
+                    ov.OffsetHigh = static_cast<DWORD>((curOff >> 32) & 0xffffffffull);
+                    DWORD got = 0;
+                    if (!ReadFile(h, curDst, want, &got, &ov) || got == 0)
+                        return Fail(err, "failed to read BA2 entry data");
+                    curOff += got;
+                    curDst += got;
+                    remaining -= got;
+                }
+                return true;
+            }
+#endif
             std::unique_lock<std::mutex> lock;
             if (mFileMutex)
                 lock = std::unique_lock<std::mutex>(*mFileMutex);
@@ -554,14 +649,21 @@ bool Ba2Reader::Extract(const std::string &relativePath, std::vector<uint8_t> &o
             }
             mFile.clear();
             mFile.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-            if (!mFile || !mFile.read(reinterpret_cast<char *>(dst.data()), static_cast<std::streamsize>(size)))
+            if (!mFile || !mFile.read(reinterpret_cast<char *>(dst), static_cast<std::streamsize>(size)))
                 return Fail(err, "failed to read BA2 entry data");
             return true;
         }
         if (offset + size > mData.size())
             return Fail(err, "BA2 entry payload is out of range");
-        std::memcpy(dst.data(), mData.data() + offset, static_cast<size_t>(size));
+        std::memcpy(dst, mData.data() + offset, static_cast<size_t>(size));
         return true;
+    };
+
+    auto readStored = [&](uint64_t offset, uint64_t size, std::vector<uint8_t> &dst) -> bool {
+        if (offset > mFileSize || size > mFileSize - offset)
+            return Fail(err, "BA2 entry payload is out of range");
+        dst.resize(static_cast<size_t>(size));
+        return readStoredInto(offset, size, dst.data());
     };
 
     if (!entry.texture) {
@@ -624,23 +726,23 @@ bool Ba2Reader::Extract(const std::string &relativePath, std::vector<uint8_t> &o
         totalPayload += chunk.unpackedSize;
     }
     out = BuildDdsHeader(outW, outH, outMips, entry.dxgiFormat, cubemap);
-    out.reserve(kDdsHeaderBytes + static_cast<size_t>(totalPayload));
+    out.resize(kDdsHeaderBytes + static_cast<size_t>(totalPayload));
+    size_t writeOff = kDdsHeaderBytes;
+    std::vector<uint8_t> raw;
     for (size_t c = firstChunk; c < entry.chunks.size(); ++c) {
         const Chunk &chunk = entry.chunks[c];
         const uint64_t stored = chunk.packedSize != 0 ? chunk.packedSize : chunk.unpackedSize;
-        std::vector<uint8_t> raw;
-        if (!readStored(chunk.offset, stored, raw))
-            return false;
         if (chunk.packedSize == 0) {
-            if (raw.size() != chunk.unpackedSize)
-                return Fail(err, "BA2 DX10 stored chunk size mismatch");
-            out.insert(out.end(), raw.begin(), raw.end());
-        } else {
-            std::vector<uint8_t> decoded;
-            if (!DecompressBa2Payload(raw.data(), raw.size(), chunk.unpackedSize, mUseLz4, decoded, err))
+            if (!readStoredInto(chunk.offset, stored, out.data() + writeOff))
                 return false;
-            out.insert(out.end(), decoded.begin(), decoded.end());
+        } else {
+            if (!readStored(chunk.offset, stored, raw))
+                return false;
+            if (!DecompressBa2PayloadInto(raw.data(), raw.size(), out.data() + writeOff,
+                                          chunk.unpackedSize, mUseLz4, err))
+                return false;
         }
+        writeOff += chunk.unpackedSize;
     }
     return true;
 }
