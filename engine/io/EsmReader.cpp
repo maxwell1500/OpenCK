@@ -2048,6 +2048,9 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
                 out.tx00 = out.txSlots[0];
                 out.hasTx00 = true;
             }
+        } else if ((recordType == "CLMT" || recordType == "IMGS") && std::memcmp(type, "TNAM", 4) == 0) {
+            out.tnamRaw = body;
+            out.tnamRawSize = size;
         } else if (std::memcmp(type, "TNAM", 4) == 0 && size >= 4) {
             out.tnam = LeU32(body);
             out.hasTnam = true;
@@ -2124,9 +2127,6 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
         } else if (recordType == "WATR" && std::memcmp(type, "ANAM", 4) == 0) {
             out.anamRaw = body;
             out.anamRawSize = size;
-        } else if ((recordType == "CLMT" || recordType == "IMGS") && std::memcmp(type, "TNAM", 4) == 0) {
-            out.tnamRaw = body;
-            out.tnamRawSize = size;
         }
         if (recordType == "NPC_") {
             if (std::memcmp(type, "ACBS", 4) == 0) {

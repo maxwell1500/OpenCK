@@ -274,6 +274,26 @@ public:
         SkipWs();
         if (mPos != mSize)
             return Fail(error, "trailing data in Starfield .mat JSON");
+        if (mHasRawColor) {
+            const bool isLerp = (mOverrideColorType == 1);
+            auto clamp01 = [](double v) {
+                return static_cast<float>((std::max)(0.0, (std::min)(1.0, v)));
+            };
+            mOut.hasBaseTint = true;
+            mOut.baseTintIsLerp = isLerp;
+            if (isLerp) {
+                mOut.baseTint[0] = clamp01(mRawColorR);
+                mOut.baseTint[1] = clamp01(mRawColorG);
+                mOut.baseTint[2] = clamp01(mRawColorB);
+                mOut.baseTintWeight = mRawHasW ? clamp01(mRawColorW) : 1.0f;
+            } else {
+                const double s = (mRawColorW > 0.0 && mRawColorW <= 1.0) ? mRawColorW : 1.0;
+                mOut.baseTint[0] = clamp01(1.0 + (mRawColorR - 1.0) * s);
+                mOut.baseTint[1] = clamp01(1.0 + (mRawColorG - 1.0) * s);
+                mOut.baseTint[2] = clamp01(1.0 + (mRawColorB - 1.0) * s);
+                mOut.baseTintWeight = 1.0f;
+            }
+        }
         return true;
     }
 
@@ -439,16 +459,13 @@ private:
                     if (isColorObj && mColorDepth == depth) {
                         const bool unsetBlack =
                             mColorW == 0.0 && mColorR == 0.0 && mColorG == 0.0 && mColorB == 0.0;
-                        if (!mOut.hasBaseTint && mHasR && mHasG && mHasB && !unsetBlack) {
-                            const double s = mColorW > 0.0 ? mColorW : 1.0;
-                            auto mixC = [&](double c) {
-                                return static_cast<float>(
-                                    (std::max)(0.0, (std::min)(1.0, 1.0 + (c - 1.0) * s)));
-                            };
-                            mOut.hasBaseTint = true;
-                            mOut.baseTint[0] = mixC(mColorR);
-                            mOut.baseTint[1] = mixC(mColorG);
-                            mOut.baseTint[2] = mixC(mColorB);
+                        if (!mHasRawColor && mHasR && mHasG && mHasB && !unsetBlack) {
+                            mHasRawColor = true;
+                            mRawColorR = mColorR;
+                            mRawColorG = mColorG;
+                            mRawColorB = mColorB;
+                            mRawColorW = mColorW;
+                            mRawHasW = mHasW;
                         }
                         mColorDepth = -1;
                     }
@@ -498,6 +515,13 @@ private:
             } else if (keyLower == "emissive" || keyLower == "glow") {
                 if (!value.empty())
                     mOut.isGlow = true;
+            } else if (keyLower == "overridecolortype" ||
+                       keyLower == "materialoverridecolortypecomponent") {
+                const std::string lowVal = LowerAscii(value);
+                if (lowVal == "lerp")
+                    mOverrideColorType = 1;
+                else if (lowVal == "multiply")
+                    mOverrideColorType = 0;
             }
             return true;
         }
@@ -552,6 +576,9 @@ private:
     int mColorDepth = -1;
     double mColorR = 0.0, mColorG = 0.0, mColorB = 0.0, mColorW = 0.0;
     bool mHasR = false, mHasG = false, mHasB = false, mHasW = false;
+    bool mHasRawColor = false, mRawHasW = false;
+    double mRawColorR = 1.0, mRawColorG = 1.0, mRawColorB = 1.0, mRawColorW = 1.0;
+    int mOverrideColorType = -1; // -1 unset, 0 Multiply, 1 Lerp
 };
 
 } // namespace
@@ -1081,14 +1108,11 @@ bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
         const bool unsetBlack = (cw == 0.0f && cr == 0.0f && cg == 0.0f && cb == 0.0f);
         if (!finite || unsetBlack)
             return;
-        const float s = (cw > 0.0f && cw <= 1.0f) ? cw : 1.0f;
-        auto mixC = [&](float c) {
-            return std::max(0.0f, std::min(1.0f, 1.0f + (c - 1.0f) * s));
-        };
         slot.hasColor = true;
-        slot.colorR = mixC(cr);
-        slot.colorG = mixC(cg);
-        slot.colorB = mixC(cb);
+        slot.colorR = cr;
+        slot.colorG = cg;
+        slot.colorB = cb;
+        slot.colorW = cw;
     };
 
     size_t compIdx = 0;
@@ -1348,6 +1372,7 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
     int8_t isDecal = -1;
     int8_t isEffectRoute = -1;
     bool hasOpacityComponent = false;
+    int8_t rootOverrideColorType = -1;
     std::string shaderModel;
 
     // Pass 1: root material inheritance chain (most-derived wins).
@@ -1365,6 +1390,8 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
         if (isDecal < 0 && n.isDecal >= 0) isDecal = n.isDecal;
         if (isEffectRoute < 0 && n.isEffectRoute >= 0) isEffectRoute = n.isEffectRoute;
         if (n.hasOpacityComponent) hasOpacityComponent = true;
+        if (rootOverrideColorType < 0 && n.overrideColorType >= 0)
+            rootOverrideColorType = n.overrideColorType;
         if (shaderModel.empty() && !n.shaderModel.empty()) shaderModel = n.shaderModel;
     });
 
@@ -1375,27 +1402,54 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
             return;
         uint32_t matId = 0;
         uint32_t uvId = 0;
+        int8_t layerOverrideColorType = -1;
         walkChain(layerOid, [&](const OidNode &n) {
             if (matId == 0 && n.materialId != 0) matId = n.materialId;
             if (uvId == 0 && n.uvStreamId != 0) uvId = n.uvStreamId;
+            if (layerOverrideColorType < 0 && n.overrideColorType >= 0)
+                layerOverrideColorType = n.overrideColorType;
         });
         if (matId != 0) {
             uint32_t texSetId = 0;
-            int8_t overrideColorType = -1;
+            int8_t matOverrideColorType = -1;
             const bool hadTintBefore = out.hasBaseTint;
+            float rawR = 1.0f, rawG = 1.0f, rawB = 1.0f, rawW = 1.0f;
+            bool foundRaw = false;
             walkChain(matId, [&](const OidNode &n) {
                 if (texSetId == 0 && n.textureSetId != 0) texSetId = n.textureSetId;
-                if (overrideColorType < 0 && n.overrideColorType >= 0)
-                    overrideColorType = n.overrideColorType;
-                if (!out.hasBaseTint && n.hasColor) {
-                    out.hasBaseTint = true;
-                    out.baseTint[0] = n.colorR;
-                    out.baseTint[1] = n.colorG;
-                    out.baseTint[2] = n.colorB;
+                if (matOverrideColorType < 0 && n.overrideColorType >= 0)
+                    matOverrideColorType = n.overrideColorType;
+                if (!hadTintBefore && !foundRaw && n.hasColor) {
+                    foundRaw = true;
+                    rawR = n.colorR;
+                    rawG = n.colorG;
+                    rawB = n.colorB;
+                    rawW = n.colorW;
                 }
             });
-            if (!hadTintBefore && out.hasBaseTint && overrideColorType == 1)
-                out.baseTintIsLerp = true;
+            if (!hadTintBefore && foundRaw) {
+                const int8_t effMode = (matOverrideColorType >= 0)
+                                           ? matOverrideColorType
+                                           : ((layerOverrideColorType >= 0)
+                                                  ? layerOverrideColorType
+                                                  : rootOverrideColorType);
+                auto clamp01 = [](float v) { return std::max(0.0f, std::min(1.0f, v)); };
+                out.hasBaseTint = true;
+                if (effMode == 1) {
+                    out.baseTintIsLerp = true;
+                    out.baseTint[0] = clamp01(rawR);
+                    out.baseTint[1] = clamp01(rawG);
+                    out.baseTint[2] = clamp01(rawB);
+                    out.baseTintWeight = clamp01(rawW);
+                } else {
+                    const float s = (rawW > 0.0f && rawW <= 1.0f) ? rawW : 1.0f;
+                    out.baseTintIsLerp = false;
+                    out.baseTint[0] = clamp01(1.0f + (rawR - 1.0f) * s);
+                    out.baseTint[1] = clamp01(1.0f + (rawG - 1.0f) * s);
+                    out.baseTint[2] = clamp01(1.0f + (rawB - 1.0f) * s);
+                    out.baseTintWeight = 1.0f;
+                }
+            }
             if (texSetId != 0) {
                 walkChain(texSetId, [&](const OidNode &n) {
                     if (out.diffuseTexture.empty() && !n.colorDds.empty()) out.diffuseTexture = n.colorDds;

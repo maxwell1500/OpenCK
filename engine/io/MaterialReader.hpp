@@ -30,6 +30,7 @@ struct MaterialInfo {
     bool hasBaseTint = false;
     bool baseTintIsLerp = false;
     float baseTint[3] = {1.0f, 1.0f, 1.0f};
+    float baseTintWeight = 1.0f; // Lerp weight in [0, 1]; always 1.0 for pre-weighted Multiply
     bool hasUvScale = false;
     float uvScale[2] = {1.0f, 1.0f};
 };
@@ -68,6 +69,7 @@ private:
         float colorR = 1.0f;
         float colorG = 1.0f;
         float colorB = 1.0f;
+        float colorW = 1.0f;
         bool hasUvScale = false;
         float uvScaleU = 1.0f;
         float uvScaleV = 1.0f;

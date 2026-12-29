@@ -78,6 +78,10 @@ struct NifShape {
     std::string envCubeTexture;   // optional environment cubemap (Skyrim EyeEnvMap slot 4)
     std::string envMaskTexture;   // optional environment mask (Skyrim EyeEnvMap slot 5)
     float envMapScale = 0.0f;     // BSLightingShaderProperty EyeEnvMap scale
+    bool hasBaseTint = false;
+    bool baseTintIsLerp = false;
+    float baseTint[3] = {1.0f, 1.0f, 1.0f};
+    float baseTintWeight = 1.0f;
     std::string materialPath; // FO4 BSLightingShaderProperty root material (.bgsm/.bgem), recorded only
     bool hasLocalTransform = false; // Starfield BSGeometry deferred world transform (applied on .mesh load)
     Vec3 localTranslation{};

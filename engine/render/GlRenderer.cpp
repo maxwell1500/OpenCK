@@ -332,11 +332,6 @@ uniform sampler2D uDiffuse;
 uniform int uHasDiffuse;
 uniform sampler2D uOpacityMap;
 uniform int uHasOpacityMap;
-uniform samplerCube uEnvCubeMap;
-uniform int uHasEnvCubeMap;
-uniform sampler2D uEnvMaskMap;
-uniform int uHasEnvMaskMap;
-uniform float uEnvMapScale;
 uniform int uAlphaTest;
 uniform float uAlphaCutoff;
 void main() {
@@ -388,6 +383,8 @@ uniform int uHasEnvCubeMap;
 uniform sampler2D uEnvMaskMap;
 uniform int uHasEnvMaskMap;
 uniform float uEnvMapScale;
+uniform vec4 uBaseTint;
+uniform int uBaseTintMode;
 uniform int uAlphaTest;
 uniform float uAlphaCutoff;
 uniform sampler2D uShadowMap0;
@@ -535,6 +532,11 @@ void main() {
         vec4 texel = texture(uDiffuse, vUV);
         base.rgb *= texel.rgb;
         base.a *= texel.a;
+    }
+    if (uBaseTintMode == 1) {
+        base.rgb *= uBaseTint.rgb;
+    } else if (uBaseTintMode == 2) {
+        base.rgb = mix(base.rgb, uBaseTint.rgb, clamp(uBaseTint.a, 0.0, 1.0));
     }
     float sunLen = length(uSunDir);
     vec3 L = sunLen > 1e-5 ? (uSunDir / sunLen) : vec3(0.35, 0.80, 0.45);
@@ -1131,6 +1133,7 @@ struct GlRenderer::Impl {
     int uLitEnvCubeMap = -1, uLitHasEnvCubeMap = -1;
     int uLitEnvMaskMap = -1, uLitHasEnvMaskMap = -1;
     int uLitEnvMapScale = -1;
+    int uLitBaseTint = -1, uLitBaseTintMode = -1;
     int uLitAlphaTest = -1,
         uLitAlphaCutoff = -1;
     int uLitBones = -1, uLitSkinned = -1;
@@ -2086,6 +2089,8 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitEnvMaskMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uEnvMaskMap");
     mImpl->uLitHasEnvMaskMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasEnvMaskMap");
     mImpl->uLitEnvMapScale = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uEnvMapScale");
+    mImpl->uLitBaseTint = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBaseTint");
+    mImpl->uLitBaseTintMode = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBaseTintMode");
     mImpl->uLitAlphaTest = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaTest");
     mImpl->uLitAlphaCutoff = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaCutoff");
     mImpl->uLitBones = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBonePalette[0]");
@@ -2410,6 +2415,11 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
         if (range.envMaskTexture != 0)
             ++mImpl->textureRefs[range.envMaskTexture];
         range.envMapScale = shape.envMapScale;
+        range.baseTint[0] = shape.baseTint[0];
+        range.baseTint[1] = shape.baseTint[1];
+        range.baseTint[2] = shape.baseTint[2];
+        range.baseTintWeight = shape.baseTintWeight;
+        range.baseTintMode = shape.hasBaseTint ? (shape.baseTintIsLerp ? 2 : 1) : 0;
         range.alphaTest = shape.name.rfind("terrain_", 0) == 0 ? false : shape.alphaTest;
         range.alphaCutoff = shape.alphaThreshold;
         range.alphaBlend = shape.alphaBlend;
@@ -2605,6 +2615,11 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
         if (range.envMaskTexture != 0)
             ++mImpl->textureRefs[range.envMaskTexture];
         range.envMapScale = srcRange.envMapScale;
+        range.baseTint[0] = srcRange.baseTint[0];
+        range.baseTint[1] = srcRange.baseTint[1];
+        range.baseTint[2] = srcRange.baseTint[2];
+        range.baseTintWeight = srcRange.baseTintWeight;
+        range.baseTintMode = srcRange.baseTintMode;
         range.alphaTest = srcRange.alphaTest;
         range.alphaCutoff = srcRange.alphaCutoff;
         range.alphaBlend = srcRange.alphaBlend;
@@ -3300,6 +3315,8 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     int lastHas[11] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     int lastNormalSigned = -1;
     float lastEnvMapScale = -1.0f;
+    int lastBaseTintMode = -1;
+    float lastBaseTint[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
     GLuint boundVao = 0;
 
     auto bindSlot = [&](int unit, unsigned int tex, int hasLoc, int hasVal) {
@@ -3352,6 +3369,22 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         if (lastEnvMapScale != range.envMapScale) {
             mImpl->gl.glUniform1f(mImpl->uLitEnvMapScale, range.envMapScale);
             lastEnvMapScale = range.envMapScale;
+        }
+        const int wantTintMode = int(range.baseTintMode);
+        if (lastBaseTintMode != wantTintMode) {
+            mImpl->gl.glUniform1i(mImpl->uLitBaseTintMode, wantTintMode);
+            lastBaseTintMode = wantTintMode;
+        }
+        if (wantTintMode != 0 &&
+            (lastBaseTint[0] != range.baseTint[0] || lastBaseTint[1] != range.baseTint[1] ||
+             lastBaseTint[2] != range.baseTint[2] || lastBaseTint[3] != range.baseTintWeight)) {
+            const float tintVec[4] = {range.baseTint[0], range.baseTint[1],
+                                      range.baseTint[2], range.baseTintWeight};
+            mImpl->gl.glUniform4fv(mImpl->uLitBaseTint, 1, tintVec);
+            lastBaseTint[0] = range.baseTint[0];
+            lastBaseTint[1] = range.baseTint[1];
+            lastBaseTint[2] = range.baseTint[2];
+            lastBaseTint[3] = range.baseTintWeight;
         }
         glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
                        reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));

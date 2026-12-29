@@ -83,6 +83,9 @@ struct RenderMesh {
         unsigned int envCubeTexture = 0;   // 0 = no environment cubemap (unit 9)
         unsigned int envMaskTexture = 0;   // 0 = full environment reflection (unit 10)
         float envMapScale = 0.0f;
+        float baseTint[3] = {1.0f, 1.0f, 1.0f};
+        float baseTintWeight = 1.0f;
+        uint8_t baseTintMode = 0; // 0 = none, 1 = Multiply, 2 = Lerp
         bool alphaTest = true;    // NIF cutouts use diffuse alpha; terrain/opaque meshes skip it
         float alphaCutoff = 0.33f;
         bool alphaBlend = false;  // terrain detail overlays blend with vertex alpha
@@ -123,6 +126,9 @@ struct SkinnedMeshRange {
     std::string envCubeTexture;
     std::string envMaskTexture;
     float envMapScale = 0.0f;
+    float baseTint[3] = {1.0f, 1.0f, 1.0f};
+    float baseTintWeight = 1.0f;
+    uint8_t baseTintMode = 0; // 0 = none, 1 = Multiply, 2 = Lerp
     bool alphaBlend = false;
     uint8_t alphaSrcBlend = 6;
     uint8_t alphaDstBlend = 7;

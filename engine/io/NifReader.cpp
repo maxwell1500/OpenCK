@@ -1130,9 +1130,11 @@ Quat GameQuatFromMatrix(const float m[9])
 
 void ConvertBhkToEngine(BhkBodyDesc &body, uint32_t bsVersion = kNifBsVersionFallout3)
 {
-    // Oblivion (bsVersion <= 11) uses 1 Havok unit = 7 game units = 0.07 m (verified via moppOrigin
-    // and ICMarketStreet01.NIF PGRD raycasts); FO3/SSE use kNifHavokToMeters (~0.70 m).
-    const float k = (bsVersion > 0u && bsVersion <= kNifBsVersionOblivion) ? 0.07f : kNifHavokToMeters;
+    // Oblivion (bsVersion <= 11) uses 1 Havok unit = 7 game units = 0.07 m; FO3/SSE/FO4 use
+    // kNifHavokToMeters (~0.70 m); Starfield (bsVersion >= 173) uses metres directly (1.0 m).
+    const float k = (bsVersion >= 173u)
+                        ? 1.0f
+                        : ((bsVersion > 0u && bsVersion <= kNifBsVersionOblivion) ? 0.07f : kNifHavokToMeters);
     auto point = [k](Vec3 v) {
         return Vec3{v.x * k, v.z * k, -v.y * k}; // Havok Z-up -> engine Y-up, scaled to metres
     };

@@ -2720,6 +2720,7 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                             matInfo.hasBaseTint = true;
                             matInfo.baseTintIsLerp = cdbInfo.baseTintIsLerp;
                             std::memcpy(matInfo.baseTint, cdbInfo.baseTint, sizeof(matInfo.baseTint));
+                            matInfo.baseTintWeight = cdbInfo.baseTintWeight;
                         }
                     }
                 }
@@ -2757,15 +2758,11 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                 }
                 if (matInfo.twoSided)
                     shape.twoSided = true;
-                if (matInfo.hasBaseTint && !matInfo.baseTintIsLerp) {
-                    const uint32_t vStart = shape.firstVertex;
-                    const uint32_t vEnd = std::min<uint32_t>(
-                        static_cast<uint32_t>(model.vertices.size()), vStart + shape.vertexCount);
-                    for (uint32_t vi = vStart; vi < vEnd; ++vi) {
-                        model.vertices[vi].r *= matInfo.baseTint[0];
-                        model.vertices[vi].g *= matInfo.baseTint[1];
-                        model.vertices[vi].b *= matInfo.baseTint[2];
-                    }
+                if (matInfo.hasBaseTint) {
+                    shape.hasBaseTint = true;
+                    shape.baseTintIsLerp = matInfo.baseTintIsLerp;
+                    std::memcpy(shape.baseTint, matInfo.baseTint, sizeof(shape.baseTint));
+                    shape.baseTintWeight = matInfo.baseTintWeight;
                 }
                 if (matInfo.hasUvScale && world.esm.format == EsmPlugin::Starfield && shape.skinIndex < 0) {
                     const uint32_t vStart = shape.firstVertex;

@@ -757,7 +757,28 @@ void TestStarfieldMatBaseTint()
           "ParseStarfieldMat accepts unset black Color JSON");
     Check(!info.hasBaseTint, "unset black (0,0,0,0) leaves hasBaseTint=false");
 
-    std::printf("M74 MaterialInfo baseTint: painted+weighted+unset_black=ok\n");
+    const std::string lerpHalfJson =
+        R"({"Color":{"r":0.2,"g":0.4,"b":0.8,"w":0.5},"OverrideColorType":"Lerp"})";
+    Check(openck::ParseStarfieldMat(reinterpret_cast<const uint8_t *>(lerpHalfJson.data()),
+                                    lerpHalfJson.size(), info, &err),
+          "ParseStarfieldMat parses Lerp Color JSON regardless of key order");
+    Check(info.hasBaseTint && info.baseTintIsLerp &&
+              std::fabs(info.baseTint[0] - 0.2f) < 1e-4f &&
+              std::fabs(info.baseTint[1] - 0.4f) < 1e-4f &&
+              std::fabs(info.baseTint[2] - 0.8f) < 1e-4f &&
+              std::fabs(info.baseTintWeight - 0.5f) < 1e-4f,
+          "Lerp Color JSON preserves raw RGB and separate weight");
+
+    const std::string lerpZeroJson =
+        R"({"Color":{"r":0.9,"g":0.8,"b":0.7,"w":0.0},"OverrideColorType":"Lerp"})";
+    Check(openck::ParseStarfieldMat(reinterpret_cast<const uint8_t *>(lerpZeroJson.data()),
+                                    lerpZeroJson.size(), info, &err),
+          "ParseStarfieldMat parses Lerp w=0 Color JSON");
+    Check(info.hasBaseTint && info.baseTintIsLerp &&
+              std::fabs(info.baseTintWeight - 0.0f) < 1e-4f,
+          "Lerp w=0 keeps baseTintWeight=0.0 instead of coercing to 1.0");
+
+    std::printf("M74 MaterialInfo baseTint: painted+weighted+unset_black+lerp=ok\n");
 }
 
 void TestBtdLod4AndQuadrantLtex()
@@ -2312,9 +2333,20 @@ void TestBatch3BinaryParsers()
         std::vector<uint8_t> wslt;
         PushU32(wslt, 0x325297u); PushU32(wslt, 100u); PushU32(wslt, 0u);
         appendSub(clmtBody, "WSLT", wslt);
-        appendSub(clmtBody, "TNAM", std::vector<uint8_t>{0x1eu, 0x36u, 0x66u, 0x7eu, 0x00u}); // 5-byte Starfield TNAM
+        appendSub(clmtBody, "TNAM", std::vector<uint8_t>{0x1eu, 0x36u, 0x66u, 0x7eu, 0x05u}); // 5-byte Starfield TNAM
         const auto clmtg = wrapGrup24("CLMT", makeRec24("CLMT", 0x4001u, clmtBody));
         esm.insert(esm.end(), clmtg.begin(), clmtg.end());
+
+        std::vector<uint8_t> imgsBody;
+        appendSub(imgsBody, "EDID", zstr("TestImgSpace"));
+        std::vector<uint8_t> imgsTnam;
+        PushF32(imgsTnam, 0.45f);
+        PushU32(imgsTnam, 0x00805020u);
+        PushU32(imgsTnam, 0u);
+        PushU32(imgsTnam, 0u);
+        appendSub(imgsBody, "TNAM", imgsTnam);
+        const auto imgsg = wrapGrup24("IMGS", makeRec24("IMGS", 0x4002u, imgsBody));
+        esm.insert(esm.end(), imgsg.begin(), imgsg.end());
 
         std::vector<uint8_t> cellBody;
         appendSub(cellBody, "EDID", zstr("TestIntCell"));
@@ -2352,8 +2384,16 @@ void TestBatch3BinaryParsers()
         const openck::EsmObject *clmt = plugin.FindObject(0x4001u);
         Check(clmt != nullptr && clmt->climate.present &&
                   clmt->climate.weatherSettingsList.size() == 1u &&
-                  clmt->climate.weatherSettingsList[0].formId == 0x325297u,
-              "Starfield CLMT accepts 5-byte TNAM and parses WSLT");
+                  clmt->climate.weatherSettingsList[0].formId == 0x325297u &&
+                  clmt->climate.sunriseBegin == 0x1eu && clmt->climate.sunriseEnd == 0x36u &&
+                  clmt->climate.sunsetBegin == 0x66u && clmt->climate.sunsetEnd == 0x7eu &&
+                  clmt->climate.volatility == 0x05u,
+              "Starfield CLMT parses 5-byte TNAM fields and WSLT");
+        const openck::EsmObject *imgs = plugin.FindObject(0x4002u);
+        Check(imgs != nullptr && imgs->imageSpace.present &&
+                  std::fabs(imgs->imageSpace.tintAmount - 0.45f) < 1e-4f &&
+                  imgs->imageSpace.tintColor == 0x00805020u,
+              "IMGS 16-byte TNAM populates tintAmount and tintColor");
     }
 
     // 2. Oblivion PGRD (worldSpace float PGRP + PGRR edges)
@@ -2472,7 +2512,7 @@ void TestBatch3BinaryParsers()
     std::printf("Batch 3 binary parsers: ok\n");
 }
 
-void TestBatch4CubemapEyeEnvAndLerp()
+void TestBatch4CubemapAndLerpTint()
 {
     // 1. Legacy FourCC DXT1 cubemap (caps2=0xfe00, 6 faces, 4x4 single mip = 8B/face)
     {
@@ -2502,7 +2542,193 @@ void TestBatch4CubemapEyeEnvAndLerp()
               "Incomplete legacy DDS cubemap is rejected");
     }
 
-    std::printf("Batch 4 cubemap/EyeEnvMap: ok\n");
+    // 2. Synthetic Starfield BETH CDB: MaterialOverrideColorTypeComponent (Lerp vs Multiply + inheritance)
+    {
+        std::vector<uint8_t> strt;
+        auto addStr = [&](const char *s) -> uint32_t {
+            const uint32_t off = static_cast<uint32_t>(strt.size());
+            const size_t len = std::strlen(s) + 1u;
+            strt.insert(strt.end(), s, s + len);
+            return off;
+        };
+        const uint32_t sIdStruct = addStr("BSComponentDB2::ID");
+        const uint32_t sValue = addStr("Value");
+        const uint32_t sLayerID = addStr("BSMaterial::LayerID");
+        const uint32_t sMaterialID = addStr("BSMaterial::MaterialID");
+        const uint32_t sID = addStr("ID");
+        const uint32_t sColorVec = addStr("BSMath::Color4");
+        const uint32_t sR = addStr("r"), sG = addStr("g"), sB = addStr("b"), sW = addStr("w");
+        const uint32_t sColor = addStr("BSMaterial::Color");
+        const uint32_t sOverride = addStr("BSMaterial::MaterialOverrideColorTypeComponent");
+        const uint32_t sMode = addStr("Mode");
+
+        constexpr size_t kObjCount = 3040;   // 3040 * 33 + 8 = 100,328 (> 100,000)
+        constexpr size_t kCompCount = 12510; // 12510 * 8 + 8 = 100,088 (> 100,000)
+
+        std::vector<uint8_t> b;
+        PushRaw(b, "BETH", 4);
+        PushU32(b, 8u);
+        PushU32(b, 4u);
+        PushU32(b, 0u);
+        PushRaw(b, "STRT", 4);
+        PushU32(b, static_cast<uint32_t>(strt.size()));
+        b.insert(b.end(), strt.begin(), strt.end());
+        PushRaw(b, "TYPE", 4);
+        PushU32(b, 4u);
+        PushU32(b, 6u);
+
+        auto pushClas = [&](uint32_t nameOff, const std::vector<std::pair<uint32_t, uint32_t>> &fields) {
+            PushRaw(b, "CLAS", 4);
+            PushU32(b, static_cast<uint32_t>(12u + fields.size() * 12u));
+            PushU32(b, nameOff);
+            PushU32(b, 0u);
+            PushU16(b, 0u);
+            PushU16(b, static_cast<uint16_t>(fields.size()));
+            for (const auto &f : fields) {
+                PushU32(b, f.first);
+                PushU32(b, f.second);
+                PushU16(b, 0u);
+                PushU16(b, 4u);
+            }
+        };
+        pushClas(sIdStruct, {{sValue, 0xffffff0du}});
+        pushClas(sLayerID, {{sID, sIdStruct}});
+        pushClas(sMaterialID, {{sID, sIdStruct}});
+        pushClas(sColorVec, {{sR, 0xffffff11u}, {sG, 0xffffff11u}, {sB, 0xffffff11u}, {sW, 0xffffff11u}});
+        pushClas(sColor, {{sValue, sColorVec}});
+        pushClas(sOverride, {{sMode, 0xffffff02u}});
+
+        const uint32_t padSize = 1000000u;
+        PushRaw(b, "USER", 4);
+        PushU32(b, padSize);
+        b.resize(b.size() + padSize, 0u);
+
+        PushRaw(b, "LIST", 4);
+        PushU32(b, static_cast<uint32_t>(8u + kObjCount * 33u));
+        PushU32(b, 0u);
+        PushU32(b, static_cast<uint32_t>(kObjCount));
+        const size_t objDataStart = b.size();
+        b.resize(b.size() + kObjCount * 33u, 0u);
+        auto writeObj = [&](size_t idx, const std::string &dir, const std::string &stem,
+                            uint32_t ownId, uint32_t parentId) {
+            uint8_t *p = b.data() + objDataStart + idx * 33u;
+            const uint32_t fh = BethesdaCrc32(stem);
+            const uint32_t dh = BethesdaCrc32(dir);
+            std::memcpy(p + 0, &fh, 4);
+            std::memcpy(p + 4, "mat\0", 4);
+            std::memcpy(p + 8, &dh, 4);
+            std::memcpy(p + 12, &ownId, 4);
+            std::memcpy(p + 16, &parentId, 4);
+        };
+        writeObj(0, "materials\\tint", "lerpmat", 10u, 0u);
+        writeObj(1, "materials\\tint", "lerpzero", 20u, 0u);
+        writeObj(2, "materials\\tint", "multmat", 30u, 0u);
+        writeObj(3, "materials\\tint", "inhflip", 40u, 10u); // overrides Lerp -> Multiply while inheriting Color
+
+        PushRaw(b, "LIST", 4);
+        PushU32(b, static_cast<uint32_t>(8u + kCompCount * 8u));
+        PushU32(b, 0u);
+        PushU32(b, static_cast<uint32_t>(kCompCount));
+        const size_t compDataStart = b.size();
+        b.resize(b.size() + kCompCount * 8u, 0u);
+        size_t compWrite = 0;
+        auto pushComp = [&](uint32_t oid, uint16_t cidx, const std::vector<uint8_t> &payload) {
+            uint8_t *p = b.data() + compDataStart + compWrite * 8u;
+            std::memcpy(p + 0, &oid, 4);
+            std::memcpy(p + 4, &cidx, 2);
+            ++compWrite;
+            PushRaw(b, "DIFF", 4);
+            PushU32(b, static_cast<uint32_t>(payload.size()));
+            b.insert(b.end(), payload.begin(), payload.end());
+        };
+        auto diffId = [&](uint32_t classOff, uint32_t idVal) {
+            std::vector<uint8_t> pl;
+            PushU32(pl, classOff);
+            PushU16(pl, 0u);
+            PushU16(pl, 0u);
+            PushU32(pl, idVal);
+            PushU16(pl, 0xFFFFu);
+            PushU16(pl, 0xFFFFu);
+            return pl;
+        };
+        auto diffStr = [&](uint32_t classOff, const std::string &s) {
+            std::vector<uint8_t> pl;
+            PushU32(pl, classOff);
+            PushU16(pl, 0u);
+            PushU16(pl, static_cast<uint16_t>(s.size() + 1u));
+            pl.insert(pl.end(), s.begin(), s.end());
+            pl.push_back(0u);
+            PushU16(pl, 0xFFFFu);
+            return pl;
+        };
+        auto diffColor = [&](float r, float g, float bl, float w) {
+            std::vector<uint8_t> pl;
+            PushU32(pl, sColor);
+            PushU16(pl, 0u);
+            PushU16(pl, 0u); PushF32(pl, r);
+            PushU16(pl, 1u); PushF32(pl, g);
+            PushU16(pl, 2u); PushF32(pl, bl);
+            PushU16(pl, 3u); PushF32(pl, w);
+            PushU16(pl, 0xFFFFu);
+            PushU16(pl, 0xFFFFu);
+            return pl;
+        };
+
+        // Self-referencing LayerID/MaterialID for minimal hierarchy
+        pushComp(10u, 0u, diffId(sLayerID, 10u));
+        pushComp(10u, 0u, diffId(sMaterialID, 10u));
+        pushComp(10u, 0u, diffColor(0.2f, 0.4f, 0.8f, 0.5f));
+        pushComp(10u, 0u, diffStr(sOverride, "Lerp"));
+
+        pushComp(20u, 0u, diffId(sLayerID, 20u));
+        pushComp(20u, 0u, diffId(sMaterialID, 20u));
+        pushComp(20u, 0u, diffColor(0.9f, 0.8f, 0.7f, 0.0f));
+        pushComp(20u, 0u, diffStr(sOverride, "Lerp"));
+
+        pushComp(30u, 0u, diffId(sLayerID, 30u));
+        pushComp(30u, 0u, diffId(sMaterialID, 30u));
+        pushComp(30u, 0u, diffColor(0.2f, 0.4f, 0.6f, 0.5f));
+        pushComp(30u, 0u, diffStr(sOverride, "Multiply"));
+
+        pushComp(40u, 0u, diffId(sLayerID, 40u));
+        pushComp(40u, 0u, diffId(sMaterialID, 40u));
+        pushComp(40u, 0u, diffStr(sOverride, "Multiply"));
+
+        openck::StarfieldCdb cdb;
+        std::string err;
+        Check(cdb.Load(b.data(), b.size(), &err), "Synthetic Lerp/Multiply CDB loads");
+
+        openck::MaterialInfo info;
+        Check(cdb.Resolve("materials/tint/lerpmat.mat", info) && info.hasBaseTint &&
+                  info.baseTintIsLerp &&
+                  std::fabs(info.baseTint[0] - 0.2f) < 1e-4f &&
+                  std::fabs(info.baseTint[1] - 0.4f) < 1e-4f &&
+                  std::fabs(info.baseTint[2] - 0.8f) < 1e-4f &&
+                  std::fabs(info.baseTintWeight - 0.5f) < 1e-4f,
+              "CDB Lerp preserves raw RGB and blend weight 0.5");
+
+        Check(cdb.Resolve("materials/tint/lerpzero.mat", info) && info.hasBaseTint &&
+                  info.baseTintIsLerp && std::fabs(info.baseTintWeight - 0.0f) < 1e-4f,
+              "CDB Lerp w=0 keeps baseTintWeight=0.0");
+
+        Check(cdb.Resolve("materials/tint/multmat.mat", info) && info.hasBaseTint &&
+                  !info.baseTintIsLerp &&
+                  std::fabs(info.baseTint[0] - 0.6f) < 1e-4f &&
+                  std::fabs(info.baseTint[1] - 0.7f) < 1e-4f &&
+                  std::fabs(info.baseTint[2] - 0.8f) < 1e-4f &&
+                  std::fabs(info.baseTintWeight - 1.0f) < 1e-4f,
+              "CDB Multiply applies weighted mix formula and weight=1.0");
+
+        Check(cdb.Resolve("materials/tint/inhflip.mat", info) && info.hasBaseTint &&
+                  !info.baseTintIsLerp &&
+                  std::fabs(info.baseTint[0] - 0.6f) < 1e-4f &&
+                  std::fabs(info.baseTint[1] - 0.7f) < 1e-4f &&
+                  std::fabs(info.baseTint[2] - 0.9f) < 1e-4f &&
+                  std::fabs(info.baseTintWeight - 1.0f) < 1e-4f,
+              "CDB child Multiply overrides parent Lerp on inherited Color");
+    }
+
+    std::printf("Batch 4 cubemap/LerpTint: ok\n");
 }
 
 int main()
@@ -2525,7 +2751,7 @@ int main()
     TestWorldspacePersistentCellFiltering();
     TestGeometryErrorFixes();
     TestBatch3BinaryParsers();
-    TestBatch4CubemapEyeEnvAndLerp();
+    TestBatch4CubemapAndLerpTint();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);
