@@ -3765,6 +3765,9 @@ bool GameSession::Impl::LoadCell(const std::string &cellId, std::string *error, 
     recoilOffset = 0.0f;
     meleeCooldown = 0.0f;
     swimming = false;
+    airborne = false;
+    hasSafePlayerPos = false;
+    fallPeakY = 0.0f;
     weatherManual = false;
     RefreshWeatherFromRegion(true);
     ++worldRevision;
