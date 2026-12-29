@@ -673,11 +673,9 @@ bool ParseGeometryChannels(Cursor &c, const Header &h, ParsedShapeData &out, uin
             const float v = c.F32();
             if (!c.ok)
                 return Fail(error, "truncated NiGeometryData UVs");
-            if (!Finite(u) || !Finite(v))
-                return Fail(error, "non-finite NiGeometryData UV");
             if (set == 0) {
-                out.uvs[size_t(i) * 2u] = u;
-                out.uvs[size_t(i) * 2u + 1u] = v;
+                out.uvs[size_t(i) * 2u] = Finite(u) ? u : 0.0f;
+                out.uvs[size_t(i) * 2u + 1u] = Finite(v) ? v : 0.0f;
             }
         }
     }
@@ -2783,6 +2781,56 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         // dimmer(4) + ambient(12) + diffuse(12) + specular(12) = 40B
         if (!c.Skip(40u))
             return Fail(error, "truncated " + type + " light fields");
+        return true;
+    }
+    if (type == "bhkMultiSphereShape") {
+        // bhkSphereRepShape: material(4) + radius(4) + unknownFloats(8) + numSpheres(4) + spheres[numSpheres * 16]
+        if (!c.Skip(16u))
+            return Fail(error, "truncated bhkMultiSphereShape header");
+        const uint32_t numSpheres = c.U32();
+        if (!c.ok || numSpheres > 4096u || !c.Skip(size_t(numSpheres) * 16u))
+            return Fail(error, "truncated bhkMultiSphereShape spheres");
+        return true;
+    }
+    if (type == "NiMaterialColorController") {
+        // NiTimeController(26B) + interpolator(4B) + targetColor(2B)
+        if (!c.Skip(32u))
+            return Fail(error, "truncated NiMaterialColorController");
+        return true;
+    }
+    if (type == "NiAlphaController" || type == "NiVisController" || type == "NiLightColorController") {
+        // NiTimeController(26B) + interpolator(4B)
+        if (!c.Skip(30u))
+            return Fail(error, "truncated " + type);
+        return true;
+    }
+    if (type == "NiBlendPoint3Interpolator" || type == "NiBlendFloatInterpolator" ||
+        type == "NiBlendBoolInterpolator" || type == "NiBlendTransformInterpolator") {
+        // Gamebryo 20.0.0.4 (10.2+) NiBlendInterpolator:
+        // flags(u8) + arraySize(u8) + weightThreshold(f32) = 6B
+        // If !(flags & 0x01) (not MANAGER_CONTROLLED): arrayGrowBy(u8) + interpCount(u8) + singleIndex(u8)
+        // + highPriority(u8) + nextHighPriority(u8) + singleTime(f32) + highWeightsSum(f32)
+        // + nextHighWeightsSum(f32) + highEaseSpinner(f32) + InterpArrayItem[arraySize] (each 18B).
+        const uint8_t flags = c.U8();
+        const uint8_t arraySize = c.U8();
+        if (!c.ok || !c.Skip(4u)) // weightThreshold
+            return Fail(error, "truncated " + type + " header");
+        if ((flags & 0x01u) == 0u) {
+            if (!c.Skip(21u))
+                return Fail(error, "truncated " + type + " non-managed header");
+            if (!c.Skip(size_t(arraySize) * 18u))
+                return Fail(error, "truncated " + type + " items");
+        }
+        if (type == "NiBlendPoint3Interpolator") {
+            if (!c.Skip(12u))
+                return Fail(error, "truncated NiBlendPoint3Interpolator value");
+        } else if (type == "NiBlendFloatInterpolator") {
+            if (!c.Skip(4u))
+                return Fail(error, "truncated NiBlendFloatInterpolator value");
+        } else if (type == "NiBlendBoolInterpolator") {
+            if (!c.Skip(1u))
+                return Fail(error, "truncated NiBlendBoolInterpolator value");
+        }
         return true;
     }
     return Fail(error, "unsupported legacy NIF block type '" + type + "'");
