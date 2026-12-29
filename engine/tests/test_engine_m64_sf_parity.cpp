@@ -1440,6 +1440,179 @@ void TestBa2MipSkipConcurrentAndSharedMeshShape()
     std::printf("BA2 mip-skip + concurrent Extract + shared MeshShape: ok\n");
 }
 
+void TestWorldspacePersistentCellFiltering()
+{
+    auto makeSub = [](const char *sig, const std::vector<uint8_t> &payload) {
+        std::vector<uint8_t> out;
+        PushRaw(out, sig, 4);
+        PushU16(out, static_cast<uint16_t>(payload.size()));
+        out.insert(out.end(), payload.begin(), payload.end());
+        return out;
+    };
+    auto makeRec = [](const char *sig, uint32_t formId, uint32_t flags, uint16_t formVer,
+                      const std::vector<uint8_t> &payload) {
+        std::vector<uint8_t> out;
+        PushRaw(out, sig, 4);
+        PushU32(out, static_cast<uint32_t>(payload.size()));
+        PushU32(out, flags);
+        PushU32(out, formId);
+        PushU32(out, 0u); // vcInfo
+        PushU16(out, formVer);
+        PushU16(out, 0u); // unknown
+        out.insert(out.end(), payload.begin(), payload.end());
+        return out;
+    };
+    auto makeGrup = [](uint32_t label, uint32_t groupType, const std::vector<uint8_t> &payload) {
+        std::vector<uint8_t> out;
+        PushRaw(out, "GRUP", 4);
+        PushU32(out, static_cast<uint32_t>(24u + payload.size()));
+        PushU32(out, label);
+        PushU32(out, groupType);
+        PushU32(out, 0u); // stamp
+        PushU32(out, 0u); // unknown
+        out.insert(out.end(), payload.begin(), payload.end());
+        return out;
+    };
+    auto makeGridLabel = [](int16_t gx, int16_t gy) -> uint32_t {
+        return static_cast<uint32_t>(static_cast<uint16_t>(gx)) |
+               (static_cast<uint32_t>(static_cast<uint16_t>(gy)) << 16);
+    };
+    auto makeRefr = [&](uint32_t formId, const char *edid, uint32_t baseFormId, float x, float y, float z) {
+        std::vector<uint8_t> p;
+        std::vector<uint8_t> edidBytes(edid, edid + std::strlen(edid) + 1);
+        auto s1 = makeSub("EDID", edidBytes);
+        std::vector<uint8_t> nameBytes;
+        PushU32(nameBytes, baseFormId);
+        auto s2 = makeSub("NAME", nameBytes);
+        std::vector<uint8_t> dataBytes;
+        PushF32(dataBytes, x);
+        PushF32(dataBytes, y);
+        PushF32(dataBytes, z);
+        PushF32(dataBytes, 0.0f);
+        PushF32(dataBytes, 0.0f);
+        PushF32(dataBytes, 0.0f);
+        auto s3 = makeSub("DATA", dataBytes);
+        p.insert(p.end(), s1.begin(), s1.end());
+        p.insert(p.end(), s2.begin(), s2.end());
+        p.insert(p.end(), s3.begin(), s3.end());
+        return makeRec("REFR", formId, 0u, 576u, p);
+    };
+
+    std::vector<uint8_t> esmBytes;
+    // TES4 header (Starfield formVersion 576, HEDR 0.96).
+    {
+        std::vector<uint8_t> hedr;
+        PushF32(hedr, 0.96f);
+        PushU32(hedr, 5u);
+        PushU32(hedr, 0x3000u);
+        auto tes4 = makeRec("TES4", 0u, 0x01u, 576u, makeSub("HEDR", hedr));
+        esmBytes.insert(esmBytes.end(), tes4.begin(), tes4.end());
+    }
+
+    // WRLD 0x1000 top-level GRUP (type 0, label "WRLD").
+    const uint32_t wrldLabel = static_cast<uint32_t>('W') | (static_cast<uint32_t>('R') << 8) |
+                               (static_cast<uint32_t>('L') << 16) | (static_cast<uint32_t>('D') << 24);
+    std::vector<uint8_t> wrldTop;
+    {
+        std::vector<uint8_t> edidBytes{'T', 'e', 's', 't', 'W', 's', 0};
+        auto wrldRec = makeRec("WRLD", 0x1000u, 0u, 576u, makeSub("EDID", edidBytes));
+        wrldTop.insert(wrldTop.end(), wrldRec.begin(), wrldRec.end());
+    }
+
+    // GRUP type 1 (World Children) for WRLD 0x1000.
+    std::vector<uint8_t> worldChildren;
+    // Persistent CELL 0x2000 directly under GRUP type 1 (flags 0x0400, DATA=0x02, XCLC=(0,0)).
+    {
+        std::vector<uint8_t> p;
+        std::vector<uint8_t> dataFlag{0x02u};
+        auto sData = makeSub("DATA", dataFlag);
+        std::vector<uint8_t> xclc;
+        PushI32(xclc, 0);
+        PushI32(xclc, 0);
+        auto sXclc = makeSub("XCLC", xclc);
+        p.insert(p.end(), sData.begin(), sData.end());
+        p.insert(p.end(), sXclc.begin(), sXclc.end());
+        auto persCellRec = makeRec("CELL", 0x2000u, 0x00000400u, 576u, p);
+        worldChildren.insert(worldChildren.end(), persCellRec.begin(), persCellRec.end());
+    }
+    // GRUP type 6 (Cell Children) -> GRUP type 8 (Persistent Children) for CELL 0x2000.
+    {
+        std::vector<uint8_t> persRefs;
+        auto r0 = makeRefr(0x3001u, "PersRefGrid00", 0x5000u, 50.0f, 50.0f, 10.0f);
+        auto r1 = makeRefr(0x3002u, "PersRefGrid10", 0x5000u, 150.0f, 50.0f, 20.0f);
+        persRefs.insert(persRefs.end(), r0.begin(), r0.end());
+        persRefs.insert(persRefs.end(), r1.begin(), r1.end());
+        auto grup8 = makeGrup(0x2000u, 8u, persRefs);
+        auto grup6 = makeGrup(0x2000u, 6u, grup8);
+        worldChildren.insert(worldChildren.end(), grup6.begin(), grup6.end());
+    }
+    // GRUP type 4 (Exterior Cell Block 0,0) -> GRUP type 5 (Sub-Block 0,0) -> real exterior CELL 0x2001 at (0,0).
+    {
+        std::vector<uint8_t> p;
+        std::vector<uint8_t> edidBytes{'R', 'e', 'a', 'l', 'Z', 'e', 'r', 'o', 'Z', 'e', 'r', 'o', 0};
+        auto sEdid = makeSub("EDID", edidBytes);
+        std::vector<uint8_t> dataFlag{0x02u};
+        auto sData = makeSub("DATA", dataFlag);
+        std::vector<uint8_t> xclc;
+        PushI32(xclc, 0);
+        PushI32(xclc, 0);
+        auto sXclc = makeSub("XCLC", xclc);
+        p.insert(p.end(), sEdid.begin(), sEdid.end());
+        p.insert(p.end(), sData.begin(), sData.end());
+        p.insert(p.end(), sXclc.begin(), sXclc.end());
+        auto realCellRec = makeRec("CELL", 0x2001u, 0u, 576u, p);
+        auto grup5 = makeGrup(makeGridLabel(0, 0), 5u, realCellRec);
+        auto grup4 = makeGrup(makeGridLabel(0, 0), 4u, grup5);
+        worldChildren.insert(worldChildren.end(), grup4.begin(), grup4.end());
+    }
+    auto grup1 = makeGrup(0x1000u, 1u, worldChildren);
+    wrldTop.insert(wrldTop.end(), grup1.begin(), grup1.end());
+    auto grup0 = makeGrup(wrldLabel, 0u, wrldTop);
+    esmBytes.insert(esmBytes.end(), grup0.begin(), grup0.end());
+
+    openck::EsmPlugin plugin;
+    std::string err;
+    Check(openck::EsmReader::Parse(esmBytes.data(), esmBytes.size(), plugin, err),
+          "Synthetic worldspace persistent-cell ESM parses");
+    Check(plugin.format == openck::EsmPlugin::Starfield, "Synthetic ESM classified as Starfield");
+
+    const openck::EsmCell *pers = plugin.FindWorldspacePersistentCell(0x1000u);
+    Check(pers != nullptr && pers->formId == 0x2000u,
+          "FindWorldspacePersistentCell returns persistent CELL 0x2000");
+    Check(pers != nullptr && pers->isWorldspacePersistent,
+          "Persistent CELL has isWorldspacePersistent=true");
+    Check(plugin.FindWorldspacePersistentCell(0u) == nullptr,
+          "FindWorldspacePersistentCell(0) returns nullptr");
+
+    const openck::EsmCell *ext00 = plugin.FindExteriorCell(0x1000u, 0, 0);
+    Check(ext00 != nullptr && ext00->formId == 0x2001u,
+          "FindExteriorCell(0x1000, 0, 0) skips persistent cell and returns 0x2001");
+    Check(ext00 != nullptr && !ext00->isWorldspacePersistent,
+          "Real exterior CELL has isWorldspacePersistent=false");
+    const openck::EsmCell *extAny00 = plugin.FindExteriorCell(0, 0);
+    Check(extAny00 != nullptr && extAny00->formId == 0x2001u,
+          "FindExteriorCell(0, 0) skips persistent cell and returns 0x2001");
+
+    // Verify Starfield cellUnits spatial filtering places (50,50) in (0,0) and (150,50) in (1,0).
+    const float cellUnits = openck::CellUnitsForEsm(plugin);
+    Check(std::fabs(cellUnits - 100.0f) < 1e-4f, "CellUnitsForEsm(Starfield) == 100.0f");
+    if (pers != nullptr) {
+        int count00 = 0;
+        int count10 = 0;
+        for (const openck::EsmRef &r : pers->refs) {
+            const int32_t gx = static_cast<int32_t>(std::floor(r.position.x / cellUnits));
+            const int32_t gy = static_cast<int32_t>(std::floor(r.position.y / cellUnits));
+            if (gx == 0 && gy == 0 && r.formId == 0x3001u)
+                ++count00;
+            if (gx == 1 && gy == 0 && r.formId == 0x3002u)
+                ++count10;
+        }
+        Check(pers->refs.size() == 2u && count00 == 1 && count10 == 1,
+              "Persistent refs spatially bucket into (0,0) and (1,0) by CellUnitsForEsm");
+    }
+    std::printf("Worldspace persistent cell filtering: ok\n");
+}
+
 int main()
 {
     TestStarfieldCdb();
@@ -1457,6 +1630,7 @@ int main()
     TestBo64AndNavMeshDirect();
     TestBatch2TangentsTerrainAndNpcAgent();
     TestBa2MipSkipConcurrentAndSharedMeshShape();
+    TestWorldspacePersistentCellFiltering();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

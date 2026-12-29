@@ -1780,10 +1780,29 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
         }
     }
 
-    if (esmCell == nullptr)
+    std::vector<const EsmRef *> cellRefs;
+    if (esmCell != nullptr) {
+        cellRefs.reserve(esmCell->refs.size());
+        for (const EsmRef &ref : esmCell->refs)
+            cellRefs.push_back(&ref);
+    }
+    if (exterior && world.exteriorWorldspaceFormId != 0) {
+        const EsmCell *persCell = world.esm.FindWorldspacePersistentCell(world.exteriorWorldspaceFormId);
+        if (persCell != nullptr && persCell != esmCell) {
+            const float cellUnits = CellUnitsForEsm(world.esm);
+            for (const EsmRef &pref : persCell->refs) {
+                const int32_t pgx = static_cast<int32_t>(std::floor(pref.position.x / cellUnits));
+                const int32_t pgy = static_cast<int32_t>(std::floor(pref.position.y / cellUnits));
+                if (pgx == gridX && pgy == gridY)
+                    cellRefs.push_back(&pref);
+            }
+        }
+    }
+    if (cellRefs.empty())
         return true;
 
-    for (const EsmRef &ref : esmCell->refs) {
+    for (const EsmRef *refPtr : cellRefs) {
+        const EsmRef &ref = *refPtr;
         ++info.esmRefCount;
         if (!RefInitiallyEnabled(world.esm, ref, 0)) {
             ++info.skippedRefCount;
@@ -2830,9 +2849,17 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         }
         if (sourceCell == nullptr && !world.esm.cells.empty()) {
             for (const EsmCell &candidate : world.esm.cells) {
-                if (!candidate.refs.empty()) {
+                if (!candidate.isWorldspacePersistent && !candidate.refs.empty()) {
                     sourceCell = &candidate;
                     break;
+                }
+            }
+            if (sourceCell == nullptr) {
+                for (const EsmCell &candidate : world.esm.cells) {
+                    if (!candidate.isWorldspacePersistent) {
+                        sourceCell = &candidate;
+                        break;
+                    }
                 }
             }
             if (sourceCell == nullptr)

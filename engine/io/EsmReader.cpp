@@ -2474,6 +2474,7 @@ struct Parser {
             }
             if (sub.data != nullptr && sub.dataSize >= 1)
                 cell.flags = sub.data[0];
+            cell.isWorldspacePersistent = (context.worldspace != 0 && !context.exterior && !cell.IsInterior());
             if (sub.xclw != nullptr && sub.xclwSize >= 4) {
                 const float water = LeF32(sub.xclw);
                 // FLT_MAX is the TES4/TES5 sentinel for "use the WRLD default water height".
@@ -3758,7 +3759,7 @@ const EsmCell *EsmPlugin::FindCell(const std::string &editorId) const
 const EsmCell *EsmPlugin::FindExteriorCell(int32_t gridX, int32_t gridY) const
 {
     for (const EsmCell &c : cells) {
-        if (!c.IsInterior() && c.gridX == gridX && c.gridY == gridY)
+        if (!c.IsInterior() && !c.isWorldspacePersistent && c.gridX == gridX && c.gridY == gridY)
             return &c;
     }
     return nullptr;
@@ -3767,8 +3768,19 @@ const EsmCell *EsmPlugin::FindExteriorCell(int32_t gridX, int32_t gridY) const
 const EsmCell *EsmPlugin::FindExteriorCell(uint32_t worldspaceFormId, int32_t gridX, int32_t gridY) const
 {
     for (const EsmCell &c : cells) {
-        if (!c.IsInterior() && c.gridX == gridX && c.gridY == gridY &&
+        if (!c.IsInterior() && !c.isWorldspacePersistent && c.gridX == gridX && c.gridY == gridY &&
             (worldspaceFormId == 0 || c.worldspaceFormId == worldspaceFormId))
+            return &c;
+    }
+    return nullptr;
+}
+
+const EsmCell *EsmPlugin::FindWorldspacePersistentCell(uint32_t worldspaceFormId) const
+{
+    if (worldspaceFormId == 0)
+        return nullptr;
+    for (const EsmCell &c : cells) {
+        if (c.isWorldspacePersistent && c.worldspaceFormId == worldspaceFormId)
             return &c;
     }
     return nullptr;

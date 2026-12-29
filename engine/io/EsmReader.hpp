@@ -664,6 +664,7 @@ struct EsmCell {
     int32_t gridX = 0; // TES3 exterior grid X
     int32_t gridY = 0; // TES3 exterior grid Y
     uint32_t worldspaceFormId = 0; // TES4/TES5 WRLD grouping
+    bool isWorldspacePersistent = false; // TES4-family WRLD persistent CELL directly under GRUP type 1
     uint32_t locationFormId = 0;   // TES4/TES5 XLCN location form id
     bool hasWaterHeight = false; // TES4/TES5 XCLW / TES3 WHGT
     float waterHeight = 0.0f;    // game units (Z-up)
@@ -912,6 +913,7 @@ struct EsmPlugin {
     const EsmCell *FindCell(const std::string &editorId) const;
     const EsmCell *FindExteriorCell(int32_t gridX, int32_t gridY) const;
     const EsmCell *FindExteriorCell(uint32_t worldspaceFormId, int32_t gridX, int32_t gridY) const;
+    const EsmCell *FindWorldspacePersistentCell(uint32_t worldspaceFormId) const;
     const EsmLandRef *FindLandRef(int32_t gridX, int32_t gridY) const;
     const EsmLandRef *FindLandRef(uint32_t worldspaceFormId, int32_t gridX, int32_t gridY) const;
     const EsmLandData *FindInlineLand(int32_t gridX, int32_t gridY) const;
