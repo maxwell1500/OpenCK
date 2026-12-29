@@ -1248,6 +1248,7 @@ struct GlRenderer::Impl {
     bool compressionS3tc = false;
     bool compressionRgtc = false;
     bool compressionBptc = false;
+    float maxAnisotropy = 1.0f;
     size_t compressedTextureUploads = 0;
     uint64_t compressedTextureBytes = 0;
     float viewDistanceMeters = kDefaultViewDistanceMeters;
@@ -1660,6 +1661,8 @@ struct GlRenderer::Impl {
         glTexParameteri(bindTarget, GL_TEXTURE_MIN_FILTER,
                         uploadedLevels > 1u ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
         glTexParameteri(bindTarget, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        if (!compressed.isCubemap && uploadedLevels > 1u && maxAnisotropy > 1.0f)
+            glTexParameterf(bindTarget, 0x84FEu /* GL_TEXTURE_MAX_ANISOTROPY_EXT */, maxAnisotropy);
         if (compressed.isCubemap) {
             glTexParameteri(bindTarget, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(bindTarget, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
@@ -1717,6 +1720,8 @@ struct GlRenderer::Impl {
         gl.glGenerateMipmap(GL_TEXTURE_2D);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        if (maxAnisotropy > 1.0f)
+            glTexParameterf(GL_TEXTURE_2D, 0x84FEu /* GL_TEXTURE_MAX_ANISOTROPY_EXT */, maxAnisotropy);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
         glBindTexture(GL_TEXTURE_2D, 0);
@@ -2037,9 +2042,16 @@ bool GlRenderer::Initialize(std::string &error)
                              hasExtension("GL_ARB_texture_compression_rgtc");
     mImpl->compressionBptc = hasExtension("GL_ARB_texture_compression_bptc") ||
                              hasExtension("GL_EXT_texture_compression_bptc");
-    std::printf("texture compression: s3tc=%d rgtc=%d bptc=%d max_tex_dim=%u\n",
+    if (hasExtension("GL_EXT_texture_filter_anisotropic") ||
+        hasExtension("GL_ARB_texture_filter_anisotropic")) {
+        GLfloat gpuMaxAniso = 1.0f;
+        glGetFloatv(0x84FFu /* GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT */, &gpuMaxAniso);
+        if (std::isfinite(gpuMaxAniso) && gpuMaxAniso > 1.0f)
+            mImpl->maxAnisotropy = std::clamp(gpuMaxAniso, 1.0f, 16.0f);
+    }
+    std::printf("texture compression: s3tc=%d rgtc=%d bptc=%d max_tex_dim=%u aniso=%.0fx\n",
                 mImpl->compressionS3tc ? 1 : 0, mImpl->compressionRgtc ? 1 : 0,
-                mImpl->compressionBptc ? 1 : 0, mImpl->maxTextureDim);
+                mImpl->compressionBptc ? 1 : 0, mImpl->maxTextureDim, mImpl->maxAnisotropy);
 
     if (!mImpl->CompileProgram(kLitVertexShader, kLitFragmentShader, mImpl->litProgram, error) ||
         !mImpl->CompileProgram(kSkyVertexShader, kSkyFragmentShader, mImpl->skyProgram, error) ||
