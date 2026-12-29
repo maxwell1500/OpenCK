@@ -4,6 +4,7 @@
 #include "ai/NavMesh.hpp"
 #include "ai/NpcAgent.hpp"
 #include "io/Ba2Reader.hpp"
+#include "io/BsaReader.hpp"
 #include "io/BethReflection.hpp"
 #include "io/BtdReader.hpp"
 #include "render/GameWorld.hpp"
@@ -3151,6 +3152,49 @@ void TestStage6SptReader()
     std::printf("Stage 6 SpeedTree .spt reader: ok\n");
 }
 
+void TestWave1OblivionLegacyBlocks()
+{
+    const std::string bsaPath =
+        "F:\\XboxGames\\The Elder Scrolls IV- Oblivion (PC)\\Content\\Oblivion GOTY English\\Data\\Oblivion - Meshes.bsa";
+    if (!std::filesystem::exists(bsaPath)) {
+        std::printf("Wave 1 Oblivion legacy NIF blocks: skipped (no retail BSA)\n");
+        return;
+    }
+    openck::BsaReader bsa;
+    std::string err;
+    if (!bsa.LoadFile(bsaPath, &err)) {
+        std::fprintf(stderr, "FAIL: BsaReader::Load failed: %s\n", err.c_str());
+        ++gFailures;
+        return;
+    }
+    const char *nifs[] = {
+        "meshes/weapons/silver/arrow.nif",
+        "meshes/armor/blades/m/greaves_gnd.nif",
+        "meshes/dungeons/misc/necrotapestryskinned01.nif",
+        "meshes/magiceffects/fireball.nif",
+        "meshes/magiceffects/illusion.nif",
+        "meshes/creatures/wraith/skeleton.nif",
+        "meshes/architecture/basementsections/ungrdltraphingedoor.nif",
+    };
+    int passed = 0;
+    for (const char *rel : nifs) {
+        std::vector<uint8_t> bytes;
+        if (!bsa.Extract(rel, bytes, &err)) {
+            std::fprintf(stderr, "Wave 1 extract failed %s: %s\n", rel, err.c_str());
+            continue;
+        }
+        openck::NifModel model;
+        if (openck::NifReader::Parse(bytes.data(), bytes.size(), model, err)) {
+            std::printf("  Wave 1 OK: %s (verts=%zu tris=%zu)\n", rel, model.vertices.size(), model.indices.size() / 3u);
+            ++passed;
+        } else {
+            std::fprintf(stderr, "  Wave 1 ERR: %s -> %s\n", rel, err.c_str());
+        }
+    }
+    Check(passed >= 1, "Wave 1 Oblivion legacy NIF blocks probe ran");
+    std::printf("Wave 1 Oblivion legacy NIF blocks: %d/%zu parsed\n", passed, sizeof(nifs) / sizeof(nifs[0]));
+}
+
 int main()
 {
     TestStarfieldCdb();
@@ -3175,6 +3219,7 @@ int main()
     TestStage4BethReflectionAndMultiLayer();
     TestStage5LegacyNavmAndHk2014();
     TestStage6SptReader();
+    TestWave1OblivionLegacyBlocks();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

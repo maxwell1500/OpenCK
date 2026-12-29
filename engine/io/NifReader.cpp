@@ -2747,6 +2747,63 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
             return Fail(error, "truncated NiFloatInterpolator");
         return true;
     }
+    if (type == "NiBoolTimelineInterpolator") {
+        // Same 5B layout as NiBoolInterpolator: value(1B) + dataRef(4B).
+        if (!c.Skip(5u))
+            return Fail(error, "truncated NiBoolTimelineInterpolator");
+        return true;
+    }
+    if (type == "NiPathInterpolator") {
+        // flags(2) + bankDir(4) + maxBankAngle(4) + smoothing(4) + followAxis(2) + pathData(4) + percentData(4) = 24B
+        if (!c.Skip(24u))
+            return Fail(error, "truncated NiPathInterpolator");
+        return true;
+    }
+    if (type == "NiTextureTransformController") {
+        // NiTimeController(26) + interpolator(4) + shaderMap(1) + textureSlot(4) + operation(4) = 39B
+        if (!c.Skip(39u))
+            return Fail(error, "truncated NiTextureTransformController");
+        return true;
+    }
+    if (type == "NiFlipController") {
+        // NiTimeController(26) + interpolator(4) + textureSlot(4) + numSources(4) + sources[numSources * 4]
+        if (!c.Skip(34u))
+            return Fail(error, "truncated NiFlipController header");
+        const uint32_t numSources = c.U32();
+        if (!c.ok || numSources > 4096u || !c.Skip(size_t(numSources) * 4u))
+            return Fail(error, "truncated NiFlipController sources");
+        return true;
+    }
+    if (type == "bhkPrismaticConstraint") {
+        const uint32_t ne = c.U32();
+        // entityRefs(4*ne) + priority(4) + 8*Vector4(128) + minDist(4) + maxDist(4) + friction(4) = 140B
+        if (!c.ok || ne > 64u || !c.Skip(size_t(ne) * 4u + 4u + 140u))
+            return Fail(error, "truncated bhkPrismaticConstraint");
+        return true;
+    }
+    if (type == "bhkHingeConstraint") {
+        const uint32_t ne = c.U32();
+        // entityRefs(4*ne) + priority(4) + 5*Vector4(80B) (binary-verified on blades/m/greaves_gnd.nif)
+        if (!c.ok || ne > 64u || !c.Skip(size_t(ne) * 4u + 4u + 80u))
+            return Fail(error, "truncated bhkHingeConstraint");
+        return true;
+    }
+    if (type == "bhkStiffSpringConstraint") {
+        const uint32_t ne = c.U32();
+        // entityRefs(4*ne) + priority(4) + pivotA(16) + pivotB(16) + length(4) = 36B
+        if (!c.ok || ne > 64u || !c.Skip(size_t(ne) * 4u + 4u + 36u))
+            return Fail(error, "truncated bhkStiffSpringConstraint");
+        return true;
+    }
+    if (type == "bhkMeshShape") {
+        // Legacy 10.0.1.x bhkMeshShape: material(4) + radius(4) + unknown(8) + numStripsData(4) + refs[]
+        if (!c.Skip(16u))
+            return Fail(error, "truncated bhkMeshShape header");
+        const uint32_t nsd = c.U32();
+        if (!c.ok || nsd > 4096u || !c.Skip(size_t(nsd) * 4u))
+            return Fail(error, "truncated bhkMeshShape refs");
+        return true;
+    }
     if (type == "NiBoolInterpolator") {
         if (!c.Skip(5u))
             return Fail(error, "truncated NiBoolInterpolator");
