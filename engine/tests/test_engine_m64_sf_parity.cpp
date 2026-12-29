@@ -9,6 +9,7 @@
 #include "render/GameWorld.hpp"
 #include "io/EsmReader.hpp"
 #include "io/MaterialReader.hpp"
+#include "io/SptReader.hpp"
 #include "io/MeshReader.hpp"
 #include "io/NifReader.hpp"
 #include "io/StarfieldAnimReader.hpp"
@@ -3094,6 +3095,62 @@ void TestStage5LegacyNavmAndHk2014()
     std::printf("Stage 5 Legacy NAVM + hk_2014: ok\n");
 }
 
+void TestStage6SptReader()
+{
+    auto pushStr = [](std::vector<uint8_t> &buf, const std::string &s) {
+        PushU32(buf, static_cast<uint32_t>(s.size()));
+        buf.insert(buf.end(), s.begin(), s.end());
+    };
+    std::vector<uint8_t> spt;
+    PushU32(spt, 1000u);
+    pushStr(spt, "__IdvSpt_02_");
+    PushU32(spt, 1002u);
+    PushU32(spt, 2000u);
+    pushStr(spt, "C:\\Hope\\IDV\\Cottonwood\\\\TreeCottonwoodBark.tga");
+    PushU32(spt, 2001u);
+    PushF32(spt, 1100.0f);
+    PushU32(spt, 6000u);
+    PushU32(spt, 6000u);
+    PushU32(spt, 6000u);
+    PushU32(spt, 3000u);
+    PushF32(spt, 0.75f);
+    PushU32(spt, 4000u);
+    spt.push_back(0u);
+    PushU32(spt, 4003u);
+    pushStr(spt, "C:\\Hope\\IDV\\Cottonwood\\\\TreeCottonwoodLeavesSU.tga");
+    PushU32(spt, 4004u); PushF32(spt, 0.5f); PushF32(spt, 0.7f); PushU32(spt, 0u);
+    PushU32(spt, 4005u); PushF32(spt, 0.06f); PushF32(spt, 0.08f); PushU32(spt, 0u);
+    PushU32(spt, 4006u); PushF32(spt, 9.6f); PushF32(spt, 9.6f); PushU32(spt, 0u);
+    PushU32(spt, 5000u);
+
+    openck::SptTreeDesc desc;
+    std::string err;
+    Check(openck::SptReader::Parse(spt.data(), spt.size(), desc, err), "SptReader::Parse parses synthetic __IdvSpt_02_");
+    Check(openck::SptReader::ExtractTextureBaseName(desc.barkTexturePath) == "treecottonwoodbark",
+          "SptReader extracts lowercase bark basename");
+    Check(std::fabs(desc.treeSize - 1100.0f) < 1e-3f && desc.branchLevelCount == 3u && desc.leafClusters.size() == 1u,
+          "SptReader parses treeSize, branchLevelCount, and leaf cluster");
+    Check(openck::SptReader::ExtractTextureBaseName(desc.leafClusters[0].texturePath) == "treecottonwoodleavessu",
+          "SptReader extracts lowercase leaf basename");
+
+    openck::NifModel livingModel;
+    Check(openck::SptReader::BuildModel(desc, "textures/trees/branches/treecottonwoodbark.dds",
+                                        "textures/trees/branches/treecottonwoodbark_n.dds",
+                                        "textures/trees/leaves/treecottonwoodleavessu.dds",
+                                        12345u, livingModel, err) &&
+              livingModel.shapes.size() == 2u && !livingModel.shapes[0].alphaTest &&
+              livingModel.shapes[1].alphaTest && livingModel.shapes[1].twoSided,
+          "SptReader::BuildModel generates opaque bark + two-sided cutout leaf shapes");
+
+    openck::NifModel deadModel;
+    Check(openck::SptReader::BuildModel(desc, "textures/trees/branches/whiteoakbark01.dds",
+                                        "", "", 54321u, deadModel, err) &&
+              deadModel.shapes.size() == 1u && !deadModel.vertices.empty() && !deadModel.indices.empty(),
+          "SptReader::BuildModel omits leaf cards when leaf texture is missing (dead FO3 trees)");
+
+    std::printf("Stage 6 SpeedTree .spt reader: ok\n");
+}
+
 int main()
 {
     TestStarfieldCdb();
@@ -3117,6 +3174,7 @@ int main()
     TestBatch4CubemapAndLerpTint();
     TestStage4BethReflectionAndMultiLayer();
     TestStage5LegacyNavmAndHk2014();
+    TestStage6SptReader();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

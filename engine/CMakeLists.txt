@@ -184,6 +184,7 @@ target_compile_definitions(openck_engine PRIVATE SDL_MAIN_HANDLED NOMINMAX OPENC
 # Pure C++17 (zero Qt/SDL/OpenGL) ESM/NIF loaders + game.json world + Jolt setup.
 add_library(openck_world STATIC
     io/BethReflection.cpp
+    io/SptReader.cpp
     io/NifReader.cpp
     io/StarfieldAnimReader.cpp
     io/EsmReader.cpp

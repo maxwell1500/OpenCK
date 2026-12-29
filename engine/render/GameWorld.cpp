@@ -1,6 +1,7 @@
 #include "render/GameWorld.hpp"
 #include "io/MaterialReader.hpp"
 #include "io/MeshReader.hpp"
+#include "io/SptReader.hpp"
 #include "render/CharacterAssembly.hpp"
 
 #include <algorithm>
@@ -324,6 +325,9 @@ bool TryLoadAssetBytes(const std::string &rawRel, const std::string &extraPrefix
     return false;
 }
 
+bool AssetExistsInWorld(const std::string &rawPath, const char *category, const std::string &dataDir,
+                        const GameWorld &world);
+
 bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, GameWorld &world,
                      const std::unordered_map<std::string, size_t> &cache, size_t &outIndex, std::string &error)
 {
@@ -338,6 +342,88 @@ bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, Ga
     const std::string rel = NormalizeRelAssetPath(modelRel);
     GameModel model;
     model.relativePath = modelRel;
+
+    if (EndsWithInsensitive(rel, ".spt")) {
+        std::vector<uint8_t> bytes;
+        std::string source;
+        std::string sptRel = rel;
+        while (!sptRel.empty() && (sptRel.front() == '/' || sptRel.front() == '\\'))
+            sptRel.erase(sptRel.begin());
+        const size_t lastSlash = sptRel.find_last_of("/\\");
+        const std::string sptBase = (lastSlash == std::string::npos) ? sptRel : sptRel.substr(lastSlash + 1u);
+        bool foundSpt = TryLoadAssetBytes(sptRel, "meshes", dataDir, world, bytes, source);
+        if (!foundSpt)
+            foundSpt = TryLoadAssetBytes(std::string("trees/") + sptBase, "meshes", dataDir, world, bytes, source);
+        if (!foundSpt)
+            foundSpt = TryLoadAssetBytes(std::string("meshes/trees/") + sptBase, "", dataDir, world, bytes, source);
+        if (!foundSpt) {
+            return Fail(error, "missing .spt for model '" + modelRel +
+                                   "' (not found loose or in BA2/BSA archives)");
+        }
+        model.path = source;
+        SptTreeDesc spt;
+        if (!SptReader::Parse(bytes.data(), bytes.size(), spt, error)) {
+            error = model.path + ": " + error;
+            return false;
+        }
+        auto findSptTex = [&](const std::string &authPath, bool isLeaf, bool normalSuffix) -> std::string {
+            const std::string base = SptReader::ExtractTextureBaseName(authPath);
+            if (base.empty())
+                return {};
+            auto tryBase = [&](const std::string &b) -> std::string {
+                const std::string file = normalSuffix ? (b + "_n.dds") : (b + ".dds");
+                const std::string cands[] = {
+                    std::string(isLeaf ? "textures/trees/leaves/" : "textures/trees/branches/") + file,
+                    std::string(isLeaf ? "textures/trees/branches/" : "textures/trees/leaves/") + file,
+                    std::string("textures/trees/") + file,
+                };
+                for (const std::string &c : cands) {
+                    if (AssetExistsInWorld(c, "textures", dataDir, world))
+                        return c;
+                }
+                return {};
+            };
+            if (std::string hit = tryBase(base); !hit.empty())
+                return hit;
+            // Oblivion SpeedTree strips variant digits (e.g. Leaves01SU -> LeavesSU, Needles01 -> Needles)
+            // when packing individual leaf textures into a species atlas.
+            if (isLeaf && !normalSuffix) {
+                std::string stripped;
+                for (size_t i = 0; i < base.size(); ++i) {
+                    if (i + 1u < base.size() && base[i] == '0' && base[i + 1u] >= '1' && base[i + 1u] <= '9') {
+                        ++i;
+                        continue;
+                    }
+                    stripped.push_back(base[i]);
+                }
+                if (stripped != base) {
+                    if (std::string hit = tryBase(stripped); !hit.empty())
+                        return hit;
+                }
+            }
+            return {};
+        };
+        const std::string barkTex = findSptTex(spt.barkTexturePath, false, false);
+        const std::string barkNorm = findSptTex(spt.barkTexturePath, false, true);
+        std::string leafTex;
+        for (const SptLeafCluster &cl : spt.leafClusters) {
+            leafTex = findSptTex(cl.texturePath, true, false);
+            if (!leafTex.empty())
+                break;
+        }
+        uint32_t seed = 2166136261u;
+        for (unsigned char ch : key) {
+            seed ^= ch;
+            seed *= 16777619u;
+        }
+        if (!SptReader::BuildModel(spt, barkTex, barkNorm, leafTex, seed, model.nif, error)) {
+            error = model.path + ": " + error;
+            return false;
+        }
+        outIndex = world.models.size();
+        world.models.push_back(std::move(model));
+        return true;
+    }
 
     if (EndsWithInsensitive(rel, ".mesh")) {
         std::vector<uint8_t> bytes;
