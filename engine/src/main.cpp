@@ -708,6 +708,10 @@ namespace {
             const auto tMeshStart = std::chrono::steady_clock::now();
             const double prefetchMs = std::chrono::duration<double, std::milli>(tMeshStart - tPrefetchStart).count();
             for (size_t i = 0; i < world.models.size(); ++i) {
+                if (world.models[i].nif.vertices.empty() || world.models[i].nif.indices.empty()) {
+                    meshes[i] = openck::RenderMesh{};
+                    continue;
+                }
                 auto it = meshCache.find(newKeys[i]);
                 if (it == meshCache.end()) {
                     openck::RenderMesh mesh;

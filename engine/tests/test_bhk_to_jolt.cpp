@@ -1192,12 +1192,13 @@ void TestM94ShapesAndDynamics()
     CHECK(TranslateBhkCollisionObject(listBlocks, 4, 0, 83u, desc, err));
     CHECK(desc.shape.kind == BhkShapeKind::Box && std::fabs(desc.shape.halfExtents.y - 2.0f) < 1e-4f);
 
-    // 2. bhkPackedNiTriStripsShape -> hkPackedNiTriStripsData
+    // 2a. bhkPackedNiTriStripsShape -> hkPackedNiTriStripsData (bsVersion=83: 8B tri + 1B unknownByte1)
     std::vector<uint8_t> stripsData;
     pushU32(stripsData, 1u); // 1 tri
     pushU16(stripsData, 0u); pushU16(stripsData, 1u); pushU16(stripsData, 2u);
-    pushU16(stripsData, 0u); pushF32(stripsData, 1.0f); // weld + normal
+    pushU16(stripsData, 0u); // weldInfo (no normal in bsVersion >= 34)
     pushU32(stripsData, 3u); // 3 verts
+    stripsData.push_back(0u); // unknownByte1 before vertices (FO3/FNV/SSE)
     pushF32(stripsData, 0.0f); pushF32(stripsData, 0.0f); pushF32(stripsData, 0.0f);
     pushF32(stripsData, 1.0f); pushF32(stripsData, 0.0f); pushF32(stripsData, 0.0f);
     pushF32(stripsData, 0.0f); pushF32(stripsData, 1.0f); pushF32(stripsData, 0.0f);
@@ -1216,6 +1217,26 @@ void TestM94ShapesAndDynamics()
     };
     CHECK(TranslateBhkCollisionObject(packedBlocks, 4, 0, 83u, desc, err));
     CHECK(desc.shape.kind == BhkShapeKind::Mesh && desc.shape.points.size() == 3u && desc.shape.indices.size() == 3u);
+
+    // 2b. Oblivion bsVersion=11: 20B tri (indices + weld + f32 normal[3]), no unknownByte1 before vertices
+    std::vector<uint8_t> obStripsData;
+    pushU32(obStripsData, 1u);
+    pushU16(obStripsData, 0u); pushU16(obStripsData, 1u); pushU16(obStripsData, 2u);
+    pushU16(obStripsData, 0u);
+    pushF32(obStripsData, 0.0f); pushF32(obStripsData, 0.0f); pushF32(obStripsData, 1.0f);
+    pushU32(obStripsData, 3u);
+    pushF32(obStripsData, 0.0f); pushF32(obStripsData, 0.0f); pushF32(obStripsData, 0.0f);
+    pushF32(obStripsData, 2.0f); pushF32(obStripsData, 0.0f); pushF32(obStripsData, 0.0f);
+    pushF32(obStripsData, 0.0f); pushF32(obStripsData, 2.0f); pushF32(obStripsData, 0.0f);
+    const BhkBlockView obPackedBlocks[] = {
+        {"bhkCollisionObject", colObj.data(), colObj.size()},
+        {"bhkPackedNiTriStripsShape", packedShape.data(), packedShape.size()},
+        {"hkPackedNiTriStripsData", obStripsData.data(), obStripsData.size()},
+        {"bhkSimpleShapePhantom", phantom2.data(), phantom2.size()},
+    };
+    CHECK(TranslateBhkCollisionObject(obPackedBlocks, 4, 0, 11u, desc, err));
+    CHECK(desc.shape.kind == BhkShapeKind::Mesh && desc.shape.points.size() == 3u && desc.shape.indices.size() == 3u);
+    CHECK(std::fabs(desc.shape.points[1].x - 2.0f) < 1e-4f);
 
     // 3. gravityFactor == 0 keeps dynamic body floating
     PhysicsWorld world;

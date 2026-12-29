@@ -745,10 +745,12 @@ bool TranslateTransformShape(const BhkBlockView *blocks, size_t blockCount, cons
 }
 
 bool TranslatePackedNiTriStripsShape(const BhkBlockView *blocks, size_t blockCount, const BhkBlockView &block,
-                                     BhkShapeDesc &out, std::string &error) {
+                                     uint32_t bsVersion, BhkShapeDesc &out, std::string &error) {
     // bhkPackedNiTriStripsShape: numSubShapes(u16) + subShapes(num*8B or 12B) +
-    // unused(20B) + scale(3f32) + ... + dataRef(u32). Keep bounds-checked parsing for
-    // hkPackedNiTriStripsData (numTriangles u32, triangles[n]*12B, numVertices u32, verts[n]*12B).
+    // unused(20B) + scale(3f32) + ... + dataRef(u32).
+    // hkPackedNiTriStripsData TriangleData layout differs by bsVersion:
+    //   bsVersion < 34 (Oblivion 11): u16 i0,i1,i2,weld + f32 normal[3] = 20B, no byte before vertices.
+    //   bsVersion >= 34 (FO3/FNV/SSE): u16 i0,i1,i2,weld = 8B, then u8 unknownByte1 before vertices.
     if (block.size < 4u)
         return Fail(error, "truncated bhkPackedNiTriStripsShape");
     Reader r(block.data, block.size);
@@ -769,9 +771,11 @@ bool TranslatePackedNiTriStripsShape(const BhkBlockView *blocks, size_t blockCou
     const BhkBlockView &dataBlock = blocks[dataRef];
     if (dataBlock.size < 8u)
         return Fail(error, "truncated hkPackedNiTriStripsData");
+    const bool modernLayout = bsVersion >= 34u;
+    const size_t triStride = modernLayout ? 8u : 20u;
     Reader dr(dataBlock.data, dataBlock.size);
     const uint32_t numTris = dr.U32();
-    if (!dr.ok || numTris == 0u || numTris > kMaxShapes || !dr.Has(size_t(numTris) * 12u))
+    if (!dr.ok || numTris == 0u || numTris > kMaxShapes || !dr.Has(size_t(numTris) * triStride))
         return Fail(error, "invalid hkPackedNiTriStripsData triangles");
     BhkShapeDesc shape;
     shape.kind = BhkShapeKind::Mesh;
@@ -780,12 +784,14 @@ bool TranslatePackedNiTriStripsShape(const BhkBlockView *blocks, size_t blockCou
         const uint16_t i0 = dr.U16();
         const uint16_t i1 = dr.U16();
         const uint16_t i2 = dr.U16();
-        dr.Skip(6u); // weldInfo + normal
+        dr.Skip(modernLayout ? 2u : 14u); // weldInfo (+ Oblivion f32 normal[3])
         shape.indices.push_back(i0);
         shape.indices.push_back(i1);
         shape.indices.push_back(i2);
     }
     const uint32_t numVerts = dr.U32();
+    if (modernLayout)
+        (void)dr.U8(); // unknownByte1 (FO3/FNV/SSE)
     if (!dr.ok || numVerts == 0u || numVerts > kMaxVertices || !dr.Has(size_t(numVerts) * 12u))
         return Fail(error, "invalid hkPackedNiTriStripsData vertices");
     shape.points.reserve(numVerts);
@@ -838,7 +844,7 @@ bool TranslateShape(const BhkBlockView *blocks, size_t blockCount, uint32_t shap
         return TranslateTransformShape(blocks, blockCount, *block, bsVersion, out, error, depth);
     }
     if (type == "bhkPackedNiTriStripsShape") {
-        return TranslatePackedNiTriStripsShape(blocks, blockCount, *block, out, error);
+        return TranslatePackedNiTriStripsShape(blocks, blockCount, *block, bsVersion, out, error);
     }
     return Fail(error, "unsupported bhk shape block type '" + type + "'");
 }

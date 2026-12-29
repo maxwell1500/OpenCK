@@ -15,6 +15,7 @@ namespace openck {
 namespace {
 
 constexpr uint32_t kNifVersion4002 = 0x04000002u;
+constexpr uint32_t kNifVersion10200 = 0x0a020000u;
 constexpr uint32_t kNifVersion20004 = 0x14000004u;
 constexpr uint32_t kNifVersion20005 = 0x14000005u;
 constexpr uint32_t kNifVersion20207 = 0x14020007u;
@@ -222,14 +223,16 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
         expectedVersion = kNifVersion20005;
     else if (versionText == "20.0.0.4")
         expectedVersion = kNifVersion20004;
+    else if (versionText == "10.2.0.0")
+        expectedVersion = kNifVersion10200;
     else
         return Fail(error, "unsupported Gamebryo version line '" + line +
-                               "' (expected 20.2.0.7, 20.0.0.5 or 20.0.0.4)");
+                               "' (expected 20.2.0.7, 20.0.0.5, 20.0.0.4 or 10.2.0.0)");
 
     Cursor c(data, size);
     c.pos = lineEnd + 1;
     h.version = c.U32();
-    const uint8_t endian = c.U8();
+    const uint8_t endian = (h.version >= kNifVersion20004) ? c.U8() : 1u;
     h.userVersion = c.U32();
     h.blockCount = c.U32();
     h.bsVersion = c.U32();
@@ -244,12 +247,15 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
 
     const bool legacy = h.version < kNifVersionBlockSizeTable;
     if (legacy) {
-        if (h.bsVersion != kNifBsVersionOblivion)
+        const bool bsOk = (h.version == kNifVersion10200)
+                              ? (h.bsVersion >= 1u && h.bsVersion <= kNifBsVersionOblivion)
+                              : (h.bsVersion == kNifBsVersionOblivion);
+        if (!bsOk)
             return Fail(error, "unsupported NIF bsVersion " + std::to_string(h.bsVersion) +
-                                   " (expected 11 for 20.0.0.x)");
+                                   " (expected 11 for 20.0.0.x, 1-11 for 10.2.0.0)");
         if (h.userVersion != 10u && h.userVersion != 11u)
             return Fail(error, "unsupported NIF user version " + std::to_string(h.userVersion) +
-                                   " (expected 10 or 11 for 20.0.0.x)");
+                                   " (expected 10 or 11 for 20.0.0.x/10.2.0.0)");
     } else {
         const bool supported = (h.bsVersion == kNifBsVersionFallout3 && h.userVersion == 11u) ||
                                ((h.bsVersion == kNifBsVersionSkyrim || h.bsVersion == kNifBsVersionSkyrimSe ||
@@ -1325,10 +1331,9 @@ bool ParseSseVertexData(const uint8_t *buffer, size_t bufferSize, uint64_t desc,
             std::memcpy(&hv, v + uvOff + 2, 2);
             const float u = HalfToFloat(hu);
             const float vv = HalfToFloat(hv);
-            if (!Finite(u) || !Finite(vv))
-                return Fail(error, std::string(what) + " has a non-finite texture coordinate");
-            data.uvs[size_t(i) * 2u] = u;
-            data.uvs[size_t(i) * 2u + 1u] = vv;
+            // Retail SSE/FO4 assets contain occasional 0x7fff/0xffff NaN half-float UVs.
+            data.uvs[size_t(i) * 2u] = Finite(u) ? u : 0.0f;
+            data.uvs[size_t(i) * 2u + 1u] = Finite(vv) ? vv : 0.0f;
         }
         if (hasNormal) {
             // BSTriShape packed byte normals are unsigned biased [0..255] -> [-1..+1].
@@ -2350,6 +2355,305 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
             return Fail(error, "truncated bhkSimpleShapePhantom");
         return true;
     }
+    auto skipLegacyKeyGroupF32 = [&](const char *what) -> bool {
+        const uint32_t nk = c.U32();
+        if (!c.ok || nk > 100000u)
+            return Fail(error, std::string("invalid ") + what + " key count");
+        if (nk == 0u)
+            return true;
+        const uint32_t interp = c.U32();
+        size_t stride = 0u;
+        if (interp == 1u || interp == 5u)
+            stride = 8u;
+        else if (interp == 2u)
+            stride = 16u;
+        else if (interp == 3u)
+            stride = 20u;
+        else
+            return Fail(error, std::string("unsupported ") + what + " interpolation " + std::to_string(interp));
+        if (!c.ok || !c.Skip(size_t(nk) * stride))
+            return Fail(error, std::string("truncated ") + what + " keys");
+        return true;
+    };
+    auto skipLegacyKeyGroupVec3 = [&](const char *what) -> bool {
+        const uint32_t nk = c.U32();
+        if (!c.ok || nk > 100000u)
+            return Fail(error, std::string("invalid ") + what + " key count");
+        if (nk == 0u)
+            return true;
+        const uint32_t interp = c.U32();
+        size_t stride = 0u;
+        if (interp == 1u || interp == 5u)
+            stride = 16u;
+        else if (interp == 2u)
+            stride = 40u;
+        else if (interp == 3u)
+            stride = 28u;
+        else
+            return Fail(error, std::string("unsupported ") + what + " interpolation " + std::to_string(interp));
+        if (!c.ok || !c.Skip(size_t(nk) * stride))
+            return Fail(error, std::string("truncated ") + what + " keys");
+        return true;
+    };
+    if (type == "bhkNiTriStripsShape") {
+        // material(4) + radius(4) + unused(20) + growBy(4) + scale(16) = 48B
+        if (!c.Skip(48u))
+            return Fail(error, "truncated bhkNiTriStripsShape header");
+        const uint32_t nsd = c.U32();
+        if (!c.ok || nsd > 4096u || !c.Skip(size_t(nsd) * 4u))
+            return Fail(error, "truncated bhkNiTriStripsShape strips data refs");
+        const uint32_t ndl = c.U32();
+        if (!c.ok || ndl > 4096u || !c.Skip(size_t(ndl) * 4u))
+            return Fail(error, "truncated bhkNiTriStripsShape data layers");
+        return true;
+    }
+    if (type == "bhkBoxShape") {
+        // material(4) + radius(4) + unused(8) + dimensions(12) + minSize(4) = 32B
+        if (!c.Skip(32u))
+            return Fail(error, "truncated bhkBoxShape");
+        return true;
+    }
+    if (type == "bhkSphereShape") {
+        if (!c.Skip(8u))
+            return Fail(error, "truncated bhkSphereShape");
+        return true;
+    }
+    if (type == "bhkCapsuleShape") {
+        // material(4) + radius(4) + unused(8) + pt1(12) + r1(4) + pt2(12) + r2(4) = 48B
+        if (!c.Skip(48u))
+            return Fail(error, "truncated bhkCapsuleShape");
+        return true;
+    }
+    if (type == "bhkConvexTransformShape") {
+        // shapeRef(4) + material(4) + radius(4) + unused(8) + transform(64) = 84B
+        if (!c.Skip(84u))
+            return Fail(error, "truncated bhkConvexTransformShape");
+        return true;
+    }
+    if (type == "bhkListShape") {
+        const uint32_t nsh = c.U32();
+        if (!c.ok || nsh > 4096u || !c.Skip(size_t(nsh) * 4u + 28u))
+            return Fail(error, "truncated bhkListShape subshapes");
+        const uint32_t nunk = c.U32();
+        if (!c.ok || nunk > 4096u || !c.Skip(size_t(nunk) * 4u))
+            return Fail(error, "truncated bhkListShape trailing ints");
+        return true;
+    }
+    if (type == "bhkLimitedHingeConstraint") {
+        const uint32_t ne = c.U32();
+        // entityRefs(4*ne) + priority(4) + 7*Vector4(112) + 3*f32(12)
+        if (!c.ok || ne > 64u || !c.Skip(size_t(ne) * 4u + 4u + 124u))
+            return Fail(error, "truncated bhkLimitedHingeConstraint");
+        return true;
+    }
+    if (type == "bhkRagdollConstraint") {
+        const uint32_t ne = c.U32();
+        // entityRefs(4*ne) + priority(4) + Oblivion 6*Vector4(96) + 6*f32(24)
+        if (!c.ok || ne > 64u || !c.Skip(size_t(ne) * 4u + 4u + 120u))
+            return Fail(error, "truncated bhkRagdollConstraint");
+        return true;
+    }
+    if (type == "BSFurnitureMarker") {
+        std::string name;
+        if (!ReadNifString(c, h, name, error))
+            return false;
+        const uint32_t cnt = c.U32();
+        if (!c.ok || cnt > 4096u || !c.Skip(size_t(cnt) * 16u))
+            return Fail(error, "truncated BSFurnitureMarker");
+        return true;
+    }
+    if (type == "BSBound") {
+        std::string name;
+        if (!ReadNifString(c, h, name, error))
+            return false;
+        if (!c.Skip(24u))
+            return Fail(error, "truncated BSBound");
+        return true;
+    }
+    if (type == "NiSkinInstance") {
+        // dataRef(4) + skinPartitionRef(4) + rootRef(4) + numBones(4) + refs(4*nb)
+        if (!c.Skip(12u))
+            return Fail(error, "truncated NiSkinInstance header");
+        const uint32_t nb = c.U32();
+        if (!c.ok || nb > 100000u || !c.Skip(size_t(nb) * 4u))
+            return Fail(error, "truncated NiSkinInstance bones");
+        return true;
+    }
+    if (type == "NiSkinData") {
+        if (!c.Skip(52u))
+            return Fail(error, "truncated NiSkinData transform");
+        const uint32_t nb = c.U32();
+        if (!c.ok || nb > 100000u)
+            return Fail(error, "invalid NiSkinData bone count");
+        if (h.version <= kNifVersion10200 && !c.Skip(4u))
+            return Fail(error, "truncated NiSkinData partition ref");
+        const uint8_t hasWeights = c.U8();
+        if (!c.ok)
+            return Fail(error, "truncated NiSkinData weight flag");
+        for (uint32_t bi = 0; bi < nb; ++bi) {
+            if (!c.Skip(68u))
+                return Fail(error, "truncated NiSkinData bone entry");
+            const uint16_t nw = c.U16();
+            if (!c.ok)
+                return Fail(error, "truncated NiSkinData weight count");
+            if (hasWeights != 0 && !c.Skip(size_t(nw) * 6u))
+                return Fail(error, "truncated NiSkinData weights");
+        }
+        return true;
+    }
+    if (type == "NiSkinPartition") {
+        const uint32_t np = c.U32();
+        if (!c.ok || np > 4096u)
+            return Fail(error, "invalid NiSkinPartition count");
+        for (uint32_t pi = 0; pi < np; ++pi) {
+            const uint16_t nv = c.U16();
+            const uint16_t nt = c.U16();
+            const uint16_t nb = c.U16();
+            const uint16_t ns = c.U16();
+            const uint16_t nbv = c.U16();
+            if (!c.ok || !c.Skip(size_t(nb) * 2u))
+                return Fail(error, "truncated NiSkinPartition bones");
+            const uint8_t hasVm = c.U8();
+            if (!c.ok || (hasVm != 0 && !c.Skip(size_t(nv) * 2u)))
+                return Fail(error, "truncated NiSkinPartition vertex map");
+            const uint8_t hasVw = c.U8();
+            if (!c.ok || (hasVw != 0 && !c.Skip(size_t(nv) * size_t(nbv) * 4u)))
+                return Fail(error, "truncated NiSkinPartition vertex weights");
+            size_t totalStrip = 0u;
+            for (uint16_t si = 0; si < ns; ++si)
+                totalStrip += c.U16();
+            if (!c.ok || totalStrip > 500000u)
+                return Fail(error, "invalid NiSkinPartition strip lengths");
+            const uint8_t hasFaces = c.U8();
+            if (!c.ok)
+                return Fail(error, "truncated NiSkinPartition faces flag");
+            if (hasFaces != 0) {
+                const size_t faceBytes = (ns > 0u) ? (totalStrip * 2u) : (size_t(nt) * 6u);
+                if (!c.Skip(faceBytes))
+                    return Fail(error, "truncated NiSkinPartition faces");
+            }
+            const uint8_t hasBi = c.U8();
+            if (!c.ok || (hasBi != 0 && !c.Skip(size_t(nv) * size_t(nbv))))
+                return Fail(error, "truncated NiSkinPartition bone indices");
+        }
+        return true;
+    }
+    if (type == "NiControllerManager") {
+        // NiTimeController(26B) + cumulative(1B) + numSeq(4B) + seqRefs(4*n) + objPaletteRef(4B)
+        if (!c.Skip(27u))
+            return Fail(error, "truncated NiControllerManager header");
+        const uint32_t nseq = c.U32();
+        if (!c.ok || nseq > 100000u || !c.Skip(size_t(nseq) * 4u + 4u))
+            return Fail(error, "truncated NiControllerManager sequences");
+        return true;
+    }
+    if (type == "NiMultiTargetTransformController") {
+        if (!c.Skip(26u))
+            return Fail(error, "truncated NiMultiTargetTransformController header");
+        const uint16_t nt = c.U16();
+        if (!c.ok || !c.Skip(size_t(nt) * 4u))
+            return Fail(error, "truncated NiMultiTargetTransformController targets");
+        return true;
+    }
+    if (type == "NiDefaultAVObjectPalette") {
+        if (!c.Skip(4u))
+            return Fail(error, "truncated NiDefaultAVObjectPalette scene ref");
+        const uint32_t no = c.U32();
+        if (!c.ok || no > 100000u)
+            return Fail(error, "invalid NiDefaultAVObjectPalette object count");
+        for (uint32_t i = 0; i < no; ++i) {
+            std::string name;
+            if (!ReadNifString(c, h, name, error) || !c.Skip(4u))
+                return Fail(error, "truncated NiDefaultAVObjectPalette entry");
+        }
+        return true;
+    }
+    if (type == "NiStringPalette") {
+        std::string buf;
+        if (!ReadNifString(c, h, buf, error) || !c.Skip(4u))
+            return Fail(error, "truncated NiStringPalette");
+        return true;
+    }
+    if (type == "NiControllerSequence") {
+        std::string name;
+        if (!ReadNifString(c, h, name, error))
+            return false;
+        const uint32_t nb = c.U32();
+        if (!c.ok || nb > 100000u || !c.Skip(4u) || !c.Skip(size_t(nb) * 33u) || !c.Skip(28u))
+            return Fail(error, "truncated NiControllerSequence");
+        std::string accumRoot;
+        if (!ReadNifString(c, h, accumRoot, error) || !c.Skip(4u))
+            return Fail(error, "truncated NiControllerSequence tail");
+        return true;
+    }
+    if (type == "NiTransformInterpolator") {
+        if (!c.Skip(36u))
+            return Fail(error, "truncated NiTransformInterpolator");
+        return true;
+    }
+    if (type == "NiTransformData") {
+        const uint32_t nr = c.U32();
+        if (!c.ok || nr > 100000u)
+            return Fail(error, "invalid NiTransformData rotation key count");
+        if (nr > 0u) {
+            const uint32_t rt = c.U32();
+            if (!c.ok)
+                return Fail(error, "truncated NiTransformData rotation type");
+            if (rt == 4u) {
+                if (!skipLegacyKeyGroupF32("NiTransformData rotX") ||
+                    !skipLegacyKeyGroupF32("NiTransformData rotY") ||
+                    !skipLegacyKeyGroupF32("NiTransformData rotZ"))
+                    return false;
+            } else if (rt == 1u || rt == 2u) {
+                if (!c.Skip(size_t(nr) * 20u))
+                    return Fail(error, "truncated NiTransformData quat keys");
+            } else if (rt == 3u) {
+                if (!c.Skip(size_t(nr) * 32u))
+                    return Fail(error, "truncated NiTransformData TBC quat keys");
+            } else {
+                return Fail(error, "unsupported NiTransformData rotation type " + std::to_string(rt));
+            }
+        }
+        return skipLegacyKeyGroupVec3("NiTransformData trans") &&
+               skipLegacyKeyGroupF32("NiTransformData scale");
+    }
+    if (type == "NiTransformController" || type == "NiVisController") {
+        if (!c.Skip(30u))
+            return Fail(error, "truncated " + type);
+        return true;
+    }
+    if (type == "NiFloatInterpolator") {
+        if (!c.Skip(8u))
+            return Fail(error, "truncated NiFloatInterpolator");
+        return true;
+    }
+    if (type == "NiBoolInterpolator") {
+        if (!c.Skip(5u))
+            return Fail(error, "truncated NiBoolInterpolator");
+        return true;
+    }
+    if (type == "NiPoint3Interpolator") {
+        if (!c.Skip(16u))
+            return Fail(error, "truncated NiPoint3Interpolator");
+        return true;
+    }
+    if (type == "NiFloatData")
+        return skipLegacyKeyGroupF32("NiFloatData");
+    if (type == "NiPosData")
+        return skipLegacyKeyGroupVec3("NiPosData");
+    if (type == "NiBoolData") {
+        const uint32_t nk = c.U32();
+        if (!c.ok || nk > 100000u)
+            return Fail(error, "invalid NiBoolData key count");
+        if (nk == 0u)
+            return true;
+        const uint32_t interp = c.U32();
+        if (!c.ok || interp < 1u || interp > 5u)
+            return Fail(error, "unsupported NiBoolData interpolation " + std::to_string(interp));
+        if (!c.Skip(size_t(nk) * 5u))
+            return Fail(error, "truncated NiBoolData keys");
+        return true;
+    }
     return Fail(error, "unsupported legacy NIF block type '" + type + "'");
 }
 
@@ -2515,6 +2819,11 @@ bool ParseSseTriShape(BuildContext &ctx, uint32_t blockIndex, const Xform &paren
     }
 
     ParsedShapeData data;
+    if (dataSize == 0 && skinRef < 0) {
+        // FO4 particle mesh-emitter BSTriShape blocks store vertices externally in BSPositionData.
+        ctx.state[blockIndex] = 2;
+        return true;
+    }
     if (dataSize == 0 && skinRef >= 0) {
         if (ctx.h.bsVersion >= kNifBsVersionFallout4 && static_cast<size_t>(skinRef) < ctx.h.blocks.size() &&
             ctx.h.blocks[static_cast<size_t>(skinRef)].type == "BSSkin::Instance") {
@@ -2594,6 +2903,53 @@ bool ParseSseTriShape(BuildContext &ctx, uint32_t blockIndex, const Xform &paren
     return true;
 }
 
+void ParseExtraDataConnectPoints(const Header &h, const Block &block, NifModel &model)
+{
+    if (h.version < kNifVersionIndexedStrings)
+        return;
+    Cursor ec(block.data, block.size);
+    ec.I32(); // nameIdx
+    const uint32_t numExtra = ec.U32();
+    if (!ec.ok || numExtra > 64u)
+        return;
+    for (uint32_t ei = 0; ei < numExtra; ++ei) {
+        const int32_t exRef = ec.I32();
+        if (!ec.ok || exRef < 0 || static_cast<size_t>(exRef) >= h.blocks.size())
+            continue;
+        const Block &exBlock = h.blocks[static_cast<size_t>(exRef)];
+        if (exBlock.type != "BSConnectPoint::Parents" && exBlock.type != "BSConnectPoint::Children")
+            continue;
+        Cursor cp(exBlock.data, exBlock.size);
+        cp.I32(); // nameIdx
+        const uint32_t count = cp.U32();
+        const bool isParent = (exBlock.type == "BSConnectPoint::Parents");
+        if (!cp.ok || count > 256u)
+            continue;
+        for (uint32_t ci = 0; ci < count; ++ci) {
+            NifConnectPoint pt;
+            pt.isParent = isParent;
+            std::string cpErr;
+            if (!ReadSizedString(cp, pt.parent, 256u, cpErr) ||
+                !ReadSizedString(cp, pt.name, 256u, cpErr))
+                break;
+            if (isParent) {
+                const float qx = cp.F32(), qy = cp.F32(), qz = cp.F32(), qw = cp.F32();
+                const float tx = cp.F32(), ty = cp.F32(), tz = cp.F32();
+                pt.scale = cp.F32();
+                if (!cp.ok)
+                    break;
+                pt.rotation = EngineQuatFromGame({qx, qy, qz, qw});
+                pt.translation = {tx, tz, -ty};
+            } else {
+                // Children only store a target parent name and string tag.
+                cp.U8();
+                cp.U32();
+            }
+            model.connectPoints.push_back(std::move(pt));
+        }
+    }
+}
+
 bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent, int depth, std::string &error)
 {
     if (depth > 32)
@@ -2635,6 +2991,7 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
             ctx.collisionRef = node.collisionObject;
             ctx.collisionXform = world;
         }
+        ParseExtraDataConnectPoints(ctx.h, block, ctx.model);
         for (int32_t child : children) {
             if (child < 0)
                 continue;
@@ -2824,6 +3181,7 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
                 }
             }
 
+            ParseExtraDataConnectPoints(ctx.h, block, ctx.model);
             // Starfield SkinAttach extra data stores the ordered bone name table for .mesh weights.
             Cursor ec(block.data, block.size);
             ec.I32(); // nameIdx
@@ -2835,37 +3193,6 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
                     if (!ec.ok || exRef < 0 || static_cast<size_t>(exRef) >= ctx.h.blocks.size())
                         continue;
                     const Block &exBlock = ctx.h.blocks[static_cast<size_t>(exRef)];
-                    if (exBlock.type == "BSConnectPoint::Parents" || exBlock.type == "BSConnectPoint::Children") {
-                        Cursor cp(exBlock.data, exBlock.size);
-                        cp.I32(); // nameIdx
-                        const uint32_t count = cp.U32();
-                        const bool isParent = (exBlock.type == "BSConnectPoint::Parents");
-                        if (cp.ok && count <= 256u) {
-                            for (uint32_t ci = 0; ci < count; ++ci) {
-                                NifConnectPoint pt;
-                                pt.isParent = isParent;
-                                std::string cpErr;
-                                if (!ReadSizedString(cp, pt.parent, 256u, cpErr) ||
-                                    !ReadSizedString(cp, pt.name, 256u, cpErr))
-                                    break;
-                                if (isParent) {
-                                    const float qx = cp.F32(), qy = cp.F32(), qz = cp.F32(), qw = cp.F32();
-                                    const float tx = cp.F32(), ty = cp.F32(), tz = cp.F32();
-                                    pt.scale = cp.F32();
-                                    if (!cp.ok)
-                                        break;
-                                    pt.rotation = EngineQuatFromGame({qx, qy, qz, qw});
-                                    pt.translation = {tx, tz, -ty};
-                                } else {
-                                    // Children only store a target parent name and string tag.
-                                    cp.U8();
-                                    cp.U32();
-                                }
-                                ctx.model.connectPoints.push_back(std::move(pt));
-                            }
-                        }
-                        continue;
-                    }
                     if (exBlock.type != "SkinAttach" || foundSkinAttach)
                         continue;
                     Cursor sc(exBlock.data, exBlock.size);
@@ -4743,10 +5070,6 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
         if (!ParseNodeBlock(ctx, root, ctx.identity, 0, error))
             return false;
     }
-    const bool starfieldExternal = h.bsVersion >= kNifBsVersionStarfield && !out.shapes.empty();
-    if (out.shapes.empty() || (!starfieldExternal && (out.vertices.empty() || out.indices.empty())))
-        return Fail(error, "NIF contains no supported geometry");
-
     // Fallout 4 / Starfield bhkNPCollisionObject/bhkPhysicsSystem carry hknp binary payloads.
     // Route supported TAG0 hknp payloads through TranslateHknpPhysicsSystem; skip unsupported cleanly.
     if (ctx.collisionRef >= 0 && h.bsVersion < kNifBsVersionFallout4) {
@@ -4788,6 +5111,10 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
             }
         }
     }
+    const bool starfieldExternal = h.bsVersion >= kNifBsVersionStarfield && !out.shapes.empty();
+    if ((out.shapes.empty() && !out.hasCollision && out.connectPoints.empty()) ||
+        (!out.shapes.empty() && !starfieldExternal && (out.vertices.empty() || out.indices.empty())))
+        return Fail(error, "NIF contains no supported geometry");
     return true;
 }
 

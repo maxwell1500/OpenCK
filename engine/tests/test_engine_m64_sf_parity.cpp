@@ -1613,6 +1613,286 @@ void TestWorldspacePersistentCellFiltering()
     std::printf("Worldspace persistent cell filtering: ok\n");
 }
 
+void TestGeometryErrorFixes()
+{
+    auto pushU8Str = [](std::vector<uint8_t> &b, const char *s) {
+        const uint8_t n = static_cast<uint8_t>(std::strlen(s) + 1u);
+        PushU8(b, n);
+        PushRaw(b, s, n);
+    };
+    auto pushU32Str = [](std::vector<uint8_t> &b, const char *s) {
+        const uint32_t n = static_cast<uint32_t>(std::strlen(s));
+        PushU32(b, n);
+        if (n > 0)
+            PushRaw(b, s, n);
+    };
+    auto pushIdentityXform = [](std::vector<uint8_t> &b) {
+        PushF32(b, 0.0f); PushF32(b, 0.0f); PushF32(b, 0.0f); // trans
+        PushF32(b, 1.0f); PushF32(b, 0.0f); PushF32(b, 0.0f);
+        PushF32(b, 0.0f); PushF32(b, 1.0f); PushF32(b, 0.0f);
+        PushF32(b, 0.0f); PushF32(b, 0.0f); PushF32(b, 1.0f);
+        PushF32(b, 1.0f); // scale
+    };
+    auto build20207 = [&](uint32_t bsVer, const std::vector<const char *> &types,
+                          const std::vector<uint16_t> &typeIdxs,
+                          const std::vector<std::vector<uint8_t>> &blocks,
+                          const std::vector<uint32_t> &roots) {
+        std::vector<uint8_t> out;
+        const char *hdr = "Gamebryo File Format, Version 20.2.0.7\n";
+        PushRaw(out, hdr, std::strlen(hdr));
+        PushU32(out, 0x14020007u);
+        PushU8(out, 1u); // little-endian
+        PushU32(out, 12u); // userVer
+        PushU32(out, static_cast<uint32_t>(blocks.size()));
+        PushU32(out, bsVer);
+        pushU8Str(out, "test");
+        pushU8Str(out, "info");
+        pushU8Str(out, "exp");
+        if (bsVer >= 130u)
+            PushU8(out, 0u); // 4th export path string
+        PushU16(out, static_cast<uint16_t>(types.size()));
+        for (const char *t : types)
+            pushU32Str(out, t);
+        for (uint16_t idx : typeIdxs)
+            PushU16(out, idx);
+        for (const auto &blk : blocks)
+            PushU32(out, static_cast<uint32_t>(blk.size()));
+        PushU32(out, 0u); // numStrings
+        PushU32(out, 0u); // maxStringLen
+        PushU32(out, 0u); // numGroups
+        for (const auto &blk : blocks)
+            out.insert(out.end(), blk.begin(), blk.end());
+        PushU32(out, static_cast<uint32_t>(roots.size()));
+        for (uint32_t r : roots)
+            PushU32(out, r);
+        PushU32(out, 0u);
+        return out;
+    };
+    auto makeTriShape = [&](bool fo4, uint64_t desc, uint32_t numTris, uint16_t numVerts,
+                            const std::vector<uint8_t> &payload) {
+        std::vector<uint8_t> b;
+        PushI32(b, -1); // nameIdx
+        PushU32(b, 0u); // numExtra
+        PushI32(b, -1); // controller
+        PushU32(b, 0u); // flags
+        pushIdentityXform(b);
+        PushI32(b, -1); // collisionObject
+        PushF32(b, 0.0f); PushF32(b, 0.0f); PushF32(b, 0.0f); PushF32(b, 1.0f); // sphere
+        PushI32(b, -1); // skin
+        PushI32(b, -1); // shader
+        PushI32(b, -1); // alpha
+        // u64 desc
+        PushU32(b, static_cast<uint32_t>(desc & 0xffffffffull));
+        PushU32(b, static_cast<uint32_t>(desc >> 32));
+        if (fo4)
+            PushU32(b, numTris);
+        else
+            PushU16(b, static_cast<uint16_t>(numTris));
+        PushU16(b, numVerts);
+        PushU32(b, static_cast<uint32_t>(payload.size()));
+        b.insert(b.end(), payload.begin(), payload.end());
+        return b;
+    };
+
+    // 1. SSE BSTriShape with 0x7fff/0xffff NaN half-float UVs sanitizes to 0.0f while finite UVs stay intact.
+    {
+        const uint64_t desc = 4ull | (3ull << 8) | (0x3ull << 44); // stride 16, uvOff 12, pos+uv
+        std::vector<uint8_t> pl;
+        // v0: finite UV (0.5 -> 0x3800, 1.0 -> 0x3c00)
+        PushF32(pl, 0.0f); PushF32(pl, 0.0f); PushF32(pl, 0.0f);
+        PushU16(pl, 0x3800u); PushU16(pl, 0x3c00u);
+        // v1: NaN UVs (0x7fff, 0xffff)
+        PushF32(pl, 1.0f); PushF32(pl, 0.0f); PushF32(pl, 0.0f);
+        PushU16(pl, 0x7fffu); PushU16(pl, 0xffffu);
+        // v2: finite UV (0.0, 0.0)
+        PushF32(pl, 0.0f); PushF32(pl, 1.0f); PushF32(pl, 0.0f);
+        PushU16(pl, 0x0000u); PushU16(pl, 0x0000u);
+        // indices
+        PushU16(pl, 0u); PushU16(pl, 1u); PushU16(pl, 2u);
+        const auto nif = build20207(100u, {"BSTriShape"}, {0u}, {makeTriShape(false, desc, 1u, 3u, pl)}, {0u});
+        openck::NifModel model;
+        std::string err;
+        Check(openck::NifReader::Parse(nif.data(), nif.size(), model, err),
+              "SSE BSTriShape with NaN half-float UVs parses cleanly");
+        Check(model.vertices.size() == 3u, "NaN-UV BSTriShape keeps all 3 vertices");
+        if (model.vertices.size() == 3u) {
+            Check(std::fabs(model.vertices[0].u - 0.5f) < 1e-3f &&
+                      std::fabs(model.vertices[0].v - 1.0f) < 1e-3f,
+                  "Finite UV preserved on v0");
+            Check(std::isfinite(model.vertices[1].u) && std::isfinite(model.vertices[1].v) &&
+                      model.vertices[1].u == 0.0f && model.vertices[1].v == 0.0f,
+                  "NaN half-float UV sanitized to 0.0f on v1");
+        }
+    }
+
+    // 2. FO4 NIF with both a valid BSTriShape and a dataSize==0, skinRef==-1 emitter BSTriShape.
+    {
+        std::vector<uint8_t> node;
+        PushI32(node, -1); // nameIdx
+        PushU32(node, 0u); // numExtra
+        PushI32(node, -1); // ctrl
+        PushU32(node, 0u); // flags
+        pushIdentityXform(node);
+        PushI32(node, -1); // coll
+        PushU32(node, 2u); // numChildren
+        PushI32(node, 1);
+        PushI32(node, 2);
+
+        const uint64_t desc = 4ull | (3ull << 8) | (0x403ull << 44); // stride 16, uvOff 12, full-prec pos + uv
+        std::vector<uint8_t> pl;
+        PushF32(pl, 0.0f); PushF32(pl, 0.0f); PushF32(pl, 0.0f); PushU16(pl, 0u); PushU16(pl, 0u);
+        PushF32(pl, 1.0f); PushF32(pl, 0.0f); PushF32(pl, 0.0f); PushU16(pl, 0x3c00u); PushU16(pl, 0u);
+        PushF32(pl, 0.0f); PushF32(pl, 1.0f); PushF32(pl, 0.0f); PushU16(pl, 0u); PushU16(pl, 0x3c00u);
+        PushU16(pl, 0u); PushU16(pl, 1u); PushU16(pl, 2u);
+        const auto validShape = makeTriShape(true, desc, 1u, 3u, pl);
+        const auto emitterShape = makeTriShape(true, 0ull, 5u, 15u, {});
+        const auto nif = build20207(130u, {"NiNode", "BSTriShape"}, {0u, 1u, 1u},
+                                    {node, validShape, emitterShape}, {0u});
+        openck::NifModel model;
+        std::string err;
+        Check(openck::NifReader::Parse(nif.data(), nif.size(), model, err),
+              "FO4 NIF with empty emitter BSTriShape parses cleanly");
+        Check(model.shapes.size() == 1u && model.vertices.size() == 3u,
+              "FO4 NIF retains valid BSTriShape and skips empty emitter");
+    }
+
+    // 3. Starfield connect-point-only NIF parses with connectPoints; empty NiNode-only NIF still fails.
+    {
+        std::vector<uint8_t> cpNode;
+        PushI32(cpNode, -1); // nameIdx
+        PushU32(cpNode, 1u); // numExtra
+        PushI32(cpNode, 1);  // BSConnectPoint::Parents
+        PushI32(cpNode, -1); // ctrl
+        PushU32(cpNode, 0u); // flags
+        pushIdentityXform(cpNode);
+        PushI32(cpNode, -1); // coll
+        PushU32(cpNode, 0u); // numChildren
+
+        std::vector<uint8_t> cpBlock;
+        PushI32(cpBlock, -1); // nameIdx
+        PushU32(cpBlock, 1u); // count
+        pushU32Str(cpBlock, "P-Root");
+        pushU32Str(cpBlock, "P-Receiver");
+        PushF32(cpBlock, 0.0f); PushF32(cpBlock, 0.0f); PushF32(cpBlock, 0.0f); PushF32(cpBlock, 1.0f);
+        PushF32(cpBlock, 1.0f); PushF32(cpBlock, 2.0f); PushF32(cpBlock, 3.0f);
+        PushF32(cpBlock, 1.0f);
+
+        const auto cpNif = build20207(173u, {"NiNode", "BSConnectPoint::Parents"}, {0u, 1u},
+                                      {cpNode, cpBlock}, {0u});
+        openck::NifModel cpModel;
+        std::string cpErr;
+        Check(openck::NifReader::Parse(cpNif.data(), cpNif.size(), cpModel, cpErr),
+              "Starfield BSConnectPoint::Parents-only NIF parses cleanly");
+        Check(cpModel.connectPoints.size() == 1u && cpModel.connectPoints[0].name == "P-Receiver",
+              "Connect-point-only NIF extracts NiNode BSConnectPoint::Parents");
+
+        std::vector<uint8_t> emptyNode;
+        PushI32(emptyNode, -1);
+        PushU32(emptyNode, 0u);
+        PushI32(emptyNode, -1);
+        PushU32(emptyNode, 0u);
+        pushIdentityXform(emptyNode);
+        PushI32(emptyNode, -1);
+        PushU32(emptyNode, 0u);
+        const auto emptyNif = build20207(173u, {"NiNode"}, {0u}, {emptyNode}, {0u});
+        openck::NifModel emptyModel;
+        std::string emptyErr;
+        Check(!openck::NifReader::Parse(emptyNif.data(), emptyNif.size(), emptyModel, emptyErr) &&
+                  emptyErr.find("no supported geometry") != std::string::npos,
+              "Truly empty NiNode-only NIF still fails with no supported geometry");
+    }
+
+    // 4. Oblivion 10.2.0.0 NIF (no endian byte, bsVer=6) with bhkNiTriStripsShape + bhkBoxShape.
+    {
+        std::vector<uint8_t> b;
+        const char *hdr = "Gamebryo File Format, Version 10.2.0.0\n";
+        PushRaw(b, hdr, std::strlen(hdr));
+        PushU32(b, 0x0a020000u);
+        // NO endian byte in 10.2.0.0!
+        PushU32(b, 10u); // userVer
+        PushU32(b, 5u);  // blockCount: NiNode, NiTriStrips, NiTriStripsData, bhkNiTriStripsShape, bhkBoxShape
+        PushU32(b, 6u);  // bsVer
+        pushU8Str(b, "test");
+        pushU8Str(b, "info");
+        pushU8Str(b, "exp");
+        PushU16(b, 5u);
+        pushU32Str(b, "NiNode");
+        pushU32Str(b, "NiTriStrips");
+        pushU32Str(b, "NiTriStripsData");
+        pushU32Str(b, "bhkNiTriStripsShape");
+        pushU32Str(b, "bhkBoxShape");
+        for (uint16_t i = 0; i < 5u; ++i)
+            PushU16(b, i);
+        PushU32(b, 0u); // numGroups
+
+        // block 0: NiNode
+        pushU32Str(b, "Root");
+        PushU32(b, 0u); // numExtra
+        PushI32(b, -1); // ctrl
+        PushU16(b, 0u); // flags (u16 in 10.2.0.0)
+        pushIdentityXform(b);
+        PushU32(b, 0u); // numProps
+        PushI32(b, -1); // coll
+        PushU32(b, 1u); // numChildren
+        PushI32(b, 1);  // NiTriStrips
+        PushU32(b, 0u); // numEffects
+
+        // block 1: NiTriStrips
+        pushU32Str(b, "Strip");
+        PushU32(b, 0u); // numExtra
+        PushI32(b, -1); // ctrl
+        PushU16(b, 0u); // flags
+        pushIdentityXform(b);
+        PushU32(b, 0u); // numProps
+        PushI32(b, -1); // coll
+        PushI32(b, 2);  // dataRef -> NiTriStripsData
+        PushI32(b, -1); // skinRef
+        PushU8(b, 0u);  // hasShader
+
+        // block 2: NiTriStripsData (3 verts, 1 strip len 3)
+        PushU32(b, 0u); // groupId
+        PushU16(b, 3u); // numVerts
+        PushU8(b, 0u); PushU8(b, 0u); // keepFlags, compressFlags
+        PushU8(b, 1u); // hasVertices
+        PushF32(b, 0.0f); PushF32(b, 0.0f); PushF32(b, 0.0f);
+        PushF32(b, 1.0f); PushF32(b, 0.0f); PushF32(b, 0.0f);
+        PushF32(b, 0.0f); PushF32(b, 1.0f); PushF32(b, 0.0f);
+        PushU16(b, 0u); // flags (0 UV sets)
+        PushU8(b, 0u);  // hasNormals
+        PushF32(b, 0.0f); PushF32(b, 0.0f); PushF32(b, 0.0f); PushF32(b, 1.0f); // center+radius
+        PushU8(b, 0u);  // hasVertexColors
+        PushU16(b, 0u); // consistencyFlags
+        // NO additionalData u32 in 10.2.0.0 (< 20.0.0.4)
+        PushU16(b, 1u); // numTriangles
+        PushU16(b, 1u); // numStrips
+        PushU16(b, 3u); // stripLengths[0]
+        PushU8(b, 1u);  // hasPoints
+        PushU16(b, 0u); PushU16(b, 1u); PushU16(b, 2u);
+
+        // block 3: bhkNiTriStripsShape (48B + nsd=0 + ndl=0)
+        for (int i = 0; i < 48; ++i)
+            PushU8(b, 0u);
+        PushU32(b, 0u);
+        PushU32(b, 0u);
+
+        // block 4: bhkBoxShape (32B)
+        for (int i = 0; i < 32; ++i)
+            PushU8(b, 0u);
+
+        PushU32(b, 1u); // numRoots
+        PushU32(b, 0u);
+
+        openck::NifModel obModel;
+        std::string obErr;
+        Check(openck::NifReader::Parse(b.data(), b.size(), obModel, obErr),
+              "Oblivion 10.2.0.0 NIF with bhkNiTriStripsShape + bhkBoxShape parses cleanly");
+        Check(obModel.vertices.size() == 3u && obModel.indices.size() == 3u,
+              "Oblivion 10.2.0.0 NIF extracts triangle geometry");
+    }
+
+    std::printf("Geometry error fixes: ok\n");
+}
+
 int main()
 {
     TestStarfieldCdb();
@@ -1631,6 +1911,7 @@ int main()
     TestBatch2TangentsTerrainAndNpcAgent();
     TestBa2MipSkipConcurrentAndSharedMeshShape();
     TestWorldspacePersistentCellFiltering();
+    TestGeometryErrorFixes();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);
