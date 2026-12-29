@@ -1845,7 +1845,7 @@ bool WalkTexDesc(Cursor &c, const Header &h, int32_t *sourceRefOut, std::string 
         c.U32(); // filter mode
     }
     if (h.version >= kNifVersionLegacyMaterialDataEnd)
-        c.U32(); // packed TexturingMapFlags
+        c.U16(); // packed TexturingMapFlags (2 bytes in 20.1.0.3+)
     if (h.version >= 335872004u)
         c.U16(); // max anisotropy
     if (h.version <= kNifVersion20005)
@@ -2654,6 +2654,40 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
             return Fail(error, "truncated NiBoolData keys");
         return true;
     }
+    if (type == "NiBSBoneLODController") {
+        // NiTimeController(26B) + lod(4B) + numLods(4B) + numNodeGroups(4B) + nodeGroups[]
+        if (!c.Skip(26u + 8u))
+            return Fail(error, "truncated NiBSBoneLODController header");
+        const uint32_t numGroups = c.U32();
+        if (!c.ok || numGroups > 4096u)
+            return Fail(error, "invalid NiBSBoneLODController group count");
+        for (uint32_t g = 0; g < numGroups; ++g) {
+            const uint32_t gn = c.U32();
+            if (!c.ok || gn > 4096u || !c.Skip(size_t(gn) * 4u))
+                return Fail(error, "truncated NiBSBoneLODController node group");
+        }
+        return true;
+    }
+    if (type == "bhkBlendController") {
+        // NiTimeController(26B) + unknownInt(4B)
+        if (!c.Skip(30u))
+            return Fail(error, "truncated bhkBlendController");
+        return true;
+    }
+    if (type == "NiDirectionalLight" || type == "NiAmbientLight") {
+        NodeHeader lightNode;
+        if (!ReadObjectPrefix(c, h, lightNode, error))
+            return false;
+        // NiDynamicEffect: switchState(u8) + numAffectedNodes(u32) + refs + NiLight(40B)
+        (void)c.U8();
+        const uint32_t numAffected = c.U32();
+        if (!c.ok || numAffected > 100000u || !c.Skip(size_t(numAffected) * 4u))
+            return Fail(error, "truncated " + type + " affected nodes");
+        // dimmer(4) + ambient(12) + diffuse(12) + specular(12) = 40B
+        if (!c.Skip(40u))
+            return Fail(error, "truncated " + type + " light fields");
+        return true;
+    }
     return Fail(error, "unsupported legacy NIF block type '" + type + "'");
 }
 
@@ -2950,6 +2984,19 @@ void ParseExtraDataConnectPoints(const Header &h, const Block &block, NifModel &
     }
 }
 
+bool IsEditorMarkerName(const std::string &name)
+{
+    static constexpr char kPrefix[] = "editormarker";
+    constexpr size_t kLen = sizeof(kPrefix) - 1u;
+    if (name.size() < kLen)
+        return false;
+    for (size_t i = 0; i < kLen; ++i) {
+        if (std::tolower(static_cast<unsigned char>(name[i])) != kPrefix[i])
+            return false;
+    }
+    return true;
+}
+
 bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent, int depth, std::string &error)
 {
     if (depth > 32)
@@ -2984,6 +3031,10 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
             if (!c.Skip(size_t(numEffects) * 4u))
                 return Fail(error, "truncated NiNode effects");
         }
+        if (depth > 0 && IsEditorMarkerName(node.name)) {
+            ctx.state[blockIndex] = 2;
+            return true;
+        }
         if (ctx.model.rootName.empty())
             ctx.model.rootName = node.name;
         const Xform world = MulXform(parent, LocalXform(node));
@@ -3017,6 +3068,10 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
         int32_t dataRef = -1, skinRef = -1, shaderRef = -1, alphaRef = -1;
         if (!ReadGeometryHeaderAfterPrefix(c, ctx.h, dataRef, skinRef, shaderRef, alphaRef, error))
             return Fail(error, block.type + " '" + shape.name + "': " + error);
+        if (depth > 0 && IsEditorMarkerName(shape.name)) {
+            ctx.state[blockIndex] = 2;
+            return true;
+        }
         (void)skinRef;
         if (shape.collisionObject >= 0 && ctx.collisionRef < 0) {
             ctx.collisionRef = shape.collisionObject;

@@ -1890,6 +1890,127 @@ void TestGeometryErrorFixes()
               "Oblivion 10.2.0.0 NIF extracts triangle geometry");
     }
 
+    // 5. Wave 1+2: Oblivion NiBSBoneLODController/NiDirectionalLight/NiAmbientLight, FO3 u16 TexturingMapFlags,
+    //    EditorMarker skipping, and BSA v104 kFlagEmbedNames.
+    {
+        std::vector<uint8_t> b;
+        const char *hdr = "Gamebryo File Format, Version 20.0.0.4\n";
+        PushRaw(b, hdr, std::strlen(hdr));
+        PushU32(b, 0x14000004u);
+        PushU8(b, 1u); // endian
+        PushU32(b, 11u); // userVer
+        PushU32(b, 6u);  // NiNode, NiTriStrips, NiTriStripsData, NiBSBoneLODController, NiDirectionalLight, NiAmbientLight
+        PushU32(b, 11u); // bsVer
+        pushU8Str(b, "test");
+        pushU8Str(b, "info");
+        pushU8Str(b, "exp");
+        PushU16(b, 6u);
+        for (const char *t : {"NiNode", "NiTriStrips", "NiTriStripsData", "NiBSBoneLODController",
+                              "NiDirectionalLight", "NiAmbientLight"})
+            pushU32Str(b, t);
+        for (uint16_t i = 0; i < 6u; ++i)
+            PushU16(b, i);
+        PushU32(b, 0u); // numGroups
+
+        // 0: NiNode
+        pushU32Str(b, "Root");
+        PushU32(b, 0u); PushI32(b, -1); PushU16(b, 0u);
+        pushIdentityXform(b);
+        PushU32(b, 0u); PushI32(b, -1);
+        PushU32(b, 1u); PushI32(b, 1);
+        PushU32(b, 0u);
+        // 1: NiTriStrips (named EditorMarker:0 -> should be skipped!)
+        pushU32Str(b, "EditorMarker:0");
+        PushU32(b, 0u); PushI32(b, -1); PushU16(b, 0u);
+        pushIdentityXform(b);
+        PushU32(b, 0u); PushI32(b, -1);
+        PushI32(b, 2); PushI32(b, -1); PushU8(b, 0u);
+        // 2: NiTriStripsData (20.0.0.4 includes additionalData u32)
+        PushU32(b, 0u); PushU16(b, 3u); PushU8(b, 0u); PushU8(b, 0u); PushU8(b, 1u);
+        PushF32(b, 0.0f); PushF32(b, 0.0f); PushF32(b, 0.0f);
+        PushF32(b, 1.0f); PushF32(b, 0.0f); PushF32(b, 0.0f);
+        PushF32(b, 0.0f); PushF32(b, 1.0f); PushF32(b, 0.0f);
+        PushU16(b, 0u); PushU8(b, 0u);
+        PushF32(b, 0.0f); PushF32(b, 0.0f); PushF32(b, 0.0f); PushF32(b, 1.0f);
+        PushU8(b, 0u); PushU16(b, 0u); PushU32(b, 0xffffffffu);
+        PushU16(b, 1u); PushU16(b, 1u); PushU16(b, 3u); PushU8(b, 1u);
+        PushU16(b, 0u); PushU16(b, 1u); PushU16(b, 2u);
+        // 3: NiBSBoneLODController (26 + 8 + 4 + 1 group of 2 refs)
+        for (int i = 0; i < 34; ++i) PushU8(b, 0u);
+        PushU32(b, 1u); PushU32(b, 2u); PushI32(b, 0); PushI32(b, 1);
+        // 4: NiDirectionalLight (prefix + switchState u8 + 0 affected + 40B)
+        pushU32Str(b, "DirL");
+        PushU32(b, 0u); PushI32(b, -1); PushU16(b, 0u);
+        pushIdentityXform(b);
+        PushU32(b, 0u); PushI32(b, -1); PushU8(b, 1u); PushU32(b, 0u);
+        for (int i = 0; i < 40; ++i) PushU8(b, 0u);
+        // 5: NiAmbientLight
+        pushU32Str(b, "AmbL");
+        PushU32(b, 0u); PushI32(b, -1); PushU16(b, 0u);
+        pushIdentityXform(b);
+        PushU32(b, 0u); PushI32(b, -1); PushU8(b, 1u); PushU32(b, 0u);
+        for (int i = 0; i < 40; ++i) PushU8(b, 0u);
+        PushU32(b, 1u); PushU32(b, 0u);
+
+        openck::NifModel m;
+        std::string err;
+        const bool parsed = openck::NifReader::Parse(b.data(), b.size(), m, err);
+        Check(!parsed && err.find("no supported geometry") != std::string::npos,
+              "Legacy NiBSBoneLODController/NiLights walk cleanly and EditorMarker:0 shape is skipped");
+    }
+
+    // 6. BSA v104 with kFlagEmbedNames (0x100) strips embedded filename prefix before payload.
+    {
+        const std::string folder = "textures";
+        const std::string file = "a.dds";
+        const std::string embName = "textures\\a.dds";
+        const std::string payload = "DDS TEST1234";
+        std::vector<uint8_t> recData;
+        PushU8(recData, static_cast<uint8_t>(embName.size()));
+        PushRaw(recData, embName.data(), embName.size());
+        PushRaw(recData, payload.data(), payload.size());
+
+        const uint32_t folderBlockLen = 1u + static_cast<uint32_t>(folder.size()) + 1u + 16u;
+        const uint32_t dataOff = 36u + 16u + folderBlockLen + static_cast<uint32_t>(file.size()) + 1u;
+
+        std::vector<uint8_t> bsa;
+        PushRaw(bsa, "BSA\0", 4);
+        PushU32(bsa, 104u); // version 104 (FO3/FNV/Skyrim LE)
+        PushU32(bsa, 36u);  // folderOffset
+        PushU32(bsa, 0x103u); // folderNames | fileNames | embedNames (uncompressed)
+        PushU32(bsa, 1u);   // folderCount
+        PushU32(bsa, 1u);   // fileCount
+        PushU32(bsa, static_cast<uint32_t>(folder.size()) + 1u);
+        PushU32(bsa, static_cast<uint32_t>(file.size()) + 1u);
+        PushU32(bsa, 0u);   // fileFlags
+        // FolderRecord (16B)
+        PushU32(bsa, 0u); PushU32(bsa, 0u);
+        PushU32(bsa, 1u);
+        PushU32(bsa, static_cast<uint32_t>(36u + 16u + file.size() + 1u));
+        // Folder block
+        PushU8(bsa, static_cast<uint8_t>(folder.size()) + 1u);
+        PushRaw(bsa, folder.data(), folder.size());
+        PushU8(bsa, 0u);
+        // FileRecord (16B)
+        PushU32(bsa, 0u); PushU32(bsa, 0u);
+        PushU32(bsa, static_cast<uint32_t>(recData.size()));
+        PushU32(bsa, dataOff);
+        // File names
+        PushRaw(bsa, file.data(), file.size());
+        PushU8(bsa, 0u);
+        // Payload
+        bsa.insert(bsa.end(), recData.begin(), recData.end());
+
+        openck::BsaReader reader;
+        std::string berr;
+        Check(reader.LoadMemory(bsa.data(), bsa.size(), &berr), "BSA v104 embedNames parses");
+        std::vector<uint8_t> extracted;
+        Check(reader.Extract("textures/a.dds", extracted, &berr) &&
+                  extracted.size() == payload.size() &&
+                  std::memcmp(extracted.data(), payload.data(), payload.size()) == 0,
+              "BSA v104 embedNames strips embedded filename prefix cleanly");
+    }
+
     std::printf("Geometry error fixes: ok\n");
 }
 

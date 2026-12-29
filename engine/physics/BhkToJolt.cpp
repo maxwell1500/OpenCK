@@ -809,6 +809,127 @@ bool TranslatePackedNiTriStripsShape(const BhkBlockView *blocks, size_t blockCou
     return true;
 }
 
+bool TranslateNiTriStripsShape(const BhkBlockView *blocks, size_t blockCount, const BhkBlockView &block,
+                               BhkShapeDesc &out, std::string &error) {
+    // bhkNiTriStripsShape: material(4)+radius(4)+unused(20)+growBy(4)+scale(16)+numStripsData(4)+refs+numLayers(4)+layers
+    if (block.size < 52u)
+        return Fail(error, "truncated bhkNiTriStripsShape");
+    Reader r(block.data, block.size);
+    r.Skip(32u);
+    float sx = r.F32();
+    float sy = r.F32();
+    float sz = r.F32();
+    r.Skip(4u); // scale.w
+    if (!std::isfinite(sx) || sx == 0.0f) sx = 1.0f;
+    if (!std::isfinite(sy) || sy == 0.0f) sy = 1.0f;
+    if (!std::isfinite(sz) || sz == 0.0f) sz = 1.0f;
+    const uint32_t numStripsData = r.U32();
+    if (!r.ok || numStripsData == 0u || numStripsData > 512u || !r.Has(size_t(numStripsData) * 4u))
+        return Fail(error, "invalid bhkNiTriStripsShape strips data table");
+
+    BhkShapeDesc merged;
+    merged.kind = BhkShapeKind::Mesh;
+    for (uint32_t si = 0; si < numStripsData; ++si) {
+        const uint32_t dataRef = r.U32();
+        if (dataRef >= blockCount || blocks[dataRef].type == nullptr ||
+            std::strcmp(blocks[dataRef].type, "NiTriStripsData") != 0) {
+            return Fail(error, "bhkNiTriStripsShape references invalid NiTriStripsData block");
+        }
+        const BhkBlockView &db = blocks[dataRef];
+        Reader dr(db.data, db.size);
+        dr.Skip(4u); // groupId
+        const uint16_t numVerts = dr.U16();
+        dr.Skip(2u); // keepFlags + compressFlags
+        const uint8_t hasVerts = dr.U8();
+        if (!dr.ok || numVerts == 0u || numVerts > kMaxVertices || hasVerts == 0u)
+            return Fail(error, "invalid NiTriStripsData vertices");
+        if (!dr.Has(size_t(numVerts) * 12u))
+            return Fail(error, "truncated NiTriStripsData vertices");
+        const uint32_t baseVert = static_cast<uint32_t>(merged.points.size());
+        merged.points.reserve(merged.points.size() + numVerts);
+        for (uint16_t vi = 0; vi < numVerts; ++vi) {
+            const Vec3 v = dr.V3();
+            if (!dr.ok || !IsFinite(v))
+                return Fail(error, "non-finite NiTriStripsData vertex");
+            merged.points.push_back({v.x * sx, v.y * sy, v.z * sz});
+        }
+        const uint16_t flags = dr.U16();
+        const uint8_t hasNormals = dr.U8();
+        if (!dr.ok)
+            return Fail(error, "truncated NiTriStripsData normals flag");
+        if (hasNormals != 0u) {
+            const size_t normBytes = size_t(numVerts) * ((flags & 0x1000u) != 0u ? 36u : 12u);
+            if (!dr.Skip(normBytes))
+                return Fail(error, "truncated NiTriStripsData normals");
+        }
+        if (!dr.Skip(16u)) // bounding sphere
+            return Fail(error, "truncated NiTriStripsData bounds");
+        const uint8_t hasColors = dr.U8();
+        if (!dr.ok || (hasColors != 0u && !dr.Skip(size_t(numVerts) * 16u)))
+            return Fail(error, "truncated NiTriStripsData colors");
+        const uint32_t numUvSets = flags & 0x3fu;
+        if (numUvSets > 0u && !dr.Skip(size_t(numVerts) * numUvSets * 8u))
+            return Fail(error, "truncated NiTriStripsData UVs");
+        if (!dr.Skip(2u)) // consistencyFlags
+            return Fail(error, "truncated NiTriStripsData consistency flags");
+
+        auto tryParseTail = [&](bool withAdditionalData, std::vector<uint32_t> &outIndices) -> bool {
+            Reader tr(db.data + dr.pos, db.size - dr.pos);
+            if (withAdditionalData)
+                tr.Skip(4u);
+            tr.Skip(2u); // numTriangles
+            const uint16_t numStrips = tr.U16();
+            if (!tr.ok || numStrips == 0u || numStrips > 10000u || !tr.Has(size_t(numStrips) * 2u))
+                return false;
+            std::vector<uint16_t> lengths(numStrips);
+            size_t totalPts = 0u;
+            for (uint16_t k = 0; k < numStrips; ++k) {
+                lengths[k] = tr.U16();
+                totalPts += lengths[k];
+            }
+            const uint8_t hasPoints = tr.U8();
+            if (!tr.ok || hasPoints > 1u)
+                return false;
+            if (hasPoints == 0u)
+                return tr.pos == tr.size;
+            if (!tr.Has(totalPts * 2u) || tr.pos + totalPts * 2u != tr.size)
+                return false;
+            outIndices.clear();
+            for (uint16_t len : lengths) {
+                if (len < 3u) {
+                    tr.Skip(size_t(len) * 2u);
+                    continue;
+                }
+                std::vector<uint16_t> strip(len);
+                for (uint16_t k = 0; k < len; ++k) {
+                    strip[k] = tr.U16();
+                    if (strip[k] >= numVerts)
+                        return false;
+                }
+                for (uint16_t k = 0; k + 2u < len; ++k) {
+                    uint16_t i0 = strip[k];
+                    uint16_t i1 = (k & 1u) ? strip[k + 2u] : strip[k + 1u];
+                    uint16_t i2 = (k & 1u) ? strip[k + 1u] : strip[k + 2u];
+                    if (i0 == i1 || i1 == i2 || i0 == i2)
+                        continue;
+                    outIndices.push_back(baseVert + i0);
+                    outIndices.push_back(baseVert + i1);
+                    outIndices.push_back(baseVert + i2);
+                }
+            }
+            return true;
+        };
+        std::vector<uint32_t> triIdx;
+        if (!tryParseTail(true, triIdx) && !tryParseTail(false, triIdx))
+            return Fail(error, "invalid NiTriStripsData strips payload");
+        merged.indices.insert(merged.indices.end(), triIdx.begin(), triIdx.end());
+    }
+    if (merged.points.empty() || merged.indices.empty())
+        return Fail(error, "bhkNiTriStripsShape produced no triangles");
+    out = std::move(merged);
+    return true;
+}
+
 bool TranslateShape(const BhkBlockView *blocks, size_t blockCount, uint32_t shapeIndex, uint32_t bsVersion,
                     BhkShapeDesc &out, std::string &error, int depth) {
     if (depth > kMaxShapeDepth) {
@@ -837,8 +958,11 @@ bool TranslateShape(const BhkBlockView *blocks, size_t blockCount, uint32_t shap
     if (type == "bhkCompressedMeshShape") {
         return TranslateCompressedMeshShape(blocks, blockCount, *block, out, error);
     }
-    if (type == "bhkListShape") {
+    if (type == "bhkListShape" || type == "bhkConvexListShape") {
         return TranslateListShape(blocks, blockCount, *block, bsVersion, out, error, depth);
+    }
+    if (type == "bhkNiTriStripsShape") {
+        return TranslateNiTriStripsShape(blocks, blockCount, *block, out, error);
     }
     if (type == "bhkTransformShape" || type == "bhkConvexTransformShape") {
         return TranslateTransformShape(blocks, blockCount, *block, bsVersion, out, error, depth);

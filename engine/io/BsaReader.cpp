@@ -327,7 +327,7 @@ bool LoadV104(Source &source, uint32_t &version, std::vector<BsaReader::Entry> &
         entry.originalSize = item.storedSize;
         entry.hash = item.hash;
         entry.compressed = item.compressed;
-        entry.embedFileName = version == 105 && (flags & kFlagEmbedNames) != 0;
+        entry.embedFileName = (version == 104 || version == 105) && (flags & kFlagEmbedNames) != 0;
         entries.push_back(std::move(entry));
     }
     return true;

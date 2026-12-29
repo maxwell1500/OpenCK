@@ -1238,6 +1238,65 @@ void TestM94ShapesAndDynamics()
     CHECK(desc.shape.kind == BhkShapeKind::Mesh && desc.shape.points.size() == 3u && desc.shape.indices.size() == 3u);
     CHECK(std::fabs(desc.shape.points[1].x - 2.0f) < 1e-4f);
 
+    // 2c. bhkConvexListShape -> merges subshapes like bhkListShape
+    std::vector<uint8_t> boxSub(32u, 0u);
+    const auto putF32At = [](std::vector<uint8_t> &v, size_t off, float val) {
+        std::memcpy(v.data() + off, &val, 4u);
+    };
+    putF32At(boxSub, 16u, 1.5f);
+    putF32At(boxSub, 20u, 2.5f);
+    putF32At(boxSub, 24u, 3.5f);
+    std::vector<uint8_t> convexList;
+    pushU32(convexList, 1u); // numSubShapes
+    pushU32(convexList, 2u); // subShapeRef -> boxSub
+    const BhkBlockView convexListBlocks[] = {
+        {"bhkCollisionObject", colObj.data(), colObj.size()},
+        {"bhkConvexListShape", convexList.data(), convexList.size()},
+        {"bhkBoxShape", boxSub.data(), boxSub.size()},
+        {"bhkSimpleShapePhantom", phantom2.data(), phantom2.size()},
+    };
+    CHECK(TranslateBhkCollisionObject(convexListBlocks, 4, 0, 34u, desc, err));
+    CHECK(desc.shape.kind == BhkShapeKind::Box && std::fabs(desc.shape.halfExtents.x - 1.5f) < 1e-4f);
+
+    // 2d. bhkNiTriStripsShape -> NiTriStripsData (4 verts, 1 strip len 4 -> 2 tris)
+    std::vector<uint8_t> ntsd;
+    pushU32(ntsd, 0u); // groupId
+    pushU16(ntsd, 4u); // numVerts
+    ntsd.push_back(0u); ntsd.push_back(0u); // keep, compress
+    ntsd.push_back(1u); // hasVerts
+    pushF32(ntsd, 0.0f); pushF32(ntsd, 0.0f); pushF32(ntsd, 0.0f);
+    pushF32(ntsd, 1.0f); pushF32(ntsd, 0.0f); pushF32(ntsd, 0.0f);
+    pushF32(ntsd, 0.0f); pushF32(ntsd, 1.0f); pushF32(ntsd, 0.0f);
+    pushF32(ntsd, 1.0f); pushF32(ntsd, 1.0f); pushF32(ntsd, 0.0f);
+    pushU16(ntsd, 0u); // flags (0 UV sets, no tangents)
+    ntsd.push_back(0u); // hasNormals
+    pushF32(ntsd, 0.0f); pushF32(ntsd, 0.0f); pushF32(ntsd, 0.0f); pushF32(ntsd, 1.0f); // bounds
+    ntsd.push_back(0u); // hasColors
+    pushU16(ntsd, 0u); // consistencyFlags
+    pushU32(ntsd, 0xffffffffu); // additionalData (20.0.0.4+ / 20.2.0.7)
+    pushU16(ntsd, 2u); // numTriangles
+    pushU16(ntsd, 1u); // numStrips
+    pushU16(ntsd, 4u); // stripLen
+    ntsd.push_back(1u); // hasPoints
+    pushU16(ntsd, 0u); pushU16(ntsd, 1u); pushU16(ntsd, 2u); pushU16(ntsd, 3u);
+
+    std::vector<uint8_t> niStripsShape(48u, 0u);
+    putF32At(niStripsShape, 32u, 2.0f);
+    putF32At(niStripsShape, 36u, 2.0f);
+    putF32At(niStripsShape, 40u, 2.0f);
+    pushU32(niStripsShape, 1u); // numStripsData
+    pushU32(niStripsShape, 2u); // stripsDataRef -> ntsd
+    pushU32(niStripsShape, 0u); // numLayers
+    const BhkBlockView niStripsBlocks[] = {
+        {"bhkCollisionObject", colObj.data(), colObj.size()},
+        {"bhkNiTriStripsShape", niStripsShape.data(), niStripsShape.size()},
+        {"NiTriStripsData", ntsd.data(), ntsd.size()},
+        {"bhkSimpleShapePhantom", phantom2.data(), phantom2.size()},
+    };
+    CHECK(TranslateBhkCollisionObject(niStripsBlocks, 4, 0, 34u, desc, err));
+    CHECK(desc.shape.kind == BhkShapeKind::Mesh && desc.shape.points.size() == 4u && desc.shape.indices.size() == 6u);
+    CHECK(std::fabs(desc.shape.points[1].x - 2.0f) < 1e-4f);
+
     // 3. gravityFactor == 0 keeps dynamic body floating
     PhysicsWorld world;
     BodySettings s;
