@@ -810,7 +810,7 @@ bool TranslatePackedNiTriStripsShape(const BhkBlockView *blocks, size_t blockCou
 }
 
 bool TranslateNiTriStripsShape(const BhkBlockView *blocks, size_t blockCount, const BhkBlockView &block,
-                               BhkShapeDesc &out, std::string &error) {
+                               uint32_t bsVersion, BhkShapeDesc &out, std::string &error) {
     // bhkNiTriStripsShape: material(4)+radius(4)+unused(20)+growBy(4)+scale(16)+numStripsData(4)+refs+numLayers(4)+layers
     if (block.size < 52u)
         return Fail(error, "truncated bhkNiTriStripsShape");
@@ -847,11 +847,15 @@ bool TranslateNiTriStripsShape(const BhkBlockView *blocks, size_t blockCount, co
             return Fail(error, "truncated NiTriStripsData vertices");
         const uint32_t baseVert = static_cast<uint32_t>(merged.points.size());
         merged.points.reserve(merged.points.size() + numVerts);
+        // Oblivion (bsVersion <= 11) bhkNiTriStripsShape references NiTriStripsData in raw game units,
+        // while Oblivion Havok units are 7 game units (0.07 m). Convert vertices into Havok units so
+        // ConvertBhkToEngine scales mixed shapes uniformly.
+        const float toHavok = (bsVersion > 0u && bsVersion <= 11u) ? (1.0f / 7.0f) : 1.0f;
         for (uint16_t vi = 0; vi < numVerts; ++vi) {
             const Vec3 v = dr.V3();
             if (!dr.ok || !IsFinite(v))
                 return Fail(error, "non-finite NiTriStripsData vertex");
-            merged.points.push_back({v.x * sx, v.y * sy, v.z * sz});
+            merged.points.push_back({v.x * sx * toHavok, v.y * sy * toHavok, v.z * sz * toHavok});
         }
         const uint16_t flags = dr.U16();
         const uint8_t hasNormals = dr.U8();
@@ -962,7 +966,7 @@ bool TranslateShape(const BhkBlockView *blocks, size_t blockCount, uint32_t shap
         return TranslateListShape(blocks, blockCount, *block, bsVersion, out, error, depth);
     }
     if (type == "bhkNiTriStripsShape") {
-        return TranslateNiTriStripsShape(blocks, blockCount, *block, out, error);
+        return TranslateNiTriStripsShape(blocks, blockCount, *block, bsVersion, out, error);
     }
     if (type == "bhkTransformShape" || type == "bhkConvexTransformShape") {
         return TranslateTransformShape(blocks, blockCount, *block, bsVersion, out, error, depth);

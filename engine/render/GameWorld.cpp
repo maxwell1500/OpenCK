@@ -3133,7 +3133,9 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
             const float cx = (static_cast<float>(world.cell.gridX) * cellUnits + centerOffset) * unitScale;
             const float cy = (static_cast<float>(world.cell.gridY) * cellUnits + centerOffset) * unitScale;
             const Vec3 centerSpawn{cx, active->centerTerrainHeight + 0.05f, -cy};
-            if (havePathgridSpawn && std::fabs(centerSpawn.y - pathgridSpawn.y) > 4.0f)
+            if (havePathgridSpawn &&
+                ((world.esm.format != EsmPlugin::Tes3 && world.esm.format != EsmPlugin::Starfield) ||
+                 std::fabs(centerSpawn.y - pathgridSpawn.y) > 4.0f))
                 spawnPosition = pathgridSpawn;
             else
                 spawnPosition = centerSpawn;

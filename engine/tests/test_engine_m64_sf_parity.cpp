@@ -2113,20 +2113,30 @@ void TestGeometryErrorFixes()
         PushU32(shader, 0x10u); // shaderFlags2: SLSF2_Double_Sided set, SLSF2_Vertex_Colors (0x20) UNSET
         PushF32(shader, 0.0f); PushF32(shader, 0.0f);
         PushF32(shader, 1.0f); PushF32(shader, 1.0f);
-        PushI32(shader, -1); // textureSetRef
+        PushI32(shader, 3); // textureSetRef -> BSShaderTextureSet
 
         std::vector<uint8_t> alpha;
         PushI32(alpha, -1); PushU32(alpha, 0u); PushI32(alpha, -1);
-        PushU16(alpha, 0x10edu); PushU8(alpha, 0u);
+        // blend=1, src=6 (SRC_ALPHA), dst=0 (ONE -> additive) => 0x0001 | (6<<1) | (0<<5) = 0x000d
+        PushU16(alpha, 0x000du); PushU8(alpha, 0u);
 
-        const auto nif = build20207(100u, {"BSTriShape", "BSLightingShaderProperty", "NiAlphaProperty"},
-                                    {0u, 1u, 2u}, {shape, shader, alpha}, {0u});
+        std::vector<uint8_t> texSet;
+        PushU32(texSet, 2u);
+        const char *d0 = "textures/test/d.dds";
+        const char *n1 = "textures/test/d_msn.dds";
+        PushU32(texSet, static_cast<uint32_t>(std::strlen(d0))); PushRaw(texSet, d0, std::strlen(d0));
+        PushU32(texSet, static_cast<uint32_t>(std::strlen(n1))); PushRaw(texSet, n1, std::strlen(n1));
+
+        const auto nif = build20207(100u, {"BSTriShape", "BSLightingShaderProperty", "NiAlphaProperty", "BSShaderTextureSet"},
+                                    {0u, 1u, 2u, 3u}, {shape, shader, alpha, texSet}, {0u});
         openck::NifModel m;
         std::string err;
         Check(openck::NifReader::Parse(nif.data(), nif.size(), m, err),
               "SSE BSTriShape with shader flags and NiAlphaProperty parses");
-        Check(m.shapes.size() == 1u && m.shapes[0].alphaBlend && m.shapes[0].twoSided,
-              "SSE BSTriShape sets alphaBlend and twoSided from NiAlphaProperty/SLSF2");
+        Check(m.shapes.size() == 1u && m.shapes[0].alphaBlend && m.shapes[0].twoSided &&
+                  m.shapes[0].alphaSrcBlend == 6u && m.shapes[0].alphaDstBlend == 0u &&
+                  m.shapes[0].normalTexture == "textures/test/d_msn.dds",
+              "SSE BSTriShape sets alphaBlend, src/dst blend factors, twoSided, and slot-1 normal");
         Check(m.vertices.size() == 3u && m.vertices[0].r == 1.0f && m.vertices[0].g == 1.0f && m.vertices[0].b == 1.0f,
               "SSE BSTriShape resets black vertex colors when SLSF2_Vertex_Colors is unset");
     }
@@ -2195,6 +2205,265 @@ void TestGeometryErrorFixes()
     std::printf("Geometry error fixes: ok\n");
 }
 
+void TestBatch3BinaryParsers()
+{
+    auto makeSub = [](const char *sig, const std::vector<uint8_t> &payload) {
+        std::vector<uint8_t> out;
+        PushRaw(out, sig, 4);
+        PushU16(out, static_cast<uint16_t>(payload.size()));
+        out.insert(out.end(), payload.begin(), payload.end());
+        return out;
+    };
+    auto appendSub = [&](std::vector<uint8_t> &dst, const char *sig, const std::vector<uint8_t> &payload) {
+        const auto s = makeSub(sig, payload);
+        dst.insert(dst.end(), s.begin(), s.end());
+    };
+    auto zstr = [](const char *s) { return std::vector<uint8_t>(s, s + std::strlen(s) + 1); };
+    auto makeRec24 = [](const char *sig, uint32_t formId, const std::vector<uint8_t> &payload) {
+        std::vector<uint8_t> out;
+        PushRaw(out, sig, 4);
+        PushU32(out, static_cast<uint32_t>(payload.size()));
+        PushU32(out, 0u);
+        PushU32(out, formId);
+        PushU32(out, 0u);
+        PushU16(out, 44u);
+        PushU16(out, 0u);
+        out.insert(out.end(), payload.begin(), payload.end());
+        return out;
+    };
+    auto wrapGrup24 = [](const char *label, const std::vector<uint8_t> &body) {
+        std::vector<uint8_t> out;
+        PushRaw(out, "GRUP", 4);
+        PushU32(out, static_cast<uint32_t>(24u + body.size()));
+        PushRaw(out, label, 4);
+        PushU32(out, 0u);
+        PushU32(out, 0u);
+        PushU32(out, 0u);
+        out.insert(out.end(), body.begin(), body.end());
+        return out;
+    };
+
+    // 1. Starfield LIGH DAT2 + Skyrim/TES4 LIGH FNAM + LGTM + 92B XCLL + CLMT WSLT (5B TNAM)
+    {
+        std::vector<uint8_t> esm;
+        std::vector<uint8_t> hedr;
+        PushF32(hedr, 1.7f); PushU32(hedr, 5u); PushU32(hedr, 0x100u);
+        auto tes4 = makeRec24("TES4", 0u, makeSub("HEDR", hedr));
+        esm.insert(esm.end(), tes4.begin(), tes4.end());
+
+        std::vector<uint8_t> lighBody;
+        std::vector<uint8_t> sfEdid = zstr("LGT_Test_4k");
+        appendSub(lighBody, "EDID", sfEdid);
+        std::vector<uint8_t> dat2(76u, 0u);
+        auto putF = [&](size_t off, float v) { std::memcpy(dat2.data() + off, &v, 4); };
+        auto putU = [&](size_t off, uint32_t v) { std::memcpy(dat2.data() + off, &v, 4); };
+        putF(4u, 2.5f);         // radiusMeters
+        putU(8u, 0x004080ffu);  // color
+        putF(16u, 2.0f);        // falloffExponent
+        putF(28u, 0.0f);        // fade
+        putU(52u, 4000u);       // lumens
+        dat2[56u] = 0u;         // omni
+        appendSub(lighBody, "DAT2", dat2);
+
+        std::vector<uint8_t> skyLighBody;
+        appendSub(skyLighBody, "EDID", zstr("TestCandle"));
+        std::vector<uint8_t> data32(32u, 0u);
+        auto putDataU = [&](size_t off, uint32_t v) { std::memcpy(data32.data() + off, &v, 4); };
+        auto putDataF = [&](size_t off, float v) { std::memcpy(data32.data() + off, &v, 4); };
+        putDataU(4u, 512u);
+        putDataU(8u, 0x0064a2c6u);
+        putDataF(28u, 0.333f); // flicker period (must NOT become fadeValue!)
+        appendSub(skyLighBody, "DATA", data32);
+        std::vector<uint8_t> fnam; PushF32(fnam, 1.7f);
+        appendSub(skyLighBody, "FNAM", fnam);
+
+        std::vector<uint8_t> lighGroupBody = makeRec24("LIGH", 0x2001u, lighBody);
+        const auto rec2 = makeRec24("LIGH", 0x2002u, skyLighBody);
+        lighGroupBody.insert(lighGroupBody.end(), rec2.begin(), rec2.end());
+        const auto lg = wrapGrup24("LIGH", lighGroupBody);
+        esm.insert(esm.end(), lg.begin(), lg.end());
+
+        std::vector<uint8_t> lgtmBody;
+        appendSub(lgtmBody, "EDID", zstr("TestTemplate"));
+        std::vector<uint8_t> tmplData(92u, 0u);
+        auto putT = [&](size_t off, uint32_t v) { std::memcpy(tmplData.data() + off, &v, 4); };
+        auto putTF = [&](size_t off, float v) { std::memcpy(tmplData.data() + off, &v, 4); };
+        putT(0u, 0x0030302du);
+        putT(4u, 0x00504641u);
+        putTF(28u, 1.0f);
+        appendSub(lgtmBody, "DATA", tmplData);
+        std::vector<uint8_t> dalc(32u, 0u);
+        uint32_t xPos = 0x00323031u;
+        std::memcpy(dalc.data(), &xPos, 4);
+        appendSub(lgtmBody, "DALC", dalc);
+        const auto lgtmg = wrapGrup24("LGTM", makeRec24("LGTM", 0x3001u, lgtmBody));
+        esm.insert(esm.end(), lgtmg.begin(), lgtmg.end());
+
+        std::vector<uint8_t> clmtBody;
+        appendSub(clmtBody, "EDID", zstr("ClimateUniqueNeon"));
+        std::vector<uint8_t> wslt;
+        PushU32(wslt, 0x325297u); PushU32(wslt, 100u); PushU32(wslt, 0u);
+        appendSub(clmtBody, "WSLT", wslt);
+        appendSub(clmtBody, "TNAM", std::vector<uint8_t>{0x1eu, 0x36u, 0x66u, 0x7eu, 0x00u}); // 5-byte Starfield TNAM
+        const auto clmtg = wrapGrup24("CLMT", makeRec24("CLMT", 0x4001u, clmtBody));
+        esm.insert(esm.end(), clmtg.begin(), clmtg.end());
+
+        std::vector<uint8_t> cellBody;
+        appendSub(cellBody, "EDID", zstr("TestIntCell"));
+        appendSub(cellBody, "DATA", std::vector<uint8_t>{0x01u});
+        std::vector<uint8_t> ltmp; PushU32(ltmp, 0x3001u);
+        appendSub(cellBody, "LTMP", ltmp);
+        std::vector<uint8_t> xcll(92u, 0u);
+        uint32_t inh = 0x9fu;
+        std::memcpy(xcll.data() + 88u, &inh, 4);
+        appendSub(cellBody, "XCLL", xcll);
+        const auto cellg = wrapGrup24("CELL", makeRec24("CELL", 0x5001u, cellBody));
+        esm.insert(esm.end(), cellg.begin(), cellg.end());
+
+        openck::EsmPlugin plugin;
+        std::string err;
+        Check(openck::EsmReader::Parse(esm.data(), esm.size(), plugin, err),
+              "Synthetic DAT2/FNAM/LGTM/CLMT WSLT ESM parses");
+        const openck::EsmObject *sfL = plugin.FindObject(0x2001u);
+        Check(sfL != nullptr && sfL->light.present && sfL->light.isDat2 &&
+                  std::fabs(sfL->light.radiusMeters - 2.5f) < 1e-4f &&
+                  std::fabs(sfL->light.intensityLumens - 4000.0f) < 1e-2f,
+              "Starfield LIGH DAT2 decodes radiusMeters and intensityLumens");
+        const openck::EsmObject *skyL = plugin.FindObject(0x2002u);
+        Check(skyL != nullptr && skyL->light.present && !skyL->light.isDat2 &&
+                  std::fabs(skyL->light.fadeValue - 1.7f) < 1e-4f,
+              "TES4/TES5 LIGH reads FNAM fadeValue instead of DATA+28 flicker period");
+        Check(plugin.lightingTemplates.count(0x3001u) == 1u &&
+                  plugin.lightingTemplates.at(0x3001u).hasDalc &&
+                  plugin.lightingTemplates.at(0x3001u).dalcColors[0] == 0x00323031u,
+              "LGTM parses DATA and DALC into lightingTemplates");
+        const openck::EsmCell *cell = plugin.FindCell("TestIntCell");
+        Check(cell != nullptr && cell->lightingTemplateFormId == 0x3001u &&
+                  cell->lighting.hasInheritFlags && cell->lighting.inheritFlags == 0x9fu,
+              "CELL XCLL 92B parses inheritFlags");
+        const openck::EsmObject *clmt = plugin.FindObject(0x4001u);
+        Check(clmt != nullptr && clmt->climate.present &&
+                  clmt->climate.weatherSettingsList.size() == 1u &&
+                  clmt->climate.weatherSettingsList[0].formId == 0x325297u,
+              "Starfield CLMT accepts 5-byte TNAM and parses WSLT");
+    }
+
+    // 2. Oblivion PGRD (worldSpace float PGRP + PGRR edges)
+    {
+        auto makeObRec = [](const char *sig, uint32_t formId, const std::vector<uint8_t> &payload) {
+            std::vector<uint8_t> out;
+            PushRaw(out, sig, 4);
+            PushU32(out, static_cast<uint32_t>(payload.size()));
+            PushU32(out, 0u);
+            PushU32(out, formId);
+            PushU32(out, 0u);
+            out.insert(out.end(), payload.begin(), payload.end());
+            return out;
+        };
+        auto wrapObGrup = [](uint32_t label, uint32_t gtype, const std::vector<uint8_t> &body) {
+            std::vector<uint8_t> out;
+            PushRaw(out, "GRUP", 4);
+            PushU32(out, static_cast<uint32_t>(20u + body.size()));
+            PushU32(out, label);
+            PushU32(out, gtype);
+            PushU32(out, 0u);
+            out.insert(out.end(), body.begin(), body.end());
+            return out;
+        };
+        std::vector<uint8_t> esm;
+        std::vector<uint8_t> hedr;
+        PushF32(hedr, 0.8f); PushU32(hedr, 2u); PushU32(hedr, 0x100u);
+        auto tes4 = makeObRec("TES4", 0u, makeSub("HEDR", hedr));
+        esm.insert(esm.end(), tes4.begin(), tes4.end());
+
+        std::vector<uint8_t> cellBody;
+        appendSub(cellBody, "EDID", zstr("TestObPlaza"));
+        appendSub(cellBody, "DATA", std::vector<uint8_t>{0x00u});
+        std::vector<uint8_t> xclc; PushI32(xclc, 7); PushI32(xclc, 17);
+        appendSub(cellBody, "XCLC", xclc);
+        auto cellRec = makeObRec("CELL", 0x9001u, cellBody);
+
+        std::vector<uint8_t> pgrdBody;
+        std::vector<uint8_t> pdata; PushU16(pdata, 2u);
+        appendSub(pgrdBody, "DATA", pdata);
+        std::vector<uint8_t> pgrp;
+        PushF32(pgrp, 30000.0f); PushF32(pgrp, 70000.0f); PushF32(pgrp, 3520.0f);
+        PushU8(pgrp, 1u); PushU8(pgrp, 0u); PushU8(pgrp, 0u); PushU8(pgrp, 0u);
+        PushF32(pgrp, 30100.0f); PushF32(pgrp, 70000.0f); PushF32(pgrp, 3525.0f);
+        PushU8(pgrp, 1u); PushU8(pgrp, 0u); PushU8(pgrp, 0u); PushU8(pgrp, 0u);
+        appendSub(pgrdBody, "PGRP", pgrp);
+        std::vector<uint8_t> pgrr; PushU16(pgrr, 1u); PushU16(pgrr, 0u);
+        appendSub(pgrdBody, "PGRR", pgrr);
+        auto pgrdRec = makeObRec("PGRD", 0x9002u, pgrdBody);
+        auto tempGrup = wrapObGrup(0x9001u, 9u, pgrdRec);
+        auto cellChildren = wrapObGrup(0x9001u, 6u, tempGrup);
+        std::vector<uint8_t> worldBody = cellRec;
+        worldBody.insert(worldBody.end(), cellChildren.begin(), cellChildren.end());
+        uint32_t cellLbl = 0; std::memcpy(&cellLbl, "CELL", 4);
+        auto cellGrup = wrapObGrup(cellLbl, 0u, worldBody);
+        esm.insert(esm.end(), cellGrup.begin(), cellGrup.end());
+
+        openck::EsmPlugin plugin;
+        std::string err;
+        Check(openck::EsmReader::Parse(esm.data(), esm.size(), plugin, err),
+              "Synthetic Oblivion PGRD ESM parses");
+        const openck::EsmPathgridData *pg = plugin.FindPathgrid("TestObPlaza", 7, 17);
+        Check(pg != nullptr && pg->worldSpace && pg->points.size() == 2u &&
+                  std::fabs(pg->points[0].fz - 3520.0f) < 1e-2f && pg->edges.size() == 2u,
+              "Oblivion PGRD parses worldSpace float PGRP and PGRR edges");
+    }
+
+    // 4. Oblivion bsVersion=11 bhkNiTriStripsShape scales raw game units by 1/7 into Havok units
+    {
+        std::vector<uint8_t> ntsd;
+        PushU32(ntsd, 0u); // groupId
+        PushU16(ntsd, 3u); PushU8(ntsd, 0u); PushU8(ntsd, 0u); PushU8(ntsd, 1u); // numVerts, keep, compress, hasVerts
+        PushF32(ntsd, 0.0f); PushF32(ntsd, 0.0f); PushF32(ntsd, 0.0f);
+        PushF32(ntsd, 70.0f); PushF32(ntsd, 0.0f); PushF32(ntsd, 0.0f);
+        PushF32(ntsd, 0.0f); PushF32(ntsd, 70.0f); PushF32(ntsd, 0.0f);
+        PushU16(ntsd, 0u); PushU8(ntsd, 0u); // flags, hasNormals
+        PushF32(ntsd, 0.0f); PushF32(ntsd, 0.0f); PushF32(ntsd, 0.0f); PushF32(ntsd, 1.0f); // bounds
+        PushU8(ntsd, 0u); // hasColors
+        PushU16(ntsd, 0u); // consistencyFlags
+        PushU32(ntsd, 0xffffffffu); // additionalData
+        PushU16(ntsd, 1u); // numTriangles
+        PushU16(ntsd, 1u); // numStrips
+        PushU16(ntsd, 3u); // stripLen
+        PushU8(ntsd, 1u);  // hasPoints
+        PushU16(ntsd, 0u); PushU16(ntsd, 1u); PushU16(ntsd, 2u);
+
+        std::vector<uint8_t> shape(48u, 0u);
+        float one = 1.0f;
+        std::memcpy(shape.data() + 32u, &one, 4);
+        std::memcpy(shape.data() + 36u, &one, 4);
+        std::memcpy(shape.data() + 40u, &one, 4);
+        PushU32(shape, 1u); PushU32(shape, 2u); // 1 stripsData ref -> block 2
+        PushU32(shape, 0u); // numLayers
+
+        std::vector<uint8_t> colObj(10u, 0u);
+        uint32_t bodyRef = 3u;
+        std::memcpy(colObj.data() + 6u, &bodyRef, 4); // target(4) + flags(2) + body(4)
+        std::vector<uint8_t> phantom(12u, 0u);
+        uint32_t shRef = 1u;
+        std::memcpy(phantom.data(), &shRef, 4);
+        const openck::BhkBlockView views[4] = {
+            {"bhkCollisionObject", colObj.data(), colObj.size()},
+            {"bhkNiTriStripsShape", shape.data(), shape.size()},
+            {"NiTriStripsData", ntsd.data(), ntsd.size()},
+            {"bhkSimpleShapePhantom", phantom.data(), phantom.size()},
+        };
+        openck::BhkBodyDesc desc;
+        std::string err;
+        Check(openck::TranslateBhkCollisionObject(views, 4, 0u, 11u, desc, err),
+              "Oblivion bsVersion=11 bhkNiTriStripsShape translates");
+        Check(desc.shape.kind == openck::BhkShapeKind::Mesh && desc.shape.points.size() == 3u &&
+                  std::fabs(desc.shape.points[1].x - 10.0f) < 1e-3f,
+              "Oblivion bhkNiTriStripsShape converts raw game units (70) -> Havok units (10)");
+    }
+
+    std::printf("Batch 3 binary parsers: ok\n");
+}
+
 int main()
 {
     TestStarfieldCdb();
@@ -2214,6 +2483,7 @@ int main()
     TestBa2MipSkipConcurrentAndSharedMeshShape();
     TestWorldspacePersistentCellFiltering();
     TestGeometryErrorFixes();
+    TestBatch3BinaryParsers();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

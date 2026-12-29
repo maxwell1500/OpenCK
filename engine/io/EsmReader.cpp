@@ -3543,12 +3543,15 @@ void RebuildOverlayIndices(EsmPlugin &plugin)
 {
     plugin.objectIndex.clear();
     plugin.objectEditorIndex.clear();
+    plugin.pathgridIndex.clear();
     for (size_t i = 0; i < plugin.objects.size(); ++i) {
         const EsmObject &obj = plugin.objects[i];
         if (obj.formId != 0)
             plugin.objectIndex[obj.formId] = i;
         if (!obj.editorId.empty() && obj.type != "PGRD")
             plugin.objectEditorIndex.emplace(LowerAscii(obj.editorId), i);
+        if (obj.type == "PGRD" && obj.pathgrid.present && !obj.pathgrid.cellName.empty())
+            plugin.pathgridIndex[LowerAscii(obj.pathgrid.cellName)].push_back(i);
     }
     plugin.cellIndex.clear();
     for (size_t i = 0; i < plugin.cells.size(); ++i) {

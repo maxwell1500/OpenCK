@@ -1107,9 +1107,11 @@ Quat GameQuatFromMatrix(const float m[9])
     return {q.x / len, q.y / len, q.z / len, q.w / len};
 }
 
-void ConvertBhkToEngine(BhkBodyDesc &body)
+void ConvertBhkToEngine(BhkBodyDesc &body, uint32_t bsVersion = kNifBsVersionFallout3)
 {
-    const float k = kNifHavokToMeters;
+    // Oblivion (bsVersion <= 11) uses 1 Havok unit = 7 game units = 0.07 m (verified via moppOrigin
+    // and ICMarketStreet01.NIF PGRD raycasts); FO3/SSE use kNifHavokToMeters (~0.70 m).
+    const float k = (bsVersion > 0u && bsVersion <= kNifBsVersionOblivion) ? 0.07f : kNifHavokToMeters;
     auto point = [k](Vec3 v) {
         return Vec3{v.x * k, v.z * k, -v.y * k}; // Havok Z-up -> engine Y-up, scaled to metres
     };
@@ -5227,7 +5229,7 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
             std::string bhkError;
             if (TranslateBhkCollisionObject(views.data(), views.size(), static_cast<uint32_t>(ctx.collisionRef),
                                             h.bsVersion, body, bhkError)) {
-                ConvertBhkToEngine(body);
+                ConvertBhkToEngine(body, h.bsVersion);
                 ApplyCollisionOwnerXform(ctx.collisionXform, body);
                 out.collision = std::move(body);
                 out.hasCollision = true;
@@ -5244,7 +5246,7 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
                     BhkBodyDesc body;
                     body.shape = std::move(hknpShape);
                     body.dynamic = false;
-                    ConvertBhkToEngine(body);
+                    ConvertBhkToEngine(body, h.bsVersion);
                     ApplyCollisionOwnerXform(ctx.collisionXform, body);
                     out.collision = std::move(body);
                     out.hasCollision = true;
