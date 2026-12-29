@@ -1943,11 +1943,18 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                     terrainNif.shapes.begin(), terrainNif.shapes.end(),
                     [](const NifShape &s) { return s.alphaBlend; });
                 if (hasAlphaOverlays && !terrainNif.shapes.empty()) {
-                    const NifShape &base = terrainNif.shapes.front();
-                    const size_t start = std::min<size_t>(base.firstIndex, terrainNif.indices.size());
-                    const size_t end = std::min<size_t>(start + base.indexCount, terrainNif.indices.size());
-                    collisionIndices.assign(terrainNif.indices.begin() + static_cast<ptrdiff_t>(start),
-                                            terrainNif.indices.begin() + static_cast<ptrdiff_t>(end));
+                    // Include ALL non-overlay base shapes (TES4 cells split up to 4 quadrants
+                    // into separate opaque NifShapes; taking only shapes.front() dropped 25-75%
+                    // of terrain collision and let players fall through quadrant boundaries).
+                    for (const NifShape &s : terrainNif.shapes) {
+                        if (s.alphaBlend)
+                            continue;
+                        const size_t start = std::min<size_t>(s.firstIndex, terrainNif.indices.size());
+                        const size_t end = std::min<size_t>(start + s.indexCount, terrainNif.indices.size());
+                        collisionIndices.insert(collisionIndices.end(),
+                                                terrainNif.indices.begin() + static_cast<ptrdiff_t>(start),
+                                                terrainNif.indices.begin() + static_cast<ptrdiff_t>(end));
+                    }
                 }
                 const std::vector<uint32_t> &physIndices =
                     hasAlphaOverlays && !collisionIndices.empty() ? collisionIndices : terrainNif.indices;
