@@ -436,7 +436,7 @@ target_link_libraries(test_engine_m54_pex_debug PRIVATE openck_game openck_world
 
 add_executable(test_engine_m64_sf_parity tests/test_engine_m64_sf_parity.cpp)
 target_compile_definitions(test_engine_m64_sf_parity PRIVATE NOMINMAX)
-target_link_libraries(test_engine_m64_sf_parity PRIVATE openck_world openck_physics zlibstatic)
+target_link_libraries(test_engine_m64_sf_parity PRIVATE openck_world openck_ai openck_physics zlibstatic)
 if(WIN32)
     target_link_libraries(test_engine_m64_sf_parity PRIVATE psapi)
 endif()

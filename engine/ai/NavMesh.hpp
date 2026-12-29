@@ -42,6 +42,10 @@ public:
     // dtNavMesh + dtNavMeshQuery from triangle soup (Y-up metres).
     bool Bake(const std::vector<Vec3> &vertices, const std::vector<uint32_t> &indices, const NavMeshConfig &config,
               std::string *error = nullptr);
+    // Builds a Detour dtNavMesh + dtNavMeshQuery directly from pre-authored navmesh triangles
+    // (e.g. Starfield NVNM), welding seams and stitching adjacency without Recast voxelization.
+    bool BuildDirect(const std::vector<Vec3> &vertices, const std::vector<uint32_t> &indices,
+                     const NavMeshConfig &config, std::string *error = nullptr);
     void Clear();
     bool IsBaked() const;
 

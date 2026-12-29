@@ -736,9 +736,227 @@ void StarfieldCdb::Clear()
     mLoaded = false;
     mObjects.clear();
     mParents.clear();
-    mChildren.clear();
-    mOidTextures.clear();
+    mNodes.clear();
 }
+
+namespace {
+
+enum class CdbClassKind : uint8_t {
+    Other = 0,
+    LayerID,
+    MaterialID,
+    TextureSetID,
+    UVStreamID,
+    MRTextureFile,
+    TextureFile,
+    Color,
+    Scale,
+    AlphaSettings,
+    EffectSettings,
+    DecalSettings,
+    ShaderRoute,
+    ShaderModel,
+    Opacity,
+};
+
+struct CdbFieldDef {
+    uint32_t typeOff = 0;
+};
+
+struct CdbClassDef {
+    CdbClassKind kind = CdbClassKind::Other;
+    std::vector<CdbFieldDef> fields;
+};
+
+CdbClassKind ClassifyCdbClass(const std::string &name)
+{
+    if (name == "BSMaterial::LayerID") return CdbClassKind::LayerID;
+    if (name == "BSMaterial::MaterialID") return CdbClassKind::MaterialID;
+    if (name == "BSMaterial::TextureSetID") return CdbClassKind::TextureSetID;
+    if (name == "BSMaterial::UVStreamID") return CdbClassKind::UVStreamID;
+    if (name == "BSMaterial::MRTextureFile") return CdbClassKind::MRTextureFile;
+    if (name == "BSMaterial::TextureFile") return CdbClassKind::TextureFile;
+    if (name == "BSMaterial::Color") return CdbClassKind::Color;
+    if (name == "BSMaterial::Scale") return CdbClassKind::Scale;
+    if (name == "BSMaterial::AlphaSettingsComponent") return CdbClassKind::AlphaSettings;
+    if (name == "BSMaterial::EffectSettingsComponent") return CdbClassKind::EffectSettings;
+    if (name == "BSMaterial::DecalSettingsComponent") return CdbClassKind::DecalSettings;
+    if (name == "BSMaterial::ShaderRouteComponent") return CdbClassKind::ShaderRoute;
+    if (name == "BSMaterial::ShaderModelComponent") return CdbClassKind::ShaderModel;
+    if (name == "BSMaterial::OpacityComponent") return CdbClassKind::Opacity;
+    return CdbClassKind::Other;
+}
+
+bool CdbReadString(const uint8_t *&cur, const uint8_t *end, std::string &out)
+{
+    out.clear();
+    if (cur + 2 > end)
+        return false;
+    const uint16_t len = CdbU16(cur);
+    cur += 2;
+    if (cur + len > end)
+        return false;
+    size_t textLen = len;
+    while (textLen > 0 && cur[textLen - 1] == 0)
+        --textLen;
+    out.assign(reinterpret_cast<const char *>(cur), textLen);
+    cur += len;
+    return true;
+}
+
+float CdbReadF32(const uint8_t *p)
+{
+    const uint32_t raw = CdbU32(p);
+    float v = 0.0f;
+    std::memcpy(&v, &raw, sizeof(v));
+    return v;
+}
+
+bool CdbSkipValue(const uint8_t *&cur, const uint8_t *end, uint32_t typeOff, bool isDiff,
+                  const std::unordered_map<uint32_t, CdbClassDef> &classes, int depth)
+{
+    if (depth > 8 || cur > end)
+        return false;
+    if (typeOff >= 0xffff0000u) {
+        switch (typeOff) {
+        case 0xffffff02u: {
+            if (cur + 2 > end) return false;
+            const uint16_t len = CdbU16(cur);
+            cur += 2;
+            if (cur + len > end) return false;
+            cur += len;
+            return true;
+        }
+        case 0xffffff09u:
+        case 0xffffff10u:
+            if (cur + 1 > end) return false;
+            cur += 1;
+            return true;
+        case 0xffffff0bu:
+            if (cur + 2 > end) return false;
+            cur += 2;
+            return true;
+        case 0xffffff0du:
+        case 0xffffff11u:
+            if (cur + 4 > end) return false;
+            cur += 4;
+            return true;
+        case 0xffffff05u:
+        case 0xffffff0fu:
+            if (cur + 8 > end) return false;
+            cur += 8;
+            return true;
+        default:
+            return false;
+        }
+    }
+    const auto cit = classes.find(typeOff);
+    if (cit == classes.end())
+        return false;
+    const CdbClassDef &cdef = cit->second;
+    if (isDiff) {
+        while (cur + 2 <= end) {
+            const uint16_t fidx = CdbU16(cur);
+            cur += 2;
+            if (fidx == 0xFFFFu)
+                return true;
+            if (fidx >= cdef.fields.size())
+                return false;
+            if (!CdbSkipValue(cur, end, cdef.fields[fidx].typeOff, true, classes, depth + 1))
+                return false;
+        }
+        return false;
+    }
+    for (const CdbFieldDef &fd : cdef.fields) {
+        if (!CdbSkipValue(cur, end, fd.typeOff, false, classes, depth + 1))
+            return false;
+    }
+    return true;
+}
+
+bool CdbReadIdWrapper(const uint8_t *&cur, const uint8_t *end, uint32_t typeOff, bool isDiff,
+                      const std::unordered_map<uint32_t, CdbClassDef> &classes, uint32_t &outId)
+{
+    if (typeOff == 0xffffff0du) {
+        if (cur + 4 > end) return false;
+        outId = CdbU32(cur);
+        cur += 4;
+        return true;
+    }
+    const auto cit = classes.find(typeOff);
+    if (cit == classes.end() || cit->second.fields.empty())
+        return false;
+    if (isDiff) {
+        bool ok = false;
+        while (cur + 2 <= end) {
+            const uint16_t fidx = CdbU16(cur);
+            cur += 2;
+            if (fidx == 0xFFFFu)
+                return ok;
+            if (fidx == 0u && cit->second.fields[0].typeOff == 0xffffff0du) {
+                if (cur + 4 > end) return false;
+                outId = CdbU32(cur);
+                cur += 4;
+                ok = true;
+            } else if (fidx < cit->second.fields.size()) {
+                if (!CdbSkipValue(cur, end, cit->second.fields[fidx].typeOff, true, classes, 1))
+                    return false;
+            } else {
+                return false;
+            }
+        }
+        return false;
+    }
+    if (cit->second.fields[0].typeOff != 0xffffff0du || cur + 4 > end)
+        return false;
+    outId = CdbU32(cur);
+    cur += 4;
+    return true;
+}
+
+bool CdbReadFloatVec(const uint8_t *&cur, const uint8_t *end, uint32_t typeOff, bool isDiff,
+                     const std::unordered_map<uint32_t, CdbClassDef> &classes, float *outVals, size_t maxCount,
+                     uint32_t &outMask)
+{
+    outMask = 0;
+    const auto cit = classes.find(typeOff);
+    if (cit == classes.end())
+        return false;
+    if (isDiff) {
+        while (cur + 2 <= end) {
+            const uint16_t fidx = CdbU16(cur);
+            cur += 2;
+            if (fidx == 0xFFFFu)
+                return true;
+            if (fidx >= cit->second.fields.size())
+                return false;
+            if (fidx < maxCount && cit->second.fields[fidx].typeOff == 0xffffff11u) {
+                if (cur + 4 > end) return false;
+                outVals[fidx] = CdbReadF32(cur);
+                outMask |= (1u << fidx);
+                cur += 4;
+            } else {
+                if (!CdbSkipValue(cur, end, cit->second.fields[fidx].typeOff, true, classes, 1))
+                    return false;
+            }
+        }
+        return false;
+    }
+    for (size_t i = 0; i < cit->second.fields.size(); ++i) {
+        if (i < maxCount && cit->second.fields[i].typeOff == 0xffffff11u) {
+            if (cur + 4 > end) return false;
+            outVals[i] = CdbReadF32(cur);
+            outMask |= (1u << i);
+            cur += 4;
+        } else {
+            if (!CdbSkipValue(cur, end, cit->second.fields[i].typeOff, false, classes, 1))
+                return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
 
 bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
 {
@@ -746,9 +964,20 @@ bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
     if (data == nullptr || size < 24 || std::memcmp(data, "BETH", 4) != 0)
         return Fail(error, "not a Starfield BETH compiled material database");
 
+    const uint8_t *strtData = nullptr;
+    size_t strtSize = 0;
+    auto getStr = [&](uint32_t off) -> std::string {
+        if (strtData == nullptr || off >= strtSize)
+            return {};
+        size_t end = off;
+        while (end < strtSize && strtData[end] != 0)
+            ++end;
+        return std::string(reinterpret_cast<const char *>(strtData + off), end - off);
+    };
+
+    std::unordered_map<uint32_t, CdbClassDef> classes;
     size_t objOff = 0, objCnt = 0;
     size_t compOff = 0, compCnt = 0;
-    size_t edgeOff = 0, edgeCnt = 0;
     size_t firstDiffOff = 0;
 
     size_t pos = 16;
@@ -757,7 +986,25 @@ bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
         const uint32_t sz = CdbU32(hdr + 4);
         if (pos + 8 + sz > size)
             break;
-        if (std::memcmp(hdr, "LIST", 4) == 0 && sz > 100000u) {
+        if (std::memcmp(hdr, "STRT", 4) == 0 && strtData == nullptr) {
+            strtData = hdr + 8;
+            strtSize = sz;
+        } else if (std::memcmp(hdr, "CLAS", 4) == 0 && sz >= 12u) {
+            const uint8_t *cb = hdr + 8;
+            const uint32_t cnameOff = CdbU32(cb);
+            const uint16_t nfields = CdbU16(cb + 10);
+            if (size_t(12u) + size_t(nfields) * 12u <= sz) {
+                CdbClassDef cdef;
+                cdef.kind = ClassifyCdbClass(getStr(cnameOff));
+                cdef.fields.reserve(nfields);
+                for (uint16_t fi = 0; fi < nfields; ++fi) {
+                    CdbFieldDef fd;
+                    fd.typeOff = CdbU32(cb + 12u + size_t(fi) * 12u + 4u);
+                    cdef.fields.push_back(fd);
+                }
+                classes.emplace(cnameOff, std::move(cdef));
+            }
+        } else if (std::memcmp(hdr, "LIST", 4) == 0 && sz > 100000u) {
             const uint32_t cnt = CdbU32(hdr + 8 + 4);
             const size_t payload = sz - 8;
             if (cnt > 0 && payload == size_t(cnt) * 33u && objOff == 0) {
@@ -766,22 +1013,22 @@ bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
             } else if (cnt > 0 && payload == size_t(cnt) * 8u && compOff == 0) {
                 compOff = pos + 16;
                 compCnt = cnt;
-            } else if (cnt > 0 && payload == size_t(cnt) * 12u && edgeOff == 0) {
-                edgeOff = pos + 16;
-                edgeCnt = cnt;
             }
-        } else if (firstDiffOff == 0 && std::memcmp(hdr, "DIFF", 4) == 0 && pos > 1000000u) {
+        } else if (firstDiffOff == 0 &&
+                   (std::memcmp(hdr, "DIFF", 4) == 0 || std::memcmp(hdr, "OBJT", 4) == 0) &&
+                   pos > 1000000u) {
             firstDiffOff = pos;
+            break;
         }
         pos += 8 + sz;
     }
 
-    if (objOff == 0 || compOff == 0 || edgeOff == 0 || firstDiffOff == 0)
-        return Fail(error, "Starfield CDB missing Objects/Components/Edges/DIFF sections");
+    if (objOff == 0 || compOff == 0 || firstDiffOff == 0)
+        return Fail(error, "Starfield CDB missing Objects/Components/DIFF sections");
 
     mObjects.reserve(objCnt);
     mParents.reserve(objCnt);
-    mOidTextures.reserve(objCnt / 2u + 1u);
+    mNodes.reserve(objCnt / 2u + 1u);
     for (size_t i = 0; i < objCnt; ++i) {
         const uint8_t *e = data + objOff + i * 33u;
         const uint32_t fileHash = CdbU32(e);
@@ -794,13 +1041,53 @@ bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
             mParents.emplace(ownId, parentId);
     }
 
-    mChildren.reserve(edgeCnt / 2 + 1);
-    for (size_t i = 0; i < edgeCnt; ++i) {
-        const uint8_t *e = data + edgeOff + i * 12u;
-        const uint32_t child = CdbU32(e);
-        const uint32_t parent = CdbU32(e + 4);
-        mChildren[parent].push_back(child);
-    }
+    auto assignDds = [](OidNode &slot, CdbClassKind kind, uint16_t cidx, const std::string &raw) {
+        if (raw.empty() || ExtensionLower(raw) != ".dds")
+            return;
+        std::string norm = NormalizeCdbDdsPath(raw);
+        if (kind == CdbClassKind::MRTextureFile) {
+            switch (cidx) {
+            case 0: if (slot.colorDds.empty()) slot.colorDds = std::move(norm); break;
+            case 1: if (slot.normalDds.empty()) slot.normalDds = std::move(norm); break;
+            case 2: if (slot.opacityDds.empty()) slot.opacityDds = std::move(norm); break;
+            case 3: if (slot.roughDds.empty()) slot.roughDds = std::move(norm); break;
+            case 4: if (slot.metalDds.empty()) slot.metalDds = std::move(norm); break;
+            case 5: if (slot.aoDds.empty()) slot.aoDds = std::move(norm); break;
+            case 7: if (slot.emissiveDds.empty()) slot.emissiveDds = std::move(norm); break;
+            case 19: if (slot.opacityDds.empty()) slot.opacityDds = std::move(norm); break;
+            default: break;
+            }
+        } else if (kind == CdbClassKind::TextureFile) {
+            switch (cidx) {
+            case 0: if (slot.colorDds.empty()) slot.colorDds = std::move(norm); break;
+            case 1: if (slot.normalDds.empty()) slot.normalDds = std::move(norm); break;
+            case 2: if (slot.roughDds.empty()) slot.roughDds = std::move(norm); break;
+            default: break;
+            }
+        }
+    };
+
+    auto applyColor = [](OidNode &slot, const float rgba[4], uint32_t mask) {
+        if (mask == 0 || slot.hasColor)
+            return;
+        const float cr = (mask & 1u) ? rgba[0] : 0.0f;
+        const float cg = (mask & 2u) ? rgba[1] : 0.0f;
+        const float cb = (mask & 4u) ? rgba[2] : 0.0f;
+        const float cw = (mask & 8u) ? rgba[3] : 0.0f;
+        const bool finite = std::isfinite(cr) && std::isfinite(cg) &&
+                            std::isfinite(cb) && std::isfinite(cw);
+        const bool unsetBlack = (cw == 0.0f && cr == 0.0f && cg == 0.0f && cb == 0.0f);
+        if (!finite || unsetBlack)
+            return;
+        const float s = (cw > 0.0f && cw <= 1.0f) ? cw : 1.0f;
+        auto mixC = [&](float c) {
+            return std::max(0.0f, std::min(1.0f, 1.0f + (c - 1.0f) * s));
+        };
+        slot.hasColor = true;
+        slot.colorR = mixC(cr);
+        slot.colorG = mixC(cg);
+        slot.colorB = mixC(cb);
+    };
 
     size_t compIdx = 0;
     pos = firstDiffOff;
@@ -812,104 +1099,179 @@ bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
         const bool isDiff = std::memcmp(hdr, "DIFF", 4) == 0;
         const bool isObjt = std::memcmp(hdr, "OBJT", 4) == 0;
         if (isDiff || isObjt) {
-            if (isDiff && sz == 34u && std::memcmp(hdr + 8, "\x5a\x02\x00\x00", 4) == 0) {
-                const uint8_t *ch = hdr + 8;
-                const uint16_t t0 = static_cast<uint16_t>(ch[6] | (uint16_t(ch[7]) << 8));
-                const uint16_t t1 = static_cast<uint16_t>(ch[12] | (uint16_t(ch[13]) << 8));
-                const uint16_t t2 = static_cast<uint16_t>(ch[18] | (uint16_t(ch[19]) << 8));
-                const uint16_t t3 = static_cast<uint16_t>(ch[24] | (uint16_t(ch[25]) << 8));
-                if (t0 == 0u && t1 == 1u && t2 == 2u && t3 == 3u && ch[32] == 0xFFu && ch[33] == 0xFFu) {
-                    auto rdF32 = [](const uint8_t *p) {
-                        const uint32_t raw = CdbU32(p);
-                        float v = 0.0f;
-                        std::memcpy(&v, &raw, sizeof(v));
-                        return v;
-                    };
-                    const float cr = rdF32(ch + 8);
-                    const float cg = rdF32(ch + 14);
-                    const float cb = rdF32(ch + 20);
-                    const float cw = rdF32(ch + 26);
-                    const bool finite = std::isfinite(cr) && std::isfinite(cg) &&
-                                        std::isfinite(cb) && std::isfinite(cw);
-                    const bool unsetBlack = (cw == 0.0f && cr == 0.0f && cg == 0.0f && cb == 0.0f);
-                    if (finite && !unsetBlack) {
-                        const uint32_t oid = CdbU32(data + compOff + compIdx * 8u);
-                        OidTextures &slot = mOidTextures[oid];
-                        if (!slot.hasColor) {
-                            const float s = (cw > 0.0f && cw <= 1.0f) ? cw : 1.0f;
-                            auto mixC = [&](float c) {
-                                return std::max(0.0f, std::min(1.0f, 1.0f + (c - 1.0f) * s));
-                            };
-                            slot.hasColor = true;
-                            slot.colorR = mixC(cr);
-                            slot.colorG = mixC(cg);
-                            slot.colorB = mixC(cb);
+            if (sz >= 4u) {
+                const uint32_t classOff = CdbU32(hdr + 8);
+                const auto cit = classes.find(classOff);
+                if (cit != classes.end() && cit->second.kind != CdbClassKind::Other) {
+                    const CdbClassDef &cdef = cit->second;
+                    const uint32_t oid = CdbU32(data + compOff + compIdx * 8u);
+                    const uint16_t cidx = CdbU16(data + compOff + compIdx * 8u + 4u);
+                    const uint8_t *cur = hdr + 12;
+                    const uint8_t *end = hdr + 8 + sz;
+                    OidNode &slot = mNodes[oid];
+
+                    auto handleField = [&](uint16_t fidx) -> bool {
+                        if (fidx >= cdef.fields.size())
+                            return false;
+                        const uint32_t ft = cdef.fields[fidx].typeOff;
+                        switch (cdef.kind) {
+                        case CdbClassKind::LayerID:
+                            if (fidx == 0u) {
+                                uint32_t id = 0;
+                                if (!CdbReadIdWrapper(cur, end, ft, isDiff, classes, id)) return false;
+                                if (cidx < slot.layerIds.size()) slot.layerIds[cidx] = id;
+                                return true;
+                            }
+                            break;
+                        case CdbClassKind::MaterialID:
+                            if (fidx == 0u) {
+                                uint32_t id = 0;
+                                if (!CdbReadIdWrapper(cur, end, ft, isDiff, classes, id)) return false;
+                                if (cidx == 0u) slot.materialId = id;
+                                return true;
+                            }
+                            break;
+                        case CdbClassKind::TextureSetID:
+                            if (fidx == 0u) {
+                                uint32_t id = 0;
+                                if (!CdbReadIdWrapper(cur, end, ft, isDiff, classes, id)) return false;
+                                if (cidx == 0u) slot.textureSetId = id;
+                                return true;
+                            }
+                            break;
+                        case CdbClassKind::UVStreamID:
+                            if (fidx == 0u) {
+                                uint32_t id = 0;
+                                if (!CdbReadIdWrapper(cur, end, ft, isDiff, classes, id)) return false;
+                                if (cidx == 0u) slot.uvStreamId = id;
+                                return true;
+                            }
+                            break;
+                        case CdbClassKind::MRTextureFile:
+                        case CdbClassKind::TextureFile:
+                            if (fidx == 0u && ft == 0xffffff02u) {
+                                std::string s;
+                                if (!CdbReadString(cur, end, s)) return false;
+                                assignDds(slot, cdef.kind, cidx, s);
+                                return true;
+                            }
+                            break;
+                        case CdbClassKind::Color:
+                            if (fidx == 0u) {
+                                float rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                                uint32_t mask = 0;
+                                if (!CdbReadFloatVec(cur, end, ft, isDiff, classes, rgba, 4, mask)) return false;
+                                applyColor(slot, rgba, mask);
+                                return true;
+                            }
+                            break;
+                        case CdbClassKind::Scale:
+                            if (fidx == 0u) {
+                                float uv[2] = {1.0f, 1.0f};
+                                uint32_t mask = 0;
+                                if (!CdbReadFloatVec(cur, end, ft, isDiff, classes, uv, 2, mask)) return false;
+                                if ((mask & 3u) == 3u && std::isfinite(uv[0]) && std::isfinite(uv[1]) &&
+                                    std::fabs(uv[0]) >= 0.01f && std::fabs(uv[0]) <= 256.0f &&
+                                    std::fabs(uv[1]) >= 0.01f && std::fabs(uv[1]) <= 256.0f &&
+                                    !slot.hasUvScale) {
+                                    slot.hasUvScale = true;
+                                    slot.uvScaleU = uv[0];
+                                    slot.uvScaleV = uv[1];
+                                }
+                                return true;
+                            }
+                            break;
+                        case CdbClassKind::AlphaSettings:
+                            if (fidx == 0u && ft == 0xffffff10u) {
+                                if (cur + 1 > end) return false;
+                                slot.hasOpacity = (*cur != 0) ? 1 : 0;
+                                cur += 1;
+                                return true;
+                            }
+                            if (fidx == 1u && ft == 0xffffff11u) {
+                                if (cur + 4 > end) return false;
+                                const float thr = CdbReadF32(cur);
+                                cur += 4;
+                                if (std::isfinite(thr) && thr >= 0.0f && thr <= 1.0f) {
+                                    slot.hasAlphaThreshold = true;
+                                    slot.alphaThreshold = thr;
+                                }
+                                return true;
+                            }
+                            break;
+                        case CdbClassKind::EffectSettings:
+                            if (fidx == 7u && ft == 0xffffff10u) {
+                                if (cur + 1 > end) return false;
+                                slot.effectAlphaTested = (*cur != 0) ? 1 : 0;
+                                cur += 1;
+                                return true;
+                            }
+                            if (fidx == 8u && ft == 0xffffff11u) {
+                                if (cur + 4 > end) return false;
+                                const float thr = CdbReadF32(cur);
+                                cur += 4;
+                                if (std::isfinite(thr) && thr >= 0.0f && thr <= 1.0f) {
+                                    slot.hasAlphaThreshold = true;
+                                    slot.alphaThreshold = thr;
+                                }
+                                return true;
+                            }
+                            break;
+                        case CdbClassKind::DecalSettings:
+                            if (fidx == 0u && ft == 0xffffff10u) {
+                                if (cur + 1 > end) return false;
+                                slot.isDecal = (*cur != 0) ? 1 : 0;
+                                cur += 1;
+                                return true;
+                            }
+                            break;
+                        case CdbClassKind::ShaderRoute:
+                            if (fidx == 0u && ft == 0xffffff02u) {
+                                std::string route;
+                                if (!CdbReadString(cur, end, route)) return false;
+                                const std::string low = LowerAscii(route);
+                                if (low == "effect")
+                                    slot.isEffectRoute = 1;
+                                else if (low == "deferred")
+                                    slot.isEffectRoute = 0;
+                                return true;
+                            }
+                            break;
+                        case CdbClassKind::ShaderModel:
+                            if (fidx == 0u && ft == 0xffffff02u) {
+                                std::string sm;
+                                if (!CdbReadString(cur, end, sm)) return false;
+                                if (slot.shaderModel.empty())
+                                    slot.shaderModel = std::move(sm);
+                                return true;
+                            }
+                            break;
+                        case CdbClassKind::Opacity:
+                            slot.hasOpacityComponent = true;
+                            return CdbSkipValue(cur, end, ft, isDiff, classes, 0);
+                        default:
+                            break;
                         }
-                    }
-                }
-            } else if (isDiff && sz == 22u && std::memcmp(hdr + 8, "\x7d\x02\x00\x00", 4) == 0) {
-                const uint8_t *ch = hdr + 8;
-                const uint16_t t0 = static_cast<uint16_t>(ch[6] | (uint16_t(ch[7]) << 8));
-                const uint16_t t1 = static_cast<uint16_t>(ch[12] | (uint16_t(ch[13]) << 8));
-                if (t0 == 0u && t1 == 1u && ch[18] == 0xFFu && ch[19] == 0xFFu &&
-                    ch[20] == 0xFFu && ch[21] == 0xFFu) {
-                    auto rdF32 = [](const uint8_t *p) {
-                        const uint32_t raw = CdbU32(p);
-                        float v = 0.0f;
-                        std::memcpy(&v, &raw, sizeof(v));
-                        return v;
+                        return CdbSkipValue(cur, end, ft, isDiff, classes, 0);
                     };
-                    const float su = rdF32(ch + 8);
-                    const float sv = rdF32(ch + 14);
-                    if (std::isfinite(su) && std::isfinite(sv) &&
-                        std::fabs(su) >= 0.01f && std::fabs(su) <= 256.0f &&
-                        std::fabs(sv) >= 0.01f && std::fabs(sv) <= 256.0f) {
-                        const uint32_t oid = CdbU32(data + compOff + compIdx * 8u);
-                        OidTextures &slot = mOidTextures[oid];
-                        if (!slot.hasUvScale) {
-                            slot.hasUvScale = true;
-                            slot.uvScaleU = su;
-                            slot.uvScaleV = sv;
+
+                    if (cdef.kind == CdbClassKind::Opacity)
+                        slot.hasOpacityComponent = true;
+
+                    if (isDiff) {
+                        while (cur + 2 <= end) {
+                            const uint16_t fidx = CdbU16(cur);
+                            cur += 2;
+                            if (fidx == 0xFFFFu)
+                                break;
+                            if (!handleField(fidx))
+                                break;
                         }
-                    }
-                }
-            } else if (isDiff && sz >= 18) {
-                const uint32_t oid = CdbU32(data + compOff + compIdx * 8u);
-                std::string dds = FindDdsInChunk(hdr + 8, sz);
-                if (!dds.empty()) {
-                    const std::string lowerDds = LowerAscii(dds);
-                    if (lowerDds.find("_color.dds") != std::string::npos ||
-                        lowerDds.find("_albedo.dds") != std::string::npos ||
-                        lowerDds.find("_diffuse.dds") != std::string::npos ||
-                        (lowerDds.size() >= 6 && lowerDds.compare(lowerDds.size() - 6, 6, "_d.dds") == 0)) {
-                        OidTextures &slot = mOidTextures[oid];
-                        if (slot.colorDds.empty())
-                            slot.colorDds = std::move(dds);
-                    } else if (lowerDds.find("_normal.dds") != std::string::npos) {
-                        OidTextures &slot = mOidTextures[oid];
-                        if (slot.normalDds.empty())
-                            slot.normalDds = std::move(dds);
-                    } else if (lowerDds.find("_rough.dds") != std::string::npos) {
-                        OidTextures &slot = mOidTextures[oid];
-                        if (slot.roughDds.empty())
-                            slot.roughDds = std::move(dds);
-                    } else if (lowerDds.find("_metal.dds") != std::string::npos) {
-                        OidTextures &slot = mOidTextures[oid];
-                        if (slot.metalDds.empty())
-                            slot.metalDds = std::move(dds);
-                    } else if (lowerDds.find("_emissive.dds") != std::string::npos ||
-                               lowerDds.find("_glow.dds") != std::string::npos) {
-                        OidTextures &slot = mOidTextures[oid];
-                        if (slot.emissiveDds.empty())
-                            slot.emissiveDds = std::move(dds);
-                    } else if (lowerDds.find("_opacity.dds") != std::string::npos) {
-                        OidTextures &slot = mOidTextures[oid];
-                        if (slot.opacityDds.empty())
-                            slot.opacityDds = std::move(dds);
-                    } else if (lowerDds.find("_ao.dds") != std::string::npos) {
-                        OidTextures &slot = mOidTextures[oid];
-                        if (slot.aoDds.empty())
-                            slot.aoDds = std::move(dds);
+                    } else {
+                        for (uint16_t fidx = 0; fidx < static_cast<uint16_t>(cdef.fields.size()); ++fidx) {
+                            if (!handleField(fidx))
+                                break;
+                        }
                     }
                 }
             }
@@ -950,115 +1312,131 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
     if (it == mObjects.end())
         return false;
 
-    auto isGenericCommonTex = [](const std::string &path) -> bool {
-        const std::string low = LowerAscii(path);
-        return low.find("textures/common/") != std::string::npos ||
-               low.find("textures\\common\\") != std::string::npos;
-    };
-    auto preferTex = [&](std::string &dst, const std::string &candidate) -> bool {
-        if (candidate.empty())
-            return false;
-        if (dst.empty()) {
-            dst = candidate;
-            return true;
-        }
-        // Upgrade from a generic Textures/Common/* detail/overlay layer to a real
-        // asset-specific texture found later in the same material graph.
-        if (isGenericCommonTex(dst) && !isGenericCommonTex(candidate)) {
-            dst = candidate;
-            return true;
-        }
-        return false;
-    };
-
-    auto bfs = [&](uint32_t startId) {
-        if (startId == 0)
-            return;
-        std::vector<uint32_t> queue;
-        std::unordered_map<uint32_t, bool> seen;
-        queue.push_back(startId);
-        seen[startId] = true;
-        for (size_t qi = 0; qi < queue.size() && qi < 1024u; ++qi) {
-            const uint32_t cur = queue[qi];
-            const auto texIt = mOidTextures.find(cur);
-            if (texIt != mOidTextures.end()) {
-                if (preferTex(out.diffuseTexture, texIt->second.colorDds)) {
-                    if (texIt->second.hasColor) {
-                        out.hasBaseTint = true;
-                        out.baseTint[0] = texIt->second.colorR;
-                        out.baseTint[1] = texIt->second.colorG;
-                        out.baseTint[2] = texIt->second.colorB;
-                    }
-                    if (texIt->second.hasUvScale) {
-                        out.hasUvScale = true;
-                        out.uvScale[0] = texIt->second.uvScaleU;
-                        out.uvScale[1] = texIt->second.uvScaleV;
-                    } else {
-                        out.hasUvScale = false;
-                        out.uvScale[0] = 1.0f;
-                        out.uvScale[1] = 1.0f;
-                    }
-                }
-                preferTex(out.normalTexture, texIt->second.normalDds);
-                preferTex(out.roughnessTexture, texIt->second.roughDds);
-                preferTex(out.metalnessTexture, texIt->second.metalDds);
-                preferTex(out.emissiveTexture, texIt->second.emissiveDds);
-                preferTex(out.opacityTexture, texIt->second.opacityDds);
-                preferTex(out.aoTexture, texIt->second.aoDds);
-                if (!out.hasBaseTint && texIt->second.hasColor) {
-                    out.hasBaseTint = true;
-                    out.baseTint[0] = texIt->second.colorR;
-                    out.baseTint[1] = texIt->second.colorG;
-                    out.baseTint[2] = texIt->second.colorB;
-                }
-                // Stop early only once all three core PBR maps are asset-specific (non-Common).
-                if (!out.diffuseTexture.empty() && !isGenericCommonTex(out.diffuseTexture) &&
-                    !out.normalTexture.empty() && !isGenericCommonTex(out.normalTexture) &&
-                    !out.roughnessTexture.empty() && !isGenericCommonTex(out.roughnessTexture))
-                    return;
-            }
-            const auto chIt = mChildren.find(cur);
-            if (chIt != mChildren.end()) {
-                for (uint32_t ch : chIt->second) {
-                    if (seen.find(ch) == seen.end()) {
-                        seen[ch] = true;
-                        queue.push_back(ch);
-                    }
-                }
-            }
-            // Follow inheritance parent links from child MATERIAL_LAYER / MATERIAL_OBJECT nodes
-            // (e.g. own->ch->ch->ch->par) so layered Starfield materials resolve their base
-            // diffuse/normal/roughness maps instead of rendering flat white.
+    auto walkChain = [&](uint32_t startId, auto &&visitor) {
+        uint32_t cur = startId;
+        for (int hop = 0; hop < 12 && cur != 0; ++hop) {
+            const auto nIt = mNodes.find(cur);
+            if (nIt != mNodes.end())
+                visitor(nIt->second);
             const auto pIt = mParents.find(cur);
-            if (pIt != mParents.end() && pIt->second != cur && seen.find(pIt->second) == seen.end()) {
-                seen[pIt->second] = true;
-                queue.push_back(pIt->second);
-            }
+            if (pIt == mParents.end() || pIt->second == cur)
+                break;
+            cur = pIt->second;
         }
     };
 
-    // Walk own DBID -> parent -> grandparent (up to 8 inheritance hops) to collect
-    // full PBR slots across Starfield layered/inherited materials (MATERIAL_LAYER_0/1).
-    uint32_t curRoot = it->second.ownId != 0 ? it->second.ownId : it->second.parentId;
-    for (int hop = 0; hop < 8 && curRoot != 0; ++hop) {
-        bfs(curRoot);
-        if (!out.diffuseTexture.empty() && !isGenericCommonTex(out.diffuseTexture) &&
-            !out.normalTexture.empty() && !isGenericCommonTex(out.normalTexture) &&
-            !out.roughnessTexture.empty() && !isGenericCommonTex(out.roughnessTexture))
-            break;
-        if (hop == 0 && curRoot == it->second.ownId && it->second.parentId != 0 &&
-            it->second.parentId != curRoot) {
-            curRoot = it->second.parentId;
-            continue;
+    const uint32_t startOid = it->second.ownId != 0 ? it->second.ownId : it->second.parentId;
+    std::array<uint32_t, 6> layerIds{};
+    int8_t hasOpacity = -1;
+    bool hasAlphaThreshold = false;
+    float alphaThreshold = 0.0f;
+    int8_t effectAlphaTested = -1;
+    int8_t isDecal = -1;
+    int8_t isEffectRoute = -1;
+    bool hasOpacityComponent = false;
+    std::string shaderModel;
+
+    // Pass 1: root material inheritance chain (most-derived wins).
+    walkChain(startOid, [&](const OidNode &n) {
+        for (size_t li = 0; li < layerIds.size(); ++li) {
+            if (layerIds[li] == 0 && n.layerIds[li] != 0)
+                layerIds[li] = n.layerIds[li];
         }
-        const auto pIt = mParents.find(curRoot);
-        if (pIt == mParents.end() || pIt->second == curRoot)
-            break;
-        curRoot = pIt->second;
+        if (hasOpacity < 0 && n.hasOpacity >= 0) hasOpacity = n.hasOpacity;
+        if (!hasAlphaThreshold && n.hasAlphaThreshold) {
+            hasAlphaThreshold = true;
+            alphaThreshold = n.alphaThreshold;
+        }
+        if (effectAlphaTested < 0 && n.effectAlphaTested >= 0) effectAlphaTested = n.effectAlphaTested;
+        if (isDecal < 0 && n.isDecal >= 0) isDecal = n.isDecal;
+        if (isEffectRoute < 0 && n.isEffectRoute >= 0) isEffectRoute = n.isEffectRoute;
+        if (n.hasOpacityComponent) hasOpacityComponent = true;
+        if (shaderModel.empty() && !n.shaderModel.empty()) shaderModel = n.shaderModel;
+    });
+
+    // Pass 2: follow LayerID[0] -> MaterialID -> TextureSetID (and UVStreamID).
+    // Only fall back to LayerID[1..5] if LayerID[0] yields no diffuse texture.
+    auto resolveLayer = [&](uint32_t layerOid) {
+        if (layerOid == 0)
+            return;
+        uint32_t matId = 0;
+        uint32_t uvId = 0;
+        walkChain(layerOid, [&](const OidNode &n) {
+            if (matId == 0 && n.materialId != 0) matId = n.materialId;
+            if (uvId == 0 && n.uvStreamId != 0) uvId = n.uvStreamId;
+        });
+        if (matId != 0) {
+            uint32_t texSetId = 0;
+            walkChain(matId, [&](const OidNode &n) {
+                if (texSetId == 0 && n.textureSetId != 0) texSetId = n.textureSetId;
+                if (!out.hasBaseTint && n.hasColor) {
+                    out.hasBaseTint = true;
+                    out.baseTint[0] = n.colorR;
+                    out.baseTint[1] = n.colorG;
+                    out.baseTint[2] = n.colorB;
+                }
+            });
+            if (texSetId != 0) {
+                walkChain(texSetId, [&](const OidNode &n) {
+                    if (out.diffuseTexture.empty() && !n.colorDds.empty()) out.diffuseTexture = n.colorDds;
+                    if (out.normalTexture.empty() && !n.normalDds.empty()) out.normalTexture = n.normalDds;
+                    if (out.roughnessTexture.empty() && !n.roughDds.empty()) out.roughnessTexture = n.roughDds;
+                    if (out.metalnessTexture.empty() && !n.metalDds.empty()) out.metalnessTexture = n.metalDds;
+                    if (out.aoTexture.empty() && !n.aoDds.empty()) out.aoTexture = n.aoDds;
+                    if (out.emissiveTexture.empty() && !n.emissiveDds.empty()) out.emissiveTexture = n.emissiveDds;
+                    if (out.opacityTexture.empty() && !n.opacityDds.empty()) out.opacityTexture = n.opacityDds;
+                });
+            }
+        }
+        if (uvId != 0 && !out.hasUvScale) {
+            walkChain(uvId, [&](const OidNode &n) {
+                if (!out.hasUvScale && n.hasUvScale) {
+                    out.hasUvScale = true;
+                    out.uvScale[0] = n.uvScaleU;
+                    out.uvScale[1] = n.uvScaleV;
+                }
+            });
+        }
+    };
+
+    resolveLayer(layerIds[0]);
+    if (out.diffuseTexture.empty()) {
+        for (size_t li = 1; li < layerIds.size(); ++li) {
+            resolveLayer(layerIds[li]);
+            if (!out.diffuseTexture.empty())
+                break;
+        }
     }
+
+    // Pass 3: typed transparency & blend classification directly from BSComponentDB2 components.
+    out.isEffectRoute = (isEffectRoute == 1);
+    out.isDecal = (isDecal == 1);
+    if (out.isEffectRoute || out.isDecal || hasOpacityComponent) {
+        if (effectAlphaTested == 1) {
+            out.alphaTest = true;
+            out.alphaRef = (hasAlphaThreshold && alphaThreshold > 0.0f) ? alphaThreshold : 0.33f;
+            out.alphaBlend = false;
+        } else {
+            out.alphaBlend = true;
+            out.alphaTest = false;
+        }
+    } else {
+        if (hasOpacity == 1) {
+            out.alphaTest = true;
+            out.alphaRef = (hasAlphaThreshold && alphaThreshold > 0.0f) ? alphaThreshold : 0.33f;
+            out.alphaBlend = false;
+        } else {
+            // Solid Deferred material: drop any unused inherited opacity map so it never blends.
+            out.alphaTest = false;
+            out.alphaBlend = false;
+            out.opacityTexture.clear();
+        }
+    }
+
     return !out.diffuseTexture.empty() || !out.normalTexture.empty() ||
            !out.roughnessTexture.empty() || !out.emissiveTexture.empty() ||
-           !out.opacityTexture.empty() || out.hasBaseTint;
+           !out.opacityTexture.empty() || out.hasBaseTint ||
+           out.isEffectRoute || out.isDecal || out.alphaTest || out.alphaBlend;
 }
 
 } // namespace openck

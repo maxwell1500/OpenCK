@@ -2,6 +2,7 @@
 // and Starfield JSON materials (.mat).
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -21,6 +22,9 @@ struct MaterialInfo {
     std::string aoTexture;
     bool alphaTest = false;
     float alphaRef = 0.0f;
+    bool alphaBlend = false;
+    bool isDecal = false;
+    bool isEffectRoute = false;
     bool twoSided = false;
     bool isGlow = false;
     bool hasBaseTint = false;
@@ -45,7 +49,11 @@ private:
         uint32_t ownId = 0;
         uint32_t parentId = 0;
     };
-    struct OidTextures {
+    struct OidNode {
+        std::array<uint32_t, 6> layerIds{};
+        uint32_t materialId = 0;
+        uint32_t textureSetId = 0;
+        uint32_t uvStreamId = 0;
         std::string colorDds;
         std::string normalDds;
         std::string roughDds;
@@ -53,6 +61,7 @@ private:
         std::string emissiveDds;
         std::string opacityDds;
         std::string aoDds;
+        std::string shaderModel;
         bool hasColor = false;
         float colorR = 1.0f;
         float colorG = 1.0f;
@@ -60,12 +69,18 @@ private:
         bool hasUvScale = false;
         float uvScaleU = 1.0f;
         float uvScaleV = 1.0f;
+        int8_t hasOpacity = -1; // -1 unset, 0 false, 1 true
+        bool hasAlphaThreshold = false;
+        float alphaThreshold = 0.0f;
+        int8_t effectAlphaTested = -1; // -1 unset, 0 false, 1 true
+        int8_t isDecal = -1;           // -1 unset, 0 false, 1 true
+        int8_t isEffectRoute = -1;     // -1 unset, 0 Deferred, 1 Effect
+        bool hasOpacityComponent = false;
     };
     bool mLoaded = false;
     std::unordered_map<uint64_t, ObjEntry> mObjects;
     std::unordered_map<uint32_t, uint32_t> mParents;
-    std::unordered_map<uint32_t, std::vector<uint32_t>> mChildren;
-    std::unordered_map<uint32_t, OidTextures> mOidTextures;
+    std::unordered_map<uint32_t, OidNode> mNodes;
 };
 
 // Parses a Fallout 4 binary BGSM (magic 0x4D534742) material buffer.

@@ -1861,6 +1861,8 @@ struct ParsedSubrecords {
     size_t bod2Size = 0;
     const uint8_t *bodt = nullptr;
     size_t bodtSize = 0;
+    const uint8_t *bo64 = nullptr;
+    size_t bo64Size = 0;
     uint32_t rnam = 0;
     bool hasRnam = false;
     uint32_t tplt = 0;
@@ -1879,6 +1881,7 @@ struct ParsedSubrecords {
     bool hasHpPnam = false;
     uint32_t hpTnam = 0;
     bool hasHpTnam = false;
+    std::vector<uint32_t> hpHnamRefs;
     uint8_t dataByte = 0;
     bool hasDataByte = false;
     std::vector<uint32_t> pnamValues;
@@ -2119,6 +2122,9 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
             if (std::memcmp(type, "BOD2", 4) == 0) {
                 out.bod2 = body;
                 out.bod2Size = size;
+            } else if (std::memcmp(type, "BO64", 4) == 0) {
+                out.bo64 = body;
+                out.bo64Size = size;
             } else if (std::memcmp(type, "MODL", 4) == 0) {
                 for (size_t off = 0; off + 4 <= size; off += 4)
                     out.modlRefs.push_back(LeU32(body + off));
@@ -2127,6 +2133,9 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
             if (std::memcmp(type, "BODT", 4) == 0) {
                 out.bodt = body;
                 out.bodtSize = size;
+            } else if (std::memcmp(type, "BO64", 4) == 0) {
+                out.bo64 = body;
+                out.bo64Size = size;
             } else if (std::memcmp(type, "RNAM", 4) == 0 && size >= 4) {
                 out.rnam = LeU32(body);
                 out.hasRnam = true;
@@ -2162,6 +2171,9 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
             } else if (std::memcmp(type, "TNAM", 4) == 0 && size >= 4) {
                 out.hpTnam = LeU32(body);
                 out.hasHpTnam = true;
+            } else if (std::memcmp(type, "HNAM", 4) == 0 && size >= 4) {
+                for (size_t off = 0; off + 4 <= size; off += 4)
+                    out.hpHnamRefs.push_back(LeU32(body + off));
             }
         } else if (recordType == "OTFT") {
             if (std::memcmp(type, "INAM", 4) == 0 || std::memcmp(type, "DATA", 4) == 0) {
@@ -2681,18 +2693,22 @@ struct Parser {
             race.present = !sub.anamStrings.empty() || !sub.headPairs.empty() || sub.hasWnam;
         } else if (type == "ARMO") {
             EsmSkyrimArmor &armor = obj.skyrimArmor;
-            if (sub.bod2 != nullptr && sub.bod2Size >= 8) {
+            if (sub.bo64 != nullptr && sub.bo64Size >= 8) {
+                armor.slotMask = uint64_t(LeU32(sub.bo64)) | (uint64_t(LeU32(sub.bo64 + 4)) << 32);
+            } else if (sub.bod2 != nullptr && sub.bod2Size >= 8) {
                 armor.slotMask = LeU32(sub.bod2);
                 armor.armorType = LeU32(sub.bod2 + 4);
             }
             armor.armatures = std::move(sub.modlRefs);
-            armor.present = sub.bod2 != nullptr || !armor.armatures.empty();
+            armor.present = sub.bo64 != nullptr || sub.bod2 != nullptr || !armor.armatures.empty();
         } else if (type == "ARMA") {
             EsmSkyrimArmature &arma = obj.skyrimArmature;
             arma.raceFormId = sub.hasRnam ? sub.rnam : 0;
-            arma.slotMask = (sub.bodt != nullptr && sub.bodtSize >= 4)
-                                ? LeU32(sub.bodt)
-                                : ((sub.bod2 != nullptr && sub.bod2Size >= 4) ? LeU32(sub.bod2) : 0);
+            arma.slotMask = (sub.bo64 != nullptr && sub.bo64Size >= 8)
+                                ? (uint64_t(LeU32(sub.bo64)) | (uint64_t(LeU32(sub.bo64 + 4)) << 32))
+                                : ((sub.bodt != nullptr && sub.bodtSize >= 4)
+                                       ? LeU32(sub.bodt)
+                                       : ((sub.bod2 != nullptr && sub.bod2Size >= 4) ? LeU32(sub.bod2) : 0));
             arma.raceFormIds = std::move(sub.modlRefs);
             arma.maleModel = std::move(sub.mod2Str);
             arma.femaleModel = std::move(sub.mod3Str);
@@ -2705,6 +2721,7 @@ struct Parser {
             obj.skyrimHeadPart.partType = sub.hasHpPnam ? sub.hpPnam : 0;
             obj.skyrimHeadPart.extraFormId = sub.hasHpTnam ? sub.hpTnam : (sub.hasTnam ? sub.tnam : 0);
             obj.skyrimHeadPart.dataType = sub.dataByte;
+            obj.skyrimHeadPart.extraParts = std::move(sub.hpHnamRefs);
             obj.skyrimHeadPart.present = sub.hasHpPnam || sub.hasDataByte;
         } else if (type == "OTFT") {
             obj.skyrimItems = std::move(sub.inamRefs);

@@ -345,7 +345,7 @@ struct EsmSkyrimNpc {
 
 struct EsmSkyrimArmor {
     bool present = false;
-    uint32_t slotMask = 0;  // BOD2 slot bitmask
+    uint64_t slotMask = 0;  // BOD2 (32-bit) or Starfield BO64 (64-bit) slot bitmask
     uint32_t armorType = 0; // BOD2 armor type
     std::vector<uint32_t> armatures; // MODL ARMA form ids
 };
@@ -359,7 +359,7 @@ struct EsmSkyrimAltTexture {
 struct EsmSkyrimArmature {
     bool present = false;
     uint32_t raceFormId = 0; // RNAM
-    uint32_t slotMask = 0;   // BODT slot bitmask
+    uint64_t slotMask = 0;   // BODT/BOD2 (32-bit) or Starfield BO64 (64-bit) slot bitmask
     std::vector<uint32_t> raceFormIds; // MODL additional races
     std::string maleModel;   // MOD2
     std::string femaleModel; // MOD3
@@ -371,9 +371,10 @@ struct EsmSkyrimArmature {
 
 struct EsmSkyrimHeadPart {
     bool present = false;
-    uint32_t partType = 0;  // PNAM (0 mouth, 1 head, 2 eyes, 3 hair, 4 beard, 5 marks, 6 brows)
+    uint32_t partType = 0;  // PNAM (0 misc/extra, 1 head, 2 eyes, 3 hair, 4 beard, 5 marks, 6 brows, 9 teeth, 12 left eye)
     uint32_t extraFormId = 0; // TNAM
     uint8_t dataType = 0;   // DATA
+    std::vector<uint32_t> extraParts; // HNAM child HDPT form ids
 };
 
 struct EsmSkyrimColor {

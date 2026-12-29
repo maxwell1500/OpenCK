@@ -2293,7 +2293,15 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                 const uint32_t baseVertex = static_cast<uint32_t>(model.vertices.size());
                 const uint32_t baseIndex = static_cast<uint32_t>(model.indices.size());
                 model.vertices.reserve(model.vertices.size() + externalMesh.vertices.size());
-                const bool applyXform = shape.hasLocalTransform;
+                const bool hasSkinBoneData =
+                    shape.skinInfoIndex >= 0 &&
+                    static_cast<size_t>(shape.skinInfoIndex) < model.skinInfos.size() &&
+                    model.skinInfos[static_cast<size_t>(shape.skinInfoIndex)].hasSkinData &&
+                    !model.skinInfos[static_cast<size_t>(shape.skinInfoIndex)].boneData.empty();
+                // Skinned CE2 shapes with BSSkin::BoneData are already aligned from mesh-local space
+                // directly into skeleton bind space via world[bone] * BoneData[bone] in AppendSkyrimShape;
+                // applying BSGeometry localTransform here would double-translate/rotate bodies and heads.
+                const bool applyXform = shape.hasLocalTransform && !hasSkinBoneData;
                 const Quat q = shape.localRotation;
                 const Vec3 t = shape.localTranslation;
                 const Vec3 sc = shape.localScale;
@@ -2407,41 +2415,20 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                 if (shape.emissiveTexture.empty() && !matInfo.emissiveTexture.empty())
                     shape.emissiveTexture = matInfo.emissiveTexture;
                 if (shape.opacityTexture.empty() && !matInfo.opacityTexture.empty()) {
-                    // Only honor _opacity.dds when the asset actually exists in the loaded archives/Data dir.
-                    // Starfield CDB templates frequently inherit nonexistent *_opacity.dds strings; setting
-                    // alphaBlend=true on solid jackets/pants/suits disables depth writes (glDepthMask FALSE)
-                    // and turns every character inside-out and blotchy.
-                    if (AssetExistsInWorld(matInfo.opacityTexture, "textures", dataDir, world)) {
+                    if (AssetExistsInWorld(matInfo.opacityTexture, "textures", dataDir, world))
                         shape.opacityTexture = matInfo.opacityTexture;
-                        const std::string lowMat = LowerAscii(shape.materialPath);
-                        const bool isCutout = lowMat.find("hair") != std::string::npos ||
-                                              lowMat.find("beard") != std::string::npos ||
-                                              lowMat.find("eyebrow") != std::string::npos ||
-                                              lowMat.find("eyelash") != std::string::npos ||
-                                              lowMat.find("lash") != std::string::npos ||
-                                              lowMat.find("fence") != std::string::npos ||
-                                              lowMat.find("grate") != std::string::npos ||
-                                              lowMat.find("grille") != std::string::npos ||
-                                              lowMat.find("chain") != std::string::npos ||
-                                              lowMat.find("foliage") != std::string::npos ||
-                                              lowMat.find("tree") != std::string::npos ||
-                                              lowMat.find("bush") != std::string::npos ||
-                                              lowMat.find("grass") != std::string::npos ||
-                                              lowMat.find("leaf") != std::string::npos;
-                        if (isCutout) {
-                            shape.alphaTest = true;
-                            shape.alphaBlend = false;
-                            if (shape.alphaThreshold <= 0.0f)
-                                shape.alphaThreshold = 0.35f;
-                        } else {
-                            shape.alphaBlend = true;
-                        }
-                    }
                 }
                 if (matInfo.alphaTest) {
                     shape.alphaTest = true;
+                    shape.alphaBlend = false;
                     if (matInfo.alphaRef > 0.0f)
                         shape.alphaThreshold = matInfo.alphaRef;
+                } else if (matInfo.alphaBlend) {
+                    shape.alphaBlend = true;
+                    shape.alphaTest = false;
+                } else if (isStarfieldMat) {
+                    shape.alphaTest = false;
+                    shape.alphaBlend = false;
                 }
                 if (matInfo.hasBaseTint && shape.diffuseTexture.empty()) {
                     const uint32_t vStart = shape.firstVertex;

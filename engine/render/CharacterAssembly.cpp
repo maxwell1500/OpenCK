@@ -985,9 +985,39 @@ bool IsHairLikeShape(const NifShape &shape)
            has(tex, "hair") || has(tex, "brow") || has(tex, "beard") || has(tex, "lash");
 }
 
+// Converts a NIF Z-up BSSkin::BoneData transform (row-major R, scale S, translation T)
+// into engine Y-up column-major anim::Mat4 via exact similarity transform C * M_zup * C^T,
+// where C maps (x, y, z) -> (x, z, -y).
+anim::Mat4 BoneDataToEngineMat4(const NifBoneTransform &bt)
+{
+    const float s = bt.scale;
+    const float r00 = bt.rotation[0] * s, r01 = bt.rotation[1] * s, r02 = bt.rotation[2] * s;
+    const float r10 = bt.rotation[3] * s, r11 = bt.rotation[4] * s, r12 = bt.rotation[5] * s;
+    const float r20 = bt.rotation[6] * s, r21 = bt.rotation[7] * s, r22 = bt.rotation[8] * s;
+    anim::Mat4 out = anim::Mat4::Identity();
+    // Column 0
+    out.m[0] = r00;
+    out.m[1] = r20;
+    out.m[2] = -r10;
+    // Column 1
+    out.m[4] = r02;
+    out.m[5] = r22;
+    out.m[6] = -r12;
+    // Column 2
+    out.m[8] = -r01;
+    out.m[9] = -r21;
+    out.m[10] = r11;
+    // Translation (x, z, -y)
+    out.m[12] = bt.translation.x;
+    out.m[13] = bt.translation.z;
+    out.m[14] = -bt.translation.y;
+    return out;
+}
+
 void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape &shape,
                        const anim::Skeleton &skeleton, const std::unordered_set<uint16_t> &hiddenBodyParts,
-                       const std::string &textureOverride, const float *tintRgb = nullptr)
+                       const std::string &textureOverride, const float *tintRgb = nullptr,
+                       const std::vector<anim::Mat4> *skeletonBindWorld = nullptr)
 {
     if (shape.indexCount == 0 || shape.indexCount % 3u != 0 || shape.vertexCount == 0)
         return;
@@ -1055,62 +1085,69 @@ void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape 
             }
         }
     }
-    // Check if this Starfield shape is a single-bone head/visor attachment stored in head-local coordinates
-    // (e.g. UC Police Visor: y=[-0.09, 0.17], single bone = C_Head/Head) and lift it into head bind space.
-    Vec3 headLocalOffset{};
-    if (FindBoneIndexCI(skeleton, "C_Head") >= 0 && shapeSkin != nullptr && shapeSkin->boneNames.size() == 1u) {
-        const std::string onlyBone = LowerAscii(shapeSkin->boneNames[0]);
-        if (onlyBone.find("head") != std::string::npos) {
-            float minY = 1e9f, maxY = -1e9f;
-            for (uint32_t vi = 0; vi < shape.vertexCount; ++vi) {
-                const float vy = part.vertices[shape.firstVertex + vi].py;
-                minY = std::min(minY, vy);
-                maxY = std::max(maxY, vy);
-            }
-            if (maxY < 0.6f && minY > -0.6f) {
-                const int32_t headIdx = FindBoneIndexCI(skeleton, shapeSkin->boneNames[0]);
-                if (headIdx >= 0) {
-                    anim::Mat4 headWorld = anim::Mat4::Identity();
-                    std::vector<int32_t> chain;
-                    for (int32_t cur = headIdx; cur >= 0 && static_cast<size_t>(cur) < skeleton.bones.size();
-                         cur = skeleton.bones[static_cast<size_t>(cur)].parentIndex) {
-                        chain.push_back(cur);
-                        if (chain.size() > skeleton.bones.size())
-                            break;
-                    }
-                    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-                        const auto &bp = skeleton.bones[static_cast<size_t>(*it)].localBindPose;
-                        headWorld = headWorld * anim::Mat4::FromTRS(bp.translation, bp.rotation, bp.scale);
-                    }
-                    headLocalOffset = headWorld.TransformPoint({0.0f, 0.0f, 0.0f});
+    // Exact BSSkin::Instance / BSSkin::BoneData bind-pose alignment:
+    // world[b] * invBind_skel[b] * (bindWorld_skel[b] * BoneData[b]) == world[b] * BoneData[b].
+    // Handles both head-local attachments (BoneData = Identity -> lands at C_Head) and
+    // Starfield body/outfit meshes (lifts feet from -1.63m to 0.00m without minY heuristics).
+    std::vector<anim::Mat4> alignMats;
+    std::vector<uint8_t> hasAlign;
+    bool useBoneDataAlign = false;
+    if (skeletonBindWorld != nullptr && shape.skinInfoIndex >= 0 &&
+        static_cast<size_t>(shape.skinInfoIndex) < part.skinInfos.size()) {
+        const NifSkinInfo &skinInfo = part.skinInfos[static_cast<size_t>(shape.skinInfoIndex)];
+        if (skinInfo.hasSkinData && !skinInfo.boneData.empty()) {
+            const size_t nBones = skinInfo.boneData.size();
+            alignMats.assign(nBones, anim::Mat4::Identity());
+            hasAlign.assign(nBones, 0u);
+            for (size_t lb = 0; lb < nBones; ++lb) {
+                std::string boneName;
+                if (shapeSkin != nullptr && lb < shapeSkin->boneNames.size() && !shapeSkin->boneNames[lb].empty())
+                    boneName = shapeSkin->boneNames[lb];
+                else if (lb < skinInfo.boneNames.size())
+                    boneName = skinInfo.boneNames[lb];
+                if (boneName.empty())
+                    continue;
+                const int32_t sb = FindBoneIndexCI(skeleton, boneName);
+                if (sb >= 0 && static_cast<size_t>(sb) < skeletonBindWorld->size()) {
+                    alignMats[lb] = (*skeletonBindWorld)[static_cast<size_t>(sb)] *
+                                    BoneDataToEngineMat4(skinInfo.boneData[lb]);
+                    hasAlign[lb] = 1u;
+                    useBoneDataAlign = true;
                 }
             }
         }
     }
     for (uint32_t vi = 0; vi < shape.vertexCount; ++vi) {
-        cm.mesh.vertices.push_back(part.vertices[shape.firstVertex + vi]);
-        if (headLocalOffset.x != 0.0f || headLocalOffset.y != 0.0f || headLocalOffset.z != 0.0f) {
-            NifVertex &v = cm.mesh.vertices.back();
-            v.px += headLocalOffset.x;
-            v.py += headLocalOffset.y;
-            v.pz += headLocalOffset.z;
-        }
+        NifVertex outVert = part.vertices[shape.firstVertex + vi];
         if (tintRgb != nullptr) {
-            NifVertex &v = cm.mesh.vertices.back();
-            v.r *= tintRgb[0];
-            v.g *= tintRgb[1];
-            v.b *= tintRgb[2];
+            outVert.r *= tintRgb[0];
+            outVert.g *= tintRgb[1];
+            outVert.b *= tintRgb[2];
         }
         NifVertexSkin vs;
         vs.bone = {0, 0, 0, 0};
         vs.weight = {0.0f, 0.0f, 0.0f, 0.0f};
         float totalWeight = 0.0f;
+        Vec3 alignedPos{};
+        Vec3 alignedNrm{};
+        float alignedWeight = 0.0f;
         if (shapeSkin != nullptr && vi < shapeSkin->boneIndices.size() && vi < shapeSkin->boneWeights.size()) {
             for (int k = 0; k < 4; ++k) {
                 const float w = shapeSkin->boneWeights[vi][static_cast<size_t>(k)];
                 if (!(w > 0.0f) || !std::isfinite(w))
                     continue;
                 const uint32_t localBone = shapeSkin->boneIndices[vi][static_cast<size_t>(k)];
+                if (useBoneDataAlign && localBone < alignMats.size() && hasAlign[localBone] != 0u) {
+                    const Vec3 tp = alignMats[localBone].TransformPoint({outVert.px, outVert.py, outVert.pz});
+                    const Vec3 tn = alignMats[localBone].TransformDirection({outVert.nx, outVert.ny, outVert.nz});
+                    alignedPos.x += tp.x * w;
+                    alignedPos.y += tp.y * w;
+                    alignedPos.z += tp.z * w;
+                    alignedNrm.x += tn.x * w;
+                    alignedNrm.y += tn.y * w;
+                    alignedNrm.z += tn.z * w;
+                    alignedWeight += w;
+                }
                 std::string boneName;
                 if (localBone < shapeSkin->boneNames.size()) {
                     boneName = shapeSkin->boneNames[localBone];
@@ -1147,6 +1184,37 @@ void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape 
                 }
             }
         }
+        if (alignedWeight > 1.0e-6f) {
+            outVert.px = alignedPos.x / alignedWeight;
+            outVert.py = alignedPos.y / alignedWeight;
+            outVert.pz = alignedPos.z / alignedWeight;
+            const float nlen = std::sqrt(alignedNrm.x * alignedNrm.x + alignedNrm.y * alignedNrm.y +
+                                         alignedNrm.z * alignedNrm.z);
+            if (nlen > 1.0e-6f) {
+                outVert.nx = alignedNrm.x / nlen;
+                outVert.ny = alignedNrm.y / nlen;
+                outVert.nz = alignedNrm.z / nlen;
+            }
+        } else if (useBoneDataAlign) {
+            // Single-bone attachment or vertex with zero explicit bone weights: transform by bone 0 if valid.
+            for (size_t lb = 0; lb < alignMats.size(); ++lb) {
+                if (hasAlign[lb] != 0u) {
+                    const Vec3 tp = alignMats[lb].TransformPoint({outVert.px, outVert.py, outVert.pz});
+                    const Vec3 tn = alignMats[lb].TransformDirection({outVert.nx, outVert.ny, outVert.nz});
+                    outVert.px = tp.x;
+                    outVert.py = tp.y;
+                    outVert.pz = tp.z;
+                    const float nlen = std::sqrt(tn.x * tn.x + tn.y * tn.y + tn.z * tn.z);
+                    if (nlen > 1.0e-6f) {
+                        outVert.nx = tn.x / nlen;
+                        outVert.ny = tn.y / nlen;
+                        outVert.nz = tn.z / nlen;
+                    }
+                    break;
+                }
+            }
+        }
+        cm.mesh.vertices.push_back(outVert);
         if (totalWeight > 1.0e-8f) {
             for (float &w : vs.weight)
                 w /= totalWeight;
@@ -1451,6 +1519,7 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
         std::string textureOverride;
         std::string baseTexture;
         std::vector<EsmSkyrimAltTexture> altTextures;
+        uint64_t slotMask = 0;
     };
     std::vector<SkyrimPart> armorParts;
     std::unordered_set<uint32_t> usedArmatures;
@@ -1486,6 +1555,7 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
                 part.partIndex = partIndex;
                 part.modelPath = modelPath;
                 const EsmSkyrimArmature &armature = armaObj->skyrimArmature;
+                part.slotMask = armature.slotMask | armorObj->skyrimArmor.slotMask;
                 part.altTextures = female ? armature.femaleAltTextures : armature.maleAltTextures;
                 const uint32_t baseTexId = female ? armature.femaleBaseTexture : armature.maleBaseTexture;
                 if (baseTexId != 0) {
@@ -1542,6 +1612,7 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
                 SkyrimPart part;
                 part.partIndex = partIndex;
                 part.modelPath = rel;
+                part.slotMask = (rel == bodyRel) ? 0x08ull : 0x0ull;
                 baseSkinParts.push_back(std::move(part));
                 usedModelPaths.push_back(rel);
             }
@@ -1553,23 +1624,63 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
         return -1;
     }
 
-    // Head parts: race defaults overridden by NPC PNAM list, keyed by HDPT part type.
-    std::map<uint32_t, uint32_t> headPartForms;
+    // Head parts: single-slot types override race defaults; type 0 (misc/extra like lashes/scars)
+    // accumulates without overwriting, and HNAM child HDPT references are expanded.
+    std::map<uint32_t, uint32_t> typedHeadParts;
+    std::vector<uint32_t> extraHeadParts;
+    std::unordered_set<uint32_t> seenHeadParts;
+    auto registerHeadPart = [&](uint32_t formId) {
+        const EsmObject *hp = esm.FindObject(formId);
+        if (hp == nullptr || hp->type != "HDPT" || !hp->skyrimHeadPart.present)
+            return;
+        if (hp->skyrimHeadPart.partType == 0u) {
+            if (seenHeadParts.insert(formId).second)
+                extraHeadParts.push_back(formId);
+        } else {
+            typedHeadParts[hp->skyrimHeadPart.partType] = formId;
+        }
+    };
     const std::vector<uint32_t> &defaultHeadParts = female ? race.femaleHeadParts : race.maleHeadParts;
-    for (uint32_t formId : defaultHeadParts) {
+    for (uint32_t formId : defaultHeadParts)
+        registerHeadPart(formId);
+    for (uint32_t formId : npc.headParts)
+        registerHeadPart(formId);
+
+    std::vector<std::pair<uint32_t, uint32_t>> headPartEntries;
+    std::unordered_set<uint32_t> emittedHeadParts;
+    auto queueHeadPart = [&](uint32_t formId) {
+        if (!emittedHeadParts.insert(formId).second)
+            return;
         const EsmObject *hp = esm.FindObject(formId);
-        if (hp != nullptr && hp->type == "HDPT" && hp->skyrimHeadPart.present)
-            headPartForms[hp->skyrimHeadPart.partType] = formId;
-    }
-    for (uint32_t formId : npc.headParts) {
-        const EsmObject *hp = esm.FindObject(formId);
-        if (hp != nullptr && hp->type == "HDPT" && hp->skyrimHeadPart.present)
-            headPartForms[hp->skyrimHeadPart.partType] = formId;
-    }
+        if (hp == nullptr || hp->type != "HDPT")
+            return;
+        headPartEntries.push_back({hp->skyrimHeadPart.partType, formId});
+        for (uint32_t childId : hp->skyrimHeadPart.extraParts) {
+            if (emittedHeadParts.insert(childId).second) {
+                const EsmObject *ch = esm.FindObject(childId);
+                if (ch != nullptr && ch->type == "HDPT")
+                    headPartEntries.push_back({ch->skyrimHeadPart.partType, childId});
+            }
+        }
+    };
+    for (const auto &entry : typedHeadParts)
+        queueHeadPart(entry.second);
+    for (uint32_t extraId : extraHeadParts)
+        queueHeadPart(extraId);
+
     std::string faceTexture;
     const auto faceIt = esm.textureSetPaths.find(npc.faceTextureFormId);
     if (faceIt != esm.textureSetPaths.end())
         faceTexture = faceIt->second;
+
+    std::vector<anim::Mat4> skeletonBindWorld;
+    {
+        std::vector<anim::Transform> bindLocal;
+        bindLocal.reserve(animSet->skeleton.bones.size());
+        for (const anim::Bone &bone : animSet->skeleton.bones)
+            bindLocal.push_back(bone.localBindPose);
+        (void)animSet->skeleton.EvaluateWorld(bindLocal, skeletonBindWorld, nullptr);
+    }
 
     CharacterModel cm;
     cm.key = "__character__:" + LowerAscii(npcBase.editorId);
@@ -1577,9 +1688,12 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
     cm.skeletonKind = skeletonKind;
     cm.mesh.rootName = "SKYRIM_" + npcBase.editorId;
 
-    // Merge armor first so its dismember body parts hide the matching base body/head partitions.
+    // Merge armor first so its dismember body parts (Skyrim/FO4) or BO64 slot masks (Starfield)
+    // hide the matching base body/head slots cleanly.
     std::unordered_set<uint16_t> claimedBodyParts;
+    uint64_t claimedSlots = 0;
     for (const SkyrimPart &armorPart : armorParts) {
+        claimedSlots |= armorPart.slotMask;
         if (armorPart.partIndex >= world.partModels.size())
             continue;
         const NifModel &part = world.partModels[armorPart.partIndex];
@@ -1591,20 +1705,22 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
             }
         }
         for (const NifShape &shape : part.shapes)
-            AppendSkyrimShape(cm, part, shape, animSet->skeleton, hidden, armorShapeTexture(armorPart, shape));
+            AppendSkyrimShape(cm, part, shape, animSet->skeleton, hidden, armorShapeTexture(armorPart, shape),
+                              nullptr, &skeletonBindWorld);
         CollectSkyrimDismemberParts(part, claimedBodyParts);
     }
-    // Starfield armor meshes do not carry BOD2 dismember partitions, so skip the naked base body
-    // when armor/clothing parts are equipped to avoid base skin clipping through outfits.
-    if (!(world.esm.format == EsmPlugin::Starfield && !armorParts.empty())) {
-        for (const SkyrimPart &basePart : baseSkinParts) {
-            if (basePart.partIndex >= world.partModels.size())
-                continue;
-            const NifModel &part = world.partModels[basePart.partIndex];
-            for (const NifShape &shape : part.shapes)
-                AppendSkyrimShape(cm, part, shape, animSet->skeleton, claimedBodyParts,
-                                  armorShapeTexture(basePart, shape));
-        }
+    if (world.esm.format == EsmPlugin::Starfield && (claimedSlots & (1ull << 35)) != 0)
+        claimedSlots |= (1ull << 3); // Spacesuit Body (bit 35) covers base Body (bit 3).
+    for (const SkyrimPart &basePart : baseSkinParts) {
+        if (world.esm.format == EsmPlugin::Starfield && basePart.slotMask != 0 &&
+            (basePart.slotMask & claimedSlots) != 0)
+            continue;
+        if (basePart.partIndex >= world.partModels.size())
+            continue;
+        const NifModel &part = world.partModels[basePart.partIndex];
+        for (const NifShape &shape : part.shapes)
+            AppendSkyrimShape(cm, part, shape, animSet->skeleton, claimedBodyParts,
+                              armorShapeTexture(basePart, shape), nullptr, &skeletonBindWorld);
     }
     bool faceGenLoaded = false;
     {
@@ -1657,14 +1773,14 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
                     const float *shapeTint =
                         (hasHairTint && IsHairLikeShape(facePart.shapes[i])) ? hairTint : nullptr;
                     AppendSkyrimShape(cm, facePart, facePart.shapes[i], animSet->skeleton, claimedBodyParts,
-                                       overrideTexture, shapeTint);
+                                       overrideTexture, shapeTint, &skeletonBindWorld);
                 }
                 usedModelPaths.push_back(faceRel);
                 faceGenLoaded = cm.mesh.shapes.size() > shapesBefore;
             }
         }
     }
-    for (const auto &entry : headPartForms) {
+    for (const auto &entry : headPartEntries) {
         if (faceGenLoaded)
             break;
         const EsmObject *hp = esm.FindObject(entry.second);
@@ -1686,25 +1802,33 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
         }
         const NifModel &part = world.partModels[partIndex];
         const bool hairPart = entry.first == 3 || entry.first == 4 || entry.first == 6; // hair, beard, brows
-        for (const NifShape &shape : part.shapes) {
-            const float *shapeTint = (hasHairTint && (hairPart || IsHairLikeShape(shape))) ? hairTint : nullptr;
-            std::string shapeTexOverride = textureOverride;
-            if (entry.first == 1 && !shapeTexOverride.empty()) {
-                const std::string sn = LowerAscii(shape.name);
-                const std::string st = LowerAscii(shape.diffuseTexture);
-                auto hasPart = [](const std::string &s, const char *needle) {
-                    return s.find(needle) != std::string::npos;
-                };
-                const bool nonSkinFaceShape =
-                    hasPart(sn, "eye") || hasPart(sn, "lash") || hasPart(sn, "brow") ||
-                    hasPart(sn, "teeth") || hasPart(sn, "mouth") || hasPart(sn, "hair") ||
-                    hasPart(sn, "beard") || hasPart(st, "eye") || hasPart(st, "lash") ||
-                    hasPart(st, "brow") || hasPart(st, "teeth") || hasPart(st, "mouth") ||
-                    hasPart(st, "hair") || hasPart(st, "beard");
-                if (nonSkinFaceShape)
-                    shapeTexOverride.clear();
+        // For multi-shape legacy head NIFs, pick the primary opaque skin shape (largest non-alpha shape)
+        // instead of matching shape name substrings.
+        int primaryOpaqueHeadShape = -1;
+        if (entry.first == 1 && !textureOverride.empty() && part.shapes.size() > 1u) {
+            uint32_t bestVerts = 0;
+            for (size_t si = 0; si < part.shapes.size(); ++si) {
+                const NifShape &sh = part.shapes[si];
+                if (sh.alphaBlend || sh.alphaTest)
+                    continue;
+                if (primaryOpaqueHeadShape < 0 || sh.vertexCount > bestVerts) {
+                    primaryOpaqueHeadShape = static_cast<int>(si);
+                    bestVerts = sh.vertexCount;
+                }
             }
-            AppendSkyrimShape(cm, part, shape, animSet->skeleton, claimedBodyParts, shapeTexOverride, shapeTint);
+        }
+        for (size_t si = 0; si < part.shapes.size(); ++si) {
+            const NifShape &shape = part.shapes[si];
+            const float *shapeTint = (hasHairTint && (hairPart || IsHairLikeShape(shape))) ? hairTint : nullptr;
+            std::string shapeTexOverride;
+            if (entry.first == 1 && !textureOverride.empty()) {
+                const bool applyOverride = (part.shapes.size() == 1u) ||
+                                           (static_cast<int>(si) == primaryOpaqueHeadShape);
+                if (applyOverride)
+                    shapeTexOverride = textureOverride;
+            }
+            AppendSkyrimShape(cm, part, shape, animSet->skeleton, claimedBodyParts, shapeTexOverride, shapeTint,
+                              &skeletonBindWorld);
         }
         usedModelPaths.push_back(hp->modelPath);
     }
@@ -1790,11 +1914,6 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
             std::fprintf(stderr, "openck_engine: sf_char bounds '%s': minY=%.3f maxY=%.3f\n",
                          cm.baseEditorId.c_str(), minY, maxY);
             ++logged;
-        }
-        if (std::isfinite(minY) && minY < -0.05f && minY > -3.0f) {
-            const float lift = -minY;
-            for (NifVertex &v : cm.mesh.vertices)
-                v.py += lift;
         }
     }
     cm.mesh.vertexCount = static_cast<uint32_t>(cm.mesh.vertices.size());

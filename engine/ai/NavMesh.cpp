@@ -6,12 +6,14 @@
 #include <Recast.h>
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace openck {
@@ -321,6 +323,229 @@ bool NavMesh::Bake(const std::vector<Vec3> &vertices, const std::vector<uint32_t
                  "openck_engine: navmesh baked: polys=%d verts=%d cs=%.3f bmin=(%.1f,%.1f,%.1f) bmax=(%.1f,%.1f,%.1f)\n",
                  res.pmesh->npolys, res.pmesh->nverts, cfg.cs, cfg.bmin[0], cfg.bmin[1], cfg.bmin[2], cfg.bmax[0],
                  cfg.bmax[1], cfg.bmax[2]);
+    return true;
+}
+
+bool NavMesh::BuildDirect(const std::vector<Vec3> &vertices, const std::vector<uint32_t> &indices,
+                          const NavMeshConfig &config, std::string *error)
+{
+    Clear();
+    if (error != nullptr)
+        error->clear();
+    if (vertices.size() < 3 || indices.empty() || indices.size() % 3 != 0) {
+        SetError(error, "direct navmesh build needs vertices and a non-empty multiple of 3 indices");
+        return false;
+    }
+
+    // 1. Weld coincident vertices across all cell NAVM meshes (1 cm quantization).
+    struct WeldKey {
+        int64_t x, y, z;
+        bool operator==(const WeldKey &o) const { return x == o.x && y == o.y && z == o.z; }
+    };
+    struct WeldHash {
+        size_t operator()(const WeldKey &k) const
+        {
+            uint64_t h = static_cast<uint64_t>(k.x) * 73856093ull;
+            h ^= static_cast<uint64_t>(k.y) * 19349663ull;
+            h ^= static_cast<uint64_t>(k.z) * 83492791ull;
+            return static_cast<size_t>(h);
+        }
+    };
+    std::unordered_map<WeldKey, uint32_t, WeldHash> weldMap;
+    weldMap.reserve(vertices.size());
+    std::vector<Vec3> weldedVerts;
+    weldedVerts.reserve(vertices.size());
+    std::vector<uint32_t> remap(vertices.size(), 0);
+    for (size_t i = 0; i < vertices.size(); ++i) {
+        const Vec3 &v = vertices[i];
+        if (!Finite(v)) {
+            SetError(error, "direct navmesh input vertex " + std::to_string(i) + " is not finite");
+            return false;
+        }
+        const WeldKey key{static_cast<int64_t>(std::llround(v.x * 100.0f)),
+                          static_cast<int64_t>(std::llround(v.y * 100.0f)),
+                          static_cast<int64_t>(std::llround(v.z * 100.0f))};
+        const auto it = weldMap.find(key);
+        if (it != weldMap.end()) {
+            remap[i] = it->second;
+        } else {
+            const uint32_t newIdx = static_cast<uint32_t>(weldedVerts.size());
+            weldMap.emplace(key, newIdx);
+            weldedVerts.push_back(v);
+            remap[i] = newIdx;
+        }
+    }
+
+    // 2. Build clean clockwise-in-XZ triangle list (matches Detour's dtPointInPolygon convention).
+    auto triArea2D = [](const Vec3 &a, const Vec3 &b, const Vec3 &c) -> float {
+        return (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z);
+    };
+    struct Tri {
+        uint32_t v[3];
+    };
+    std::vector<Tri> tris;
+    tris.reserve(indices.size() / 3u);
+    for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+        if (indices[i] >= vertices.size() || indices[i + 1] >= vertices.size() || indices[i + 2] >= vertices.size()) {
+            SetError(error, "direct navmesh input index out of range");
+            return false;
+        }
+        uint32_t i0 = remap[indices[i]];
+        uint32_t i1 = remap[indices[i + 1]];
+        uint32_t i2 = remap[indices[i + 2]];
+        if (i0 == i1 || i1 == i2 || i2 == i0)
+            continue;
+        const float area = triArea2D(weldedVerts[i0], weldedVerts[i1], weldedVerts[i2]);
+        if (std::fabs(area) < 1.0e-5f)
+            continue;
+        if (area < 0.0f)
+            std::swap(i1, i2);
+        tris.push_back(Tri{{i0, i1, i2}});
+    }
+    if (tris.empty()) {
+        SetError(error, "direct navmesh has no valid non-degenerate triangles");
+        return false;
+    }
+    if (weldedVerts.size() >= 65530u || tris.size() >= 65530u) {
+        SetError(error, "direct navmesh exceeds single-tile 16-bit Detour limit");
+        return false;
+    }
+
+    // 3. Stitch exact shared-edge adjacency (intra-NAVM and cross-NAVM cell seams).
+    constexpr unsigned short kNullNei = 0xFFFFu;
+    std::vector<std::array<unsigned short, 3>> nei(tris.size(), {kNullNei, kNullNei, kNullNei});
+    struct EdgeRef {
+        uint32_t tri;
+        uint8_t slot;
+    };
+    std::unordered_map<uint64_t, EdgeRef> edgeMap;
+    edgeMap.reserve(tris.size() * 2u);
+    size_t stitchedEdges = 0;
+    for (uint32_t ti = 0; ti < static_cast<uint32_t>(tris.size()); ++ti) {
+        for (uint8_t s = 0; s < 3u; ++s) {
+            const uint32_t a = tris[ti].v[s];
+            const uint32_t b = tris[ti].v[(s + 1u) % 3u];
+            const uint64_t ekey = (uint64_t(std::min(a, b)) << 32) | uint64_t(std::max(a, b));
+            const auto it = edgeMap.find(ekey);
+            if (it == edgeMap.end()) {
+                edgeMap.emplace(ekey, EdgeRef{ti, s});
+            } else {
+                const EdgeRef other = it->second;
+                if (other.tri != ti && nei[ti][s] == kNullNei && nei[other.tri][other.slot] == kNullNei) {
+                    nei[ti][s] = static_cast<unsigned short>(other.tri);
+                    nei[other.tri][other.slot] = static_cast<unsigned short>(ti);
+                    ++stitchedEdges;
+                }
+            }
+        }
+    }
+
+    // 4. Quantize coordinates into Detour's single-tile unsigned short space.
+    // Note: Detour's BV-tree builder quantizes ALL 3 axes with 1/cs, so set ch = cs.
+    float bmin[3] = {weldedVerts[0].x, weldedVerts[0].y, weldedVerts[0].z};
+    float bmax[3] = {weldedVerts[0].x, weldedVerts[0].y, weldedVerts[0].z};
+    for (const Vec3 &v : weldedVerts) {
+        bmin[0] = std::min(bmin[0], v.x);
+        bmin[1] = std::min(bmin[1], v.y);
+        bmin[2] = std::min(bmin[2], v.z);
+        bmax[0] = std::max(bmax[0], v.x);
+        bmax[1] = std::max(bmax[1], v.y);
+        bmax[2] = std::max(bmax[2], v.z);
+    }
+    bmin[0] -= 0.1f; bmin[1] -= 0.1f; bmin[2] -= 0.1f;
+    bmax[0] += 0.1f; bmax[1] += 0.1f; bmax[2] += 0.1f;
+    const float cs = std::max({0.01f, (bmax[0] - bmin[0]) / 65530.0f,
+                               (bmax[1] - bmin[1]) / 65530.0f,
+                               (bmax[2] - bmin[2]) / 65530.0f});
+    const float ch = cs;
+
+    std::vector<unsigned short> qverts(weldedVerts.size() * 3u);
+    auto quantize = [&](float val, float lo, float step) -> unsigned short {
+        const double q = std::round((double(val) - double(lo)) / double(step));
+        return static_cast<unsigned short>(std::clamp(q, 0.0, 65535.0));
+    };
+    for (size_t i = 0; i < weldedVerts.size(); ++i) {
+        qverts[i * 3u + 0u] = quantize(weldedVerts[i].x, bmin[0], cs);
+        qverts[i * 3u + 1u] = quantize(weldedVerts[i].y, bmin[1], ch);
+        qverts[i * 3u + 2u] = quantize(weldedVerts[i].z, bmin[2], cs);
+    }
+
+    constexpr int kNvp = 3;
+    std::vector<unsigned short> polys(tris.size() * kNvp * 2u, kNullNei);
+    std::vector<unsigned char> polyAreas(tris.size(), RC_WALKABLE_AREA);
+    std::vector<unsigned short> polyFlags(tris.size(), kWalkPolyFlag);
+    for (size_t ti = 0; ti < tris.size(); ++ti) {
+        unsigned short *p = &polys[ti * kNvp * 2u];
+        p[0] = static_cast<unsigned short>(tris[ti].v[0]);
+        p[1] = static_cast<unsigned short>(tris[ti].v[1]);
+        p[2] = static_cast<unsigned short>(tris[ti].v[2]);
+        p[3] = nei[ti][0];
+        p[4] = nei[ti][1];
+        p[5] = nei[ti][2];
+    }
+
+    dtNavMeshCreateParams params{};
+    params.verts = qverts.data();
+    params.vertCount = static_cast<int>(weldedVerts.size());
+    params.polys = polys.data();
+    params.polyAreas = polyAreas.data();
+    params.polyFlags = polyFlags.data();
+    params.polyCount = static_cast<int>(tris.size());
+    params.nvp = kNvp;
+    params.detailMeshes = nullptr;
+    params.detailVerts = nullptr;
+    params.detailVertsCount = 0;
+    params.detailTris = nullptr;
+    params.detailTriCount = 0;
+    params.walkableHeight = config.agentHeight;
+    params.walkableRadius = config.agentRadius;
+    params.walkableClimb = config.agentMaxClimb;
+    rcVcopy(params.bmin, bmin);
+    rcVcopy(params.bmax, bmax);
+    params.cs = cs;
+    params.ch = ch;
+    params.buildBvTree = true;
+
+    unsigned char *navData = nullptr;
+    int navDataSize = 0;
+    if (!dtCreateNavMeshData(&params, &navData, &navDataSize) || navData == nullptr || navDataSize <= 0) {
+        if (navData != nullptr)
+            dtFree(navData);
+        SetError(error, "Detour failed to create direct navmesh data");
+        return false;
+    }
+    dtNavMesh *nav = dtAllocNavMesh();
+    if (nav == nullptr) {
+        dtFree(navData);
+        SetError(error, "dtAllocNavMesh failed");
+        return false;
+    }
+    if (dtStatusFailed(nav->init(navData, navDataSize, DT_TILE_FREE_DATA))) {
+        dtFree(navData);
+        dtFreeNavMesh(nav);
+        SetError(error, "dtNavMesh::init failed for direct navmesh");
+        return false;
+    }
+    dtNavMeshQuery *query = dtAllocNavMeshQuery();
+    if (query == nullptr) {
+        dtFreeNavMesh(nav);
+        SetError(error, "dtAllocNavMeshQuery failed");
+        return false;
+    }
+    if (dtStatusFailed(query->init(nav, kMaxQueryNodes))) {
+        dtFreeNavMeshQuery(query);
+        dtFreeNavMesh(nav);
+        SetError(error, "dtNavMeshQuery::init failed for direct navmesh");
+        return false;
+    }
+    mImpl->navMesh = nav;
+    mImpl->query = query;
+    mConfig = config;
+    mConfig.cellSize = cs;
+    mConfig.cellHeight = ch;
+    std::fprintf(stderr,
+                 "openck_engine: navmesh direct: polys=%zu verts=%zu stitched_edges=%zu cs=%.4f\n",
+                 tris.size(), weldedVerts.size(), stitchedEdges, cs);
     return true;
 }
 

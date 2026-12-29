@@ -1,6 +1,7 @@
 // OpenCK v3.0 M64: synthetic zero-Qt regression suite for Starfield parity helpers
 // (StarfieldCdb 8-hop inheritance + PBR slots, DDS BC4_SNORM/BC5_SNORM 81/84,
 //  DDS DXGI 28/29 RGBA8, BSGeometry bsVersion 173 local transforms, and BtdReader).
+#include "ai/NavMesh.hpp"
 #include "io/BtdReader.hpp"
 #include "io/EsmReader.hpp"
 #include "io/MaterialReader.hpp"
@@ -85,12 +86,37 @@ void TestStarfieldCdb()
     const uint8_t badMagic[24] = {'N', 'O', 'P', 'E'};
     Check(!cdb.Load(badMagic, sizeof(badMagic), &err), "StarfieldCdb rejects bad magic");
 
-    // Build a synthetic BETH database with 3-hop inheritance:
-    //   child (own=10, parent=20) -> parent (own=20, parent=30) -> grandparent (own=30, parent=0)
-    // and edge 30 -> 40 holding _color.dds/_normal.dds, 20 holding _rough/_metal, 10 holding _emissive/_opacity/_ao.
+    // Build a synthetic typed BSComponentDB2 BETH database:
+    //   - STRT + TYPE + CLAS definitions for LayerID, MaterialID, TextureSetID, MRTextureFile,
+    //     AlphaSettingsComponent, ShaderRouteComponent, and BSComponentDB2::ID
+    //   - Deferred alpha-tested material "childpanel" (Layer0 -> Mat -> TexSet with PBR maps, HasOpacity=true)
+    //     whose Layer1 points to a decoy texture (Layer0 must win without filename heuristics!)
+    //   - Effect material "glasspanel" (ShaderRoute="Effect") -> alphaBlend=true, alphaTest=false
+    //   - Solid Deferred material "solidpanel" (HasOpacity=false, inherits opacity dds) -> opaque, opacity cleared
     constexpr size_t kObjCount = 3040;   // 3040 * 33 + 8 = 100,328 (> 100,000)
     constexpr size_t kCompCount = 12510; // 12510 * 8 + 8 = 100,088 (> 100,000)
-    constexpr size_t kEdgeCount = 8340;  // 8340 * 12 + 8 = 100,088 (> 100,000)
+
+    std::vector<uint8_t> strt;
+    auto addStr = [&](const char *s) -> uint32_t {
+        const uint32_t off = static_cast<uint32_t>(strt.size());
+        const size_t n = std::strlen(s);
+        strt.insert(strt.end(), s, s + n);
+        strt.push_back(0u);
+        return off;
+    };
+    const uint32_t sIdStruct = addStr("BSComponentDB2::ID");
+    const uint32_t sValue = addStr("Value");
+    const uint32_t sLayerID = addStr("BSMaterial::LayerID");
+    const uint32_t sID = addStr("ID");
+    const uint32_t sMaterialID = addStr("BSMaterial::MaterialID");
+    const uint32_t sTextureSetID = addStr("BSMaterial::TextureSetID");
+    const uint32_t sMRTex = addStr("BSMaterial::MRTextureFile");
+    const uint32_t sFileName = addStr("FileName");
+    const uint32_t sAlphaSet = addStr("BSMaterial::AlphaSettingsComponent");
+    const uint32_t sHasOpacity = addStr("HasOpacity");
+    const uint32_t sAlphaThr = addStr("AlphaTestThreshold");
+    const uint32_t sShaderRoute = addStr("BSMaterial::ShaderRouteComponent");
+    const uint32_t sRoute = addStr("Route");
 
     std::vector<uint8_t> b;
     b.reserve(1300000);
@@ -99,8 +125,39 @@ void TestStarfieldCdb()
     PushU32(b, 4u);
     PushU32(b, 0u);
 
+    // STRT
+    PushRaw(b, "STRT", 4);
+    PushU32(b, static_cast<uint32_t>(strt.size()));
+    b.insert(b.end(), strt.begin(), strt.end());
+    // TYPE
+    PushRaw(b, "TYPE", 4);
+    PushU32(b, 4u);
+    PushU32(b, 7u);
+
+    auto pushClas = [&](uint32_t nameOff, const std::vector<std::pair<uint32_t, uint32_t>> &fields) {
+        PushRaw(b, "CLAS", 4);
+        PushU32(b, static_cast<uint32_t>(12u + fields.size() * 12u));
+        PushU32(b, nameOff);
+        PushU32(b, 0u);
+        PushU16(b, 0u);
+        PushU16(b, static_cast<uint16_t>(fields.size()));
+        for (const auto &f : fields) {
+            PushU32(b, f.first);
+            PushU32(b, f.second);
+            PushU16(b, 0u);
+            PushU16(b, 4u);
+        }
+    };
+    pushClas(sIdStruct, {{sValue, 0xffffff0du}});
+    pushClas(sLayerID, {{sID, sIdStruct}});
+    pushClas(sMaterialID, {{sID, sIdStruct}});
+    pushClas(sTextureSetID, {{sID, sIdStruct}});
+    pushClas(sMRTex, {{sFileName, 0xffffff02u}});
+    pushClas(sAlphaSet, {{sHasOpacity, 0xffffff10u}, {sAlphaThr, 0xffffff11u}});
+    pushClas(sShaderRoute, {{sRoute, 0xffffff02u}});
+
     // Pad past 1,000,000 bytes before DIFF chunks using a valid USER chunk.
-    const uint32_t padSize = 700000u;
+    const uint32_t padSize = 1000000u;
     PushRaw(b, "USER", 4);
     PushU32(b, padSize);
     b.resize(b.size() + padSize, 0u);
@@ -127,8 +184,10 @@ void TestStarfieldCdb()
     writeObj(0, "materials\\test", "childpanel", 10u, 20u);
     writeObj(1, "materials\\test", "parentpanel", 20u, 30u);
     writeObj(2, "materials\\test", "grandpanel", 30u, 0u);
+    writeObj(3, "materials\\test", "glasspanel", 50u, 0u);
+    writeObj(4, "materials\\test", "solidpanel", 60u, 10u);
 
-    // Components LIST (stride 8)
+    // Components LIST (stride 8: u32 oid, u16 cidx, u16 ctype)
     PushRaw(b, "LIST", 4);
     PushU32(b, static_cast<uint32_t>(8u + kCompCount * 8u));
     PushU32(b, 0u);
@@ -136,70 +195,111 @@ void TestStarfieldCdb()
     const size_t compDataStart = b.size();
     b.resize(b.size() + kCompCount * 8u, 0u);
 
-    auto writeComp = [&](size_t idx, uint32_t oid) {
-        uint8_t *p = b.data() + compDataStart + idx * 8u;
-        std::memcpy(p, &oid, 4);
-    };
-    writeComp(0, 10u); // emissive
-    writeComp(1, 10u); // opacity
-    writeComp(2, 10u); // ao
-    writeComp(3, 20u); // rough
-    writeComp(4, 20u); // metal
-    writeComp(5, 40u); // color (child of grandparent 30)
-    writeComp(6, 40u); // normal (child of grandparent 30)
-
-    // Edges LIST (stride 12)
-    PushRaw(b, "LIST", 4);
-    PushU32(b, static_cast<uint32_t>(8u + kEdgeCount * 12u));
-    PushU32(b, 0u);
-    PushU32(b, static_cast<uint32_t>(kEdgeCount));
-    const size_t edgeDataStart = b.size();
-    b.resize(b.size() + kEdgeCount * 12u, 0u);
-    {
-        uint8_t *e = b.data() + edgeDataStart;
-        const uint32_t child = 40u, parent = 30u, kind = 1u;
-        std::memcpy(e + 0, &child, 4);
-        std::memcpy(e + 4, &parent, 4);
-        std::memcpy(e + 8, &kind, 4);
-    }
-
-    auto pushDiffDds = [&](const std::string &path) {
-        std::vector<uint8_t> payload(8u, 0u);
-        payload.insert(payload.end(), path.begin(), path.end());
-        payload.push_back(0u);
-        PushRaw(b, "DIFF", 4);
+    size_t compWrite = 0;
+    auto pushComp = [&](uint32_t oid, uint16_t cidx, const std::vector<uint8_t> &payload, bool isObjt = false) {
+        uint8_t *p = b.data() + compDataStart + compWrite * 8u;
+        std::memcpy(p + 0, &oid, 4);
+        std::memcpy(p + 4, &cidx, 2);
+        ++compWrite;
+        PushRaw(b, isObjt ? "OBJT" : "DIFF", 4);
         PushU32(b, static_cast<uint32_t>(payload.size()));
         b.insert(b.end(), payload.begin(), payload.end());
     };
-    pushDiffDds("Data\\Textures\\test\\panel_emissive.dds");
-    pushDiffDds("Data\\Textures\\test\\panel_opacity.dds");
-    pushDiffDds("Data\\Textures\\test\\panel_ao.dds");
-    pushDiffDds("Data\\Textures\\test\\panel_rough.dds");
-    pushDiffDds("Data\\Textures\\test\\panel_metal.dds");
-    pushDiffDds("Data\\Textures\\test\\panel_color.dds");
-    pushDiffDds("Data\\Textures\\test\\panel_normal.dds");
+    auto diffIdPayload = [&](uint32_t classOff, uint32_t idVal) {
+        std::vector<uint8_t> pl;
+        PushU32(pl, classOff);
+        PushU16(pl, 0u); // fidx 0 (ID)
+        PushU16(pl, 0u); // nested fidx 0 (Value)
+        PushU32(pl, idVal);
+        PushU16(pl, 0xFFFFu);
+        PushU16(pl, 0xFFFFu);
+        return pl;
+    };
+    auto diffStrPayload = [&](uint32_t classOff, const std::string &s) {
+        std::vector<uint8_t> pl;
+        PushU32(pl, classOff);
+        PushU16(pl, 0u);
+        PushU16(pl, static_cast<uint16_t>(s.size() + 1u));
+        pl.insert(pl.end(), s.begin(), s.end());
+        pl.push_back(0u);
+        PushU16(pl, 0xFFFFu);
+        return pl;
+    };
+    auto objtStrPayload = [&](uint32_t classOff, const std::string &s) {
+        std::vector<uint8_t> pl;
+        PushU32(pl, classOff);
+        PushU16(pl, static_cast<uint16_t>(s.size() + 1u));
+        pl.insert(pl.end(), s.begin(), s.end());
+        pl.push_back(0u);
+        return pl;
+    };
+    auto diffAlphaPayload = [&](bool hasOp, float thr) {
+        std::vector<uint8_t> pl;
+        PushU32(pl, sAlphaSet);
+        PushU16(pl, 0u); PushU8(pl, hasOp ? 1u : 0u);
+        PushU16(pl, 1u); PushF32(pl, thr);
+        PushU16(pl, 0xFFFFu);
+        return pl;
+    };
 
-    Check(cdb.Load(b.data(), b.size(), &err), "StarfieldCdb::Load succeeds on synthetic BETH");
+    // grandpanel (30) -> Layer0 = 100, Layer1 = 101 (decoy)
+    pushComp(30u, 0u, diffIdPayload(sLayerID, 100u));
+    pushComp(30u, 1u, diffIdPayload(sLayerID, 101u));
+    // Layer0 (100) -> Mat 200 -> TexSet 300
+    pushComp(100u, 0u, diffIdPayload(sMaterialID, 200u));
+    pushComp(200u, 0u, diffIdPayload(sTextureSetID, 300u));
+    // TexSet 300 slots by cidx: 0=color, 1=normal, 2=opacity, 3=rough, 4=metal, 5=ao, 7=emissive
+    pushComp(300u, 0u, diffStrPayload(sMRTex, "Data\\Textures\\test\\panel_color.dds"));
+    pushComp(300u, 1u, diffStrPayload(sMRTex, "Data\\Textures\\test\\panel_normal.dds"));
+    pushComp(300u, 2u, diffStrPayload(sMRTex, "Data\\Textures\\test\\panel_opacity.dds"));
+    pushComp(300u, 3u, diffStrPayload(sMRTex, "Data\\Textures\\test\\panel_rough.dds"));
+    pushComp(300u, 4u, diffStrPayload(sMRTex, "Data\\Textures\\test\\panel_metal.dds"));
+    pushComp(300u, 5u, diffStrPayload(sMRTex, "Data\\Textures\\test\\panel_ao.dds"));
+    pushComp(300u, 7u, diffStrPayload(sMRTex, "Data\\Textures\\test\\panel_emissive.dds"));
+    // Layer1 (101) decoy -> Mat 201 -> TexSet 301
+    pushComp(101u, 0u, diffIdPayload(sMaterialID, 201u));
+    pushComp(201u, 0u, diffIdPayload(sTextureSetID, 301u));
+    pushComp(301u, 0u, diffStrPayload(sMRTex, "Data\\Textures\\test\\decoy_color.dds"));
+    // childpanel (10) enables alphaTest HasOpacity=1, threshold=0.45
+    pushComp(10u, 0u, diffAlphaPayload(true, 0.45f));
+    // glasspanel (50) uses OBJT ShaderRoute="Effect"
+    pushComp(50u, 0u, objtStrPayload(sShaderRoute, "Effect"), true);
+    // solidpanel (60) overrides HasOpacity=0 (inherits Layer0/TexSet from childpanel)
+    pushComp(60u, 0u, diffAlphaPayload(false, 0.0f));
+
+    Check(cdb.Load(b.data(), b.size(), &err), "StarfieldCdb::Load succeeds on typed BETH");
     Check(cdb.Loaded(), "StarfieldCdb::Loaded() is true");
-    // 3 unique synthetic materials plus zero-filled padding rows sharing key 0.
-    Check(cdb.MaterialCount() == 4u, "StarfieldCdb::MaterialCount matches unique keyed objects");
+    // 5 unique synthetic materials plus zero-filled padding rows sharing key 0.
+    Check(cdb.MaterialCount() == 6u, "StarfieldCdb::MaterialCount matches unique keyed objects");
 
     MaterialInfo info;
     Check(cdb.Resolve("Data\\Materials\\Test\\ChildPanel.mat", info),
-          "StarfieldCdb::Resolve resolves 3-hop inherited material");
-    Check(info.diffuseTexture == "Textures/test/panel_color.dds", "CDB diffuse stripped Data/ and normalized");
-    Check(info.normalTexture == "Textures/test/panel_normal.dds", "CDB normal resolved across edge");
-    Check(info.roughnessTexture == "Textures/test/panel_rough.dds", "CDB roughness resolved from parent");
-    Check(info.metalnessTexture == "Textures/test/panel_metal.dds", "CDB metalness resolved from parent");
-    Check(info.emissiveTexture == "Textures/test/panel_emissive.dds", "CDB emissive resolved from own DBID");
-    Check(info.opacityTexture == "Textures/test/panel_opacity.dds", "CDB opacity resolved from own DBID");
-    Check(info.aoTexture == "Textures/test/panel_ao.dds", "CDB ao resolved from own DBID");
+          "StarfieldCdb::Resolve resolves typed 3-hop inherited material");
+    Check(info.diffuseTexture == "Textures/test/panel_color.dds", "CDB Layer0 color beats Layer1 decoy");
+    Check(info.normalTexture == "Textures/test/panel_normal.dds", "CDB cidx=1 normal resolved");
+    Check(info.roughnessTexture == "Textures/test/panel_rough.dds", "CDB cidx=3 roughness resolved");
+    Check(info.metalnessTexture == "Textures/test/panel_metal.dds", "CDB cidx=4 metalness resolved");
+    Check(info.emissiveTexture == "Textures/test/panel_emissive.dds", "CDB cidx=7 emissive resolved");
+    Check(info.opacityTexture == "Textures/test/panel_opacity.dds", "CDB cidx=2 opacity resolved");
+    Check(info.aoTexture == "Textures/test/panel_ao.dds", "CDB cidx=5 ao resolved");
+    Check(info.alphaTest && !info.alphaBlend && std::fabs(info.alphaRef - 0.45f) < 0.001f,
+          "CDB Deferred HasOpacity=1 sets alphaTest=true alphaBlend=false threshold=0.45");
+
+    MaterialInfo glass;
+    Check(cdb.Resolve("Materials\\Test\\GlassPanel.mat", glass) && glass.isEffectRoute &&
+              glass.alphaBlend && !glass.alphaTest,
+          "CDB ShaderRoute=Effect sets alphaBlend=true alphaTest=false");
+
+    MaterialInfo solid;
+    Check(cdb.Resolve("Materials\\Test\\SolidPanel.mat", solid) &&
+              !solid.alphaTest && !solid.alphaBlend && solid.opacityTexture.empty(),
+          "CDB Deferred HasOpacity=0 clears opacity and stays solid opaque");
 
     MaterialInfo missing;
     Check(!cdb.Resolve("Materials\\Test\\DoesNotExist.mat", missing),
           "StarfieldCdb::Resolve returns false for unknown material");
 
-    std::printf("M64 StarfieldCdb: 3-hop+edge+PBR=ok invalid=rejected\n");
+    std::printf("M64 StarfieldCdb: typed-schema+Layer0+alpha=ok invalid=rejected\n");
 }
 
 std::vector<uint8_t> BuildDx10Dds(uint32_t width, uint32_t height, uint32_t mips,
@@ -1028,6 +1128,52 @@ void TestM91AndM92Parity()
     std::printf("M91 Strings+M92 DDS(31/61/87)+RLE_TGA+MeshNormals: ok\n");
 }
 
+void TestBo64AndNavMeshDirect()
+{
+    // Verify Starfield 64-bit BO64 masks on ARMO & ARMA + HDPT HNAM extraParts.
+    {
+        openck::EsmSkyrimArmor armo;
+        armo.slotMask = (1ull << 35) | 0x08ull;
+        Check((armo.slotMask & (1ull << 35)) != 0 && (armo.slotMask & 0x08ull) != 0,
+              "EsmSkyrimArmor::slotMask holds full 64-bit BO64 bitmask");
+        openck::EsmSkyrimArmature arma;
+        arma.slotMask = (1ull << 37);
+        Check((arma.slotMask & (1ull << 37)) != 0,
+              "EsmSkyrimArmature::slotMask holds full 64-bit BO64 bitmask");
+    }
+
+    // Verify NavMesh::BuildDirect stitches two adjacent quads with opposite winding
+    // across a shared seam edge and supports FindPath + Raycast directly via Detour.
+    {
+        openck::NavMesh nm;
+        std::vector<openck::Vec3> verts = {
+            // Left quad [0..4] x [0..4]
+            {0.0f, 0.0f, 0.0f}, {4.0f, 0.0f, 0.0f}, {4.0f, 0.0f, 4.0f}, {0.0f, 0.0f, 4.0f},
+            // Right quad [4..8] x [0..4] (duplicate seam vertices at x=4)
+            {4.0f, 0.0f, 0.0f}, {8.0f, 0.0f, 0.0f}, {8.0f, 0.0f, 4.0f}, {4.0f, 0.0f, 4.0f},
+        };
+        // Mix clockwise and counter-clockwise winding deliberately.
+        std::vector<uint32_t> indices = {
+            0, 1, 2, 0, 2, 3,
+            4, 6, 5, 4, 7, 6,
+        };
+        openck::NavMeshConfig cfg;
+        std::string err;
+        Check(nm.BuildDirect(verts, indices, cfg, &err), "NavMesh::BuildDirect succeeds on stitched quads");
+        Check(nm.IsBaked(), "NavMesh::BuildDirect marks navmesh ready");
+        Check(nm.IsPointWalkable({1.0f, 0.0f, 2.0f}, 0.5f), "BuildDirect left quad walkable");
+        Check(nm.IsPointWalkable({7.0f, 0.0f, 2.0f}, 0.5f), "BuildDirect right quad walkable");
+        std::vector<openck::Vec3> path;
+        Check(nm.FindPath({1.0f, 0.0f, 2.0f}, {7.0f, 0.0f, 2.0f}, path, &err) && path.size() >= 2u,
+              "BuildDirect FindPath crosses welded seam edge");
+        openck::NavRaycastHit hit;
+        Check(nm.Raycast({1.0f, 0.0f, 2.0f}, {12.0f, 0.0f, 2.0f}, hit) && hit.blocked,
+              "BuildDirect Raycast detects outer boundary");
+    }
+
+    std::printf("BO64 + NavMesh::BuildDirect: ok\n");
+}
+
 int main()
 {
     TestStarfieldCdb();
@@ -1042,6 +1188,7 @@ int main()
     TestBtdLod4AndQuadrantLtex();
     TestM89SkeletonAndAfRoundTrip();
     TestM91AndM92Parity();
+    TestBo64AndNavMeshDirect();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

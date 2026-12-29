@@ -2838,6 +2838,13 @@ bool GameSession::Impl::BuildNavMesh(std::string *error)
             usedStarfieldNavm = true;
             std::fprintf(stderr, "openck_engine: navmesh source: starfield NAVM meshes=%zu verts=%zu tris=%zu\n",
                          navmCount, vertices.size(), indices.size() / 3u);
+            NavMeshConfig directCfg;
+            std::string directErr;
+            if (navMesh.BuildDirect(vertices, indices, directCfg, &directErr)) {
+                ++navMeshBakeSerial;
+                return true;
+            }
+            std::fprintf(stderr, "openck_engine: navmesh direct fallback to Recast: %s\n", directErr.c_str());
         }
     }
     bool hasCollisionBackedSource = false;
