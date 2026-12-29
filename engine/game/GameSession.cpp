@@ -2288,14 +2288,36 @@ void GameSession::Impl::RefreshItemTypes()
     }
 }
 
+static bool ParseSyntheticRefFormId(const std::string &key, uint32_t &outFormId)
+{
+    if (key.rfind("__ref_", 0) != 0)
+        return false;
+    char *end = nullptr;
+    const unsigned long val = std::strtoul(key.c_str() + 6, &end, 10);
+    if (end == key.c_str() + 6 || *end != '\0' || val == 0)
+        return false;
+    outFormId = static_cast<uint32_t>(val);
+    return true;
+}
+
 const EsmRef *GameSession::Impl::FindActiveRef(const std::string &refEditorId) const
 {
-    const EsmCell *cell = ActiveEsmCell();
-    if (cell == nullptr)
+    uint32_t syntheticFormId = 0;
+    const bool byFormId = ParseSyntheticRefFormId(refEditorId, syntheticFormId);
+    auto matchIn = [&](const EsmCell *c) -> const EsmRef * {
+        if (c == nullptr)
+            return nullptr;
+        for (const EsmRef &ref : c->refs) {
+            if (byFormId ? (ref.formId == syntheticFormId) : (ref.editorId == refEditorId))
+                return &ref;
+        }
         return nullptr;
-    for (const EsmRef &ref : cell->refs) {
-        if (ref.editorId == refEditorId)
-            return &ref;
+    };
+    if (const EsmRef *hit = matchIn(ActiveEsmCell()))
+        return hit;
+    if (world != nullptr && world->cell.exterior && world->exteriorWorldspaceFormId != 0) {
+        if (const EsmRef *hit = matchIn(world->esm.FindWorldspacePersistentCell(world->exteriorWorldspaceFormId)))
+            return hit;
     }
     return nullptr;
 }
@@ -9393,11 +9415,22 @@ bool GameSession::Impl::FindDoorTarget(const std::string &doorRefEditorId, std::
     const EsmCell *cell = ActiveEsmCell();
     if (cell == nullptr)
         return Fail(error, "current cell '" + cellEditorId + "' not found");
-    const EsmRef *door = nullptr;
-    for (const EsmRef &ref : cell->refs) {
-        if (ref.editorId == doorRefEditorId) {
-            door = &ref;
-            break;
+    const EsmRef *door = FindActiveRef(doorRefEditorId);
+    if (door == nullptr && world->cell.exterior) {
+        uint32_t syntheticFormId = 0;
+        const bool byFormId = ParseSyntheticRefFormId(doorRefEditorId, syntheticFormId);
+        for (const StreamedCell &sc : world->streamedCells) {
+            const EsmCell *nc = world->esm.FindExteriorCell(world->exteriorWorldspaceFormId, sc.gridX, sc.gridY);
+            if (nc == nullptr)
+                continue;
+            for (const EsmRef &ref : nc->refs) {
+                if (byFormId ? (ref.formId == syntheticFormId) : (ref.editorId == doorRefEditorId)) {
+                    door = &ref;
+                    break;
+                }
+            }
+            if (door != nullptr)
+                break;
         }
     }
     if (door == nullptr)

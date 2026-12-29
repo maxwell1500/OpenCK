@@ -2119,7 +2119,11 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
 
         GameInstance inst;
         inst.modelIndex = modelIndex;
-        inst.refEditorId = ref.editorId;
+        inst.refEditorId = !ref.editorId.empty()
+                               ? ref.editorId
+                               : (base->type == "DOOR" && ref.formId != 0
+                                      ? ("__ref_" + std::to_string(ref.formId))
+                                      : std::string{});
         inst.baseEditorId = base->editorId;
         inst.baseType = base->type;
         inst.cellExterior = exterior;
