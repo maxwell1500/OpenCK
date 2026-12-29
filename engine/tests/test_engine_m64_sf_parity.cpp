@@ -2011,6 +2011,70 @@ void TestGeometryErrorFixes()
               "BSA v104 embedNames strips embedded filename prefix cleanly");
     }
 
+    // 7. Legacy NiAlphaProperty blend bit (0x10ed) sets shape.alphaBlend=true; bhkBlendCollisionObject & bhkMalleableConstraint walk cleanly.
+    {
+        std::vector<uint8_t> b;
+        const char *hdr = "Gamebryo File Format, Version 20.0.0.4\n";
+        PushRaw(b, hdr, std::strlen(hdr));
+        PushU32(b, 0x14000004u);
+        PushU8(b, 1u);   // endian
+        PushU32(b, 11u); // userVer
+        PushU32(b, 6u);  // NiNode, NiTriStrips, NiTriStripsData, NiAlphaProperty, bhkBlendCollisionObject, bhkMalleableConstraint
+        PushU32(b, 11u); // bsVer
+        pushU8Str(b, "test");
+        pushU8Str(b, "info");
+        pushU8Str(b, "exp");
+        PushU16(b, 6u);
+        for (const char *t : {"NiNode", "NiTriStrips", "NiTriStripsData", "NiAlphaProperty",
+                              "bhkBlendCollisionObject", "bhkMalleableConstraint"})
+            pushU32Str(b, t);
+        for (uint16_t i = 0; i < 6u; ++i)
+            PushU16(b, i);
+        PushU32(b, 0u); // numGroups
+
+        // 0: NiNode
+        pushU32Str(b, "Root");
+        PushU32(b, 0u); PushI32(b, -1); PushU16(b, 0u);
+        pushIdentityXform(b);
+        PushU32(b, 0u); PushI32(b, -1);
+        PushU32(b, 1u); PushI32(b, 1);
+        PushU32(b, 0u);
+        // 1: NiTriStrips referencing NiAlphaProperty (3)
+        pushU32Str(b, "Dust");
+        PushU32(b, 0u); PushI32(b, -1); PushU16(b, 0u);
+        pushIdentityXform(b);
+        PushU32(b, 1u); PushI32(b, 3); // property: NiAlphaProperty
+        PushI32(b, -1);
+        PushI32(b, 2); PushI32(b, -1); PushU8(b, 0u);
+        // 2: NiTriStripsData
+        PushU32(b, 0u); PushU16(b, 3u); PushU8(b, 0u); PushU8(b, 0u); PushU8(b, 1u);
+        PushF32(b, 0.0f); PushF32(b, 0.0f); PushF32(b, 0.0f);
+        PushF32(b, 1.0f); PushF32(b, 0.0f); PushF32(b, 0.0f);
+        PushF32(b, 0.0f); PushF32(b, 1.0f); PushF32(b, 0.0f);
+        PushU16(b, 0u); PushU8(b, 0u);
+        PushF32(b, 0.0f); PushF32(b, 0.0f); PushF32(b, 0.0f); PushF32(b, 1.0f);
+        PushU8(b, 0u); PushU16(b, 0u); PushU32(b, 0xffffffffu);
+        PushU16(b, 1u); PushU16(b, 1u); PushU16(b, 3u); PushU8(b, 1u);
+        PushU16(b, 0u); PushU16(b, 1u); PushU16(b, 2u);
+        // 3: NiAlphaProperty (flags=0x10ed: blend=true, test=false, threshold=0)
+        pushU32Str(b, "");
+        PushU32(b, 0u); PushI32(b, -1);
+        PushU16(b, 0x10edu); PushU8(b, 0u);
+        // 4: bhkBlendCollisionObject (18B)
+        for (int i = 0; i < 18; ++i) PushU8(b, 0u);
+        // 5: bhkMalleableConstraint (type=2, 168B total)
+        PushU32(b, 2u);
+        for (int i = 0; i < 164; ++i) PushU8(b, 0u);
+        PushU32(b, 1u); PushU32(b, 0u);
+
+        openck::NifModel m;
+        std::string err;
+        Check(openck::NifReader::Parse(b.data(), b.size(), m, err),
+              "Legacy NIF with NiAlphaProperty + bhkBlendCollisionObject + bhkMalleableConstraint parses");
+        Check(m.shapes.size() == 1u && m.shapes[0].alphaBlend && !m.shapes[0].alphaTest,
+              "Legacy NiAlphaProperty 0x10ed sets alphaBlend=true and alphaTest=false");
+    }
+
     std::printf("Geometry error fixes: ok\n");
 }
 

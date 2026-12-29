@@ -504,6 +504,7 @@ struct NodeHeader {
     std::vector<int32_t> properties; // NiAVObject property list (bsVersion <= 34)
     int32_t collisionObject = -1;
     bool alphaTest = false;
+    bool alphaBlend = false;
     float alphaThreshold = 0.33f;
 };
 
@@ -1229,6 +1230,7 @@ bool AppendParsedShape(BuildContext &ctx, const NodeHeader &shape, const ParsedS
     if (materialPath != nullptr)
         outShape.materialPath = *materialPath;
     outShape.alphaTest = shape.alphaTest;
+    outShape.alphaBlend = shape.alphaBlend;
     outShape.alphaThreshold = shape.alphaThreshold;
     outShape.firstVertex = baseVertex;
     outShape.vertexCount = data.vertexCount;
@@ -2085,6 +2087,7 @@ bool ResolveLegacyShapeAppearance(const Header &h, NodeHeader &shape, std::strin
             uint8_t threshold = 0;
             if (!WalkNiAlphaProperty(c, h, error, &flags, &threshold))
                 return false;
+            shape.alphaBlend = (flags & 0x0001u) != 0;
             shape.alphaTest = (flags & 0x0200u) != 0 && ((flags >> 10) & 0x7u) != 0;
             shape.alphaThreshold = float(threshold) / 255.0f;
         }
@@ -2673,6 +2676,29 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         if (!c.Skip(30u))
             return Fail(error, "truncated bhkBlendController");
         return true;
+    }
+    if (type == "bhkBlendCollisionObject") {
+        // bhkCollisionObject(10B) + heirGain(4B) + velGain(4B) = 18B
+        if (!c.Skip(18u))
+            return Fail(error, "truncated bhkBlendCollisionObject");
+        return true;
+    }
+    if (type == "bhkMalleableConstraint") {
+        // type(4B) + entityA(4B) + entityB(4B) + priority(4B) + innerHdr(16B) + desc + tau(4B) + damping(4B)
+        const uint32_t ctype = c.U32();
+        if (!c.ok || !c.Skip(32u))
+            return Fail(error, "truncated bhkMalleableConstraint header");
+        if (ctype == 2u) {
+            if (!c.Skip(124u + 8u))
+                return Fail(error, "truncated bhkMalleableConstraint limited hinge");
+            return true;
+        }
+        if (ctype == 7u) {
+            if (!c.Skip(120u + 8u))
+                return Fail(error, "truncated bhkMalleableConstraint ragdoll");
+            return true;
+        }
+        return Fail(error, "unsupported bhkMalleableConstraint type " + std::to_string(ctype));
     }
     if (type == "NiDirectionalLight" || type == "NiAmbientLight") {
         NodeHeader lightNode;
