@@ -270,25 +270,28 @@ bool ParseArchive(Source &source, uint32_t &version, uint32_t &format, bool &use
         return Fail(error, "BA2 name table offset is out of range");
 
     // Name table: u16 length (including trailing NUL) followed by UTF-8 bytes.
+    // Bulk-read the entire contiguous name table in one I/O call instead of 2 seekg/read calls per entry.
+    const uint64_t nameTableBytes = source.size - nameTableOffset;
+    if (nameTableBytes > kMaxMetadataBytes)
+        return Fail(error, "BA2 name table is too large");
+    std::vector<uint8_t> nameBuf;
+    if (!source.ReadVector(nameTableOffset, static_cast<size_t>(nameTableBytes), nameBuf, error))
+        return false;
     std::vector<std::string> names;
     names.reserve(fileCount);
-    uint64_t pos = nameTableOffset;
+    size_t npos = 0;
     for (uint32_t i = 0; i < fileCount; ++i) {
-        if (pos + 2u > source.size)
+        if (npos + 2u > nameBuf.size())
             return Fail(error, "BA2 name table is truncated");
-        uint8_t lenBytes[2];
-        if (!source.ReadAt(pos, lenBytes, 2, error))
-            return false;
-        pos += 2u;
-        const uint16_t len = static_cast<uint16_t>(lenBytes[0] | (uint16_t(lenBytes[1]) << 8));
-        if (len == 0 || len > 1024u || pos + len > source.size)
+        const uint16_t len = static_cast<uint16_t>(nameBuf[npos] | (uint16_t(nameBuf[npos + 1u]) << 8));
+        npos += 2u;
+        if (len == 0 || len > 1024u || npos + len > nameBuf.size())
             return Fail(error, "BA2 entry name is truncated");
-        std::string raw(static_cast<size_t>(len), '\0');
-        if (!source.ReadAt(pos, raw.data(), len, error))
-            return false;
-        pos += len;
-        while (!raw.empty() && raw.back() == '\0')
-            raw.pop_back();
+        size_t textLen = len;
+        while (textLen > 0 && nameBuf[npos + textLen - 1u] == 0)
+            --textLen;
+        std::string raw(reinterpret_cast<const char *>(nameBuf.data() + npos), textLen);
+        npos += len;
         const std::string normalized = BsaReader::NormalizePath(raw);
         if (!SafeRelativePath(normalized, error))
             return false;
@@ -322,14 +325,48 @@ bool ParseArchive(Source &source, uint32_t &version, uint32_t &format, bool &use
             entries.push_back(std::move(entry));
         }
     } else {
-        uint64_t rec = hdrSize;
+        // Sequential 256 KB buffered reader avoids per-record/per-chunk seekg syscalls on DX10 archives.
+        struct SeqReader {
+            Source &src;
+            uint64_t filePos = 0;
+            std::vector<uint8_t> buf;
+            size_t cur = 0;
+            size_t avail = 0;
+
+            bool Read(uint8_t *dst, size_t need, std::string &err)
+            {
+                if (cur + need > avail) {
+                    const size_t remaining = avail - cur;
+                    if (remaining > 0)
+                        std::memmove(buf.data(), buf.data() + cur, remaining);
+                    cur = 0;
+                    avail = remaining;
+                    const uint64_t loadAt = filePos + avail;
+                    const uint64_t maxCan = loadAt <= src.size ? src.size - loadAt : 0;
+                    const size_t want = static_cast<size_t>(
+                        std::min<uint64_t>(std::max<size_t>(buf.size() - avail, need - avail), maxCan));
+                    if (avail + want < need)
+                        return false;
+                    if (buf.size() < avail + want)
+                        buf.resize(avail + want);
+                    if (want > 0 && !src.ReadAt(loadAt, buf.data() + avail, want, err))
+                        return false;
+                    avail += want;
+                }
+                if (need > 0)
+                    std::memcpy(dst, buf.data() + cur, need);
+                cur += need;
+                filePos += need;
+                return true;
+            }
+        };
+        SeqReader sr{source, hdrSize, std::vector<uint8_t>(256u * 1024u), 0, 0};
         for (uint32_t i = 0; i < fileCount; ++i) {
-            if (rec + 24u > source.size)
+            if (sr.filePos + 24u > source.size)
                 return Fail(error, "BA2 DX10 file table extends past input");
             uint8_t r[24];
-            if (!source.ReadAt(rec, r, sizeof(r), error))
+            if (!sr.Read(r, sizeof(r), error))
                 return false;
-            rec += 24u;
             const uint8_t numChunks = r[13];
             const uint16_t chunkHdrLen = static_cast<uint16_t>(r[14] | (uint16_t(r[15]) << 8));
             if (numChunks == 0 || chunkHdrLen < 20u || chunkHdrLen > 256u)
@@ -349,14 +386,13 @@ bool ParseArchive(Source &source, uint32_t &version, uint32_t &format, bool &use
             if (uint64_t(numChunks) * chunkHdrLen > kMaxMetadataBytes)
                 return Fail(error, "BA2 DX10 chunk table is too large");
             entry.chunks.reserve(numChunks);
+            uint8_t chBuf[256]{};
             for (uint32_t c = 0; c < numChunks; ++c) {
-                if (rec + chunkHdrLen > source.size)
+                if (sr.filePos + chunkHdrLen > source.size)
                     return Fail(error, "BA2 DX10 chunk table extends past input");
-                uint8_t ch[24]{};
-                const size_t readLen = std::min<size_t>(chunkHdrLen, sizeof(ch));
-                if (!source.ReadAt(rec, ch, readLen, error))
+                if (!sr.Read(chBuf, chunkHdrLen, error))
                     return false;
-                rec += chunkHdrLen;
+                const uint8_t *ch = chBuf;
                 // Optional trailing 0xBAADF00D alignment/sentinel marker in FO4/Starfield DX10 chunks.
                 if (chunkHdrLen >= 24u && LeU32(ch + 20u) != 0xBAADF00Du && LeU32(ch + 20u) != 0u)
                     return Fail(error, "BA2 DX10 chunk sentinel mismatch");

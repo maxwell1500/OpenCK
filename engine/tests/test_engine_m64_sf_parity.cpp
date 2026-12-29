@@ -2,7 +2,9 @@
 // (StarfieldCdb 8-hop inheritance + PBR slots, DDS BC4_SNORM/BC5_SNORM 81/84,
 //  DDS DXGI 28/29 RGBA8, BSGeometry bsVersion 173 local transforms, and BtdReader).
 #include "ai/NavMesh.hpp"
+#include "ai/NpcAgent.hpp"
 #include "io/BtdReader.hpp"
+#include "render/GameWorld.hpp"
 #include "io/EsmReader.hpp"
 #include "io/MaterialReader.hpp"
 #include "io/MeshReader.hpp"
@@ -1174,6 +1176,116 @@ void TestBo64AndNavMeshDirect()
     std::printf("BO64 + NavMesh::BuildDirect: ok\n");
 }
 
+void TestBatch2TangentsTerrainAndNpcAgent()
+{
+    // 1. CE2 .mesh packed 10-10-10-2 tangent decode + handedness w -> tw (-1 / +1).
+    {
+        std::vector<uint8_t> mesh;
+        PushU32(mesh, 1u); // version
+        PushU32(mesh, 3u); // indicesCount
+        PushU16(mesh, 0u); PushU16(mesh, 1u); PushU16(mesh, 2u);
+        PushF32(mesh, 1.0f); // maxCoord
+        PushU32(mesh, 0u);   // weightsPerVertex
+        PushU32(mesh, 3u);   // numPositions
+        for (int i = 0; i < 9; ++i)
+            PushU16(mesh, 0u);
+        PushU32(mesh, 0u); // numUv1
+        PushU32(mesh, 0u); // numUv2
+        PushU32(mesh, 0u); // numColors
+        PushU32(mesh, 0u); // numNormals
+        PushU32(mesh, 3u); // numTangents
+        // Game +X (1023, 512, 512) -> Engine +X; w=0 -> tw=-1, w=3 -> tw=+1.
+        const uint32_t tanW0 = 1023u | (512u << 10) | (512u << 20) | (0u << 30);
+        const uint32_t tanW3 = 1023u | (512u << 10) | (512u << 20) | (3u << 30);
+        PushU32(mesh, tanW0);
+        PushU32(mesh, tanW3);
+        PushU32(mesh, tanW0);
+        openck::NifModel model;
+        std::string err;
+        Check(openck::MeshReader::Parse(mesh.data(), mesh.size(), model, err) &&
+                  std::fabs(model.vertices[0].tx - 1.0f) < 0.01f &&
+                  model.vertices[0].tw == -1.0f &&
+                  model.vertices[1].tw == 1.0f,
+              "MeshReader decodes 10-10-10-2 tangents and w handedness (w=0->-1, w=3->+1)");
+    }
+
+    // 2. Legacy TES3 VTEX 16x UV tiling + TES4 ATXT layer-sorted emission.
+    {
+        openck::EsmPlugin tes3;
+        tes3.format = openck::EsmPlugin::Tes3;
+        openck::EsmLandData land3;
+        land3.tes4 = false;
+        land3.gridSize = openck::EsmLandData::kSize;
+        land3.heights.assign(size_t(land3.gridSize) * size_t(land3.gridSize), 0.0f);
+        land3.hasTextures = true;
+        land3.textures.assign(openck::EsmLandData::kNumTextures, 0u);
+        const openck::NifModel m3 = openck::BuildTerrainModel(land3, tes3);
+        Check(!m3.vertices.empty() && std::fabs(m3.vertices.back().u - 16.0f) < 0.01f &&
+                  std::fabs(m3.vertices.back().v - 16.0f) < 0.01f,
+              "BuildTerrainModel applies 16x UV tiling for legacy TES3 VTEX terrain");
+
+        openck::EsmPlugin tes5;
+        tes5.format = openck::EsmPlugin::SkyrimSE;
+        openck::EsmLandTexture ltA; ltA.formId = 0x100u; ltA.texturePath = "textures/a.dds";
+        openck::EsmLandTexture ltB; ltB.formId = 0x200u; ltB.texturePath = "textures/b.dds";
+        tes5.landTextureFormIndex[ltA.formId] = tes5.landTextures.size();
+        tes5.landTextures.push_back(ltA);
+        tes5.landTextureFormIndex[ltB.formId] = tes5.landTextures.size();
+        tes5.landTextures.push_back(ltB);
+        openck::EsmLandData land5;
+        land5.tes4 = true;
+        land5.gridSize = 33;
+        land5.heights.assign(33u * 33u, 0.0f);
+        land5.hasLayers = true;
+        openck::EsmLandLayer base; base.base = true; base.quadrant = 0; base.textureFormId = 0x100u;
+        openck::EsmLandLayer hi; hi.base = false; hi.quadrant = 0; hi.layer = 5; hi.textureFormId = 0x200u;
+        hi.positions = {0}; hi.opacities = {1.0f};
+        openck::EsmLandLayer lo; lo.base = false; lo.quadrant = 0; lo.layer = 1; lo.textureFormId = 0x100u;
+        lo.positions = {0}; lo.opacities = {1.0f};
+        land5.layers = {base, hi, lo};
+        const openck::NifModel m5 = openck::BuildTerrainModel(land5, tes5);
+        std::vector<std::string> blends;
+        for (const auto &sh : m5.shapes) {
+            if (sh.alphaBlend)
+                blends.push_back(sh.diffuseTexture);
+        }
+        Check(blends.size() == 2u && blends[0] == "textures/a.dds" && blends[1] == "textures/b.dds",
+              "BuildTerrainModel sorts ATXT overlay shapes ascending by layer index");
+    }
+
+    // 3. NpcAgent waypoint pause and smooth heading yaw.
+    {
+        openck::NavMesh nav;
+        std::vector<openck::Vec3> verts = {{0, 0, 0}, {10, 0, 0}, {10, 0, 10}, {0, 0, 10}};
+        std::vector<uint32_t> inds = {0, 1, 2, 0, 2, 3};
+        openck::NavMeshConfig ncfg;
+        std::string err;
+        Check(nav.BuildDirect(verts, inds, ncfg, &err), "NpcAgent test navmesh BuildDirect");
+        openck::PhysicsWorld::InitializeJolt();
+        {
+            openck::PhysicsWorld phys;
+            openck::NpcAgentConfig acfg;
+            acfg.patrolPoints = {{2, 0, 2}, {3, 0, 2}};
+            acfg.patrolSpeed = 2.0f;
+            acfg.waypointPauseSeconds = 1.0f;
+            acfg.visionRange = 0.5f;
+            openck::NpcAgent agent;
+            Check(agent.Initialize(nav, acfg, &err), "NpcAgent Initialize with pause");
+            bool sawPause = false;
+            for (int i = 0; i < 60; ++i) {
+                agent.Update(0.05f, {50, 0, 50}, false, phys);
+                if (agent.IsPaused())
+                    sawPause = true;
+            }
+            Check(sawPause && std::fabs(agent.FacingYaw()) > 0.1f,
+                  "NpcAgent pauses at patrol waypoint and tracks heading yaw");
+        }
+        openck::PhysicsWorld::ShutdownJolt();
+    }
+
+    std::printf("Batch2 Tangents+VTEX/ATXT+NpcAgent: ok\n");
+}
+
 int main()
 {
     TestStarfieldCdb();
@@ -1189,6 +1301,7 @@ int main()
     TestM89SkeletonAndAfRoundTrip();
     TestM91AndM92Parity();
     TestBo64AndNavMeshDirect();
+    TestBatch2TangentsTerrainAndNpcAgent();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

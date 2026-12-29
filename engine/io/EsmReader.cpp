@@ -4141,7 +4141,7 @@ bool EsmReader::ParseTes4Land(const uint8_t *data, size_t size, EsmLandData &out
             layer.textureFormId = LeU32(body);
             layer.quadrant = body[4];
             layer.base = std::memcmp(header, "BTXT", 4) == 0;
-            layer.layer = layer.base ? 0 : body[6];
+            layer.layer = layer.base ? 0 : LeU16(body + 6);
             out.layers.push_back(std::move(layer));
             currentLayer = out.layers.size() - 1;
             out.hasLayers = true;

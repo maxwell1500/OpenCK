@@ -24,6 +24,7 @@ struct NifVertex {
     float nx = 0.0f, ny = 0.0f, nz = 0.0f;
     float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
     float u = 0.0f, v = 0.0f;
+    float tx = 0.0f, ty = 0.0f, tz = 0.0f, tw = 0.0f; // tw == 0: no authored tangent; +1/-1: bitangent handedness
 };
 
 struct NifKfTextKey {
@@ -91,6 +92,7 @@ struct NifShape {
     float alphaThreshold = 0.33f; // normalized NiAlphaProperty threshold
     std::vector<NifShapePart> dismemberParts; // SSE skinned partition ranges
     bool alphaBlend = false; // terrain ATXT overlays blend with vertex alpha over the opaque base
+    bool twoSided = false;   // disable backface culling on transparent/decal shapes when true
     bool isLod = false; // NiAVObject 0x08000000 LOD-only sub-shape; skip when detail shapes exist
     std::array<std::string, 3> lodMeshPaths{}; // Starfield BSGeometry LOD slots 1..3
 };

@@ -693,7 +693,7 @@ struct EsmPlugin;
 struct EsmLandLayer {
     uint32_t textureFormId = 0;
     uint8_t quadrant = 0;
-    uint8_t layer = 0;
+    uint16_t layer = 0;
     bool base = false;
     std::vector<uint16_t> positions;
     std::vector<float> opacities;

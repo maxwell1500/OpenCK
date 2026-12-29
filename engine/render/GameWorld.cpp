@@ -627,8 +627,11 @@ NifModel BuildTerrainModelImpl(const EsmLandData &land, const EsmPlugin &esm)
                 v.b = 0.27f;
             }
             v.a = 1.0f;
-            v.u = float(ix) / float(quads);
-            v.v = float(iy) / float(quads);
+            const float uvRepeats = (!land.tes4 && esm.format != EsmPlugin::Starfield)
+                                        ? (float(quads) / 4.0f)
+                                        : (land.tes4 ? (float(quads) / 8.0f) : 1.0f);
+            v.u = (float(ix) / float(quads)) * uvRepeats;
+            v.v = (float(iy) / float(quads)) * uvRepeats;
             model.vertices[idx] = v;
         }
     }
@@ -707,11 +710,21 @@ NifModel BuildTerrainModelImpl(const EsmLandData &land, const EsmPlugin &esm)
         }
 
         // ATXT overlays use duplicated vertices so each layer carries its own VTXT opacity without
-        // changing the opaque base layer's vertex alpha.
+        // changing the opaque base layer's vertex alpha. Sort ascending by layer index so overlays
+        // composite in authored order.
         const int layerGrid = half + 1;
+        std::vector<const EsmLandLayer *> sortedLayers;
+        sortedLayers.reserve(land.layers.size());
         for (const EsmLandLayer &layer : land.layers) {
-            if (layer.base)
-                continue;
+            if (!layer.base)
+                sortedLayers.push_back(&layer);
+        }
+        std::stable_sort(sortedLayers.begin(), sortedLayers.end(),
+                         [](const EsmLandLayer *a, const EsmLandLayer *b) {
+                             return a->layer < b->layer;
+                         });
+        for (const EsmLandLayer *layerPtr : sortedLayers) {
+            const EsmLandLayer &layer = *layerPtr;
             const EsmLandTexture *ltex = esm.FindLandTextureByFormId(layer.textureFormId);
             if (ltex == nullptr || ltex->texturePath.empty())
                 continue;
@@ -880,8 +893,11 @@ NifModel BuildLodTerrainModelImpl(const EsmLandData &land, const EsmPlugin &esm)
                 }
             }
             v.a = 1.0f;
-            v.u = float(ix) / float(quads);
-            v.v = float(iy) / float(quads);
+            const float uvRepeats = (!land.tes4 && esm.format != EsmPlugin::Starfield)
+                                        ? (float(quads) / 4.0f)
+                                        : (land.tes4 ? (float(quads) / 8.0f) : 1.0f);
+            v.u = (float(ix) / float(quads)) * uvRepeats;
+            v.v = (float(iy) / float(quads)) * uvRepeats;
             model.vertices[idx] = v;
         }
     }
@@ -2131,8 +2147,16 @@ void FindSpawnPosition(GameWorld &world, Vec3 &out)
                 if (base == nullptr || base->type != "DOOR")
                     continue;
                 const Vec3 arrival = GameToEnginePoint(ref.xtelPosition, GameUnitToMetersForEsm(world.esm));
-                const RayHit hit = world.physics.CastRay({arrival.x, arrival.y + 1.5f, arrival.z},
-                                                         {0.0f, -7.5f, 0.0f});
+                // Clamp the downward floor-settle probe below any overhead ceiling (e.g. Morrowind
+                // RootCollisionNode ceilings lower than arrival.y + 1.5 m) because single-hit Jolt
+                // MeshShape::CastRay tests triangles two-sided.
+                const RayHit ceilHit = world.physics.CastRay({arrival.x, arrival.y + 0.05f, arrival.z},
+                                                             {0.0f, 1.45f, 0.0f});
+                float startOffset = 1.5f;
+                if (ceilHit.hit && ceilHit.normal.y < -0.2f)
+                    startOffset = std::max(0.05f, std::min(1.5f, ceilHit.point.y - arrival.y - 0.10f));
+                const RayHit hit = world.physics.CastRay({arrival.x, arrival.y + startOffset, arrival.z},
+                                                         {0.0f, -(startOffset + 6.0f), 0.0f});
                 if (!hit.hit || hit.normal.y < 0.6f)
                     continue;
                 const Vec3 feet{hit.point.x, hit.point.y + 0.05f, hit.point.z};
@@ -2333,6 +2357,17 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                         v.nx = n.x;
                         v.ny = n.y;
                         v.nz = n.z;
+                        if (v.tw != 0.0f) {
+                            Vec3 ts = rotVec({v.tx, v.ty, v.tz});
+                            const float tlen = std::sqrt(ts.x * ts.x + ts.y * ts.y + ts.z * ts.z);
+                            if (tlen > 1.0e-6f) {
+                                v.tx = ts.x / tlen;
+                                v.ty = ts.y / tlen;
+                                v.tz = ts.z / tlen;
+                            }
+                            if (flipWinding)
+                                v.tw = -v.tw;
+                        }
                     }
                     model.vertices.push_back(v);
                 }
@@ -2430,6 +2465,8 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                     shape.alphaTest = false;
                     shape.alphaBlend = false;
                 }
+                if (matInfo.twoSided)
+                    shape.twoSided = true;
                 if (matInfo.hasBaseTint && shape.diffuseTexture.empty()) {
                     const uint32_t vStart = shape.firstVertex;
                     const uint32_t vEnd = std::min<uint32_t>(

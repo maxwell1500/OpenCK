@@ -211,6 +211,30 @@ bool LoadV104(Source &source, uint32_t &version, std::vector<BsaReader::Entry> &
     items.reserve(fileCount);
     uint64_t blocksEnd = tableEnd;
     uint32_t folderRecordsTotal = 0;
+    // Bulk-read the contiguous folder+file record section in one call when it fits in kMaxMetadataBytes.
+    uint64_t maxBlockEnd = tableEnd;
+    for (const FolderSpec &folder : folders) {
+        if (folder.offset >= fileNamesLength) {
+            const uint64_t bo = uint64_t(folder.offset) - fileNamesLength;
+            const uint64_t est = bo + 1u + 256u + uint64_t(folder.count) * 16u;
+            if (est > maxBlockEnd)
+                maxBlockEnd = est;
+        }
+    }
+    const uint64_t clampedBlockEnd = std::min(maxBlockEnd, source.size);
+    std::vector<uint8_t> folderBulk;
+    const bool useBulk = (clampedBlockEnd > tableEnd) && (clampedBlockEnd - tableEnd <= kMaxMetadataBytes) &&
+                         source.ReadVector(tableEnd, static_cast<size_t>(clampedBlockEnd - tableEnd), folderBulk, error);
+    if (!useBulk)
+        error.clear();
+    auto readFolderRange = [&](uint64_t off, size_t count, std::vector<uint8_t> &dst) -> bool {
+        if (useBulk && off >= tableEnd && (off - tableEnd) + count <= folderBulk.size()) {
+            const size_t rel = static_cast<size_t>(off - tableEnd);
+            dst.assign(folderBulk.data() + rel, folderBulk.data() + rel + count);
+            return true;
+        }
+        return source.ReadVector(off, count, dst, error);
+    };
     for (const FolderSpec &folder : folders) {
         if (folder.count > kMaxEntries || uint64_t(folder.count) * 16u > kMaxMetadataBytes)
             return Fail(error, "BSA folder file count is invalid");
@@ -223,13 +247,16 @@ bool LoadV104(Source &source, uint32_t &version, std::vector<BsaReader::Entry> &
         if (blockOffset < tableEnd || blockOffset >= source.size)
             return Fail(error, "BSA folder block extends past input");
         uint8_t lengthByte = 0;
-        if (!source.ReadAt(blockOffset, &lengthByte, 1, error))
+        if (useBulk && blockOffset >= tableEnd && (blockOffset - tableEnd) < folderBulk.size()) {
+            lengthByte = folderBulk[static_cast<size_t>(blockOffset - tableEnd)];
+        } else if (!source.ReadAt(blockOffset, &lengthByte, 1, error)) {
             return false;
+        }
         const size_t nameLength = lengthByte;
         if (nameLength == 0 || blockOffset + 1u + nameLength > source.size)
             return Fail(error, "BSA folder name is truncated");
         std::vector<uint8_t> nameBytes;
-        if (!source.ReadVector(blockOffset + 1, nameLength, nameBytes, error))
+        if (!readFolderRange(blockOffset + 1, nameLength, nameBytes))
             return false;
         if (nameBytes.back() != 0)
             return Fail(error, "BSA folder name is not NUL-terminated");
@@ -241,7 +268,7 @@ bool LoadV104(Source &source, uint32_t &version, std::vector<BsaReader::Entry> &
         if (recordsEnd > source.size)
             return Fail(error, "BSA file records extend past input");
         std::vector<uint8_t> records;
-        if (!source.ReadVector(recordsOffset, size_t(folder.count) * 16u, records, error))
+        if (!readFolderRange(recordsOffset, size_t(folder.count) * 16u, records))
             return false;
         for (uint32_t i = 0; i < folder.count; ++i) {
             const uint8_t *record = records.data() + size_t(i) * 16u;

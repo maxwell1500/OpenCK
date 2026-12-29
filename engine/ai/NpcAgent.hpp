@@ -44,6 +44,9 @@ struct NpcAgentConfig {
     float coverRetreatHealth = 0.35f;
     float coverRetreatDuration = 3.0f;
     float coverSearchRadius = 5.0f;
+
+    float waypointPauseSeconds = 0.0f; // 0 keeps legacy continuous patrol (deterministic tests)
+    float turnRateRadians = 4.5f;      // smooth heading turn rate when moving
 };
 
 class NpcAgent {
@@ -69,6 +72,8 @@ public:
     const NpcAgentConfig &Config() const { return mConfig; }
     void SetHealth(float health) { mHealth = health; }
     float Health() const { return mHealth; }
+    float FacingYaw() const { return mHeadingYaw; }
+    bool IsPaused() const { return mPauseTimer > 0.0f; }
 
 private:
     bool ComputeLineOfSight(const PhysicsWorld &physics, Vec3 target) const;
@@ -92,6 +97,10 @@ private:
     float mRepathTimer = 0.0f;
     float mStateTimer = 0.0f;
     float mStrafeDelayTimer = 0.0f;
+    float mPauseTimer = 0.0f;
+    float mCurrentSpeed = 0.0f;
+    float mHeadingYaw = 0.0f;
+    bool mHasHeading = false;
     float mStrafeSign = 1.0f;
     bool mForcedRun = false;
     float mHealth = 1.0f;

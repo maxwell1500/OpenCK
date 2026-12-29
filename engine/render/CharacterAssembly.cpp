@@ -800,6 +800,7 @@ bool MergePartModel(GameWorld &world, const CharacterAnimSet &animSet, const std
         outShape.emissiveTexture = shape.emissiveTexture;
         outShape.opacityTexture = shape.opacityTexture;
         outShape.alphaBlend = shape.alphaBlend;
+        outShape.twoSided = shape.twoSided;
         outShape.alphaTest = shape.alphaTest;
         outShape.alphaThreshold = shape.alphaThreshold;
         outShape.firstIndex = static_cast<uint32_t>(cm.mesh.indices.size());
@@ -1130,6 +1131,7 @@ void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape 
         float totalWeight = 0.0f;
         Vec3 alignedPos{};
         Vec3 alignedNrm{};
+        Vec3 alignedTan{};
         float alignedWeight = 0.0f;
         if (shapeSkin != nullptr && vi < shapeSkin->boneIndices.size() && vi < shapeSkin->boneWeights.size()) {
             for (int k = 0; k < 4; ++k) {
@@ -1146,6 +1148,12 @@ void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape 
                     alignedNrm.x += tn.x * w;
                     alignedNrm.y += tn.y * w;
                     alignedNrm.z += tn.z * w;
+                    if (outVert.tw != 0.0f) {
+                        const Vec3 tt = alignMats[localBone].TransformDirection({outVert.tx, outVert.ty, outVert.tz});
+                        alignedTan.x += tt.x * w;
+                        alignedTan.y += tt.y * w;
+                        alignedTan.z += tt.z * w;
+                    }
                     alignedWeight += w;
                 }
                 std::string boneName;
@@ -1195,6 +1203,15 @@ void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape 
                 outVert.ny = alignedNrm.y / nlen;
                 outVert.nz = alignedNrm.z / nlen;
             }
+            if (outVert.tw != 0.0f) {
+                const float tlen = std::sqrt(alignedTan.x * alignedTan.x + alignedTan.y * alignedTan.y +
+                                             alignedTan.z * alignedTan.z);
+                if (tlen > 1.0e-6f) {
+                    outVert.tx = alignedTan.x / tlen;
+                    outVert.ty = alignedTan.y / tlen;
+                    outVert.tz = alignedTan.z / tlen;
+                }
+            }
         } else if (useBoneDataAlign) {
             // Single-bone attachment or vertex with zero explicit bone weights: transform by bone 0 if valid.
             for (size_t lb = 0; lb < alignMats.size(); ++lb) {
@@ -1209,6 +1226,15 @@ void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape 
                         outVert.nx = tn.x / nlen;
                         outVert.ny = tn.y / nlen;
                         outVert.nz = tn.z / nlen;
+                    }
+                    if (outVert.tw != 0.0f) {
+                        const Vec3 tt = alignMats[lb].TransformDirection({outVert.tx, outVert.ty, outVert.tz});
+                        const float tlen = std::sqrt(tt.x * tt.x + tt.y * tt.y + tt.z * tt.z);
+                        if (tlen > 1.0e-6f) {
+                            outVert.tx = tt.x / tlen;
+                            outVert.ty = tt.y / tlen;
+                            outVert.tz = tt.z / tlen;
+                        }
                     }
                     break;
                 }
@@ -1234,6 +1260,7 @@ void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape 
     outShape.emissiveTexture = shape.emissiveTexture;
     outShape.opacityTexture = shape.opacityTexture;
     outShape.alphaBlend = shape.alphaBlend;
+    outShape.twoSided = shape.twoSided;
     outShape.alphaTest = shape.alphaTest;
     outShape.alphaThreshold = shape.alphaThreshold;
     outShape.firstVertex = baseVertex;
@@ -1368,6 +1395,7 @@ bool AppendSkyrimAttachmentModel(CharacterModel &cm, const NifModel &part, const
         outShape.emissiveTexture = shape.emissiveTexture;
         outShape.opacityTexture = shape.opacityTexture;
         outShape.alphaBlend = shape.alphaBlend;
+        outShape.twoSided = shape.twoSided;
         outShape.alphaTest = shape.alphaTest;
         outShape.alphaThreshold = shape.alphaThreshold;
         outShape.firstVertex = baseVertex;

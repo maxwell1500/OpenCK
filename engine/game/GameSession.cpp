@@ -1349,6 +1349,9 @@ struct GameSession::Impl {
     uint64_t worldRevision = 0;
 
     NavMesh navMesh;
+    std::unordered_map<int, const EsmObject *> weatherRecordCache;
+    bool weatherRecordCacheValid = false;
+    const EsmPlugin *weatherRecordCacheEsm = nullptr;
     std::vector<NpcEntry> npcs;
     std::vector<NpcSnapshot> npcSnapshots;
     std::unordered_map<uint32_t, size_t> bodyToNpc;
@@ -3143,6 +3146,7 @@ bool GameSession::Impl::InitNpcs(std::string *error)
                     }
                     if (packPoints.size() > 1) {
                         entry.config.patrolPoints = std::move(packPoints);
+                        entry.config.waypointPauseSeconds = 1.5f + float(npcs.size() % 4u) * 0.75f;
                         if (entry.aiPackage.empty() || entry.aiPackage == "None")
                             entry.aiPackage = "Travel";
                     }
@@ -3185,6 +3189,7 @@ bool GameSession::Impl::InitNpcs(std::string *error)
                     }
                     if (snappedPatrol.size() > 1) {
                         entry.config.patrolPoints = std::move(snappedPatrol);
+                        entry.config.waypointPauseSeconds = 1.5f + float(npcs.size() % 4u) * 0.75f;
                     } else if (world->esm.format == EsmPlugin::Starfield) {
                         std::fprintf(stderr,
                                      "openck_engine: sandbox snap failed for %s at (%.2f,%.2f,%.2f): ok=%zu near=%d dy=%d dup=%d\n",
@@ -10492,14 +10497,107 @@ void GameSession::SetWeather(WeatherType weather)
 
 RenderEnvironment GameSession::CurrentEnvironment() const
 {
+    auto unpackBgr = [](uint32_t packed) -> Vec3 {
+        return {static_cast<float>(packed & 0xffu) / 255.0f,
+                static_cast<float>((packed >> 8) & 0xffu) / 255.0f,
+                static_cast<float>((packed >> 16) & 0xffu) / 255.0f};
+    };
+    auto sampleWthrColor = [&](const std::vector<uint32_t> &skyColors, size_t comp, float hour) -> Vec3 {
+        const size_t base = comp * 4u;
+        if (base + 3u >= skyColors.size())
+            return {0.5f, 0.5f, 0.5f};
+        const Vec3 cSunrise = unpackBgr(skyColors[base + 0u]);
+        const Vec3 cDay = unpackBgr(skyColors[base + 1u]);
+        const Vec3 cSunset = unpackBgr(skyColors[base + 2u]);
+        const Vec3 cNight = unpackBgr(skyColors[base + 3u]);
+        const float h = NormalizeHour(hour);
+        if (h < 6.0f) return Mix(cNight, cSunrise, h / 6.0f);
+        if (h < 12.0f) return Mix(cSunrise, cDay, (h - 6.0f) / 6.0f);
+        if (h < 18.0f) return Mix(cDay, cSunset, (h - 12.0f) / 6.0f);
+        return Mix(cSunset, cNight, (h - 18.0f) / 6.0f);
+    };
+    auto findWeatherObject = [&](WeatherType wt) -> const EsmObject * {
+        if (!mImpl || !mImpl->world)
+            return nullptr;
+        const EsmPlugin *esmPtr = &mImpl->world->esm;
+        if (!mImpl->weatherRecordCacheValid || mImpl->weatherRecordCacheEsm != esmPtr) {
+            mImpl->weatherRecordCache.clear();
+            mImpl->weatherRecordCacheEsm = esmPtr;
+            mImpl->weatherRecordCacheValid = true;
+            auto matchKind = [](const std::string &id, WeatherType type) -> bool {
+                switch (type) {
+                case WeatherType::Clear: return id.find("clear") != std::string::npos || id.find("pleasant") != std::string::npos;
+                case WeatherType::Cloudy: return id.find("cloud") != std::string::npos;
+                case WeatherType::Foggy: return id.find("fog") != std::string::npos;
+                case WeatherType::Overcast: return id.find("overcast") != std::string::npos;
+                case WeatherType::Rain: return id.find("rain") != std::string::npos;
+                case WeatherType::Thunder: return id.find("thunder") != std::string::npos || id.find("storm") != std::string::npos;
+                case WeatherType::Ashstorm: return id.find("ash") != std::string::npos || id.find("dust") != std::string::npos;
+                case WeatherType::Snow: return id.find("snow") != std::string::npos;
+                case WeatherType::Blizzard: return id.find("blizzard") != std::string::npos;
+                }
+                return false;
+            };
+            const WeatherType allTypes[] = {
+                WeatherType::Clear, WeatherType::Cloudy, WeatherType::Foggy,
+                WeatherType::Overcast, WeatherType::Rain, WeatherType::Thunder,
+                WeatherType::Ashstorm, WeatherType::Snow, WeatherType::Blizzard,
+            };
+            for (const EsmObject &obj : esmPtr->objects) {
+                if (obj.type != "WTHR" || !obj.weather.present || obj.weather.skyColors.size() < 36u)
+                    continue;
+                std::string id = obj.editorId;
+                for (char &ch : id)
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                for (WeatherType t : allTypes) {
+                    const int key = static_cast<int>(t);
+                    if (mImpl->weatherRecordCache.find(key) == mImpl->weatherRecordCache.end() && matchKind(id, t))
+                        mImpl->weatherRecordCache.emplace(key, &obj);
+                }
+            }
+        }
+        const auto it = mImpl->weatherRecordCache.find(static_cast<int>(wt));
+        return it != mImpl->weatherRecordCache.end() ? it->second : nullptr;
+    };
+
     if (mImpl && mImpl->world && !mImpl->world->cell.exterior) {
-        // Interior lighting: time-of-day only modulates a low baseline; nearby LIGH fixtures add warm light.
+        // Interior lighting: apply cell XCLL/AMBI when present, plus nearby LIGH fixtures.
         RenderEnvironment env = ComputeEnvironmentLighting(mImpl->gameHour, WeatherType::Clear);
         env.sunColor = Scale(env.sunColor, 0.22f);
         env.ambient = Add(Scale(env.ambient, 0.7f), {0.11f, 0.10f, 0.09f});
         env.fogColor = {0.015f, 0.014f, 0.018f};
         env.fogStart = 8.0f;
         env.fogEnd = 55.0f;
+        const EsmCell *cell = mImpl->world->esm.FindCell(mImpl->world->cell.editorId);
+        if (cell != nullptr && cell->lighting.present) {
+            const EsmCellLighting &lt = cell->lighting;
+            const Vec3 amb = unpackBgr(lt.ambientColor);
+            const Vec3 dir = unpackBgr(lt.directionalColor);
+            const Vec3 fog = unpackBgr(lt.fogColor);
+            const float ambPeak = std::max({amb.x, amb.y, amb.z});
+            if (ambPeak > 0.01f)
+                env.ambient = {std::max(0.06f, amb.x), std::max(0.06f, amb.y), std::max(0.06f, amb.z)};
+            const float dirPeak = std::max({dir.x, dir.y, dir.z});
+            if (dirPeak > 0.01f)
+                env.sunColor = Scale(dir, lt.directionalFade > 0.0f ? lt.directionalFade : 1.0f);
+            if (lt.fogColor != 0u)
+                env.fogColor = fog;
+            if (lt.directionalRotXY != 0 || lt.directionalRotZ != 0) {
+                constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+                const float rxy = static_cast<float>(lt.directionalRotXY) * kDegToRad;
+                const float rz = static_cast<float>(lt.directionalRotZ) * kDegToRad;
+                env.sunDirection = Normalize({std::cos(rz) * std::cos(rxy), std::sin(rxy), std::sin(rz) * std::cos(rxy)});
+            }
+            const float unitScale = (mImpl->world->esm.format == EsmPlugin::Starfield)
+                                        ? 1.0f
+                                        : (mImpl->world->esm.format == EsmPlugin::Tes3 ? (1.0f / 64.0f) : (1.0f / 70.0f));
+            if (lt.fogFar > 0.0f) {
+                env.fogStart = std::max(0.0f, lt.fogNear * unitScale);
+                env.fogEnd = std::max(35.0f, lt.fogFar * unitScale);
+            } else if (cell->tes3FogDensity > 0.0f) {
+                env.fogEnd = std::clamp(80.0f / cell->tes3FogDensity, 35.0f, 250.0f);
+            }
+        }
         env.skyZenith = env.fogColor;
         env.skyHorizon = env.fogColor;
         env.groundColor = {0.02f, 0.02f, 0.025f};
@@ -10530,6 +10628,19 @@ RenderEnvironment GameSession::CurrentEnvironment() const
     }
     RenderEnvironment env = ComputeEnvironmentLighting(mImpl ? mImpl->gameHour : 12.0f,
                                                       mImpl ? mImpl->weather : WeatherType::Clear);
+    if (mImpl && mImpl->world) {
+        if (const EsmObject *wobj = findWeatherObject(mImpl->weather)) {
+            const auto &sc = wobj->weather.skyColors;
+            const float h = mImpl->gameHour;
+            env.skyZenith = Mix(env.skyZenith, sampleWthrColor(sc, 0u, h), 0.75f);
+            env.fogColor = Mix(env.fogColor, sampleWthrColor(sc, 1u, h), 0.75f);
+            env.ambient = Mix(env.ambient, sampleWthrColor(sc, 3u, h), 0.75f);
+            env.sunColor = Mix(env.sunColor, sampleWthrColor(sc, 4u, h), 0.75f);
+            env.skyHorizon = Mix(env.skyHorizon, sampleWthrColor(sc, 7u, h), 0.75f);
+            if (sc.size() >= 60u)
+                env.waterColor = Mix(env.waterColor, sampleWthrColor(sc, 14u, h), 0.75f);
+        }
+    }
     env.moonRed = mImpl && mImpl->moonRed;
     if (mImpl && mImpl->weatherTransition < 1.0f && mImpl->previousWeather != mImpl->weather) {
         const RenderEnvironment previous = ComputeEnvironmentLighting(mImpl->gameHour, mImpl->previousWeather);
@@ -13078,8 +13189,16 @@ bool GameSession::TeleportThroughDoor(const std::string &doorRefEditorId, std::s
     if (!mImpl->LoadCell(targetCell, error, targetExterior, targetGridX, targetGridY))
         return false;
     {
-        const RayHit hit = mImpl->world->physics.CastRay({targetPos.x, targetPos.y + 1.5f, targetPos.z},
-                                                         {0.0f, -10.0f, 0.0f});
+        // Clamp the downward floor-settle probe below any overhead ceiling (e.g. Morrowind
+        // RootCollisionNode ceilings lower than targetPos.y + 1.5 m) because single-hit Jolt
+        // MeshShape::CastRay tests triangles two-sided.
+        const RayHit ceilHit = mImpl->world->physics.CastRay({targetPos.x, targetPos.y + 0.05f, targetPos.z},
+                                                             {0.0f, 1.45f, 0.0f});
+        float startOffset = 1.5f;
+        if (ceilHit.hit && ceilHit.normal.y < -0.2f)
+            startOffset = std::max(0.05f, std::min(1.5f, ceilHit.point.y - targetPos.y - 0.10f));
+        const RayHit hit = mImpl->world->physics.CastRay({targetPos.x, targetPos.y + startOffset, targetPos.z},
+                                                         {0.0f, -(startOffset + 8.5f), 0.0f});
         if (hit.hit && hit.normal.y > 0.5f)
             targetPos.y = hit.point.y + 0.05f;
     }

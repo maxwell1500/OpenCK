@@ -78,6 +78,10 @@ bool NpcAgent::Initialize(const NavMesh &navMesh, const NpcAgentConfig &config, 
     mRepathTimer = 0.0f;
     mStateTimer = 0.0f;
     mStrafeDelayTimer = 0.0f;
+    mPauseTimer = 0.0f;
+    mCurrentSpeed = 0.0f;
+    mHeadingYaw = 0.0f;
+    mHasHeading = false;
     mStrafeSign = 1.0f;
     mHealth = 1.0f;
     mNeedsPath = true;
@@ -355,48 +359,102 @@ void NpcAgent::Update(float deltaSeconds, Vec3 targetPosition, bool targetAlive,
         break;
     }
 
+    const Vec3 prevPos = mPosition;
     const float runScale = mForcedRun ? 1.35f : 1.0f;
+    const bool smoothMotion = (mConfig.waypointPauseSeconds > 0.0f);
+    auto stepSpeed = [&](float targetSpeed, float distToGoal) -> float {
+        if (!smoothMotion)
+            return targetSpeed;
+        float desired = targetSpeed;
+        if (distToGoal >= 0.0f && distToGoal < 1.0f)
+            desired *= std::max(0.35f, distToGoal);
+        const float accel = 4.0f;
+        const float delta = accel * deltaSeconds;
+        if (mCurrentSpeed < desired)
+            mCurrentSpeed = std::min(desired, mCurrentSpeed + delta);
+        else
+            mCurrentSpeed = std::max(desired, mCurrentSpeed - delta);
+        return mCurrentSpeed;
+    };
     switch (mState) {
     case NpcAgentState::Patrol: {
+        if (mPauseTimer > 0.0f) {
+            mPauseTimer = std::max(0.0f, mPauseTimer - deltaSeconds);
+            mCurrentSpeed = 0.0f;
+            if (mPauseTimer <= 0.0f && mConfig.patrolPoints.size() > 1) {
+                mPatrolIndex = (mPatrolIndex + 1) % mConfig.patrolPoints.size();
+                mGoal = mConfig.patrolPoints[mPatrolIndex];
+                RequestPath(mGoal);
+            }
+            break;
+        }
         if (mPath.empty() || mNeedsPath) {
             if (!mConfig.patrolPoints.empty())
                 mGoal = mConfig.patrolPoints[mPatrolIndex % mConfig.patrolPoints.size()];
             RequestPath(mGoal);
         }
-        const bool arrived = FollowPath(deltaSeconds, mConfig.patrolSpeed * runScale);
+        const float distToGoal = mConfig.patrolPoints.size() > 1 ? DistanceTo(mGoal) : -1.0f;
+        const bool arrived = FollowPath(deltaSeconds, stepSpeed(mConfig.patrolSpeed * runScale, distToGoal));
         if (arrived && mConfig.patrolPoints.size() > 1) {
-            mPatrolIndex = (mPatrolIndex + 1) % mConfig.patrolPoints.size();
-            mGoal = mConfig.patrolPoints[mPatrolIndex];
-            RequestPath(mGoal);
+            if (mConfig.waypointPauseSeconds > 0.0f) {
+                mPauseTimer = mConfig.waypointPauseSeconds;
+                mCurrentSpeed = 0.0f;
+                mPath.clear();
+                mNeedsPath = false;
+            } else {
+                mPatrolIndex = (mPatrolIndex + 1) % mConfig.patrolPoints.size();
+                mGoal = mConfig.patrolPoints[mPatrolIndex];
+                RequestPath(mGoal);
+            }
         } else if (arrived) {
             mPath.clear();
             mNeedsPath = false;
             mGoal = mPosition;
+            mCurrentSpeed = 0.0f;
         }
         break;
     }
     case NpcAgentState::Chase: {
+        mPauseTimer = 0.0f;
         if (!mTargetAlive)
             break;
         const float goalDrift = std::sqrt((mGoal.x - targetPosition.x) * (mGoal.x - targetPosition.x) +
                                           (mGoal.z - targetPosition.z) * (mGoal.z - targetPosition.z));
         if (mPath.empty() || mNeedsPath || mRepathTimer <= 0.0f || goalDrift > mConfig.targetMoveThreshold)
             RequestPath(targetPosition);
-        FollowPath(deltaSeconds, mConfig.chaseSpeed * runScale);
+        FollowPath(deltaSeconds, stepSpeed(mConfig.chaseSpeed * runScale, -1.0f));
         break;
     }
     case NpcAgentState::Strafe: {
+        mPauseTimer = 0.0f;
         if (mPath.empty() || mNeedsPath)
             RequestPath(mGoal);
-        FollowPath(deltaSeconds, mConfig.strafeSpeed * runScale);
+        FollowPath(deltaSeconds, stepSpeed(mConfig.strafeSpeed * runScale, -1.0f));
         break;
     }
     case NpcAgentState::CoverRetreat: {
+        mPauseTimer = 0.0f;
         if (mPath.empty() || mNeedsPath)
             RequestPath(mGoal);
-        FollowPath(deltaSeconds, mConfig.retreatSpeed * runScale);
+        FollowPath(deltaSeconds, stepSpeed(mConfig.retreatSpeed * runScale, -1.0f));
         break;
     }
+    }
+    const float moveDx = mPosition.x - prevPos.x;
+    const float moveDz = mPosition.z - prevPos.z;
+    if (moveDx * moveDx + moveDz * moveDz > 1.0e-6f) {
+        const float desiredYaw = std::atan2(moveDx, moveDz);
+        if (!mHasHeading || mConfig.turnRateRadians <= 0.0f) {
+            mHeadingYaw = desiredYaw;
+            mHasHeading = true;
+        } else {
+            constexpr float kPi = 3.14159265358979323846f;
+            float diff = desiredYaw - mHeadingYaw;
+            while (diff > kPi) diff -= 2.0f * kPi;
+            while (diff < -kPi) diff += 2.0f * kPi;
+            const float maxStep = mConfig.turnRateRadians * deltaSeconds;
+            mHeadingYaw += std::clamp(diff, -maxStep, maxStep);
+        }
     }
 }
 

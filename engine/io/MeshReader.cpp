@@ -300,12 +300,25 @@ bool MeshReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::str
     if (!hasNormals)
         DeriveNormals(vertices, indices);
 
-    // Optional tangent channel (skip numTangents * 4 bytes).
+    // Optional tangent channel (packed 10-10-10-2; w bits >= 2 select positive bitangent handedness).
+    // Empirically verified on retail Starfield .mesh assets: w=0 aligns cross(N, T) * -1 with +dP/dv (103/106 tris).
     if (r.Remaining() >= 4) {
         uint32_t numTangents = 0;
         if (r.ReadU32(numTangents)) {
             if (numTangents == numPositions) {
-                r.Skip(static_cast<size_t>(numTangents) * 4u);
+                for (uint32_t i = 0; i < numTangents; ++i) {
+                    uint32_t packed = 0;
+                    if (!r.ReadU32(packed)) {
+                        weightsPerVertex = 0u;
+                        break;
+                    }
+                    float tx = 0.0f, ty = 0.0f, tz = 0.0f;
+                    UnpackNormal10_10_10_2(packed, tx, ty, tz);
+                    vertices[i].tx = tx;
+                    vertices[i].ty = ty;
+                    vertices[i].tz = tz;
+                    vertices[i].tw = (((packed >> 30) & 3u) >= 2u) ? 1.0f : -1.0f;
+                }
             } else if (numTangents != 0) {
                 // Unexpected tangent count: skip only if it fits cleanly so trailing skin weights survive.
                 const size_t skipBytes = static_cast<size_t>(numTangents) * 4u;

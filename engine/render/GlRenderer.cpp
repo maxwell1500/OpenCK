@@ -271,6 +271,7 @@ layout(location = 2) in vec4 aColor;
 layout(location = 3) in vec2 aUV;
 layout(location = 4) in ivec4 aBoneIndices;
 layout(location = 5) in vec4 aBoneWeights;
+layout(location = 6) in vec4 aTangent;
 uniform mat4 uModel;
 uniform mat4 uViewProj;
 uniform mat4 uBonePalette[240];
@@ -279,6 +280,7 @@ out vec3 vWorldPos;
 out vec3 vNormal;
 out vec4 vColor;
 out vec2 vUV;
+out vec4 vTangent;
 void main() {
     mat4 skinMatrix = mat4(1.0);
     if (uSkinned != 0) {
@@ -292,6 +294,7 @@ void main() {
     vNormal = mat3(uModel) * (mat3(skinMatrix) * aNormal);
     vColor = aColor;
     vUV = aUV;
+    vTangent = vec4(mat3(uModel) * (mat3(skinMatrix) * aTangent.xyz), aTangent.w);
     gl_Position = uViewProj * world;
 }
 )GLSL";
@@ -346,6 +349,7 @@ in vec3 vWorldPos;
 in vec3 vNormal;
 in vec4 vColor;
 in vec2 vUV;
+in vec4 vTangent;
 uniform vec3 uCameraPos;
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
@@ -493,18 +497,24 @@ void main() {
         vec2 tnxy = (uNormalMapSigned != 0) ? vec2(nraw.x, -nraw.y) : (nraw * 2.0 - 1.0);
         float tnz = sqrt(clamp(1.0 - dot(tnxy, tnxy), 0.0, 1.0));
         vec3 mapN = vec3(tnxy, tnz);
-        vec3 dp1 = dFdx(vWorldPos);
-        vec3 dp2 = dFdy(vWorldPos);
-        vec2 duv1 = dFdx(vUV);
-        vec2 duv2 = dFdy(vUV);
-        vec3 dp2perp = cross(dp2, N);
-        vec3 dp1perp = cross(N, dp1);
-        vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
-        vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
-        float maxLen = max(dot(T, T), dot(B, B));
-        if (maxLen > 1e-8) {
-            float invmax = inversesqrt(maxLen);
-            N = normalize(mat3(T * invmax, B * invmax, N) * mapN);
+        if (abs(vTangent.w) > 0.5 && dot(vTangent.xyz, vTangent.xyz) > 1e-6) {
+            vec3 T = normalize(vTangent.xyz - N * dot(vTangent.xyz, N));
+            vec3 B = cross(N, T) * vTangent.w;
+            N = normalize(mat3(T, B, N) * mapN);
+        } else {
+            vec3 dp1 = dFdx(vWorldPos);
+            vec3 dp2 = dFdy(vWorldPos);
+            vec2 duv1 = dFdx(vUV);
+            vec2 duv2 = dFdy(vUV);
+            vec3 dp2perp = cross(dp2, N);
+            vec3 dp1perp = cross(N, dp1);
+            vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+            vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+            float maxLen = max(dot(T, T), dot(B, B));
+            if (maxLen > 1e-8) {
+                float invmax = inversesqrt(maxLen);
+                N = normalize(mat3(T * invmax, B * invmax, N) * mapN);
+            }
         }
     }
     vec4 base = vColor;
@@ -2054,7 +2064,7 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
         error = "renderer is not initialized";
         return false;
     }
-    static_assert(sizeof(NifVertex) == 12 * sizeof(float), "NifVertex must be tightly packed");
+    static_assert(sizeof(NifVertex) == 16 * sizeof(float), "NifVertex must be tightly packed");
     if (model.vertices.empty() || model.indices.empty()) {
         error = "model has no geometry";
         return false;
@@ -2104,6 +2114,8 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
     mImpl->gl.glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(24));
     mImpl->gl.glEnableVertexAttribArray(3);
     mImpl->gl.glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(40));
+    mImpl->gl.glEnableVertexAttribArray(6);
+    mImpl->gl.glVertexAttribPointer(6, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(48));
     mImpl->gl.glBindVertexArray(0);
     mImpl->gl.glBindBuffer(GL_ARRAY_BUFFER, 0);
     mImpl->gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
@@ -2172,6 +2184,7 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
         range.alphaTest = shape.name.rfind("terrain_", 0) == 0 ? false : shape.alphaTest;
         range.alphaCutoff = shape.alphaThreshold;
         range.alphaBlend = shape.alphaBlend;
+        range.twoSided = shape.twoSided;
         out.ranges.push_back(range);
     }
     if (out.ranges.empty()) {
@@ -2207,7 +2220,7 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
         error = "renderer is not initialized";
         return false;
     }
-    static_assert(sizeof(SkinnedVertex) == 80, "SkinnedVertex layout must be 80 bytes");
+    static_assert(sizeof(SkinnedVertex) == 96, "SkinnedVertex layout must be 96 bytes");
     if (vertices.empty() || indices.empty() || indices.size() % 3 != 0) {
         error = "skinned mesh needs vertices and a non-empty multiple of 3 indices";
         return false;
@@ -2267,10 +2280,17 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
     mImpl->gl.glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(24));
     mImpl->gl.glEnableVertexAttribArray(3);
     mImpl->gl.glVertexAttribPointer(3, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(40));
+    mImpl->gl.glEnableVertexAttribArray(6);
+    mImpl->gl.glVertexAttribPointer(6, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(48));
     mImpl->gl.glEnableVertexAttribArray(4);
-    mImpl->gl.glVertexAttribIPointer(4, 4, GL_UNSIGNED_INT, stride, reinterpret_cast<const void *>(48));
+    mImpl->gl.glVertexAttribIPointer(4, 4, GL_UNSIGNED_INT, stride,
+                                     reinterpret_cast<const void *>(offsetof(SkinnedVertex, boneIndices)));
     mImpl->gl.glEnableVertexAttribArray(5);
-    mImpl->gl.glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(64));
+    mImpl->gl.glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, stride,
+                                    reinterpret_cast<const void *>(offsetof(SkinnedVertex, boneWeights)));
+    mImpl->gl.glEnableVertexAttribArray(6);
+    mImpl->gl.glVertexAttribPointer(6, 4, GL_FLOAT, GL_FALSE, stride,
+                                    reinterpret_cast<const void *>(offsetof(SkinnedVertex, vertex) + 48));
     mImpl->gl.glBindVertexArray(0);
     mImpl->gl.glBindBuffer(GL_ARRAY_BUFFER, 0);
     mImpl->gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
@@ -2333,6 +2353,7 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
         range.alphaTest = srcRange.alphaTest;
         range.alphaCutoff = srcRange.alphaCutoff;
         range.alphaBlend = srcRange.alphaBlend;
+        range.twoSided = srcRange.twoSided;
         out.ranges.push_back(range);
     }
     if (out.ranges.empty()) {
@@ -3010,8 +3031,14 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         glDepthMask(GL_FALSE);
         glEnable(GL_POLYGON_OFFSET_FILL);
         glPolygonOffset(-2.0f, -4.0f);
+        glFrontFace(GL_CCW);
+        glCullFace(GL_BACK);
         GLuint boundVao = 0;
         for (const PendingBlendDraw &item : pendingBlends) {
+            if (item.range->twoSided)
+                glDisable(GL_CULL_FACE);
+            else
+                glEnable(GL_CULL_FACE);
             mImpl->gl.glUniform1i(mImpl->uLitShadowEnabled, item.shadowEnabled ? 1 : 0);
             mImpl->gl.glUniformMatrix4fv(mImpl->uLitModel, 1, GL_FALSE, item.model.m);
             if (item.skinned && item.bonePalette != nullptr && !item.bonePalette->empty()) {
@@ -3027,6 +3054,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
             }
             bindAndDrawRange(*item.range);
         }
+        glDisable(GL_CULL_FACE);
         mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
         mImpl->gl.glUniform1i(mImpl->uLitShadowEnabled, shadowEnabled ? 1 : 0);
         glDisable(GL_POLYGON_OFFSET_FILL);

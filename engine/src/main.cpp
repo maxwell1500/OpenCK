@@ -614,6 +614,7 @@ namespace {
                 range.emissiveTexture = shape.emissiveTexture;
                 range.opacityTexture = shape.opacityTexture;
                 range.alphaBlend = shape.alphaBlend;
+                range.twoSided = shape.twoSided;
                 range.alphaTest = shape.alphaTest;
                 range.alphaCutoff = shape.alphaThreshold;
                 ranges.push_back(std::move(range));
