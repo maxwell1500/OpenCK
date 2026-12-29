@@ -389,6 +389,15 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
     } else {
         for (uint32_t i = 0; i < h.blockCount; ++i) {
             const std::string &type = blockTypes[typeIndices[i]];
+            if (isNi1001 && i > 0u &&
+                (type == "NiMaterialProperty" || type == "NiTexturingProperty" ||
+                 type == "NiSourceTexture" || type == "NiTriStripsData" ||
+                 type == "NiTriShapeData" || type == "NiAlphaProperty" ||
+                 type == "NiSpecularProperty" || type == "NiVertexColorProperty" ||
+                 type == "NiTriStrips" || type == "NiTriShape")) {
+                if (!c.Skip(4u))
+                    return Fail(error, "truncated 10.0.1.x block prefix for " + type);
+            }
             const size_t start = c.pos;
             Cursor walk = c;
             if (!WalkLegacyBlock(walk, h, type, error)) {
@@ -2342,6 +2351,8 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "NiBinaryExtraData") {
+        if (h.version <= 0x0A000102u && !c.Skip(4u))
+            return Fail(error, "truncated 10.0.1.x NiBinaryExtraData prefix");
         std::string name;
         if (!ReadNifString(c, h, name, error))
             return false;
@@ -2371,6 +2382,8 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return ReadNifString(c, h, name, error);
     }
     if (type == "BSXFlags") {
+        if (h.version <= 0x0A000102u && !c.Skip(4u))
+            return Fail(error, "truncated 10.0.1.x BSXFlags prefix");
         std::string name;
         if (!ReadNifString(c, h, name, error))
             return false;
@@ -2437,8 +2450,10 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "bhkRigidBody" || type == "bhkRigidBodyT") {
-        // Oblivion 20.0.0.5 fixed body block: 228B before numConstraints (u32 + refs) + u32 unknownInt9.
-        if (!c.Skip(228u))
+        // Oblivion 20.0.0.x fixed body block: 228B before numConstraints (u32 + refs) + u32 unknownInt9.
+        // NetImmerse 10.0.1.x (HandScythe01.NIF): 204B before numConstraints.
+        const size_t bodyBytes = (h.version <= 0x0A000102u) ? 204u : 228u;
+        if (!c.Skip(bodyBytes))
             return Fail(error, "truncated " + type + " body");
         const uint32_t numConstraints = c.U32();
         if (!c.ok || numConstraints > 4096u || !c.Skip(size_t(numConstraints) * 4u))
@@ -2505,8 +2520,9 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "bhkBoxShape") {
-        // material(4) + radius(4) + unused(8) + dimensions(12) + minSize(4) = 32B
-        if (!c.Skip(32u))
+        // material(4) + radius(4) + unused(8) + dimensions(12) + minSize(4) = 32B (+4B unknown prefix in 10.0.1.x)
+        const size_t sz = (h.version <= 0x0A000102u) ? 36u : 32u;
+        if (!c.Skip(sz))
             return Fail(error, "truncated bhkBoxShape");
         return true;
     }
@@ -2521,15 +2537,22 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
             return Fail(error, "truncated bhkCapsuleShape");
         return true;
     }
-    if (type == "bhkConvexTransformShape" || type == "bhkTransformShape") {
+    if (type == "bhkConvexTransformShape") {
         // shapeRef(4) + material(4) + radius(4) + unused(8) + transform(64) = 84B
         if (!c.Skip(84u))
             return Fail(error, "truncated bhkConvexTransformShape");
         return true;
     }
+    if (type == "bhkTransformShape") {
+        // shapeRef(4) + unknown(4) + material(4) + radius(4) + unused(8) + transform(64) = 88B
+        if (!c.Skip(88u))
+            return Fail(error, "truncated bhkTransformShape");
+        return true;
+    }
     if (type == "bhkListShape") {
         const uint32_t nsh = c.U32();
-        if (!c.ok || nsh > 4096u || !c.Skip(size_t(nsh) * 4u + 28u))
+        const size_t midPad = (h.version <= 0x0A000102u) ? 32u : 28u;
+        if (!c.ok || nsh > 4096u || !c.Skip(size_t(nsh) * 4u + midPad))
             return Fail(error, "truncated bhkListShape subshapes");
         const uint32_t nunk = c.U32();
         if (!c.ok || nunk > 4096u || !c.Skip(size_t(nunk) * 4u))
@@ -5368,7 +5391,8 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
                 ApplyCollisionOwnerXform(ctx.collisionXform, body);
                 out.collision = std::move(body);
                 out.hasCollision = true;
-            } else if (h.bsVersion < kNifBsVersionSkyrimSe && h.bsVersion != kNifBsVersionOblivion) {
+            } else if (h.bsVersion < kNifBsVersionSkyrimSe && h.bsVersion != kNifBsVersionOblivion &&
+                       h.version > 0x0A000102u) {
                 return Fail(error, "bhk collision translation failed: " + bhkError);
             }
         }
