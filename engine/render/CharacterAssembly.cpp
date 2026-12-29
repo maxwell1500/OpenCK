@@ -843,6 +843,8 @@ bool MergePartModel(GameWorld &world, const CharacterAnimSet &animSet, const std
         outShape.emissiveTexture = shape.emissiveTexture;
         outShape.opacityTexture = shape.opacityTexture;
         outShape.alphaBlend = shape.alphaBlend;
+        outShape.alphaSrcBlend = shape.alphaSrcBlend;
+        outShape.alphaDstBlend = shape.alphaDstBlend;
         outShape.twoSided = shape.twoSided;
         outShape.alphaTest = shape.alphaTest;
         outShape.alphaThreshold = shape.alphaThreshold;
@@ -1303,6 +1305,8 @@ void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape 
     outShape.emissiveTexture = shape.emissiveTexture;
     outShape.opacityTexture = shape.opacityTexture;
     outShape.alphaBlend = shape.alphaBlend;
+    outShape.alphaSrcBlend = shape.alphaSrcBlend;
+    outShape.alphaDstBlend = shape.alphaDstBlend;
     outShape.twoSided = shape.twoSided;
     outShape.alphaTest = shape.alphaTest;
     outShape.alphaThreshold = shape.alphaThreshold;
@@ -1438,6 +1442,8 @@ bool AppendSkyrimAttachmentModel(CharacterModel &cm, const NifModel &part, const
         outShape.emissiveTexture = shape.emissiveTexture;
         outShape.opacityTexture = shape.opacityTexture;
         outShape.alphaBlend = shape.alphaBlend;
+        outShape.alphaSrcBlend = shape.alphaSrcBlend;
+        outShape.alphaDstBlend = shape.alphaDstBlend;
         outShape.twoSided = shape.twoSided;
         outShape.alphaTest = shape.alphaTest;
         outShape.alphaThreshold = shape.alphaThreshold;

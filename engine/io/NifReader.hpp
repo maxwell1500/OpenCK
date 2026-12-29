@@ -92,6 +92,8 @@ struct NifShape {
     float alphaThreshold = 0.33f; // normalized NiAlphaProperty threshold
     std::vector<NifShapePart> dismemberParts; // SSE skinned partition ranges
     bool alphaBlend = false; // terrain ATXT overlays blend with vertex alpha over the opaque base
+    uint8_t alphaSrcBlend = 6; // NiAlphaProperty src blend mode (6 = SRC_ALPHA)
+    uint8_t alphaDstBlend = 7; // NiAlphaProperty dst blend mode (7 = INV_SRC_ALPHA)
     bool twoSided = false;   // disable backface culling on transparent/decal shapes when true
     bool isLod = false; // NiAVObject 0x08000000 LOD-only sub-shape; skip when detail shapes exist
     std::array<std::string, 3> lodMeshPaths{}; // Starfield BSGeometry LOD slots 1..3

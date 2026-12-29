@@ -2280,6 +2280,8 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
         range.alphaTest = shape.name.rfind("terrain_", 0) == 0 ? false : shape.alphaTest;
         range.alphaCutoff = shape.alphaThreshold;
         range.alphaBlend = shape.alphaBlend;
+        range.alphaSrcBlend = shape.alphaSrcBlend;
+        range.alphaDstBlend = shape.alphaDstBlend;
         range.twoSided = shape.twoSided;
         out.ranges.push_back(range);
     }
@@ -2449,6 +2451,8 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
         range.alphaTest = srcRange.alphaTest;
         range.alphaCutoff = srcRange.alphaCutoff;
         range.alphaBlend = srcRange.alphaBlend;
+        range.alphaSrcBlend = srcRange.alphaSrcBlend;
+        range.alphaDstBlend = srcRange.alphaDstBlend;
         range.twoSided = srcRange.twoSided;
         out.ranges.push_back(range);
     }
@@ -3044,16 +3048,33 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
             Vec3 color{1.0f, 0.85f, 0.65f};
             const EsmObject *base = world.esm.FindObjectByEditorId(inst.baseEditorId);
             if (base != nullptr && base->type == "LIGH" && base->light.present) {
-                const float unitScale = GameUnitToMetersForEsm(world.esm);
-                radius = std::clamp(static_cast<float>(base->light.radius) * unitScale, 0.75f, 30.0f);
-                const float fade = (std::isfinite(base->light.fadeValue) && base->light.fadeValue > 0.0f)
-                                       ? std::clamp(base->light.fadeValue, 0.25f, 4.0f)
-                                       : 1.0f;
-                const uint32_t packed = base->light.color;
                 auto srgbToLin = [](float v) { return std::pow(std::clamp(v, 0.0f, 1.0f), 2.2f); };
-                color = {std::min(3.5f, srgbToLin(float(packed & 0xffu) / 255.0f) * fade * 2.2f),
-                         std::min(3.5f, srgbToLin(float((packed >> 8) & 0xffu) / 255.0f) * fade * 2.2f),
-                         std::min(3.5f, srgbToLin(float((packed >> 16) & 0xffu) / 255.0f) * fade * 2.2f)};
+                const uint32_t packed = base->light.color;
+                const float r = srgbToLin(float(packed & 0xffu) / 255.0f);
+                const float g = srgbToLin(float((packed >> 8) & 0xffu) / 255.0f);
+                const float b = srgbToLin(float((packed >> 16) & 0xffu) / 255.0f);
+                if (base->light.isDat2) {
+                    // Starfield DAT2: radius in meters, physical intensity in lumens (calibrated so 10k lm ~ 1.0).
+                    radius = std::clamp(base->light.radiusMeters, 0.75f, 30.0f);
+                    const float intensity = (base->light.intensityLumens > 0.0f)
+                                                ? std::clamp(base->light.intensityLumens / 10000.0f, 0.05f, 2.5f)
+                                                : ((std::isfinite(base->light.fadeValue) && base->light.fadeValue > 0.0f)
+                                                       ? std::clamp(base->light.fadeValue, 0.1f, 2.0f)
+                                                       : 0.5f);
+                    color = {std::min(2.5f, r * intensity),
+                             std::min(2.5f, g * intensity),
+                             std::min(2.5f, b * intensity)};
+                } else {
+                    const float unitScale = GameUnitToMetersForEsm(world.esm);
+                    radius = std::clamp(static_cast<float>(base->light.radius) * unitScale, 0.75f, 30.0f);
+                    const float fade = (std::isfinite(base->light.fadeValue) && base->light.fadeValue > 0.0f)
+                                           ? std::clamp(base->light.fadeValue, 0.25f, 4.0f)
+                                           : 1.0f;
+                    // Calibrated for true FNAM fade (matches 0.333 flicker period * 2.2 = 0.733 look on Skyrim inn).
+                    color = {std::min(3.5f, r * fade * 0.73f),
+                             std::min(3.5f, g * fade * 0.73f),
+                             std::min(3.5f, b * fade * 0.73f)};
+                }
             }
             mImpl->cachedLightIndices.push_back(i);
             mImpl->cachedLightRadii.push_back(radius);
@@ -3280,13 +3301,38 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                              return a.distSq > b.distSq;
                          });
         glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        auto nifBlendToGl = [](uint8_t mode, GLenum fallback) -> GLenum {
+            switch (mode) {
+            case 0: return GL_ONE;
+            case 1: return GL_ZERO;
+            case 2: return GL_SRC_COLOR;
+            case 3: return GL_ONE_MINUS_SRC_COLOR;
+            case 4: return GL_DST_COLOR;
+            case 5: return GL_ONE_MINUS_DST_COLOR;
+            case 6: return GL_SRC_ALPHA;
+            case 7: return GL_ONE_MINUS_SRC_ALPHA;
+            case 8: return GL_DST_ALPHA;
+            case 9: return GL_ONE_MINUS_DST_ALPHA;
+            case 10: return GL_SRC_ALPHA_SATURATE;
+            default: return fallback;
+            }
+        };
+        GLenum lastSrc = GL_SRC_ALPHA;
+        GLenum lastDst = GL_ONE_MINUS_SRC_ALPHA;
+        glBlendFunc(lastSrc, lastDst);
         glDepthMask(GL_FALSE);
         glEnable(GL_POLYGON_OFFSET_FILL);
         glPolygonOffset(-2.0f, -4.0f);
         glFrontFace(GL_CCW);
         glCullFace(GL_BACK);
         for (const PendingBlendDraw &item : pendingBlends) {
+            const GLenum srcFactor = nifBlendToGl(item.range->alphaSrcBlend, GL_SRC_ALPHA);
+            const GLenum dstFactor = nifBlendToGl(item.range->alphaDstBlend, GL_ONE_MINUS_SRC_ALPHA);
+            if (srcFactor != lastSrc || dstFactor != lastDst) {
+                glBlendFunc(srcFactor, dstFactor);
+                lastSrc = srcFactor;
+                lastDst = dstFactor;
+            }
             if (item.range->twoSided)
                 glDisable(GL_CULL_FACE);
             else

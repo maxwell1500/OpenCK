@@ -1353,6 +1353,7 @@ struct GameSession::Impl {
     std::unordered_map<int, const EsmObject *> weatherRecordCache;
     bool weatherRecordCacheValid = false;
     const EsmPlugin *weatherRecordCacheEsm = nullptr;
+    uint32_t selectedWeatherFormId = 0;
     std::vector<NpcEntry> npcs;
     std::vector<NpcSnapshot> npcSnapshots;
     std::unordered_map<uint32_t, size_t> bodyToNpc;
@@ -1765,7 +1766,7 @@ const EsmCell *GameSession::Impl::ActiveEsmCell() const
     if (!world)
         return nullptr;
     if (world->cell.exterior)
-        return world->esm.FindExteriorCell(world->cell.gridX, world->cell.gridY);
+        return world->esm.FindExteriorCell(world->exteriorWorldspaceFormId, world->cell.gridX, world->cell.gridY);
     return world->esm.FindCell(cellEditorId);
 }
 
@@ -2402,6 +2403,47 @@ void GameSession::Impl::RefreshWeatherFromRegion(bool force)
     if (!force && weatherManual)
         return;
     WeatherType selected = WeatherType::Clear;
+    selectedWeatherFormId = 0;
+    auto classifyWeatherName = [](const std::string &edid) -> WeatherType {
+        const std::string s = LowerAscii(edid);
+        if (s.find("blizzard") != std::string::npos) return WeatherType::Blizzard;
+        if (s.find("snow") != std::string::npos) return WeatherType::Snow;
+        if (s.find("thunder") != std::string::npos || s.find("storm") != std::string::npos) {
+            if (s.find("sand") != std::string::npos || s.find("dust") != std::string::npos ||
+                s.find("ash") != std::string::npos)
+                return WeatherType::Ashstorm;
+            return WeatherType::Thunder;
+        }
+        if (s.find("sand") != std::string::npos || s.find("dust") != std::string::npos ||
+            s.find("ash") != std::string::npos)
+            return WeatherType::Ashstorm;
+        if (s.find("rain") != std::string::npos) return WeatherType::Rain;
+        if (s.find("fog") != std::string::npos || s.find("mist") != std::string::npos ||
+            s.find("hazy") != std::string::npos)
+            return WeatherType::Foggy;
+        if (s.find("overcast") != std::string::npos) return WeatherType::Overcast;
+        if (s.find("cloud") != std::string::npos) return WeatherType::Cloudy;
+        return WeatherType::Clear;
+    };
+    auto pickFromWeatherList = [&](const std::vector<EsmWeatherEntry> &list, int32_t gx, int32_t gy) -> uint32_t {
+        uint64_t total = 0;
+        for (const EsmWeatherEntry &e : list)
+            total += e.chance;
+        if (total == 0)
+            return 0;
+        const int hourSlot = static_cast<int>(std::floor(gameHour / 2.0f));
+        int64_t seed = int64_t(hourSlot) * 37 + int64_t(gx) * 11 + int64_t(gy) * 17;
+        seed %= static_cast<int64_t>(total);
+        if (seed < 0)
+            seed += static_cast<int64_t>(total);
+        uint64_t acc = 0;
+        for (const EsmWeatherEntry &e : list) {
+            acc += e.chance;
+            if (static_cast<uint64_t>(seed) < acc)
+                return e.formId;
+        }
+        return list.front().formId;
+    };
     if (world) {
         const EsmCell *cell = ActiveEsmCell();
         if (cell != nullptr && !cell->regionEditorId.empty()) {
@@ -2456,6 +2498,49 @@ void GameSession::Impl::RefreshWeatherFromRegion(bool force)
                         }
                     }
                 }
+            }
+        } else if (cell != nullptr && world->esm.format != EsmPlugin::Tes3) {
+            uint32_t chosenFormId = 0;
+            // (a) TES4/TES5+ CELL.XCLR -> REGN.RDWT -> WTHR
+            for (uint32_t regFid : cell->regionFormIds) {
+                const EsmObject *reg = world->esm.FindObject(regFid);
+                if (reg != nullptr && reg->type == "REGN" && !reg->region.weatherList.empty()) {
+                    chosenFormId = pickFromWeatherList(reg->region.weatherList, cell->gridX, cell->gridY);
+                    if (chosenFormId != 0)
+                        break;
+                }
+            }
+            // (b) Fallback: WRLD.CNAM (walking WNAM parent) -> CLMT.WSLT (Starfield WTHS) or CLMT.WLST (WTHR)
+            if (chosenFormId == 0 && world->exteriorWorldspaceFormId != 0) {
+                uint32_t wsId = world->exteriorWorldspaceFormId;
+                for (int hop = 0; hop < 4 && wsId != 0; ++hop) {
+                    const EsmWorldspace *ws = nullptr;
+                    for (const EsmWorldspace &w : world->esm.worldspaces) {
+                        if (w.formId == wsId) {
+                            ws = &w;
+                            break;
+                        }
+                    }
+                    if (ws == nullptr)
+                        break;
+                    if (ws->climateFormId != 0) {
+                        const EsmObject *clmt = world->esm.FindObject(ws->climateFormId);
+                        if (clmt != nullptr && clmt->type == "CLMT") {
+                            if (!clmt->climate.weatherSettingsList.empty())
+                                chosenFormId = pickFromWeatherList(clmt->climate.weatherSettingsList, cell->gridX, cell->gridY);
+                            else if (!clmt->climate.weatherList.empty())
+                                chosenFormId = pickFromWeatherList(clmt->climate.weatherList, cell->gridX, cell->gridY);
+                        }
+                        if (chosenFormId != 0)
+                            break;
+                    }
+                    wsId = ws->parentWorldspaceFormId;
+                }
+            }
+            if (chosenFormId != 0) {
+                selectedWeatherFormId = chosenFormId;
+                if (const EsmObject *wObj = world->esm.FindObject(chosenFormId))
+                    selected = classifyWeatherName(wObj->editorId);
             }
         }
     }
@@ -10583,8 +10668,30 @@ RenderEnvironment GameSession::CurrentEnvironment() const
         env.fogStart = 10.0f;
         env.fogEnd = 65.0f;
         const EsmCell *cell = mImpl->world->esm.FindCell(mImpl->world->cell.editorId);
-        if (cell != nullptr && cell->lighting.present) {
-            const EsmCellLighting &lt = cell->lighting;
+        if (cell != nullptr && (cell->lighting.present || cell->lightingTemplateFormId != 0)) {
+            EsmCellLighting lt = cell->lighting;
+            if (cell->lightingTemplateFormId != 0) {
+                const auto tmplIt = mImpl->world->esm.lightingTemplates.find(cell->lightingTemplateFormId);
+                if (tmplIt != mImpl->world->esm.lightingTemplates.end()) {
+                    const EsmCellLighting &tmpl = tmplIt->second;
+                    if (!lt.present) {
+                        lt = tmpl;
+                    } else if (lt.hasInheritFlags) {
+                        const uint32_t f = lt.inheritFlags;
+                        if (f & 0x001u) lt.ambientColor = tmpl.ambientColor;
+                        if (f & 0x002u) lt.directionalColor = tmpl.directionalColor;
+                        if (f & 0x004u) lt.fogColor = tmpl.fogColor;
+                        if (f & 0x008u) lt.fogNear = tmpl.fogNear;
+                        if (f & 0x010u) lt.fogFar = tmpl.fogFar;
+                        if (f & 0x020u) lt.directionalRotXY = tmpl.directionalRotXY;
+                        if (f & 0x040u) lt.directionalRotZ = tmpl.directionalRotZ;
+                        if (f & 0x080u) lt.directionalFade = tmpl.directionalFade;
+                        if (f & 0x100u) lt.fogClipDist = tmpl.fogClipDist;
+                        if (f & 0x200u) { lt.fogPower = tmpl.fogPower; lt.fogMax = tmpl.fogMax; }
+                        if (f & 0x400u) { lt.lightFadeStart = tmpl.lightFadeStart; lt.lightFadeEnd = tmpl.lightFadeEnd; }
+                    }
+                }
+            }
             const Vec3 amb = unpackBgr(lt.ambientColor);
             const Vec3 dir = unpackBgr(lt.directionalColor);
             const Vec3 fog = unpackBgr(lt.fogColor);
@@ -10592,8 +10699,13 @@ RenderEnvironment GameSession::CurrentEnvironment() const
             if (ambPeak > 0.01f)
                 env.ambient = {std::max(0.14f, amb.x), std::max(0.14f, amb.y), std::max(0.14f, amb.z)};
             const float dirPeak = std::max({dir.x, dir.y, dir.z});
-            if (dirPeak > 0.01f)
-                env.sunColor = Scale(dir, lt.directionalFade > 0.0f ? lt.directionalFade : 1.0f);
+            if (dirPeak > 0.01f) {
+                const float df = lt.hasInheritFlags ? lt.directionalFade : (lt.directionalFade > 0.0f ? lt.directionalFade : 1.0f);
+                env.sunColor = Scale(dir, df);
+            } else {
+                // Interior explicitly specifies zero directional color: do not leak 30% outdoor sun.
+                env.sunColor = {0.0f, 0.0f, 0.0f};
+            }
             if (lt.fogColor != 0u)
                 env.fogColor = fog;
             if (lt.directionalRotXY != 0 || lt.directionalRotZ != 0) {
@@ -10616,20 +10728,23 @@ RenderEnvironment GameSession::CurrentEnvironment() const
         env.skyHorizon = env.fogColor;
         env.groundColor = {0.02f, 0.02f, 0.025f};
         env.waterColor = {0.02f, 0.03f, 0.04f};
-        const Vec3 playerPos = PlayerPosition();
-        float lightBoost = 0.0f;
-        for (const GameInstance &inst : mImpl->world->cell.instances) {
-            if (!mImpl->world->IsInActiveCell(inst) || inst.baseType != "LIGH" || inst.collected)
-                continue;
-            const float dx = inst.position.x - playerPos.x;
-            const float dy = inst.position.y - (playerPos.y + 1.2f);
-            const float dz = inst.position.z - playerPos.z;
-            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-            lightBoost += std::max(0.0f, 1.0f - dist / 12.0f);
+        // Avoid double-lighting Starfield interiors whose DAT2 lights are already rendered as point lights.
+        if (mImpl->world->esm.format != EsmPlugin::Starfield) {
+            const Vec3 playerPos = PlayerPosition();
+            float lightBoost = 0.0f;
+            for (const GameInstance &inst : mImpl->world->cell.instances) {
+                if (!mImpl->world->IsInActiveCell(inst) || inst.baseType != "LIGH" || inst.collected)
+                    continue;
+                const float dx = inst.position.x - playerPos.x;
+                const float dy = inst.position.y - (playerPos.y + 1.2f);
+                const float dz = inst.position.z - playerPos.z;
+                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                lightBoost += std::max(0.0f, 1.0f - dist / 12.0f);
+            }
+            lightBoost = std::min(1.5f, lightBoost);
+            env.ambient = Add(env.ambient, Scale({0.42f, 0.34f, 0.22f}, lightBoost));
+            env.sunColor = Add(env.sunColor, Scale({0.35f, 0.30f, 0.22f}, lightBoost * 0.5f));
         }
-        lightBoost = std::min(1.5f, lightBoost);
-        env.ambient = Add(env.ambient, Scale({0.42f, 0.34f, 0.22f}, lightBoost));
-        env.sunColor = Add(env.sunColor, Scale({0.35f, 0.30f, 0.22f}, lightBoost * 0.5f));
         if (mImpl != nullptr) {
             const float nightEye = std::max(0.0f, RpgSystem::ActiveEffectMagnitude(mImpl->rpg, RpgEffect::NightEye));
             const float spellLight = std::max(0.0f, RpgSystem::ActiveEffectMagnitude(mImpl->rpg, RpgEffect::Light));
@@ -10643,7 +10758,15 @@ RenderEnvironment GameSession::CurrentEnvironment() const
     RenderEnvironment env = ComputeEnvironmentLighting(mImpl ? mImpl->gameHour : 12.0f,
                                                       mImpl ? mImpl->weather : WeatherType::Clear);
     if (mImpl && mImpl->world) {
-        if (const EsmObject *wobj = findWeatherObject(mImpl->weather)) {
+        const EsmObject *wobj = nullptr;
+        if (mImpl->selectedWeatherFormId != 0) {
+            const EsmObject *cand = mImpl->world->esm.FindObject(mImpl->selectedWeatherFormId);
+            if (cand != nullptr && cand->type == "WTHR" && cand->weather.skyColors.size() >= 36u)
+                wobj = cand;
+        }
+        if (wobj == nullptr)
+            wobj = findWeatherObject(mImpl->weather);
+        if (wobj != nullptr) {
             const auto &sc = wobj->weather.skyColors;
             const float h = mImpl->gameHour;
             env.skyZenith = Mix(env.skyZenith, sampleWthrColor(sc, 0u, h), 0.75f);

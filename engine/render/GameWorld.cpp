@@ -649,7 +649,15 @@ std::string TerrainTexturePath(const EsmPlugin &esm, uint16_t vtex)
     return "textures/_land_default.dds";
 }
 
-NifModel BuildTerrainModelImpl(const EsmLandData &land, const EsmPlugin &esm)
+struct TerrainBorderStrips {
+    const std::vector<float> *west = nullptr;  // height at (gridSize-2) in west neighbor for each iy
+    const std::vector<float> *east = nullptr;  // height at (1) in east neighbor for each iy
+    const std::vector<float> *south = nullptr; // height at (gridSize-2) in south neighbor for each ix
+    const std::vector<float> *north = nullptr; // height at (1) in north neighbor for each ix
+};
+
+NifModel BuildTerrainModelImpl(const EsmLandData &land, const EsmPlugin &esm,
+                               const TerrainBorderStrips *borders = nullptr)
 {
     const int gridSize = land.gridSize > 1 ? land.gridSize : EsmLandData::kSize;
     const int quads = gridSize - 1;
@@ -685,16 +693,48 @@ NifModel BuildTerrainModelImpl(const EsmLandData &land, const EsmPlugin &esm)
                 if (len > 1.0e-4f)
                     gameNormal = {nx / len, ny / len, nz / len};
             } else {
-                const int xm = std::max(0, ix - 1), xp = std::min(gridSize - 1, ix + 1);
-                const int ym = std::max(0, iy - 1), yp = std::min(gridSize - 1, iy + 1);
-                const float dhdx =
-                    (land.heights[size_t(iy) * gridSize + size_t(xp)] -
-                     land.heights[size_t(iy) * gridSize + size_t(xm)]) /
-                    (float(xp - xm) * step);
-                const float dhdy =
-                    (land.heights[size_t(yp) * gridSize + size_t(ix)] -
-                     land.heights[size_t(ym) * gridSize + size_t(ix)]) /
-                    (float(yp - ym) * step);
+                float hL = 0.0f, hR = 0.0f, dxSpan = step;
+                if (ix > 0) {
+                    hL = land.heights[size_t(iy) * gridSize + size_t(ix - 1)];
+                } else if (borders != nullptr && borders->west != nullptr &&
+                           size_t(iy) < borders->west->size()) {
+                    hL = (*borders->west)[size_t(iy)];
+                } else {
+                    hL = land.heights[size_t(iy) * gridSize + size_t(ix)];
+                    dxSpan = 0.0f;
+                }
+                if (ix + 1 < gridSize) {
+                    hR = land.heights[size_t(iy) * gridSize + size_t(ix + 1)];
+                    dxSpan += step;
+                } else if (borders != nullptr && borders->east != nullptr &&
+                           size_t(iy) < borders->east->size()) {
+                    hR = (*borders->east)[size_t(iy)];
+                    dxSpan += step;
+                } else {
+                    hR = land.heights[size_t(iy) * gridSize + size_t(ix)];
+                }
+                float hD = 0.0f, hU = 0.0f, dySpan = step;
+                if (iy > 0) {
+                    hD = land.heights[size_t(iy - 1) * gridSize + size_t(ix)];
+                } else if (borders != nullptr && borders->south != nullptr &&
+                           size_t(ix) < borders->south->size()) {
+                    hD = (*borders->south)[size_t(ix)];
+                } else {
+                    hD = land.heights[size_t(iy) * gridSize + size_t(ix)];
+                    dySpan = 0.0f;
+                }
+                if (iy + 1 < gridSize) {
+                    hU = land.heights[size_t(iy + 1) * gridSize + size_t(ix)];
+                    dySpan += step;
+                } else if (borders != nullptr && borders->north != nullptr &&
+                           size_t(ix) < borders->north->size()) {
+                    hU = (*borders->north)[size_t(ix)];
+                    dySpan += step;
+                } else {
+                    hU = land.heights[size_t(iy) * gridSize + size_t(ix)];
+                }
+                const float dhdx = dxSpan > 1.0e-6f ? (hR - hL) / dxSpan : 0.0f;
+                const float dhdy = dySpan > 1.0e-6f ? (hU - hD) / dySpan : 0.0f;
                 const float len = std::sqrt(dhdx * dhdx + dhdy * dhdy + 1.0f);
                 gameNormal = {-dhdx / len, -dhdy / len, 1.0f / len};
             }
@@ -1434,6 +1474,8 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
         uint8_t btdQuadLtex[32];
         std::memset(btdQuadLtex, 0xFF, sizeof(btdQuadLtex));
         bool hasBtdTextures = false;
+        std::vector<float> westH, eastH, southH, northH;
+        bool hasWest = false, hasEast = false, hasSouth = false, hasNorth = false;
         if (!hasLand && world.esm.format == EsmPlugin::Starfield) {
             const uint32_t wsId = esmCell != nullptr ? esmCell->worldspaceFormId : world.exteriorWorldspaceFormId;
             if (wsId != 0 && world.starfieldBtdWorldspace != wsId) {
@@ -1482,9 +1524,11 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                             outH[i] = hdr.minHeight + (static_cast<float>(nRawH[i]) / 65535.0f) * hSpan;
                         return true;
                     };
-                    std::vector<float> eastH, northH, northEastH;
-                    const bool hasEast = loadNeighborHeights(gridX + 1, gridY, eastH);
-                    const bool hasNorth = loadNeighborHeights(gridX, gridY + 1, northH);
+                    std::vector<float> northEastH;
+                    hasWest = loadNeighborHeights(gridX - 1, gridY, westH);
+                    hasEast = loadNeighborHeights(gridX + 1, gridY, eastH);
+                    hasSouth = loadNeighborHeights(gridX, gridY - 1, southH);
+                    hasNorth = loadNeighborHeights(gridX, gridY + 1, northH);
                     const bool hasNorthEast = loadNeighborHeights(gridX + 1, gridY + 1, northEastH);
                     land = EsmLandData{};
                     land.gridX = gridX;
@@ -1525,7 +1569,41 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                 GameModel model;
                 model.relativePath = "__terrain__:" + std::to_string(gridX) + "," + std::to_string(gridY);
                 model.path = "land://" + std::to_string(gridX) + "," + std::to_string(gridY);
-                model.nif = BuildTerrainModelImpl(land, world.esm);
+                std::vector<float> bWest, bEast, bSouth, bNorth;
+                TerrainBorderStrips borderStrips;
+                if (world.esm.format == EsmPlugin::Starfield && gridSize == 65) {
+                    auto sampleStrip = [&](const std::vector<float> &nbr, bool col, uint32_t fixedIdx,
+                                           std::vector<float> &out) {
+                        out.resize(size_t(gridSize));
+                        for (int k = 0; k < gridSize; ++k) {
+                            const uint32_t sk = static_cast<uint32_t>(std::min(k * 2, int(BtdReader::kCellGridSize) - 1));
+                            const size_t idx = col ? (size_t(sk) * BtdReader::kCellGridSize + size_t(fixedIdx))
+                                                   : (size_t(fixedIdx) * BtdReader::kCellGridSize + size_t(sk));
+                            out[size_t(k)] = nbr[idx];
+                        }
+                    };
+                    if (hasWest) {
+                        sampleStrip(westH, true, 126u, bWest);
+                        borderStrips.west = &bWest;
+                    }
+                    if (hasEast) {
+                        sampleStrip(eastH, true, 2u, bEast);
+                        borderStrips.east = &bEast;
+                    }
+                    if (hasSouth) {
+                        sampleStrip(southH, false, 126u, bSouth);
+                        borderStrips.south = &bSouth;
+                    }
+                    if (hasNorth) {
+                        sampleStrip(northH, false, 2u, bNorth);
+                        borderStrips.north = &bNorth;
+                    }
+                }
+                model.nif = BuildTerrainModelImpl(
+                    land, world.esm,
+                    (borderStrips.west || borderStrips.east || borderStrips.south || borderStrips.north)
+                        ? &borderStrips
+                        : nullptr);
                 if (world.esm.format == EsmPlugin::Starfield && world.starfieldBtd.IsLoaded() &&
                     world.starfieldCdb.Loaded()) {
                     const BtdHeader &hdr = world.starfieldBtd.Header();
@@ -1578,13 +1656,11 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                             const int half = quads / 2;
                             std::map<std::string, std::pair<ResolvedTerrainMat, std::vector<std::pair<int, int>>>> groups;
                             for (int iy = 0; iy < quads; ++iy) {
-                                const uint32_t sy = std::min<uint32_t>(
-                                    BtdReader::kCellGridSize - 1u,
-                                    static_cast<uint32_t>((iy * (BtdReader::kCellGridSize - 1u)) / quads));
+                                const uint32_t sy = std::min<uint32_t>(BtdReader::kCellGridSize - 1u,
+                                                                       static_cast<uint32_t>(iy * 2));
                                 for (int ix = 0; ix < quads; ++ix) {
-                                    const uint32_t sx = std::min<uint32_t>(
-                                        BtdReader::kCellGridSize - 1u,
-                                        static_cast<uint32_t>((ix * (BtdReader::kCellGridSize - 1u)) / quads));
+                                    const uint32_t sx = std::min<uint32_t>(BtdReader::kCellGridSize - 1u,
+                                                                           static_cast<uint32_t>(ix * 2));
                                     const int q = (iy >= half ? 2 : 0) + (ix >= half ? 1 : 0);
                                     const int s = static_cast<int>(
                                         btdRawTex[size_t(sy) * BtdReader::kCellGridSize + size_t(sx)] & 0x7u);
@@ -1626,14 +1702,12 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                                 // Build a per-vertex texture key index for smooth alpha-feathered overlays.
                                 std::vector<std::string> vertMatKey(size_t(gridSize) * size_t(gridSize));
                                 for (int iy = 0; iy < gridSize; ++iy) {
-                                    const uint32_t sy = std::min<uint32_t>(
-                                        BtdReader::kCellGridSize - 1u,
-                                        static_cast<uint32_t>((iy * (BtdReader::kCellGridSize - 1u)) / quads));
+                                    const uint32_t sy = std::min<uint32_t>(BtdReader::kCellGridSize - 1u,
+                                                                           static_cast<uint32_t>(iy * 2));
                                     const int qy = (iy >= half) ? 2 : 0;
                                     for (int ix = 0; ix < gridSize; ++ix) {
-                                        const uint32_t sx = std::min<uint32_t>(
-                                            BtdReader::kCellGridSize - 1u,
-                                            static_cast<uint32_t>((ix * (BtdReader::kCellGridSize - 1u)) / quads));
+                                        const uint32_t sx = std::min<uint32_t>(BtdReader::kCellGridSize - 1u,
+                                                                               static_cast<uint32_t>(ix * 2));
                                         const int q = qy + ((ix >= half) ? 1 : 0);
                                         const int s = static_cast<int>(
                                             btdRawTex[size_t(sy) * BtdReader::kCellGridSize + size_t(sx)] & 0x7u);
@@ -1698,7 +1772,6 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                                         if (dst != UINT32_MAX)
                                             return dst;
                                         NifVertex v = model.nif.vertices[srcIdx];
-                                        v.py += 0.004f; // slight lift avoids coplanar Z-fighting
                                         v.a = (vertMatKey[srcIdx] == entry.first) ? 1.0f : 0.0f;
                                         dst = static_cast<uint32_t>(model.nif.vertices.size());
                                         model.nif.vertices.push_back(v);
@@ -2215,11 +2288,29 @@ bool FindPathgridSpawnPosition(GameWorld &world, Vec3 &out)
 {
     if (!world.cell.exterior)
         return false;
-    const EsmPathgridData *pathgrid = world.esm.FindPathgrid(world.cell.editorId, world.cell.gridX, world.cell.gridY);
+    const EsmPathgridData *pathgrid = nullptr;
+    if (world.esm.format != EsmPlugin::Tes3) {
+        const auto pgIt = world.esm.pathgridIndex.find(LowerAscii(world.cell.editorId));
+        if (pgIt != world.esm.pathgridIndex.end()) {
+            for (size_t idx : pgIt->second) {
+                const EsmObject &obj = world.esm.objects[idx];
+                if (obj.type == "PGRD" && obj.pathgrid.present &&
+                    obj.pathgrid.worldspaceFormId == world.exteriorWorldspaceFormId &&
+                    obj.pathgrid.gridX == world.cell.gridX && obj.pathgrid.gridY == world.cell.gridY) {
+                    pathgrid = &obj.pathgrid;
+                    break;
+                }
+            }
+        }
+    }
+    if (pathgrid == nullptr)
+        pathgrid = world.esm.FindPathgrid(world.cell.editorId, world.cell.gridX, world.cell.gridY);
     if (pathgrid == nullptr) {
         for (const EsmObject &obj : world.esm.objects) {
-            if (obj.type == "PGRD" && obj.pathgrid.present && obj.pathgrid.gridX == world.cell.gridX &&
-                obj.pathgrid.gridY == world.cell.gridY) {
+            if (obj.type == "PGRD" && obj.pathgrid.present &&
+                (world.esm.format == EsmPlugin::Tes3 ||
+                 obj.pathgrid.worldspaceFormId == world.exteriorWorldspaceFormId) &&
+                obj.pathgrid.gridX == world.cell.gridX && obj.pathgrid.gridY == world.cell.gridY) {
                 pathgrid = &obj.pathgrid;
                 break;
             }
@@ -2231,6 +2322,13 @@ bool FindPathgridSpawnPosition(GameWorld &world, Vec3 &out)
     const float unitScale = GameUnitToMetersForEsm(world.esm);
     const float cellCenterX = (static_cast<float>(world.cell.gridX) * cellUnits + cellUnits * 0.5f) * unitScale;
     const float cellCenterZ = -(static_cast<float>(world.cell.gridY) * cellUnits + cellUnits * 0.5f) * unitScale;
+    auto pointGamePos = [&](const EsmPathgridPoint &pt) -> Vec3 {
+        if (pathgrid->worldSpace)
+            return {pt.fx, pt.fy, pt.fz};
+        return {static_cast<float>(world.cell.gridX) * cellUnits + static_cast<float>(pt.x),
+                static_cast<float>(world.cell.gridY) * cellUnits + static_cast<float>(pt.y),
+                static_cast<float>(pt.z)};
+    };
     std::vector<const EsmPathgridPoint *> points;
     points.reserve(pathgrid->points.size());
     for (const EsmPathgridPoint &point : pathgrid->points)
@@ -2238,18 +2336,14 @@ bool FindPathgridSpawnPosition(GameWorld &world, Vec3 &out)
     std::sort(points.begin(), points.end(), [&](const EsmPathgridPoint *a, const EsmPathgridPoint *b) {
         if (a->connectionCount != b->connectionCount)
             return a->connectionCount > b->connectionCount;
-        const float ax = (static_cast<float>(world.cell.gridX) * cellUnits + a->x) * unitScale;
-        const float az = -(static_cast<float>(world.cell.gridY) * cellUnits + a->y) * unitScale;
-        const float bx = (static_cast<float>(world.cell.gridX) * cellUnits + b->x) * unitScale;
-        const float bz = -(static_cast<float>(world.cell.gridY) * cellUnits + b->y) * unitScale;
-        const float adx = ax - cellCenterX, adz = az - cellCenterZ;
-        const float bdx = bx - cellCenterX, bdz = bz - cellCenterZ;
+        const Vec3 ap = GameToEnginePoint(pointGamePos(*a), unitScale);
+        const Vec3 bp = GameToEnginePoint(pointGamePos(*b), unitScale);
+        const float adx = ap.x - cellCenterX, adz = ap.z - cellCenterZ;
+        const float bdx = bp.x - cellCenterX, bdz = bp.z - cellCenterZ;
         return adx * adx + adz * adz < bdx * bdx + bdz * bdz;
     });
     for (const EsmPathgridPoint *point : points) {
-        const Vec3 expected = GameToEnginePoint(
-            {static_cast<float>(world.cell.gridX) * cellUnits + point->x,
-             static_cast<float>(world.cell.gridY) * cellUnits + point->y, static_cast<float>(point->z)}, unitScale);
+        const Vec3 expected = GameToEnginePoint(pointGamePos(*point), unitScale);
         const RayHit hit = world.physics.CastRay({expected.x, expected.y + 2.0f, expected.z}, {0.0f, -5.0f, 0.0f});
         if (!hit.hit || hit.normal.y < 0.6f)
             continue;
@@ -2662,7 +2756,7 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                 }
                 if (matInfo.twoSided)
                     shape.twoSided = true;
-                if (matInfo.hasBaseTint && shape.diffuseTexture.empty()) {
+                if (matInfo.hasBaseTint) {
                     const uint32_t vStart = shape.firstVertex;
                     const uint32_t vEnd = std::min<uint32_t>(
                         static_cast<uint32_t>(model.vertices.size()), vStart + shape.vertexCount);
@@ -3039,7 +3133,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
             const float cx = (static_cast<float>(world.cell.gridX) * cellUnits + centerOffset) * unitScale;
             const float cy = (static_cast<float>(world.cell.gridY) * cellUnits + centerOffset) * unitScale;
             const Vec3 centerSpawn{cx, active->centerTerrainHeight + 0.05f, -cy};
-            if (havePathgridSpawn && centerSpawn.y > pathgridSpawn.y + 4.0f)
+            if (havePathgridSpawn && std::fabs(centerSpawn.y - pathgridSpawn.y) > 4.0f)
                 spawnPosition = pathgridSpawn;
             else
                 spawnPosition = centerSpawn;
@@ -3050,6 +3144,58 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         }
     } else {
         FindSpawnPosition(world, spawnPosition);
+    }
+    world.hasDefaultYaw = false;
+    world.defaultYaw = 0.0f;
+    if (world.cell.exterior && (loadOptions == nullptr || !loadOptions->hasSpawn)) {
+        const float cellUnits = CellUnitsForEsm(world.esm);
+        const float unitScale = GameUnitToMetersForEsm(world.esm);
+        const float minX = static_cast<float>(world.cell.gridX) * cellUnits;
+        const float maxX = minX + cellUnits;
+        const float minY = static_cast<float>(world.cell.gridY) * cellUnits;
+        const float maxY = minY + cellUnits;
+        std::unordered_set<uint32_t> targetDoorIds;
+        if (world.esm.format != EsmPlugin::Tes3) {
+            if (const EsmCell *activeCell = world.esm.FindExteriorCell(
+                    world.exteriorWorldspaceFormId, world.cell.gridX, world.cell.gridY)) {
+                for (const EsmRef &r : activeCell->refs) {
+                    if (r.formId != 0)
+                        targetDoorIds.insert(r.formId);
+                }
+            }
+            if (const EsmCell *pers = world.esm.FindWorldspacePersistentCell(world.exteriorWorldspaceFormId)) {
+                for (const EsmRef &r : pers->refs) {
+                    if (r.formId != 0 && r.position.x >= minX && r.position.x < maxX &&
+                        r.position.y >= minY && r.position.y < maxY)
+                        targetDoorIds.insert(r.formId);
+                }
+            }
+        }
+        float bestDistSq = std::numeric_limits<float>::max();
+        for (const EsmCell &c : world.esm.cells) {
+            for (const EsmRef &r : c.refs) {
+                if (!r.hasXtel)
+                    continue;
+                bool matches = false;
+                if (world.esm.format == EsmPlugin::Tes3) {
+                    matches = (!world.cell.editorId.empty() && r.xtelCellEditorId == world.cell.editorId);
+                } else {
+                    matches = (r.xtelDoorRef != 0 && targetDoorIds.count(r.xtelDoorRef) > 0);
+                }
+                if (!matches)
+                    continue;
+                const Vec3 arr = GameToEnginePoint(r.xtelPosition, unitScale);
+                const float dx = arr.x - spawnPosition.x;
+                const float dy = arr.y - spawnPosition.y;
+                const float dz = arr.z - spawnPosition.z;
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < bestDistSq && std::isfinite(r.xtelRotation.z)) {
+                    bestDistSq = d2;
+                    world.hasDefaultYaw = true;
+                    world.defaultYaw = r.xtelRotation.z;
+                }
+            }
+        }
     }
     if (loadOptions != nullptr && loadOptions->hasSpawn) {
         spawnPosition = loadOptions->spawnPosition;

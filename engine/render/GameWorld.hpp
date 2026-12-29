@@ -232,6 +232,8 @@ struct GameWorld {
     float gravity = PhysicsWorld::Gravity; // per-world/cell gravity metadata (m/s^2; Starfield low-G/zero-G)
     bool directPlugin = false;
     uint32_t exteriorWorldspaceFormId = 0; // active Skyrim exterior WRLD form id
+    bool hasDefaultYaw = false;            // authored XTEL/PGRD exterior spawn yaw
+    float defaultYaw = 0.0f;
     std::map<std::string, size_t> modelErrors; // summarized NIF/model failures -> count
     // Real Morrowind character assembly (M12).
     std::map<std::string, CharacterAnimSet> characterAnimSets; // stable addresses for AnimStateMachine

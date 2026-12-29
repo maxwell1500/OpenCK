@@ -83,6 +83,8 @@ struct RenderMesh {
         bool alphaTest = true;    // NIF cutouts use diffuse alpha; terrain/opaque meshes skip it
         float alphaCutoff = 0.33f;
         bool alphaBlend = false;  // terrain detail overlays blend with vertex alpha
+        uint8_t alphaSrcBlend = 6; // NiAlphaProperty src blend mode (6 = SRC_ALPHA)
+        uint8_t alphaDstBlend = 7; // NiAlphaProperty dst blend mode (7 = INV_SRC_ALPHA)
         bool twoSided = false;
         bool normalMapSigned = false;
     };
@@ -116,6 +118,8 @@ struct SkinnedMeshRange {
     std::string emissiveTexture;
     std::string opacityTexture;
     bool alphaBlend = false;
+    uint8_t alphaSrcBlend = 6;
+    uint8_t alphaDstBlend = 7;
     bool twoSided = false;
     bool alphaTest = true;
     float alphaCutoff = 0.33f;

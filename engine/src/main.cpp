@@ -521,8 +521,10 @@ namespace {
                         cli.aiVerifyTicks, session.IsNavMeshBaked() ? 1 : 0);
         }
         worldOptions.hasSpawn = false;
-        if (cli.hasYaw || cli.hasPitch)
-            session.SetPlayerAim(cli.hasYaw ? cli.yaw : session.PlayerYaw(),
+        if (cli.hasYaw || cli.hasPitch || session.World().hasDefaultYaw)
+            session.SetPlayerAim(cli.hasYaw ? cli.yaw
+                                            : (session.World().hasDefaultYaw ? session.World().defaultYaw
+                                                                             : session.PlayerYaw()),
                                  cli.hasPitch ? cli.pitch : session.PlayerPitch());
         session.SetFastScriptTimers(autoSmoke);
         if (std::isfinite(startupHour))
@@ -618,6 +620,8 @@ namespace {
                 range.emissiveTexture = shape.emissiveTexture;
                 range.opacityTexture = shape.opacityTexture;
                 range.alphaBlend = shape.alphaBlend;
+                range.alphaSrcBlend = shape.alphaSrcBlend;
+                range.alphaDstBlend = shape.alphaDstBlend;
                 range.twoSided = shape.twoSided;
                 range.alphaTest = shape.alphaTest;
                 range.alphaCutoff = shape.alphaThreshold;
@@ -1473,7 +1477,8 @@ namespace {
                 openck::RenderCamera camera;
                 camera.eye = {st.position.x, st.position.y + 1.5f * session.PlayerScale(), st.position.z};
                 const bool explicitCamera = cli.hasYaw || cli.hasPitch;
-                camera.yaw = cli.hasYaw ? cli.yaw : 0.0f;
+                camera.yaw = cli.hasYaw ? cli.yaw
+                                        : (world.hasDefaultYaw ? world.defaultYaw : session.PlayerYaw());
                 camera.pitch = cli.hasPitch ? cli.pitch : -0.04f;
                 // Frame an assembled character with a clear line of sight so the screenshot shows real bodies.
                 std::vector<const openck::GameInstance *> characterInstances;

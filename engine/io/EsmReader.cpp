@@ -254,7 +254,7 @@ bool IsTes4ObjectType(const std::string &type)
         "FLTS", "HAZD", "IDLM", "KEYM", "LVLN", "LVLQ", "LVLI", "MACT", "MSWP", "PAPF", "RFCT",
         "SCEN", "TACT", "WRLD", "NAVI", "CLMT", "RGDL", "DOBJ", "EQUP", "MSTT", "FURN",
         "FLOR", "TREE", "SLGM", "SCRL", "PROJ", "ARMA", "HDPT", "OTFT", "PACK",
-        "QUST", "CLFM", "WTHR", "IMGS", "IMAD", "WATR", "LTMP", "GRAS", "SNDR",
+        "QUST", "CLFM", "WTHR", "WTHS", "IMGS", "IMAD", "WATR", "LGTM", "GRAS", "SNDR",
         "SNCT", "MUSC", "MUST", "FLST", "KYWD", "SHOU", "PERK", "DLBR", "DLVW",
         "MESG", "VOLI", "LENS", "GDRY", "FOGV", "ATMO", "BIOM", "PNDT", "STDT",
         "SUNP", "PDCL", "MATO",
@@ -1513,7 +1513,7 @@ bool IsTes4RefType(const std::string &type)
 bool IsKnownTes4Record(const std::string &type)
 {
     return type == "CELL" || type == "WRLD" || type == "LTEX" || type == "TXST" || type == "DIAL" ||
-           type == "INFO" || type == "SCEN" || IsTes4RefType(type) || IsTes4ObjectType(type);
+           type == "INFO" || type == "SCEN" || type == "PGRD" || IsTes4RefType(type) || IsTes4ObjectType(type);
 }
 
 void ParseTes5AlternateTextures(const uint8_t *body, size_t size, std::vector<EsmSkyrimAltTexture> &out)
@@ -1936,6 +1936,25 @@ struct ParsedSubrecords {
     bool hasLtmp = false;
     const uint8_t *xcll = nullptr;
     size_t xcllSize = 0;
+    const uint8_t *dalc = nullptr;
+    size_t dalcSize = 0;
+    const uint8_t *dat2 = nullptr;
+    size_t dat2Size = 0;
+    const uint8_t *fnamRaw = nullptr;
+    size_t fnamRawSize = 0;
+    const uint8_t *rdwt = nullptr;
+    size_t rdwtSize = 0;
+    const uint8_t *wlst = nullptr;
+    size_t wlstSize = 0;
+    const uint8_t *wslt = nullptr;
+    size_t wsltSize = 0;
+    const uint8_t *pgrp = nullptr;
+    size_t pgrpSize = 0;
+    const uint8_t *pgrr = nullptr;
+    size_t pgrrSize = 0;
+    std::vector<uint32_t> xclrRegions;
+    uint32_t wrldWnam = 0;
+    bool hasWrldWnam = false;
     const uint8_t *hnam = nullptr;
     size_t hnamSize = 0;
     const uint8_t *pnam = nullptr;
@@ -2063,6 +2082,36 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
         } else if (recordType == "CELL" && std::memcmp(type, "XCLL", 4) == 0) {
             out.xcll = body;
             out.xcllSize = size;
+        } else if (recordType == "CELL" && std::memcmp(type, "XCLR", 4) == 0) {
+            for (size_t off = 0; off + 4 <= size; off += 4)
+                out.xclrRegions.push_back(LeU32(body + off));
+        } else if (recordType == "WRLD" && std::memcmp(type, "WNAM", 4) == 0 && size >= 4) {
+            out.wrldWnam = LeU32(body);
+            out.hasWrldWnam = true;
+        } else if (recordType == "LGTM" && std::memcmp(type, "DALC", 4) == 0) {
+            out.dalc = body;
+            out.dalcSize = size;
+        } else if (recordType == "LIGH" && std::memcmp(type, "DAT2", 4) == 0) {
+            out.dat2 = body;
+            out.dat2Size = size;
+        } else if (recordType == "LIGH" && std::memcmp(type, "FNAM", 4) == 0) {
+            out.fnamRaw = body;
+            out.fnamRawSize = size;
+        } else if (recordType == "REGN" && std::memcmp(type, "RDWT", 4) == 0) {
+            out.rdwt = body;
+            out.rdwtSize = size;
+        } else if (recordType == "CLMT" && std::memcmp(type, "WLST", 4) == 0) {
+            out.wlst = body;
+            out.wlstSize = size;
+        } else if (recordType == "CLMT" && std::memcmp(type, "WSLT", 4) == 0) {
+            out.wslt = body;
+            out.wsltSize = size;
+        } else if (recordType == "PGRD" && std::memcmp(type, "PGRP", 4) == 0) {
+            out.pgrp = body;
+            out.pgrpSize = size;
+        } else if (recordType == "PGRD" && std::memcmp(type, "PGRR", 4) == 0) {
+            out.pgrr = body;
+            out.pgrrSize = size;
         } else if (recordType == "IMGS" && std::memcmp(type, "HNAM", 4) == 0) {
             out.hnam = body;
             out.hnamSize = size;
@@ -2507,6 +2556,8 @@ struct Parser {
                 cell.locationFormId = sub.xlcn;
             if (sub.hasLtmp)
                 cell.lightingTemplateFormId = sub.ltmp;
+            if (!sub.xclrRegions.empty())
+                cell.regionFormIds = std::move(sub.xclrRegions);
             if (sub.xcll != nullptr && sub.xcllSize >= 36) {
                 cell.lighting.present = true;
                 cell.lighting.ambientColor = LeU32(sub.xcll);
@@ -2520,6 +2571,25 @@ struct Parser {
                 cell.lighting.fogClipDist = LeF32(sub.xcll + 32);
                 if (sub.xcllSize >= 40)
                     cell.lighting.fogPower = LeF32(sub.xcll + 36);
+                if (sub.xcllSize >= 64) {
+                    cell.lighting.hasDalc = true;
+                    for (int k = 0; k < 6; ++k)
+                        cell.lighting.dalcColors[k] = LeU32(sub.xcll + 40 + k * 4);
+                }
+                if (sub.xcllSize >= 72) {
+                    cell.lighting.dalcSpecular = LeU32(sub.xcll + 64);
+                    cell.lighting.dalcFresnelPower = LeF32(sub.xcll + 68);
+                }
+                if (sub.xcllSize >= 88) {
+                    cell.lighting.fogColorFar = LeU32(sub.xcll + 72);
+                    cell.lighting.fogMax = LeF32(sub.xcll + 76);
+                    cell.lighting.lightFadeStart = LeF32(sub.xcll + 80);
+                    cell.lighting.lightFadeEnd = LeF32(sub.xcll + 84);
+                }
+                if (sub.xcllSize >= 92) {
+                    cell.lighting.inheritFlags = LeU32(sub.xcll + 88);
+                    cell.lighting.hasInheritFlags = true;
+                }
             }
             out.cellIndex[formId] = out.cells.size();
             out.cells.push_back(std::move(cell));
@@ -2550,6 +2620,10 @@ struct Parser {
                     worldspace.lodWaterHeight = lodWater;
                 }
             }
+            if (sub.cnam != nullptr && sub.cnamSize >= 4)
+                worldspace.climateFormId = LeU32(sub.cnam);
+            if (sub.hasWrldWnam)
+                worldspace.parentWorldspaceFormId = sub.wrldWnam;
             out.worldspaces.push_back(std::move(worldspace));
             return true;
         }
@@ -2792,6 +2866,22 @@ struct Parser {
                 obj.global.floatValue = sub.globValue;
                 obj.global.intValue = static_cast<int32_t>(sub.globValue);
             }
+        } else if (type == "LIGH" && sub.dat2 != nullptr && sub.dat2Size >= 57) {
+            // Starfield LIGH DAT2 (76B): time(i32+0), radiusMeters(f32+4), color(u32+8), flags(u32+12),
+            // falloff(f32+16), fov(f32+20), nearClip(f32+24), fade(f32+28), lumens(u32+52), lightType(u8+56).
+            obj.light.present = true;
+            obj.light.isDat2 = true;
+            obj.light.time = LeI32(sub.dat2);
+            obj.light.radiusMeters = LeF32(sub.dat2 + 4);
+            obj.light.radius = static_cast<int32_t>(std::round(obj.light.radiusMeters * 70.0f));
+            obj.light.color = LeU32(sub.dat2 + 8);
+            obj.light.flags = LeU32(sub.dat2 + 12);
+            obj.light.falloffExponent = LeF32(sub.dat2 + 16);
+            obj.light.fov = LeF32(sub.dat2 + 20);
+            obj.light.nearClip = LeF32(sub.dat2 + 24);
+            obj.light.fadeValue = LeF32(sub.dat2 + 28);
+            obj.light.intensityLumens = static_cast<float>(LeU32(sub.dat2 + 52));
+            obj.light.lightType = sub.dat2[56];
         } else if (type == "LIGH" && sub.data != nullptr && sub.dataSize >= 16) {
             obj.light.present = true;
             obj.light.time = LeI32(sub.data);
@@ -2804,8 +2894,110 @@ struct Parser {
                 obj.light.fov = LeF32(sub.data + 20);
             if (sub.dataSize >= 28)
                 obj.light.nearClip = LeF32(sub.data + 24);
-            if (sub.dataSize >= 32)
+            // TES4/TES5 FNAM holds the real Fade float (DATA+28 is flicker period).
+            if (sub.fnamRaw != nullptr && sub.fnamRawSize >= 4)
+                obj.light.fadeValue = LeF32(sub.fnamRaw);
+            else if (sub.dataSize >= 32)
                 obj.light.fadeValue = LeF32(sub.data + 28);
+        } else if (type == "REGN") {
+            obj.region.present = true;
+            if (sub.rdwt != nullptr && sub.rdwtSize >= 8) {
+                const size_t stride = (sub.rdwtSize % 12u == 0u) ? 12u : ((sub.rdwtSize % 8u == 0u) ? 8u : 12u);
+                for (size_t off = 0; off + stride <= sub.rdwtSize; off += stride) {
+                    EsmWeatherEntry e;
+                    e.formId = LeU32(sub.rdwt + off);
+                    e.chance = LeU32(sub.rdwt + off + 4);
+                    if (stride == 12u)
+                        e.globalFormId = LeU32(sub.rdwt + off + 8);
+                    obj.region.weatherList.push_back(e);
+                }
+            }
+        } else if (type == "LGTM") {
+            EsmCellLighting lt;
+            if (sub.data != nullptr && sub.dataSize >= 36) {
+                lt.present = true;
+                lt.ambientColor = LeU32(sub.data);
+                lt.directionalColor = LeU32(sub.data + 4);
+                lt.fogColor = LeU32(sub.data + 8);
+                lt.fogNear = LeF32(sub.data + 12);
+                lt.fogFar = LeF32(sub.data + 16);
+                lt.directionalRotXY = LeI32(sub.data + 20);
+                lt.directionalRotZ = LeI32(sub.data + 24);
+                lt.directionalFade = LeF32(sub.data + 28);
+                lt.fogClipDist = LeF32(sub.data + 32);
+                if (sub.dataSize >= 40)
+                    lt.fogPower = LeF32(sub.data + 36);
+                if (sub.dataSize >= 64) {
+                    lt.hasDalc = true;
+                    for (int k = 0; k < 6; ++k)
+                        lt.dalcColors[k] = LeU32(sub.data + 40 + k * 4);
+                }
+                if (sub.dataSize >= 72) {
+                    lt.dalcSpecular = LeU32(sub.data + 64);
+                    lt.dalcFresnelPower = LeF32(sub.data + 68);
+                }
+                if (sub.dataSize >= 88) {
+                    lt.fogColorFar = LeU32(sub.data + 72);
+                    lt.fogMax = LeF32(sub.data + 76);
+                    lt.lightFadeStart = LeF32(sub.data + 80);
+                    lt.lightFadeEnd = LeF32(sub.data + 84);
+                }
+                if (sub.dataSize >= 92) {
+                    lt.inheritFlags = LeU32(sub.data + 88);
+                    lt.hasInheritFlags = true;
+                }
+            }
+            if (sub.dalc != nullptr && sub.dalcSize >= 24) {
+                lt.present = true;
+                lt.hasDalc = true;
+                for (int k = 0; k < 6; ++k)
+                    lt.dalcColors[k] = LeU32(sub.dalc + k * 4);
+                if (sub.dalcSize >= 32) {
+                    lt.dalcSpecular = LeU32(sub.dalc + 24);
+                    lt.dalcFresnelPower = LeF32(sub.dalc + 28);
+                }
+            }
+            if (lt.present)
+                out.lightingTemplates[formId] = lt;
+        } else if (type == "PGRD" && sub.pgrp != nullptr && sub.pgrpSize >= 16) {
+            const uint32_t cellFormId = context.activeCell ? context.activeCell : context.parentCell;
+            const auto cellIt = out.cellIndex.find(cellFormId);
+            if (cellIt != out.cellIndex.end() && cellIt->second < out.cells.size()) {
+                const EsmCell &cell = out.cells[cellIt->second];
+                obj.pathgrid.present = true;
+                obj.pathgrid.worldSpace = true;
+                obj.pathgrid.worldspaceFormId = cell.worldspaceFormId;
+                obj.pathgrid.cellName = cell.editorId;
+                obj.pathgrid.gridX = cell.gridX;
+                obj.pathgrid.gridY = cell.gridY;
+                const size_t nPts = sub.pgrpSize / 16u;
+                obj.pathgrid.pointCount = static_cast<uint16_t>(std::min<size_t>(nPts, 65535u));
+                obj.pathgrid.points.reserve(nPts);
+                for (size_t i = 0; i < nPts; ++i) {
+                    const uint8_t *p = sub.pgrp + i * 16u;
+                    EsmPathgridPoint pt;
+                    pt.fx = LeF32(p);
+                    pt.fy = LeF32(p + 4);
+                    pt.fz = LeF32(p + 8);
+                    pt.x = static_cast<int32_t>(std::round(pt.fx));
+                    pt.y = static_cast<int32_t>(std::round(pt.fy));
+                    pt.z = static_cast<int32_t>(std::round(pt.fz));
+                    pt.connectionCount = p[12];
+                    obj.pathgrid.points.push_back(pt);
+                }
+                if (sub.pgrr != nullptr && sub.pgrrSize >= 2) {
+                    size_t edgeCursor = 0;
+                    const size_t nEdgeIds = sub.pgrrSize / 2u;
+                    for (uint32_t pi = 0; pi < obj.pathgrid.points.size(); ++pi) {
+                        const uint8_t cc = obj.pathgrid.points[pi].connectionCount;
+                        for (uint8_t c = 0; c < cc && edgeCursor < nEdgeIds; ++c, ++edgeCursor) {
+                            const uint32_t target = LeU16(sub.pgrr + edgeCursor * 2u);
+                            if (target < obj.pathgrid.points.size())
+                                obj.pathgrid.edges.push_back({pi, target});
+                        }
+                    }
+                }
+            }
         } else if (type == "WTHR") {
             obj.weather.present = true;
             if (sub.data != nullptr && sub.dataSize >= 16) {
@@ -2832,14 +3024,39 @@ struct Parser {
                 for (size_t off = 0; off + 4 <= sub.pnamSize; off += 4)
                     obj.weather.cloudColors.push_back(LeU32(sub.pnam + off));
             }
-        } else if (type == "CLMT" && sub.tnamRaw != nullptr && sub.tnamRawSize >= 6) {
+        } else if (type == "CLMT" && ((sub.tnamRaw != nullptr && sub.tnamRawSize >= 5) ||
+                                      (sub.wlst != nullptr && sub.wlstSize >= 8) ||
+                                      (sub.wslt != nullptr && sub.wsltSize >= 12))) {
             obj.climate.present = true;
-            obj.climate.sunriseBegin = sub.tnamRaw[0];
-            obj.climate.sunriseEnd = sub.tnamRaw[1];
-            obj.climate.sunsetBegin = sub.tnamRaw[2];
-            obj.climate.sunsetEnd = sub.tnamRaw[3];
-            obj.climate.volatility = sub.tnamRaw[4];
-            obj.climate.moonPhaseLength = sub.tnamRaw[5];
+            if (sub.tnamRaw != nullptr && sub.tnamRawSize >= 5) {
+                obj.climate.sunriseBegin = sub.tnamRaw[0];
+                obj.climate.sunriseEnd = sub.tnamRaw[1];
+                obj.climate.sunsetBegin = sub.tnamRaw[2];
+                obj.climate.sunsetEnd = sub.tnamRaw[3];
+                obj.climate.volatility = sub.tnamRaw[4];
+                if (sub.tnamRawSize >= 6)
+                    obj.climate.moonPhaseLength = sub.tnamRaw[5];
+            }
+            if (sub.wlst != nullptr && sub.wlstSize >= 8) {
+                const size_t stride = (sub.wlstSize % 12u == 0u) ? 12u : 8u;
+                for (size_t off = 0; off + stride <= sub.wlstSize; off += stride) {
+                    EsmWeatherEntry e;
+                    e.formId = LeU32(sub.wlst + off);
+                    e.chance = LeU32(sub.wlst + off + 4);
+                    if (stride == 12u)
+                        e.globalFormId = LeU32(sub.wlst + off + 8);
+                    obj.climate.weatherList.push_back(e);
+                }
+            }
+            if (sub.wslt != nullptr && sub.wsltSize >= 12) {
+                for (size_t off = 0; off + 12u <= sub.wsltSize; off += 12u) {
+                    EsmWeatherEntry e;
+                    e.formId = LeU32(sub.wslt + off);
+                    e.chance = LeU32(sub.wslt + off + 4);
+                    e.globalFormId = LeU32(sub.wslt + off + 8);
+                    obj.climate.weatherSettingsList.push_back(e);
+                }
+            }
         } else if (type == "IMGS") {
             obj.imageSpace.present = true;
             if (sub.hnam != nullptr) {
@@ -2874,6 +3091,8 @@ struct Parser {
         out.objectIndex[formId] = index;
         if (!obj.editorId.empty())
             out.objectEditorIndex.emplace(LowerAscii(obj.editorId), index);
+        if (type == "PGRD" && obj.pathgrid.present && !obj.pathgrid.cellName.empty())
+            out.pathgridIndex[LowerAscii(obj.pathgrid.cellName)].push_back(index);
         out.objects.push_back(std::move(obj));
         return true;
     }
