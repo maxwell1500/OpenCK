@@ -1467,6 +1467,25 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                     hasBtdTextures = world.starfieldBtd.LoadCellQuadrantLtex(gridX, gridY, btdQuadLtex, nullptr) &&
                                      btdRawTex.size() == BtdReader::kCellSampleCount;
                     constexpr int kBtdMeshGrid = 65;
+                    constexpr int kBtdQuads = kBtdMeshGrid - 1;
+                    // Load border neighbor cells so ix==64 / iy==64 stitch seamlessly across BTD cell edges.
+                    auto loadNeighborHeights = [&](int32_t ngx, int32_t ngy, std::vector<float> &outH) {
+                        if (ngx < hdr.minCellX || ngx > hdr.maxCellX || ngy < hdr.minCellY || ngy > hdr.maxCellY)
+                            return false;
+                        std::vector<uint16_t> nRawH;
+                        std::vector<uint16_t> nRawT;
+                        if (!world.starfieldBtd.LoadCellRaw(ngx, ngy, nRawH, nRawT, nullptr) ||
+                            nRawH.size() != BtdReader::kCellSampleCount)
+                            return false;
+                        outH.resize(nRawH.size());
+                        for (size_t i = 0; i < nRawH.size(); ++i)
+                            outH[i] = hdr.minHeight + (static_cast<float>(nRawH[i]) / 65535.0f) * hSpan;
+                        return true;
+                    };
+                    std::vector<float> eastH, northH, northEastH;
+                    const bool hasEast = loadNeighborHeights(gridX + 1, gridY, eastH);
+                    const bool hasNorth = loadNeighborHeights(gridX, gridY + 1, northH);
+                    const bool hasNorthEast = loadNeighborHeights(gridX + 1, gridY + 1, northEastH);
                     land = EsmLandData{};
                     land.gridX = gridX;
                     land.gridY = gridY;
@@ -1477,14 +1496,18 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                     float minH = rawHeights[0];
                     float maxH = rawHeights[0];
                     for (int iy = 0; iy < kBtdMeshGrid; ++iy) {
-                        const uint32_t sy = std::min<uint32_t>(
-                            BtdReader::kCellGridSize - 1u,
-                            static_cast<uint32_t>((iy * (BtdReader::kCellGridSize - 1u)) / (kBtdMeshGrid - 1)));
+                        const uint32_t sy = static_cast<uint32_t>(std::min(iy * 2, int(BtdReader::kCellGridSize) - 1));
                         for (int ix = 0; ix < kBtdMeshGrid; ++ix) {
-                            const uint32_t sx = std::min<uint32_t>(
-                                BtdReader::kCellGridSize - 1u,
-                                static_cast<uint32_t>((ix * (BtdReader::kCellGridSize - 1u)) / (kBtdMeshGrid - 1)));
-                            const float h = rawHeights[size_t(sy) * BtdReader::kCellGridSize + size_t(sx)];
+                            const uint32_t sx = static_cast<uint32_t>(std::min(ix * 2, int(BtdReader::kCellGridSize) - 1));
+                            float h = 0.0f;
+                            if (ix == kBtdQuads && iy == kBtdQuads && hasNorthEast)
+                                h = northEastH[0];
+                            else if (ix == kBtdQuads && hasEast)
+                                h = eastH[size_t(sy) * BtdReader::kCellGridSize];
+                            else if (iy == kBtdQuads && hasNorth)
+                                h = northH[size_t(sx)];
+                            else
+                                h = rawHeights[size_t(sy) * BtdReader::kCellGridSize + size_t(sx)];
                             land.heights[size_t(iy) * kBtdMeshGrid + size_t(ix)] = h;
                             minH = std::min(minH, h);
                             maxH = std::max(maxH, h);
@@ -1880,6 +1903,25 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                 continue;
             }
         } else if (base->modelPath.empty()) {
+            if (base->type == "LIGH") {
+                // Invisible point-light emitter (no MODL): keep instance for the renderer's light pass.
+                GameInstance lightInst;
+                lightInst.modelIndex = std::numeric_limits<size_t>::max();
+                lightInst.refEditorId = ref.editorId;
+                lightInst.baseEditorId = base->editorId;
+                lightInst.baseType = base->type;
+                lightInst.cellExterior = exterior;
+                lightInst.cellGridX = gridX;
+                lightInst.cellGridY = gridY;
+                lightInst.position = GameToEnginePoint(ref.position, GameUnitToMetersForEsm(world.esm));
+                lightInst.rotation = EngineQuatFromGameEuler(ref.rotation);
+                lightInst.scale = std::isfinite(ref.scale) && ref.scale > 0.0f ? ref.scale : 1.0f;
+                lightInst.dynamic = false;
+                lightInst.visualOnly = true;
+                world.cell.instances.push_back(std::move(lightInst));
+                ++info.resolvedRefCount;
+                continue;
+            }
             ++info.skippedRefCount;
             ++info.skippedNoModelRefs;
             continue;
@@ -2550,11 +2592,26 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
             const std::string lowMatPath = LowerAscii(shape.materialPath);
             const bool isStarfieldMat = EndsWithInsensitive(lowMatPath, ".mat");
             if (isStarfieldMat && world.starfieldCdb.Loaded()) {
-                // Fast-path Starfield .mat straight to CDB to avoid thousands of loose/BA2 probes.
+                // Fast-path Starfield .mat straight to CDB; fall through to .mat file if diffuse is missing.
                 resolvedMat = world.starfieldCdb.Resolve(shape.materialPath, matInfo);
             }
-            if (!resolvedMat && TryLoadAssetBytes(shape.materialPath, "materials", dataDir, world, matBytes, matSource)) {
-                resolvedMat = ParseMaterial(shape.materialPath, matBytes.data(), matBytes.size(), matInfo, nullptr);
+            if ((!resolvedMat || (isStarfieldMat && matInfo.diffuseTexture.empty())) &&
+                TryLoadAssetBytes(shape.materialPath, "materials", dataDir, world, matBytes, matSource)) {
+                MaterialInfo fileMat;
+                if (ParseMaterial(shape.materialPath, matBytes.data(), matBytes.size(), fileMat, nullptr)) {
+                    if (!resolvedMat) {
+                        matInfo = std::move(fileMat);
+                        resolvedMat = true;
+                    } else {
+                        if (matInfo.diffuseTexture.empty()) matInfo.diffuseTexture = fileMat.diffuseTexture;
+                        if (matInfo.normalTexture.empty()) matInfo.normalTexture = fileMat.normalTexture;
+                        if (matInfo.roughnessTexture.empty()) matInfo.roughnessTexture = fileMat.roughnessTexture;
+                        if (matInfo.metalnessTexture.empty()) matInfo.metalnessTexture = fileMat.metalnessTexture;
+                        if (matInfo.aoTexture.empty()) matInfo.aoTexture = fileMat.aoTexture;
+                        if (matInfo.emissiveTexture.empty()) matInfo.emissiveTexture = fileMat.emissiveTexture;
+                        if (matInfo.opacityTexture.empty()) matInfo.opacityTexture = fileMat.opacityTexture;
+                    }
+                }
                 if (world.starfieldCdb.Loaded()) {
                     MaterialInfo cdbInfo;
                     if (world.starfieldCdb.Resolve(shape.materialPath, cdbInfo)) {
@@ -2947,6 +3004,24 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tCellsStart).count() - lodMs;
     const auto tSpawnStart = std::chrono::steady_clock::now();
     world.physics.OptimizeBroadPhase();
+    // Snap exterior NPCs/creatures to nearby walkable ground/deck surfaces after broadphase bake
+    // so placed refs on sloped terrain or cobblestone roads do not sink knee-deep.
+    if (world.cell.exterior) {
+        for (GameInstance &inst : world.cell.instances) {
+            if (inst.baseType != "NPC_" && inst.baseType != "CREA")
+                continue;
+            const RayHit hit = world.physics.CastRay({inst.position.x, inst.position.y + 1.0f, inst.position.z},
+                                                     {0.0f, -2.5f, 0.0f}, inst.body);
+            if (hit.hit && hit.normal.y >= 0.5f && std::fabs(hit.point.y - inst.position.y) <= 1.25f) {
+                inst.position.y = hit.point.y;
+                if (inst.body.IsValid()) {
+                    const float halfY = (inst.baseType == "CREA" ? 0.55f : 0.85f) * inst.scale;
+                    world.physics.SetBodyPosition(
+                        inst.body, {inst.position.x, inst.position.y + halfY, inst.position.z});
+                }
+            }
+        }
+    }
     RecomputeCounters(world);
 
     // Spawn the player on terrain at the cell center when available, otherwise above nearby collision.
@@ -3141,6 +3216,24 @@ bool StreamExteriorWindow(GameWorld &world, int32_t centerGridX, int32_t centerG
     world.cell.gridY = centerGridY;
     world.cell.exterior = true;
     world.physics.OptimizeBroadPhase();
+    // Snap exterior NPCs/creatures to nearby walkable ground/deck surfaces after broadphase bake
+    // so placed refs on sloped terrain or cobblestone roads do not sink knee-deep.
+    if (world.cell.exterior) {
+        for (GameInstance &inst : world.cell.instances) {
+            if (inst.baseType != "NPC_" && inst.baseType != "CREA")
+                continue;
+            const RayHit hit = world.physics.CastRay({inst.position.x, inst.position.y + 1.0f, inst.position.z},
+                                                     {0.0f, -2.5f, 0.0f}, inst.body);
+            if (hit.hit && hit.normal.y >= 0.5f && std::fabs(hit.point.y - inst.position.y) <= 1.25f) {
+                inst.position.y = hit.point.y;
+                if (inst.body.IsValid()) {
+                    const float halfY = (inst.baseType == "CREA" ? 0.55f : 0.85f) * inst.scale;
+                    world.physics.SetBodyPosition(
+                        inst.body, {inst.position.x, inst.position.y + halfY, inst.position.z});
+                }
+            }
+        }
+    }
     RecomputeCounters(world);
     UpdateLodTerrainRing(world, centerGridX, centerGridY);
     changed = true;

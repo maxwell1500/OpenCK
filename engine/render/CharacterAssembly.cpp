@@ -1626,7 +1626,7 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
                 part.partIndex = partIndex;
                 part.modelPath = modelPath;
                 const EsmSkyrimArmature &armature = armaObj->skyrimArmature;
-                part.slotMask = armature.slotMask | armorObj->skyrimArmor.slotMask;
+                part.slotMask = (armature.slotMask != 0) ? armature.slotMask : armorObj->skyrimArmor.slotMask;
                 part.altTextures = female ? armature.femaleAltTextures : armature.maleAltTextures;
                 const uint32_t baseTexId = female ? armature.femaleBaseTexture : armature.maleBaseTexture;
                 if (baseTexId != 0) {
@@ -1784,7 +1784,7 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
         claimedSlots |= (1ull << 3); // Spacesuit Body (bit 35) covers base Body (bit 3).
     for (const SkyrimPart &basePart : baseSkinParts) {
         if (world.esm.format == EsmPlugin::Starfield && basePart.slotMask != 0 &&
-            (basePart.slotMask & claimedSlots) != 0)
+            (basePart.slotMask & claimedSlots) == basePart.slotMask)
             continue;
         if (basePart.partIndex >= world.partModels.size())
             continue;
@@ -1870,6 +1870,10 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
                 if (extraIt != esm.textureSetPaths.end())
                     textureOverride = extraIt->second;
             }
+        } else if (entry.first == 2 && hp->skyrimHeadPart.extraFormId != 0) { // eyes: TXST override
+            const auto extraIt = esm.textureSetPaths.find(hp->skyrimHeadPart.extraFormId);
+            if (extraIt != esm.textureSetPaths.end())
+                textureOverride = extraIt->second;
         }
         const NifModel &part = world.partModels[partIndex];
         const bool hairPart = entry.first == 3 || entry.first == 4 || entry.first == 6; // hair, beard, brows
@@ -1897,6 +1901,8 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
                                            (static_cast<int>(si) == primaryOpaqueHeadShape);
                 if (applyOverride)
                     shapeTexOverride = textureOverride;
+            } else if (entry.first == 2 && !textureOverride.empty() && shape.diffuseTexture.empty()) {
+                shapeTexOverride = textureOverride;
             }
             AppendSkyrimShape(cm, part, shape, animSet->skeleton, claimedBodyParts, shapeTexOverride, shapeTint,
                               &skeletonBindWorld);

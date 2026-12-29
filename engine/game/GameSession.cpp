@@ -3335,8 +3335,11 @@ bool GameSession::Impl::InitNpcs(std::string *error)
                     if (inst.body.IsValid())
                         world->physics.SetBodyEnabled(inst.body, true);
                 }
-                if (hasSavedPosition && inst.body.IsValid())
-                    world->physics.SetBodyPosition(inst.body, inst.position);
+                if (hasSavedPosition && inst.body.IsValid()) {
+                    const float halfY = (inst.baseType == "CREA" ? 0.55f : 0.85f) * inst.scale;
+                    world->physics.SetBodyPosition(
+                        inst.body, {inst.position.x, inst.position.y + halfY, inst.position.z});
+                }
                 if (inst.body.IsValid())
                     bodyToNpc[inst.body.value] = npcs.size();
             }
@@ -10574,11 +10577,11 @@ RenderEnvironment GameSession::CurrentEnvironment() const
     if (mImpl && mImpl->world && !mImpl->world->cell.exterior) {
         // Interior lighting: apply cell XCLL/AMBI when present, plus nearby LIGH fixtures.
         RenderEnvironment env = ComputeEnvironmentLighting(mImpl->gameHour, WeatherType::Clear);
-        env.sunColor = Scale(env.sunColor, 0.22f);
-        env.ambient = Add(Scale(env.ambient, 0.7f), {0.11f, 0.10f, 0.09f});
-        env.fogColor = {0.015f, 0.014f, 0.018f};
-        env.fogStart = 8.0f;
-        env.fogEnd = 55.0f;
+        env.sunColor = Scale(env.sunColor, 0.30f);
+        env.ambient = Add(Scale(env.ambient, 0.85f), {0.18f, 0.17f, 0.15f});
+        env.fogColor = {0.025f, 0.023f, 0.028f};
+        env.fogStart = 10.0f;
+        env.fogEnd = 65.0f;
         const EsmCell *cell = mImpl->world->esm.FindCell(mImpl->world->cell.editorId);
         if (cell != nullptr && cell->lighting.present) {
             const EsmCellLighting &lt = cell->lighting;
@@ -10587,7 +10590,7 @@ RenderEnvironment GameSession::CurrentEnvironment() const
             const Vec3 fog = unpackBgr(lt.fogColor);
             const float ambPeak = std::max({amb.x, amb.y, amb.z});
             if (ambPeak > 0.01f)
-                env.ambient = {std::max(0.06f, amb.x), std::max(0.06f, amb.y), std::max(0.06f, amb.z)};
+                env.ambient = {std::max(0.14f, amb.x), std::max(0.14f, amb.y), std::max(0.14f, amb.z)};
             const float dirPeak = std::max({dir.x, dir.y, dir.z});
             if (dirPeak > 0.01f)
                 env.sunColor = Scale(dir, lt.directionalFade > 0.0f ? lt.directionalFade : 1.0f);
@@ -12436,8 +12439,11 @@ void GameSession::Update(float deltaSeconds)
             }
             inst->position = nextPos;
             npc.staticPosition = inst->position;
-            if (inst->body.IsValid())
-                mImpl->world->physics.SetBodyPosition(inst->body, inst->position);
+            if (inst->body.IsValid()) {
+                const float halfY = (inst->baseType == "CREA" ? 0.55f : 0.85f) * inst->scale;
+                mImpl->world->physics.SetBodyPosition(
+                    inst->body, {inst->position.x, inst->position.y + halfY, inst->position.z});
+            }
         }
         npc.attackCooldown = std::max(0.0f, npc.attackCooldown - deltaSeconds);
         if (npc.summoned && npc.attackCooldown <= 0.0f && summonHostile < mImpl->npcs.size() &&
@@ -12555,7 +12561,9 @@ void GameSession::Update(float deltaSeconds)
             if (Length(Sub(playerPos, casterPos)) < 14.0f) {
                 const Vec3 casterEye = Add(casterPos, {0.0f, 1.5f, 0.0f});
                 const Vec3 targetEye = Add(playerPos, {0.0f, 1.5f * mImpl->playerScale, 0.0f});
-                const RayHit losHit = mImpl->world->physics.CastRay(casterEye, Sub(targetEye, casterEye));
+                const BodyId ignoreCaster = inst != nullptr ? inst->body : BodyId{};
+                const RayHit losHit =
+                    mImpl->world->physics.CastRay(casterEye, Sub(targetEye, casterEye), ignoreCaster);
                 bool clear = !losHit.hit || losHit.fraction >= 0.99f ||
                              losHit.body.value == mImpl->world->player.value;
                 if (!clear) {

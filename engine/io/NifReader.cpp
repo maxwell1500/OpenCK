@@ -505,6 +505,7 @@ struct NodeHeader {
     int32_t collisionObject = -1;
     bool alphaTest = false;
     bool alphaBlend = false;
+    bool twoSided = false;
     float alphaThreshold = 0.33f;
 };
 
@@ -802,12 +803,21 @@ bool ParseTriStripsData(const Block &block, const Header &h, ParsedShapeData &ou
     return ParseTriStripsDataFromCursor(c, h, out, error);
 }
 
+struct ShaderMeta {
+    uint32_t shaderType = 0;
+    uint32_t shaderFlags1 = 0;
+    uint32_t shaderFlags2 = 0;
+    bool valid = false;
+};
+
 bool ParseShaderTexturePath(const Header &h, int32_t shaderRef, std::string &outTexture, std::string *outMaterial,
-                            std::string &error)
+                            std::string &error, ShaderMeta *outMeta = nullptr)
 {
     outTexture.clear();
     if (outMaterial != nullptr)
         outMaterial->clear();
+    if (outMeta != nullptr)
+        *outMeta = ShaderMeta{};
     if (shaderRef < 0)
         return true;
     if (static_cast<size_t>(shaderRef) >= h.blocks.size()) {
@@ -909,8 +919,13 @@ bool ParseShaderTexturePath(const Header &h, int32_t shaderRef, std::string &out
             return Fail(error, "truncated BSEffectShaderProperty extra data");
         }
         c.I32(); // controller
-        c.U32(); // shader flags 1
-        c.U32(); // shader flags 2
+        const uint32_t sf1 = c.U32(); // shader flags 1
+        const uint32_t sf2 = c.U32(); // shader flags 2
+        if (outMeta != nullptr && c.ok) {
+            outMeta->shaderFlags1 = sf1;
+            outMeta->shaderFlags2 = sf2;
+            outMeta->valid = true;
+        }
         c.F32(); c.F32(); // uv offset
         c.F32(); c.F32(); // uv scale
         const uint32_t sourceLength = c.U32();
@@ -932,7 +947,7 @@ bool ParseShaderTexturePath(const Header &h, int32_t shaderRef, std::string &out
         return Fail(error, "shape references " + shader.type + " instead of BSLightingShaderProperty");
     }
     Cursor c(shader.data, shader.size);
-    c.U32(); // shader type
+    const uint32_t shaderType = c.U32(); // shader type
     std::string name;
     if (!ReadIndexedString(c, h, name, error)) {
         if (h.bsVersion >= kNifBsVersionSkyrimSe) {
@@ -953,8 +968,14 @@ bool ParseShaderTexturePath(const Header &h, int32_t shaderRef, std::string &out
         return Fail(error, "truncated BSLightingShaderProperty extra data");
     }
     c.I32(); // controller
-    c.U32(); // shader flags 1
-    c.U32(); // shader flags 2
+    const uint32_t sf1 = c.U32(); // shader flags 1
+    const uint32_t sf2 = c.U32(); // shader flags 2
+    if (outMeta != nullptr && c.ok) {
+        outMeta->shaderType = shaderType;
+        outMeta->shaderFlags1 = sf1;
+        outMeta->shaderFlags2 = sf2;
+        outMeta->valid = true;
+    }
     c.F32(); c.F32(); // uv offset
     c.F32(); c.F32(); // uv scale
     const int32_t textureSetRef = c.I32();
@@ -1231,6 +1252,7 @@ bool AppendParsedShape(BuildContext &ctx, const NodeHeader &shape, const ParsedS
         outShape.materialPath = *materialPath;
     outShape.alphaTest = shape.alphaTest;
     outShape.alphaBlend = shape.alphaBlend;
+    outShape.twoSided = shape.twoSided;
     outShape.alphaThreshold = shape.alphaThreshold;
     outShape.firstVertex = baseVertex;
     outShape.vertexCount = data.vertexCount;
@@ -2874,6 +2896,7 @@ bool ParseSseTriShape(BuildContext &ctx, uint32_t blockIndex, const Xform &paren
         uint8_t alphaThreshold = 0;
         if (!ParseAlphaProperty(ctx.h, alphaRef, hasAlpha, alphaFlags, alphaThreshold, error))
             return false;
+        shape.alphaBlend = hasAlpha && (alphaFlags & 0x0001u) != 0;
         shape.alphaTest = hasAlpha && (alphaFlags & 0x0200u) != 0 && ((alphaFlags >> 10) & 0x7u) != 0;
         shape.alphaThreshold = float(alphaThreshold) / 255.0f;
     }
@@ -2951,8 +2974,14 @@ bool ParseSseTriShape(BuildContext &ctx, uint32_t blockIndex, const Xform &paren
 
     std::string diffuse;
     std::string materialPath;
-    if (!ParseShaderTexturePath(ctx.h, shaderRef, diffuse, &materialPath, error))
+    ShaderMeta shaderMeta;
+    if (!ParseShaderTexturePath(ctx.h, shaderRef, diffuse, &materialPath, error, &shaderMeta))
         return Fail(error, block.type + " '" + shape.name + "': " + error);
+    if (shaderMeta.valid) {
+        shape.twoSided = (shaderMeta.shaderFlags2 & 0x10u) != 0u; // SLSF2_Double_Sided
+        if ((shaderMeta.shaderFlags2 & 0x20u) == 0u)              // SLSF2_Vertex_Colors unset
+            std::fill(data.colors.begin(), data.colors.end(), 1.0f);
+    }
     if (shape.collisionObject >= 0 && ctx.collisionRef < 0) {
         ctx.collisionRef = shape.collisionObject;
         ctx.collisionXform = MulXform(parent, LocalXform(shape));
@@ -3109,6 +3138,7 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
             uint8_t alphaThreshold = 0;
             if (!ParseAlphaProperty(ctx.h, alphaRef, hasAlpha, alphaFlags, alphaThreshold, error))
                 return false;
+            shape.alphaBlend = hasAlpha && (alphaFlags & 0x0001u) != 0;
             shape.alphaTest = hasAlpha && (alphaFlags & 0x0200u) != 0 && ((alphaFlags >> 10) & 0x7u) != 0;
             shape.alphaThreshold = float(alphaThreshold) / 255.0f;
         }
@@ -3131,8 +3161,14 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
 
         std::string diffuse;
         if (ctx.h.bsVersion > kNifBsVersionFallout3) {
-            if (!ParseShaderTexturePath(ctx.h, shaderRef, diffuse, nullptr, error))
+            ShaderMeta shaderMeta;
+            if (!ParseShaderTexturePath(ctx.h, shaderRef, diffuse, nullptr, error, &shaderMeta))
                 return Fail(error, block.type + " '" + shape.name + "': " + error);
+            if (shaderMeta.valid) {
+                shape.twoSided = (shaderMeta.shaderFlags2 & 0x10u) != 0u;
+                if ((shaderMeta.shaderFlags2 & 0x20u) == 0u)
+                    std::fill(data.colors.begin(), data.colors.end(), 1.0f);
+            }
         } else {
             if (!ResolveLegacyShapeAppearance(ctx.h, shape, diffuse, error))
                 return Fail(error, block.type + " '" + shape.name + "': " + error);
@@ -3242,6 +3278,7 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
             ns.lodMeshPaths = std::move(lodMeshPaths);
             ns.diffuseTexture = diffuse;
             ns.materialPath = materialPath;
+            ns.alphaBlend = hasAlpha && (alphaFlags & 0x0001u) != 0;
             ns.alphaTest = hasAlpha && (alphaFlags & 0x0200u) != 0 && ((alphaFlags >> 10) & 0x7u) != 0;
             ns.alphaThreshold = float(alphaThreshold) / 255.0f;
             ns.hasLocalTransform = true;

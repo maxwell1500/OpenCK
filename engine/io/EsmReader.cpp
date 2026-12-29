@@ -1846,6 +1846,8 @@ struct ParsedSubrecords {
     bool hasTnam = false;
     std::string bnam;
     bool hasBnam = false;
+    std::string icon;
+    bool hasIcon = false;
     uint8_t ltexFriction = 0;
     uint8_t ltexRestitution = 0;
     uint8_t ltexSpecExp = 0;
@@ -2033,6 +2035,9 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
         } else if (recordType == "LTEX" && std::memcmp(type, "BNAM", 4) == 0 && size > 0) {
             out.bnam = ZString(body, size);
             out.hasBnam = !out.bnam.empty();
+        } else if (recordType == "LTEX" && std::memcmp(type, "ICON", 4) == 0 && size > 0) {
+            out.icon = ZString(body, size);
+            out.hasIcon = !out.icon.empty();
         } else if (recordType == "LTEX" && std::memcmp(type, "HNAM", 4) == 0 && size >= 2) {
             out.ltexFriction = body[0];
             out.ltexRestitution = body[1];
@@ -2447,8 +2452,23 @@ struct Parser {
             ltex.editorId = sub.editorId;
             ltex.formId = formId;
             ltex.textureSetFormId = sub.hasTnam ? sub.tnam : 0;
-            if (sub.hasBnam)
+            if (sub.hasBnam) {
                 ltex.texturePath = sub.bnam;
+            } else if (sub.hasIcon) {
+                std::string norm = sub.icon;
+                for (char &ch : norm) {
+                    if (ch == '\\')
+                        ch = '/';
+                }
+                while (!norm.empty() && norm.front() == '/')
+                    norm.erase(norm.begin());
+                std::string lower = norm;
+                for (char &ch : lower)
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                if (lower.rfind("textures/", 0) != 0)
+                    norm = "textures/landscape/" + norm;
+                ltex.texturePath = std::move(norm);
+            }
             ltex.friction = sub.ltexFriction;
             ltex.restitution = sub.ltexRestitution;
             ltex.specularExponent = sub.ltexSpecExp;

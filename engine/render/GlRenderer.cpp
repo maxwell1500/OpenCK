@@ -609,7 +609,7 @@ void main() {
         float x = clamp(ld / radius, 0.0, 1.0);
         float x2 = x * x;
         float window = clamp(1.0 - x2 * x2, 0.0, 1.0);
-        float att = (window * window) / (1.0 + 0.35 * ld * ld);
+        float att = (window * window) / (1.0 + 0.12 * ld * ld);
         vec3 pL = toLight / max(ld, 0.001);
         float pndl = max(dot(N, pL), 0.0);
         vec3 pH = normalize(pL + V);
@@ -2780,7 +2780,8 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     ComputeCascadeSplits(kNearPlane, mImpl->viewDistanceMeters, shadowSplits);
     bool shadowEnabled = false;
     if (mImpl->shadowFbo[0] != 0 && mImpl->shadowFbo[1] != 0 &&
-        mImpl->shadowDepthTex[0] != 0 && mImpl->shadowDepthTex[1] != 0 && sunDir.y > 0.03f) {
+        mImpl->shadowDepthTex[0] != 0 && mImpl->shadowDepthTex[1] != 0 &&
+        world.cell.exterior && sunDir.y > 0.03f) {
         const Vec3 lightForward{-sunDir.x, -sunDir.y, -sunDir.z};
         Vec3 lightRight = Cross(lightForward, {0.0f, 1.0f, 0.0f});
         const float lightRightLen =
@@ -3043,11 +3044,16 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
             Vec3 color{1.0f, 0.85f, 0.65f};
             const EsmObject *base = world.esm.FindObjectByEditorId(inst.baseEditorId);
             if (base != nullptr && base->type == "LIGH" && base->light.present) {
-                radius = std::clamp(static_cast<float>(base->light.radius) * 0.01f, 0.75f, 25.0f);
+                const float unitScale = GameUnitToMetersForEsm(world.esm);
+                radius = std::clamp(static_cast<float>(base->light.radius) * unitScale, 0.75f, 30.0f);
+                const float fade = (std::isfinite(base->light.fadeValue) && base->light.fadeValue > 0.0f)
+                                       ? std::clamp(base->light.fadeValue, 0.25f, 4.0f)
+                                       : 1.0f;
                 const uint32_t packed = base->light.color;
-                color = {std::min(1.5f, float(packed & 0xffu) / 210.0f),
-                         std::min(1.5f, float((packed >> 8) & 0xffu) / 210.0f),
-                         std::min(1.5f, float((packed >> 16) & 0xffu) / 210.0f)};
+                auto srgbToLin = [](float v) { return std::pow(std::clamp(v, 0.0f, 1.0f), 2.2f); };
+                color = {std::min(3.5f, srgbToLin(float(packed & 0xffu) / 255.0f) * fade * 2.2f),
+                         std::min(3.5f, srgbToLin(float((packed >> 8) & 0xffu) / 255.0f) * fade * 2.2f),
+                         std::min(3.5f, srgbToLin(float((packed >> 16) & 0xffu) / 255.0f) * fade * 2.2f)};
             }
             mImpl->cachedLightIndices.push_back(i);
             mImpl->cachedLightRadii.push_back(radius);

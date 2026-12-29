@@ -2075,6 +2075,123 @@ void TestGeometryErrorFixes()
               "Legacy NiAlphaProperty 0x10ed sets alphaBlend=true and alphaTest=false");
     }
 
+    // 8. Skyrim SE BSTriShape: NiAlphaProperty sets alphaBlend, SLSF2_Double_Sided sets twoSided,
+    //    and missing SLSF2_Vertex_Colors resets vertex colors to (1,1,1,1).
+    {
+        // Stride 20: pos(12) + uv(4) + color(4). attrs = 0x1 (pos) | 0x2 (uv) | 0x20 (color) = 0x23.
+        const uint64_t desc = 5ull | (3ull << 8) | (4ull << 24) | (0x23ull << 44);
+        std::vector<uint8_t> pl;
+        for (int i = 0; i < 3; ++i) {
+            PushF32(pl, i == 1 ? 1.0f : 0.0f);
+            PushF32(pl, i == 2 ? 1.0f : 0.0f);
+            PushF32(pl, 0.0f);
+            PushU16(pl, 0u); PushU16(pl, 0u); // UV
+            PushU8(pl, 0u); PushU8(pl, 0u); PushU8(pl, 0u); PushU8(pl, 255u); // black vertex color!
+        }
+        PushU16(pl, 0u); PushU16(pl, 1u); PushU16(pl, 2u);
+
+        std::vector<uint8_t> shape;
+        PushI32(shape, -1); PushU32(shape, 0u); PushI32(shape, -1); PushU32(shape, 0u);
+        pushIdentityXform(shape);
+        PushI32(shape, -1);
+        PushF32(shape, 0.0f); PushF32(shape, 0.0f); PushF32(shape, 0.0f); PushF32(shape, 1.0f);
+        PushI32(shape, -1); // skin
+        PushI32(shape, 1);  // shader -> BSLightingShaderProperty
+        PushI32(shape, 2);  // alpha -> NiAlphaProperty
+        PushU32(shape, static_cast<uint32_t>(desc & 0xffffffffull));
+        PushU32(shape, static_cast<uint32_t>(desc >> 32));
+        PushU16(shape, 1u); PushU16(shape, 3u);
+        PushU32(shape, static_cast<uint32_t>(pl.size()));
+        shape.insert(shape.end(), pl.begin(), pl.end());
+
+        std::vector<uint8_t> shader;
+        PushU32(shader, 16u); // EyeEnvMap shaderType
+        PushI32(shader, -1);  // nameIdx
+        PushU32(shader, 0u);  // extraCount
+        PushI32(shader, -1);  // controller
+        PushU32(shader, 0u);  // shaderFlags1
+        PushU32(shader, 0x10u); // shaderFlags2: SLSF2_Double_Sided set, SLSF2_Vertex_Colors (0x20) UNSET
+        PushF32(shader, 0.0f); PushF32(shader, 0.0f);
+        PushF32(shader, 1.0f); PushF32(shader, 1.0f);
+        PushI32(shader, -1); // textureSetRef
+
+        std::vector<uint8_t> alpha;
+        PushI32(alpha, -1); PushU32(alpha, 0u); PushI32(alpha, -1);
+        PushU16(alpha, 0x10edu); PushU8(alpha, 0u);
+
+        const auto nif = build20207(100u, {"BSTriShape", "BSLightingShaderProperty", "NiAlphaProperty"},
+                                    {0u, 1u, 2u}, {shape, shader, alpha}, {0u});
+        openck::NifModel m;
+        std::string err;
+        Check(openck::NifReader::Parse(nif.data(), nif.size(), m, err),
+              "SSE BSTriShape with shader flags and NiAlphaProperty parses");
+        Check(m.shapes.size() == 1u && m.shapes[0].alphaBlend && m.shapes[0].twoSided,
+              "SSE BSTriShape sets alphaBlend and twoSided from NiAlphaProperty/SLSF2");
+        Check(m.vertices.size() == 3u && m.vertices[0].r == 1.0f && m.vertices[0].g == 1.0f && m.vertices[0].b == 1.0f,
+              "SSE BSTriShape resets black vertex colors when SLSF2_Vertex_Colors is unset");
+    }
+
+    // 9. Oblivion 20-byte LTEX ICON subrecord normalizes to textures/landscape/...
+    {
+        auto makeSub = [](const char *sig, const std::vector<uint8_t> &payload) {
+            std::vector<uint8_t> out;
+            PushRaw(out, sig, 4);
+            PushU16(out, static_cast<uint16_t>(payload.size()));
+            out.insert(out.end(), payload.begin(), payload.end());
+            return out;
+        };
+        auto makeObRec = [](const char *sig, uint32_t formId, const std::vector<uint8_t> &payload) {
+            std::vector<uint8_t> out;
+            PushRaw(out, sig, 4);
+            PushU32(out, static_cast<uint32_t>(payload.size()));
+            PushU32(out, 0u);
+            PushU32(out, formId);
+            PushU32(out, 0u);
+            out.insert(out.end(), payload.begin(), payload.end());
+            return out;
+        };
+        std::vector<uint8_t> esm;
+        std::vector<uint8_t> hedr;
+        PushF32(hedr, 0.8f); PushU32(hedr, 2u); PushU32(hedr, 0x100u);
+        auto tes4 = makeObRec("TES4", 0u, makeSub("HEDR", hedr));
+        esm.insert(esm.end(), tes4.begin(), tes4.end());
+        std::vector<uint8_t> ltexPayload;
+        const char *ed = "TestObGrass";
+        auto sEd = makeSub("EDID", std::vector<uint8_t>(ed, ed + std::strlen(ed) + 1));
+        const char *ic = "Grass\\TestGrass01.dds";
+        auto sIc = makeSub("ICON", std::vector<uint8_t>(ic, ic + std::strlen(ic) + 1));
+        ltexPayload.insert(ltexPayload.end(), sEd.begin(), sEd.end());
+        ltexPayload.insert(ltexPayload.end(), sIc.begin(), sIc.end());
+        auto ltexRec = makeObRec("LTEX", 0x1234u, ltexPayload);
+        // Wrap in GRUP type 0 "LTEX" (20B header for Oblivion)
+        std::vector<uint8_t> grup;
+        PushRaw(grup, "GRUP", 4);
+        PushU32(grup, static_cast<uint32_t>(20u + ltexRec.size()));
+        PushRaw(grup, "LTEX", 4);
+        PushU32(grup, 0u);
+        PushU32(grup, 0u);
+        grup.insert(grup.end(), ltexRec.begin(), ltexRec.end());
+        esm.insert(esm.end(), grup.begin(), grup.end());
+        // Include one minimal interior CELL because EsmReader::Parse requires at least one CELL.
+        auto cellRec = makeObRec("CELL", 0x1235u, makeSub("DATA", std::vector<uint8_t>{0x01u}));
+        std::vector<uint8_t> cGrup;
+        PushRaw(cGrup, "GRUP", 4);
+        PushU32(cGrup, static_cast<uint32_t>(20u + cellRec.size()));
+        PushRaw(cGrup, "CELL", 4);
+        PushU32(cGrup, 0u);
+        PushU32(cGrup, 0u);
+        cGrup.insert(cGrup.end(), cellRec.begin(), cellRec.end());
+        esm.insert(esm.end(), cGrup.begin(), cGrup.end());
+
+        openck::EsmPlugin plugin;
+        std::string err;
+        Check(openck::EsmReader::Parse(esm.data(), esm.size(), plugin, err),
+              "Synthetic Oblivion LTEX ICON ESM parses");
+        const openck::EsmLandTexture *lt = plugin.FindLandTextureByFormId(0x1234u);
+        Check(lt != nullptr && lt->texturePath == "textures/landscape/Grass/TestGrass01.dds",
+              "Oblivion LTEX ICON normalized to textures/landscape/...");
+    }
+
     std::printf("Geometry error fixes: ok\n");
 }
 
