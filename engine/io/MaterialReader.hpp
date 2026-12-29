@@ -28,6 +28,7 @@ struct MaterialInfo {
     bool twoSided = false;
     bool isGlow = false;
     bool hasBaseTint = false;
+    bool baseTintIsLerp = false;
     float baseTint[3] = {1.0f, 1.0f, 1.0f};
     bool hasUvScale = false;
     float uvScale[2] = {1.0f, 1.0f};
@@ -63,6 +64,7 @@ private:
         std::string aoDds;
         std::string shaderModel;
         bool hasColor = false;
+        int8_t overrideColorType = -1; // -1 unset, 0 Multiply, 1 Lerp
         float colorR = 1.0f;
         float colorG = 1.0f;
         float colorB = 1.0f;

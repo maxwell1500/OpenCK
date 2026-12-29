@@ -605,7 +605,9 @@ bool ParseCompressedDds(const uint8_t *data, size_t size, CompressedDdsImage &ou
         if (arraySize == 0u || arraySize > 2048u)
             return Fail(error, "DDS DX10 array size out of range");
         out.isCubemap = (miscFlag & 0x4u) != 0;
-        out.arraySize = arraySize;
+        if (out.isCubemap && width != height)
+            return Fail(error, "DDS cubemap faces must be square");
+        out.arraySize = out.isCubemap ? std::max(arraySize, 6u) : arraySize;
         dataOffset = 148;
         switch (dxgiFormat) {
         case 71u: // BC1_UNORM
@@ -660,6 +662,17 @@ bool ParseCompressedDds(const uint8_t *data, size_t size, CompressedDdsImage &ou
     } else {
         return Fail(error, "unsupported DDS compressed fourCC");
     }
+    if (fourCC != 0x30315844u) {
+        const uint32_t caps2 = LeU32(data + 112);
+        if ((caps2 & 0x200u) != 0u) { // DDSCAPS2_CUBEMAP
+            if ((caps2 & 0xFC00u) != 0xFC00u)
+                return Fail(error, "incomplete DDS cubemap (missing faces)");
+            if (width != height)
+                return Fail(error, "DDS cubemap faces must be square");
+            out.isCubemap = true;
+            out.arraySize = 6u;
+        }
+    }
 
     const uint32_t declaredMips = LeU32(data + 28);
     const uint32_t mipCount = declaredMips == 0u ? 1u : declaredMips;
@@ -679,32 +692,43 @@ bool ParseCompressedDds(const uint8_t *data, size_t size, CompressedDdsImage &ou
     out.height = height;
     out.mipCount = mipCount;
     out.srgb = srgb;
-    out.mips.reserve(mipCount);
+    out.mips.clear();
+    for (auto &fm : out.cubeFaceMips)
+        fm.clear();
     uint64_t offset = dataOffset;
-    uint32_t mipWidth = width;
-    uint32_t mipHeight = height;
-    for (uint32_t level = 0; level < mipCount; ++level) {
-        const uint64_t blocksX = (uint64_t(mipWidth) + 3u) / 4u;
-        const uint64_t blocksY = (uint64_t(mipHeight) + 3u) / 4u;
-        const uint64_t levelBytes = blocksX * blocksY * blockBytes;
-        if (levelBytes > kMaxTextureBytes || offset > size || levelBytes > size - offset)
-            return Fail(error, "truncated DDS mip data");
-        if (format == DdsCompressedFormat::Bc7) {
-            // BC7 mode bits are unary; byte 0 == 0 is an invalid/malformed block.
-            for (size_t blockOffset = 0; blockOffset < size_t(levelBytes); blockOffset += 16u) {
-                if (data[offset + blockOffset] == 0)
-                    return Fail(error, "malformed BC7 block: invalid mode bits");
+    const uint32_t faceCount = out.isCubemap ? 6u : 1u;
+    for (uint32_t face = 0; face < faceCount; ++face) {
+        uint32_t mipWidth = width;
+        uint32_t mipHeight = height;
+        std::vector<DdsCompressedMip> faceMips;
+        faceMips.reserve(mipCount);
+        for (uint32_t level = 0; level < mipCount; ++level) {
+            const uint64_t blocksX = (uint64_t(mipWidth) + 3u) / 4u;
+            const uint64_t blocksY = (uint64_t(mipHeight) + 3u) / 4u;
+            const uint64_t levelBytes = blocksX * blocksY * blockBytes;
+            if (levelBytes > kMaxTextureBytes || offset > size || levelBytes > size - offset)
+                return Fail(error, "truncated DDS mip data");
+            if (format == DdsCompressedFormat::Bc7) {
+                // BC7 mode bits are unary; byte 0 == 0 is an invalid/malformed block.
+                for (size_t blockOffset = 0; blockOffset < size_t(levelBytes); blockOffset += 16u) {
+                    if (data[offset + blockOffset] == 0)
+                        return Fail(error, "malformed BC7 block: invalid mode bits");
+                }
             }
+            DdsCompressedMip mip;
+            mip.width = mipWidth;
+            mip.height = mipHeight;
+            mip.dataOffset = static_cast<size_t>(offset);
+            mip.dataSize = static_cast<size_t>(levelBytes);
+            faceMips.push_back(mip);
+            offset += levelBytes;
+            mipWidth = mipWidth > 1u ? mipWidth >> 1 : 1u;
+            mipHeight = mipHeight > 1u ? mipHeight >> 1 : 1u;
         }
-        DdsCompressedMip mip;
-        mip.width = mipWidth;
-        mip.height = mipHeight;
-        mip.dataOffset = static_cast<size_t>(offset);
-        mip.dataSize = static_cast<size_t>(levelBytes);
-        out.mips.push_back(mip);
-        offset += levelBytes;
-        mipWidth = mipWidth > 1u ? mipWidth >> 1 : 1u;
-        mipHeight = mipHeight > 1u ? mipHeight >> 1 : 1u;
+        if (out.isCubemap)
+            out.cubeFaceMips[face] = faceMips;
+        if (face == 0u)
+            out.mips = std::move(faceMips);
     }
     return true;
 }

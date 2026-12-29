@@ -842,6 +842,9 @@ bool MergePartModel(GameWorld &world, const CharacterAnimSet &animSet, const std
         outShape.aoTexture = shape.aoTexture;
         outShape.emissiveTexture = shape.emissiveTexture;
         outShape.opacityTexture = shape.opacityTexture;
+        outShape.envCubeTexture = shape.envCubeTexture;
+        outShape.envMaskTexture = shape.envMaskTexture;
+        outShape.envMapScale = shape.envMapScale;
         outShape.alphaBlend = shape.alphaBlend;
         outShape.alphaSrcBlend = shape.alphaSrcBlend;
         outShape.alphaDstBlend = shape.alphaDstBlend;
@@ -1304,6 +1307,9 @@ void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape 
     outShape.aoTexture = shape.aoTexture;
     outShape.emissiveTexture = shape.emissiveTexture;
     outShape.opacityTexture = shape.opacityTexture;
+    outShape.envCubeTexture = shape.envCubeTexture;
+    outShape.envMaskTexture = shape.envMaskTexture;
+    outShape.envMapScale = shape.envMapScale;
     outShape.alphaBlend = shape.alphaBlend;
     outShape.alphaSrcBlend = shape.alphaSrcBlend;
     outShape.alphaDstBlend = shape.alphaDstBlend;
@@ -1441,6 +1447,9 @@ bool AppendSkyrimAttachmentModel(CharacterModel &cm, const NifModel &part, const
         outShape.aoTexture = shape.aoTexture;
         outShape.emissiveTexture = shape.emissiveTexture;
         outShape.opacityTexture = shape.opacityTexture;
+        outShape.envCubeTexture = shape.envCubeTexture;
+        outShape.envMaskTexture = shape.envMaskTexture;
+        outShape.envMapScale = shape.envMapScale;
         outShape.alphaBlend = shape.alphaBlend;
         outShape.alphaSrcBlend = shape.alphaSrcBlend;
         outShape.alphaDstBlend = shape.alphaDstBlend;

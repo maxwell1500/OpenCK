@@ -800,7 +800,7 @@ NifModel BuildTerrainModelImpl(const EsmLandData &land, const EsmPlugin &esm,
             NifShape shape;
             shape.name = "terrain_" + std::to_string(land.gridX) + "_" + std::to_string(land.gridY) + "_" +
                          std::to_string(model.shapes.size());
-            shape.diffuseTexture = entry.first;
+            shape.diffuseTexture = entry.first.empty() ? "textures/landscape/default.dds" : entry.first;
             shape.firstIndex = static_cast<uint32_t>(model.indices.size());
             for (const auto &quad : entry.second)
                 appendQuad(quad.first, quad.second);
@@ -838,7 +838,7 @@ NifModel BuildTerrainModelImpl(const EsmLandData &land, const EsmPlugin &esm,
             NifShape shape;
             shape.name = "terrain_" + std::to_string(land.gridX) + "_" + std::to_string(land.gridY) +
                          (entry.first.empty() ? "" : "_" + std::to_string(model.shapes.size()));
-            shape.diffuseTexture = entry.first;
+            shape.diffuseTexture = entry.first.empty() ? "textures/landscape/default.dds" : entry.first;
             shape.firstIndex = static_cast<uint32_t>(model.indices.size());
             for (const auto &quad : entry.second)
                 appendQuad(quad.first, quad.second);
@@ -2718,6 +2718,7 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                         if (matInfo.opacityTexture.empty()) matInfo.opacityTexture = cdbInfo.opacityTexture;
                         if (!matInfo.hasBaseTint && cdbInfo.hasBaseTint) {
                             matInfo.hasBaseTint = true;
+                            matInfo.baseTintIsLerp = cdbInfo.baseTintIsLerp;
                             std::memcpy(matInfo.baseTint, cdbInfo.baseTint, sizeof(matInfo.baseTint));
                         }
                     }
@@ -2756,7 +2757,7 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                 }
                 if (matInfo.twoSided)
                     shape.twoSided = true;
-                if (matInfo.hasBaseTint) {
+                if (matInfo.hasBaseTint && !matInfo.baseTintIsLerp) {
                     const uint32_t vStart = shape.firstVertex;
                     const uint32_t vEnd = std::min<uint32_t>(
                         static_cast<uint32_t>(model.vertices.size()), vStart + shape.vertexCount);

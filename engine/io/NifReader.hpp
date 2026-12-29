@@ -75,6 +75,9 @@ struct NifShape {
     std::string aoTexture;        // optional PBR ambient occlusion map (Starfield _ao.dds)
     std::string emissiveTexture;  // optional PBR emissive map (Starfield _emissive.dds)
     std::string opacityTexture;   // optional opacity map (Starfield _opacity.dds)
+    std::string envCubeTexture;   // optional environment cubemap (Skyrim EyeEnvMap slot 4)
+    std::string envMaskTexture;   // optional environment mask (Skyrim EyeEnvMap slot 5)
+    float envMapScale = 0.0f;     // BSLightingShaderProperty EyeEnvMap scale
     std::string materialPath; // FO4 BSLightingShaderProperty root material (.bgsm/.bgem), recorded only
     bool hasLocalTransform = false; // Starfield BSGeometry deferred world transform (applied on .mesh load)
     Vec3 localTranslation{};

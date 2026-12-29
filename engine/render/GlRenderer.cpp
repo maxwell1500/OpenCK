@@ -332,6 +332,11 @@ uniform sampler2D uDiffuse;
 uniform int uHasDiffuse;
 uniform sampler2D uOpacityMap;
 uniform int uHasOpacityMap;
+uniform samplerCube uEnvCubeMap;
+uniform int uHasEnvCubeMap;
+uniform sampler2D uEnvMaskMap;
+uniform int uHasEnvMaskMap;
+uniform float uEnvMapScale;
 uniform int uAlphaTest;
 uniform float uAlphaCutoff;
 void main() {
@@ -378,6 +383,11 @@ uniform sampler2D uEmissiveMap;
 uniform int uHasEmissiveMap;
 uniform sampler2D uOpacityMap;
 uniform int uHasOpacityMap;
+uniform samplerCube uEnvCubeMap;
+uniform int uHasEnvCubeMap;
+uniform sampler2D uEnvMaskMap;
+uniform int uHasEnvMaskMap;
+uniform float uEnvMapScale;
 uniform int uAlphaTest;
 uniform float uAlphaCutoff;
 uniform sampler2D uShadowMap0;
@@ -597,6 +607,11 @@ void main() {
     vec3 envDiff = kD_ibl * albedoLin * skyIrradiance * ao;
     vec3 envSpec = iblRefl * F_ibl * mix(0.85, 0.10, rough) * specOcc;
     color += envDiff + envSpec;
+    if (uHasEnvCubeMap != 0 && uEnvMapScale > 0.0) {
+        vec3 rGame = vec3(R.x, -R.z, R.y);
+        float envMask = uHasEnvMaskMap != 0 ? texture(uEnvMaskMap, vUV).r : 1.0;
+        color += toLinear(texture(uEnvCubeMap, rGame).rgb) * envMask * uEnvMapScale;
+    }
 
     if (uHasEmissiveMap != 0) {
         color += toLinear(texture(uEmissiveMap, vUV).rgb) * 1.35;
@@ -1098,6 +1113,7 @@ struct GlRenderer::Impl {
     unsigned int vfxVao = 0;
     unsigned int vfxVbo = 0;
     unsigned int whiteTexture = 0;
+    unsigned int blackCubeTexture = 0;
     uint64_t lastCulledInstances = 0;
     uint64_t lastShadowCulled = 0;
     std::vector<size_t> cachedLightIndices;
@@ -1112,6 +1128,9 @@ struct GlRenderer::Impl {
     int uLitRoughnessMap = -1, uLitHasRoughnessMap = -1, uLitMetalnessMap = -1, uLitHasMetalnessMap = -1;
     int uLitAoMap = -1, uLitHasAoMap = -1, uLitEmissiveMap = -1, uLitHasEmissiveMap = -1;
     int uLitOpacityMap = -1, uLitHasOpacityMap = -1;
+    int uLitEnvCubeMap = -1, uLitHasEnvCubeMap = -1;
+    int uLitEnvMaskMap = -1, uLitHasEnvMaskMap = -1;
+    int uLitEnvMapScale = -1;
     int uLitAlphaTest = -1,
         uLitAlphaCutoff = -1;
     int uLitBones = -1, uLitSkinned = -1;
@@ -1142,6 +1161,7 @@ struct GlRenderer::Impl {
     std::unordered_map<std::string, uint64_t> textureLastUse;
     std::unordered_map<unsigned int, int> textureRefs;
     std::unordered_map<unsigned int, bool> textureIsSigned;
+    std::unordered_map<unsigned int, bool> textureIsCubemap;
     const std::unordered_map<std::string, uint32_t> *archiveBa2Index = nullptr;
     const std::unordered_map<std::string, uint32_t> *archiveBsaIndex = nullptr;
     const std::unordered_set<std::string> *archiveLooseTopDirs = nullptr;
@@ -1356,6 +1376,7 @@ struct GlRenderer::Impl {
         textureCache.erase(it);
         textureLastUse.erase(key);
         textureIsSigned.erase(tex);
+        textureIsCubemap.erase(tex);
         ++evictedTextureCount;
     }
 
@@ -1488,52 +1509,102 @@ struct GlRenderer::Impl {
             error = "glGenTextures failed";
             return 0;
         }
-        glBindTexture(GL_TEXTURE_2D, tex);
+#ifndef GL_TEXTURE_CUBE_MAP
+#define GL_TEXTURE_CUBE_MAP 0x8513
+#endif
+#ifndef GL_TEXTURE_CUBE_MAP_POSITIVE_X
+#define GL_TEXTURE_CUBE_MAP_POSITIVE_X 0x8515
+#endif
+#ifndef GL_TEXTURE_WRAP_R
+#define GL_TEXTURE_WRAP_R 0x8072
+#endif
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
+        const GLenum bindTarget = compressed.isCubemap ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+        glBindTexture(bindTarget, tex);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         while (glGetError() != GL_NO_ERROR) {
         }
         uint64_t uploadedBytes = 0;
-        for (uint32_t level = 0; startMip + level < compressed.mips.size(); ++level) {
-            const DdsCompressedMip &mip = compressed.mips[startMip + level];
-            if (mip.dataOffset > bytes.size() || mip.dataSize > bytes.size() - mip.dataOffset) {
-                error = "truncated compressed DDS mip data";
-                glBindTexture(GL_TEXTURE_2D, 0);
-                glDeleteTextures(1, &tex);
-                return 0;
+        if (compressed.isCubemap) {
+            for (uint32_t face = 0; face < 6u; ++face) {
+                const auto &fm = compressed.cubeFaceMips[face];
+                if (startMip >= fm.size()) {
+                    error = "compressed DDS cubemap missing mip chain";
+                    glBindTexture(bindTarget, 0);
+                    glDeleteTextures(1, &tex);
+                    return 0;
+                }
+                for (uint32_t level = 0; startMip + level < fm.size(); ++level) {
+                    const DdsCompressedMip &mip = fm[startMip + level];
+                    if (mip.dataOffset > bytes.size() || mip.dataSize > bytes.size() - mip.dataOffset) {
+                        error = "truncated compressed DDS cubemap mip data";
+                        glBindTexture(bindTarget, 0);
+                        glDeleteTextures(1, &tex);
+                        return 0;
+                    }
+                    gl.glCompressedTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, static_cast<GLint>(level),
+                                              internalFormat, static_cast<GLsizei>(mip.width),
+                                              static_cast<GLsizei>(mip.height), 0,
+                                              static_cast<GLsizei>(mip.dataSize), bytes.data() + mip.dataOffset);
+                    const GLenum glError = glGetError();
+                    if (glError != GL_NO_ERROR) {
+                        error = "glCompressedTexImage2D (cubemap) failed (GL error " + std::to_string(glError) + ")";
+                        glBindTexture(bindTarget, 0);
+                        glDeleteTextures(1, &tex);
+                        return 0;
+                    }
+                    uploadedBytes += mip.dataSize;
+                }
             }
-            gl.glCompressedTexImage2D(GL_TEXTURE_2D, static_cast<GLint>(level), internalFormat,
-                                      static_cast<GLsizei>(mip.width), static_cast<GLsizei>(mip.height), 0,
-                                      static_cast<GLsizei>(mip.dataSize), bytes.data() + mip.dataOffset);
-            const GLenum glError = glGetError();
-            if (glError != GL_NO_ERROR) {
-                error = "glCompressedTexImage2D failed (GL error " + std::to_string(glError) + ")";
-                glBindTexture(GL_TEXTURE_2D, 0);
-                glDeleteTextures(1, &tex);
-                return 0;
+        } else {
+            for (uint32_t level = 0; startMip + level < compressed.mips.size(); ++level) {
+                const DdsCompressedMip &mip = compressed.mips[startMip + level];
+                if (mip.dataOffset > bytes.size() || mip.dataSize > bytes.size() - mip.dataOffset) {
+                    error = "truncated compressed DDS mip data";
+                    glBindTexture(bindTarget, 0);
+                    glDeleteTextures(1, &tex);
+                    return 0;
+                }
+                gl.glCompressedTexImage2D(GL_TEXTURE_2D, static_cast<GLint>(level), internalFormat,
+                                          static_cast<GLsizei>(mip.width), static_cast<GLsizei>(mip.height), 0,
+                                          static_cast<GLsizei>(mip.dataSize), bytes.data() + mip.dataOffset);
+                const GLenum glError = glGetError();
+                if (glError != GL_NO_ERROR) {
+                    error = "glCompressedTexImage2D failed (GL error " + std::to_string(glError) + ")";
+                    glBindTexture(bindTarget, 0);
+                    glDeleteTextures(1, &tex);
+                    return 0;
+                }
+                uploadedBytes += mip.dataSize;
             }
-            uploadedBytes += mip.dataSize;
         }
         const uint32_t uploadedLevels = static_cast<uint32_t>(compressed.mips.size() - startMip);
-        // DDS files may declare a partial mip chain (e.g. Skyrim character textures stop at 2x2).
-        // Without MAX_LEVEL matching the uploaded chain the texture is mipmap-incomplete and samples black.
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(uploadedLevels - 1u));
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+        glTexParameteri(bindTarget, GL_TEXTURE_BASE_LEVEL, 0);
+        glTexParameteri(bindTarget, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(uploadedLevels - 1u));
+        glTexParameteri(bindTarget, GL_TEXTURE_MIN_FILTER,
                         uploadedLevels > 1u ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-        if (compressed.format == DdsCompressedFormat::Bc4 ||
-            compressed.format == DdsCompressedFormat::Bc4Snorm) {
-            // Match the RGBA fallback (r,r,r,255) for single-channel BC4 diffuse textures.
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_RED);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+        glTexParameteri(bindTarget, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        if (compressed.isCubemap) {
+            glTexParameteri(bindTarget, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(bindTarget, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexParameteri(bindTarget, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+        } else {
+            glTexParameteri(bindTarget, GL_TEXTURE_WRAP_S, GL_REPEAT);
+            glTexParameteri(bindTarget, GL_TEXTURE_WRAP_T, GL_REPEAT);
+            if (compressed.format == DdsCompressedFormat::Bc4 ||
+                compressed.format == DdsCompressedFormat::Bc4Snorm) {
+                glTexParameteri(bindTarget, GL_TEXTURE_SWIZZLE_R, GL_RED);
+                glTexParameteri(bindTarget, GL_TEXTURE_SWIZZLE_G, GL_RED);
+                glTexParameteri(bindTarget, GL_TEXTURE_SWIZZLE_B, GL_RED);
+                glTexParameteri(bindTarget, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+            }
         }
         textureIsSigned[tex] = (compressed.format == DdsCompressedFormat::Bc4Snorm ||
                                 compressed.format == DdsCompressedFormat::Bc5Snorm);
-        glBindTexture(GL_TEXTURE_2D, 0);
+        textureIsCubemap[tex] = compressed.isCubemap;
+        glBindTexture(bindTarget, 0);
         outBytes = uploadedBytes;
         return tex;
     }
@@ -2010,6 +2081,11 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitHasEmissiveMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasEmissiveMap");
     mImpl->uLitOpacityMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uOpacityMap");
     mImpl->uLitHasOpacityMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasOpacityMap");
+    mImpl->uLitEnvCubeMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uEnvCubeMap");
+    mImpl->uLitHasEnvCubeMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasEnvCubeMap");
+    mImpl->uLitEnvMaskMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uEnvMaskMap");
+    mImpl->uLitHasEnvMaskMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasEnvMaskMap");
+    mImpl->uLitEnvMapScale = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uEnvMapScale");
     mImpl->uLitAlphaTest = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaTest");
     mImpl->uLitAlphaCutoff = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaCutoff");
     mImpl->uLitBones = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBonePalette[0]");
@@ -2094,6 +2170,33 @@ bool GlRenderer::Initialize(std::string &error)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glBindTexture(GL_TEXTURE_2D, 0);
+#ifndef GL_TEXTURE_CUBE_MAP
+#define GL_TEXTURE_CUBE_MAP 0x8513
+#endif
+#ifndef GL_TEXTURE_CUBE_MAP_POSITIVE_X
+#define GL_TEXTURE_CUBE_MAP_POSITIVE_X 0x8515
+#endif
+#ifndef GL_TEXTURE_CUBE_MAP_SEAMLESS
+#define GL_TEXTURE_CUBE_MAP_SEAMLESS 0x884F
+#endif
+#ifndef GL_TEXTURE_WRAP_R
+#define GL_TEXTURE_WRAP_R 0x8072
+#endif
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
+    glGenTextures(1, &mImpl->blackCubeTexture);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, mImpl->blackCubeTexture);
+    const unsigned char black[4] = {0, 0, 0, 255};
+    for (int face = 0; face < 6; ++face)
+        glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, black);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+    glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
 
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
@@ -2115,11 +2218,17 @@ void GlRenderer::Shutdown()
     mImpl->textureBytes.clear();
     mImpl->textureLastUse.clear();
     mImpl->textureRefs.clear();
+    mImpl->textureIsSigned.clear();
+    mImpl->textureIsCubemap.clear();
     mImpl->textureBytesTotal = 0;
     mImpl->textureClock = 0;
     if (mImpl->whiteTexture != 0) {
         glDeleteTextures(1, &mImpl->whiteTexture);
         mImpl->whiteTexture = 0;
+    }
+    if (mImpl->blackCubeTexture != 0) {
+        glDeleteTextures(1, &mImpl->blackCubeTexture);
+        mImpl->blackCubeTexture = 0;
     }
     if (mImpl->skyVao != 0) {
         mImpl->gl.glDeleteVertexArrays(1, &mImpl->skyVao);
@@ -2244,6 +2353,14 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
                     normalPath = stem + "_n.dds";
             }
         }
+        // Skip Skyrim model-space normal maps (*_msn.dds): shader expects tangent-space normals.
+        if (!normalPath.empty()) {
+            std::string ln = normalPath;
+            for (char &ch : ln)
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (ln.size() >= 8 && ln.substr(ln.size() - 8) == "_msn.dds")
+                normalPath.clear();
+        }
         range.normalTexture = normalPath.empty()
                                   ? 0u
                                   : mImpl->ResolveTexture(normalPath, dataDir, bsaArchives, ba2Archives, !normalIsGuessed);
@@ -2277,6 +2394,22 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
                                    : mImpl->ResolveTexture(shape.opacityTexture, dataDir, bsaArchives, ba2Archives);
         if (range.opacityTexture != 0)
             ++mImpl->textureRefs[range.opacityTexture];
+        range.envCubeTexture = shape.envCubeTexture.empty()
+                                   ? 0u
+                                   : mImpl->ResolveTexture(shape.envCubeTexture, dataDir, bsaArchives, ba2Archives);
+        if (range.envCubeTexture != 0) {
+            const auto cit = mImpl->textureIsCubemap.find(range.envCubeTexture);
+            if (cit == mImpl->textureIsCubemap.end() || !cit->second)
+                range.envCubeTexture = 0u;
+            else
+                ++mImpl->textureRefs[range.envCubeTexture];
+        }
+        range.envMaskTexture = shape.envMaskTexture.empty()
+                                   ? 0u
+                                   : mImpl->ResolveTexture(shape.envMaskTexture, dataDir, bsaArchives, ba2Archives);
+        if (range.envMaskTexture != 0)
+            ++mImpl->textureRefs[range.envMaskTexture];
+        range.envMapScale = shape.envMapScale;
         range.alphaTest = shape.name.rfind("terrain_", 0) == 0 ? false : shape.alphaTest;
         range.alphaCutoff = shape.alphaThreshold;
         range.alphaBlend = shape.alphaBlend;
@@ -2415,6 +2548,14 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
                     normalPath = stem + "_n.dds";
             }
         }
+        // Skip Skyrim model-space normal maps (*_msn.dds): shader expects tangent-space normals.
+        if (!normalPath.empty()) {
+            std::string ln = normalPath;
+            for (char &ch : ln)
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (ln.size() >= 8 && ln.substr(ln.size() - 8) == "_msn.dds")
+                normalPath.clear();
+        }
         range.normalTexture = normalPath.empty()
                                   ? 0u
                                   : mImpl->ResolveTexture(normalPath, dataDir, bsaArchives, ba2Archives, !normalIsGuessed);
@@ -2448,6 +2589,22 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
                                    : mImpl->ResolveTexture(srcRange.opacityTexture, dataDir, bsaArchives, ba2Archives);
         if (range.opacityTexture != 0)
             ++mImpl->textureRefs[range.opacityTexture];
+        range.envCubeTexture = srcRange.envCubeTexture.empty()
+                                   ? 0u
+                                   : mImpl->ResolveTexture(srcRange.envCubeTexture, dataDir, bsaArchives, ba2Archives);
+        if (range.envCubeTexture != 0) {
+            const auto cit = mImpl->textureIsCubemap.find(range.envCubeTexture);
+            if (cit == mImpl->textureIsCubemap.end() || !cit->second)
+                range.envCubeTexture = 0u;
+            else
+                ++mImpl->textureRefs[range.envCubeTexture];
+        }
+        range.envMaskTexture = srcRange.envMaskTexture.empty()
+                                   ? 0u
+                                   : mImpl->ResolveTexture(srcRange.envMaskTexture, dataDir, bsaArchives, ba2Archives);
+        if (range.envMaskTexture != 0)
+            ++mImpl->textureRefs[range.envMaskTexture];
+        range.envMapScale = srcRange.envMapScale;
         range.alphaTest = srcRange.alphaTest;
         range.alphaCutoff = srcRange.alphaCutoff;
         range.alphaBlend = srcRange.alphaBlend;
@@ -2499,7 +2656,7 @@ void GlRenderer::DestroyMesh(RenderMesh &mesh)
         for (const RenderMesh::Range &range : mesh.ranges) {
             for (unsigned int tex : {range.texture, range.normalTexture, range.roughnessTexture,
                                      range.metalnessTexture, range.aoTexture, range.emissiveTexture,
-                                     range.opacityTexture}) {
+                                     range.opacityTexture, range.envCubeTexture, range.envMaskTexture}) {
                 if (tex == 0)
                     continue;
                 const auto it = mImpl->textureRefs.find(tex);
@@ -3013,6 +3170,8 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     mImpl->gl.glUniform1i(mImpl->uLitAoMap, 6);
     mImpl->gl.glUniform1i(mImpl->uLitEmissiveMap, 7);
     mImpl->gl.glUniform1i(mImpl->uLitOpacityMap, 8);
+    mImpl->gl.glUniform1i(mImpl->uLitEnvCubeMap, 9);
+    mImpl->gl.glUniform1i(mImpl->uLitEnvMaskMap, 10);
     mImpl->gl.glUniform1i(mImpl->uLitAlphaTest, 1);
     mImpl->gl.glUniform1f(mImpl->uLitAlphaCutoff, 0.33f);
     mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
@@ -3135,11 +3294,12 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     std::vector<PendingBlendDraw> pendingBlends;
     pendingBlends.reserve(64);
 
-    GLuint boundTex[9] = {0, mImpl->shadowDepthTex[0], 0, mImpl->shadowDepthTex[1], 0, 0, 0, 0, 0};
+    GLuint boundTex[11] = {0, mImpl->shadowDepthTex[0], 0, mImpl->shadowDepthTex[1], 0, 0, 0, 0, 0, 0, 0};
     int lastAlphaTest = 1;
     float lastAlphaCutoff = 0.33f;
-    int lastHas[9] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};
+    int lastHas[11] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     int lastNormalSigned = -1;
+    float lastEnvMapScale = -1.0f;
     GLuint boundVao = 0;
 
     auto bindSlot = [&](int unit, unsigned int tex, int hasLoc, int hasVal) {
@@ -3177,6 +3337,22 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         bindSlot(6, range.aoTexture, mImpl->uLitHasAoMap, range.aoTexture != 0 ? 1 : 0);
         bindSlot(7, range.emissiveTexture, mImpl->uLitHasEmissiveMap, range.emissiveTexture != 0 ? 1 : 0);
         bindSlot(8, range.opacityTexture, mImpl->uLitHasOpacityMap, range.opacityTexture != 0 ? 1 : 0);
+        const GLuint cubeTarget = range.envCubeTexture != 0 ? range.envCubeTexture : mImpl->blackCubeTexture;
+        if (boundTex[9] != cubeTarget) {
+            mImpl->gl.glActiveTexture(GL_TEXTURE0 + 9);
+            glBindTexture(GL_TEXTURE_CUBE_MAP, cubeTarget);
+            boundTex[9] = cubeTarget;
+        }
+        const int wantEnvCube = range.envCubeTexture != 0 ? 1 : 0;
+        if (lastHas[9] != wantEnvCube) {
+            mImpl->gl.glUniform1i(mImpl->uLitHasEnvCubeMap, wantEnvCube);
+            lastHas[9] = wantEnvCube;
+        }
+        bindSlot(10, range.envMaskTexture, mImpl->uLitHasEnvMaskMap, range.envMaskTexture != 0 ? 1 : 0);
+        if (lastEnvMapScale != range.envMapScale) {
+            mImpl->gl.glUniform1f(mImpl->uLitEnvMapScale, range.envMapScale);
+            lastEnvMapScale = range.envMapScale;
+        }
         glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
                        reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
     };

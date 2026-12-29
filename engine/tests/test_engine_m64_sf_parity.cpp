@@ -1080,7 +1080,7 @@ void TestM91AndM92Parity()
 
         // BC6H_UF16 (95) & BC6H_SF16 (96) + cubemap/array DX10 flags.
         {
-            std::vector<uint8_t> bc6(148u + 16u, 0u);
+            std::vector<uint8_t> bc6(148u + 6u * 16u, 0u);
             std::memcpy(bc6.data(), "DDS ", 4);
             auto put = [&](size_t off, uint32_t v) { std::memcpy(bc6.data() + off, &v, 4); };
             put(4u, 124u);
@@ -2114,6 +2114,8 @@ void TestGeometryErrorFixes()
         PushF32(shader, 0.0f); PushF32(shader, 0.0f);
         PushF32(shader, 1.0f); PushF32(shader, 1.0f);
         PushI32(shader, 3); // textureSetRef -> BSShaderTextureSet
+        for (int i = 0; i < 56; ++i) PushU8(shader, 0u);
+        PushF32(shader, 1.3f); // envMapScale
 
         std::vector<uint8_t> alpha;
         PushI32(alpha, -1); PushU32(alpha, 0u); PushI32(alpha, -1);
@@ -2121,11 +2123,14 @@ void TestGeometryErrorFixes()
         PushU16(alpha, 0x000du); PushU8(alpha, 0u);
 
         std::vector<uint8_t> texSet;
-        PushU32(texSet, 2u);
-        const char *d0 = "textures/test/d.dds";
-        const char *n1 = "textures/test/d_msn.dds";
-        PushU32(texSet, static_cast<uint32_t>(std::strlen(d0))); PushRaw(texSet, d0, std::strlen(d0));
-        PushU32(texSet, static_cast<uint32_t>(std::strlen(n1))); PushRaw(texSet, n1, std::strlen(n1));
+        PushU32(texSet, 6u);
+        const char *texSlots[6] = {"textures/test/d.dds", "textures/test/d_msn.dds", "", "",
+                                   "textures/cubemaps/EyeCubeMap.dds", "textures/eyes/EyeEnvironmentMask_M.dds"};
+        for (const char *s : texSlots) {
+            const uint32_t sl = static_cast<uint32_t>(std::strlen(s));
+            PushU32(texSet, sl);
+            if (sl > 0) PushRaw(texSet, s, sl);
+        }
 
         const auto nif = build20207(100u, {"BSTriShape", "BSLightingShaderProperty", "NiAlphaProperty", "BSShaderTextureSet"},
                                     {0u, 1u, 2u, 3u}, {shape, shader, alpha, texSet}, {0u});
@@ -2135,8 +2140,11 @@ void TestGeometryErrorFixes()
               "SSE BSTriShape with shader flags and NiAlphaProperty parses");
         Check(m.shapes.size() == 1u && m.shapes[0].alphaBlend && m.shapes[0].twoSided &&
                   m.shapes[0].alphaSrcBlend == 6u && m.shapes[0].alphaDstBlend == 0u &&
-                  m.shapes[0].normalTexture == "textures/test/d_msn.dds",
-              "SSE BSTriShape sets alphaBlend, src/dst blend factors, twoSided, and slot-1 normal");
+                  m.shapes[0].normalTexture == "textures/test/d_msn.dds" &&
+                  m.shapes[0].envCubeTexture == "textures/cubemaps/EyeCubeMap.dds" &&
+                  m.shapes[0].envMaskTexture == "textures/eyes/EyeEnvironmentMask_M.dds" &&
+                  std::fabs(m.shapes[0].envMapScale - 1.3f) < 1e-4f,
+              "SSE BSTriShape sets alphaBlend, src/dst blend, twoSided, slot-1 normal, and EyeEnvMap slots 4/5 + scale");
         Check(m.vertices.size() == 3u && m.vertices[0].r == 1.0f && m.vertices[0].g == 1.0f && m.vertices[0].b == 1.0f,
               "SSE BSTriShape resets black vertex colors when SLSF2_Vertex_Colors is unset");
     }
@@ -2464,6 +2472,39 @@ void TestBatch3BinaryParsers()
     std::printf("Batch 3 binary parsers: ok\n");
 }
 
+void TestBatch4CubemapEyeEnvAndLerp()
+{
+    // 1. Legacy FourCC DXT1 cubemap (caps2=0xfe00, 6 faces, 4x4 single mip = 8B/face)
+    {
+        std::vector<uint8_t> dds(128u + 6u * 8u, 0u);
+        std::memcpy(dds.data(), "DDS ", 4);
+        auto put = [&](size_t off, uint32_t v) { std::memcpy(dds.data() + off, &v, 4); };
+        put(4u, 124u);
+        put(8u, 0x1007u);
+        put(12u, 4u); // height
+        put(16u, 4u); // width
+        put(28u, 1u); // mipCount
+        put(76u, 32u);
+        put(80u, 0x4u);
+        std::memcpy(dds.data() + 84u, "DXT1", 4);
+        put(108u, 0x1008u);
+        put(112u, 0xfe00u); // DDSCAPS2_CUBEMAP | all 6 faces
+        openck::CompressedDdsImage img;
+        std::string err;
+        Check(openck::ParseCompressedDds(dds.data(), dds.size(), img, err) && img.isCubemap &&
+                  img.arraySize == 6u && img.cubeFaceMips[5].size() == 1u &&
+                  img.cubeFaceMips[5][0].dataOffset == 128u + 5u * 8u,
+              "Legacy DXT1 cubemap DDS parses all 6 face mip chains");
+
+        // Incomplete cubemap (missing -Z face) rejected
+        put(112u, 0x7e00u);
+        Check(!openck::ParseCompressedDds(dds.data(), dds.size(), img, err),
+              "Incomplete legacy DDS cubemap is rejected");
+    }
+
+    std::printf("Batch 4 cubemap/EyeEnvMap: ok\n");
+}
+
 int main()
 {
     TestStarfieldCdb();
@@ -2484,6 +2525,7 @@ int main()
     TestWorldspacePersistentCellFiltering();
     TestGeometryErrorFixes();
     TestBatch3BinaryParsers();
+    TestBatch4CubemapEyeEnvAndLerp();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

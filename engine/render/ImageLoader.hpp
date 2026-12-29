@@ -1,6 +1,7 @@
 // OpenCK v3.0: minimal zero-Qt diffuse texture decoder (uncompressed TGA and 32-bit DDS).
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -32,6 +33,7 @@ struct CompressedDdsImage {
     bool isCubemap = false;
     bool srgb = false;
     std::vector<DdsCompressedMip> mips;
+    std::array<std::vector<DdsCompressedMip>, 6> cubeFaceMips; // populated when isCubemap is true
 };
 
 bool DecodeTga(const uint8_t *data, size_t size, RgbaImage &out, std::string &error);

@@ -750,6 +750,7 @@ enum class CdbClassKind : uint8_t {
     MRTextureFile,
     TextureFile,
     Color,
+    OverrideColorType,
     Scale,
     AlphaSettings,
     EffectSettings,
@@ -777,6 +778,7 @@ CdbClassKind ClassifyCdbClass(const std::string &name)
     if (name == "BSMaterial::MRTextureFile") return CdbClassKind::MRTextureFile;
     if (name == "BSMaterial::TextureFile") return CdbClassKind::TextureFile;
     if (name == "BSMaterial::Color") return CdbClassKind::Color;
+    if (name == "BSMaterial::MaterialOverrideColorTypeComponent") return CdbClassKind::OverrideColorType;
     if (name == "BSMaterial::Scale") return CdbClassKind::Scale;
     if (name == "BSMaterial::AlphaSettingsComponent") return CdbClassKind::AlphaSettings;
     if (name == "BSMaterial::EffectSettingsComponent") return CdbClassKind::EffectSettings;
@@ -1181,6 +1183,18 @@ bool StarfieldCdb::Load(const uint8_t *data, size_t size, std::string *error)
                                 return true;
                             }
                             break;
+                        case CdbClassKind::OverrideColorType:
+                            if (fidx == 0u && ft == 0xffffff02u) {
+                                std::string mode;
+                                if (!CdbReadString(cur, end, mode)) return false;
+                                const std::string low = LowerAscii(mode);
+                                if (low == "lerp")
+                                    slot.overrideColorType = 1;
+                                else if (low == "multiply")
+                                    slot.overrideColorType = 0;
+                                return true;
+                            }
+                            break;
                         case CdbClassKind::AlphaSettings:
                             if (fidx == 0u && ft == 0xffffff10u) {
                                 if (cur + 1 > end) return false;
@@ -1367,8 +1381,12 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
         });
         if (matId != 0) {
             uint32_t texSetId = 0;
+            int8_t overrideColorType = -1;
+            const bool hadTintBefore = out.hasBaseTint;
             walkChain(matId, [&](const OidNode &n) {
                 if (texSetId == 0 && n.textureSetId != 0) texSetId = n.textureSetId;
+                if (overrideColorType < 0 && n.overrideColorType >= 0)
+                    overrideColorType = n.overrideColorType;
                 if (!out.hasBaseTint && n.hasColor) {
                     out.hasBaseTint = true;
                     out.baseTint[0] = n.colorR;
@@ -1376,6 +1394,8 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
                     out.baseTint[2] = n.colorB;
                 }
             });
+            if (!hadTintBefore && out.hasBaseTint && overrideColorType == 1)
+                out.baseTintIsLerp = true;
             if (texSetId != 0) {
                 walkChain(texSetId, [&](const OidNode &n) {
                     if (out.diffuseTexture.empty() && !n.colorDds.empty()) out.diffuseTexture = n.colorDds;

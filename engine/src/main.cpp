@@ -619,6 +619,9 @@ namespace {
                 range.aoTexture = shape.aoTexture;
                 range.emissiveTexture = shape.emissiveTexture;
                 range.opacityTexture = shape.opacityTexture;
+                range.envCubeTexture = shape.envCubeTexture;
+                range.envMaskTexture = shape.envMaskTexture;
+                range.envMapScale = shape.envMapScale;
                 range.alphaBlend = shape.alphaBlend;
                 range.alphaSrcBlend = shape.alphaSrcBlend;
                 range.alphaDstBlend = shape.alphaDstBlend;
@@ -683,6 +686,8 @@ namespace {
                         queueShapeTex(sh.aoTexture);
                         queueShapeTex(sh.emissiveTexture);
                         queueShapeTex(sh.opacityTexture);
+                        queueShapeTex(sh.envCubeTexture);
+                        queueShapeTex(sh.envMaskTexture);
                     }
                 }
                 for (size_t i = 0; i < world.lodTerrainTiles.size(); ++i) {
@@ -704,6 +709,8 @@ namespace {
                         queueShapeTex(sh.aoTexture);
                         queueShapeTex(sh.emissiveTexture);
                         queueShapeTex(sh.opacityTexture);
+                        queueShapeTex(sh.envCubeTexture);
+                        queueShapeTex(sh.envMaskTexture);
                     }
                 }
                 renderer.PrefetchTextures(prefetchPaths, world.manifest.dataDirPath,
