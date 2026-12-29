@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -48,7 +50,8 @@ public:
 
     bool LoadFile(const std::string &path, std::string *error = nullptr);
     bool LoadMemory(const uint8_t *data, size_t size, std::string *error = nullptr);
-    bool Extract(const std::string &relativePath, std::vector<uint8_t> &out, std::string *error = nullptr) const;
+    bool Extract(const std::string &relativePath, std::vector<uint8_t> &out, std::string *error = nullptr,
+                 uint32_t maxTextureDim = 0) const;
     bool Contains(const std::string &relativePath) const;
     void Clear();
 
@@ -67,6 +70,7 @@ private:
     std::vector<uint8_t> mData;
     std::string mPath;
     mutable std::ifstream mFile;
+    mutable std::unique_ptr<std::mutex> mFileMutex;
     uint64_t mFileSize = 0;
     bool mFileBacked = false;
     std::vector<Entry> mEntries;

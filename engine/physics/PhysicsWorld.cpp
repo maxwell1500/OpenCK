@@ -23,6 +23,7 @@
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Collision/Shape/ScaledShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Constraints/Constraint.h>
 #include <Jolt/Physics/Constraints/FixedConstraint.h>
@@ -142,6 +143,7 @@ struct PhysicsWorld::Impl {
     JPH::PhysicsSystem system;
     std::vector<JPH::Ref<JPH::Constraint>> constraints;
     std::vector<std::unique_ptr<CharacterEntry>> characters;
+    std::vector<JPH::RefConst<JPH::Shape>> sharedMeshShapes;
     std::unordered_map<uint32_t, JPH::ObjectLayer> disabledLayers;
     double accumulator = 0.0;
     std::string lastError;
@@ -156,15 +158,10 @@ struct PhysicsWorld::Impl {
 
 namespace {
 
-BodyId AddShape(PhysicsWorld::Impl &impl, const JPH::ShapeSettings &shapeSettings, const BodySettings &settings,
-                bool staticOnly) {
+BodyId AddCreatedShape(PhysicsWorld::Impl &impl, const JPH::RefConst<JPH::Shape> &shape, const BodySettings &settings,
+                      bool staticOnly) {
     if (settings.dynamic && staticOnly) {
         impl.lastError = "this shape only supports static bodies";
-        return {};
-    }
-    JPH::ShapeSettings::ShapeResult shape = shapeSettings.Create();
-    if (shape.HasError()) {
-        impl.lastError = shape.GetError();
         return {};
     }
     const bool dynamic = settings.dynamic;
@@ -176,7 +173,7 @@ BodyId AddShape(PhysicsWorld::Impl &impl, const JPH::ShapeSettings &shapeSetting
         }
         objectLayer = static_cast<JPH::ObjectLayer>(settings.objectLayer);
     }
-    JPH::BodyCreationSettings body(shape.Get(), ToJoltR(settings.position), ToJolt(settings.rotation),
+    JPH::BodyCreationSettings body(shape, ToJoltR(settings.position), ToJolt(settings.rotation),
                                    dynamic ? JPH::EMotionType::Dynamic : JPH::EMotionType::Static, objectLayer);
     body.mFriction = settings.friction;
     body.mRestitution = settings.restitution;
@@ -194,6 +191,20 @@ BodyId AddShape(PhysicsWorld::Impl &impl, const JPH::ShapeSettings &shapeSetting
         return {};
     }
     return {id.GetIndexAndSequenceNumber()};
+}
+
+BodyId AddShape(PhysicsWorld::Impl &impl, const JPH::ShapeSettings &shapeSettings, const BodySettings &settings,
+                bool staticOnly) {
+    if (settings.dynamic && staticOnly) {
+        impl.lastError = "this shape only supports static bodies";
+        return {};
+    }
+    JPH::ShapeSettings::ShapeResult shape = shapeSettings.Create();
+    if (shape.HasError()) {
+        impl.lastError = shape.GetError();
+        return {};
+    }
+    return AddCreatedShape(impl, shape.Get(), settings, staticOnly);
 }
 
 bool IsAdded(const PhysicsWorld::Impl &impl, BodyId body) {
@@ -410,6 +421,66 @@ BodyId PhysicsWorld::AddTriangleMesh(const std::vector<Vec3> &vertices, const st
     // shortcut: mesh shapes are static-only (Jolt MustBeStatic); add decomposed dynamic proxies if destructible
     // meshes are needed.
     return AddShape(*mImpl, JPH::MeshShapeSettings(joltVertices, joltTriangles), settings, true);
+}
+
+PhysicsWorld::MeshShapeId PhysicsWorld::CreateTriangleMeshShape(const std::vector<Vec3> &vertices,
+                                                                const std::vector<uint32_t> &indices) {
+    if (vertices.empty() || indices.empty() || indices.size() % 3 != 0) {
+        mImpl->lastError = "triangle mesh needs vertices and a non-empty multiple of 3 indices";
+        return {};
+    }
+    JPH::VertexList joltVertices;
+    joltVertices.reserve(vertices.size());
+    for (const Vec3 &vertex : vertices)
+        joltVertices.push_back(JPH::Float3(vertex.x, vertex.y, vertex.z));
+    JPH::IndexedTriangleList joltTriangles;
+    joltTriangles.reserve(indices.size() / 3);
+    for (size_t i = 0; i < indices.size(); i += 3) {
+        if (indices[i] >= vertices.size() || indices[i + 1] >= vertices.size() ||
+            indices[i + 2] >= vertices.size()) {
+            mImpl->lastError = "triangle mesh index out of range";
+            return {};
+        }
+        joltTriangles.push_back(JPH::IndexedTriangle(indices[i], indices[i + 1], indices[i + 2], 0));
+    }
+    JPH::ShapeSettings::ShapeResult result = JPH::MeshShapeSettings(joltVertices, joltTriangles).Create();
+    if (result.HasError()) {
+        mImpl->lastError = result.GetError();
+        return {};
+    }
+    const uint32_t id = static_cast<uint32_t>(mImpl->sharedMeshShapes.size());
+    mImpl->sharedMeshShapes.push_back(result.Get());
+    return MeshShapeId{id};
+}
+
+BodyId PhysicsWorld::AddSharedTriangleMesh(MeshShapeId shape, float scale, const BodySettings &settings) {
+    if (settings.dynamic) {
+        mImpl->lastError = "this shape only supports static bodies";
+        return {};
+    }
+    if (!shape.IsValid() || shape.value >= mImpl->sharedMeshShapes.size()) {
+        mImpl->lastError = "invalid shared mesh shape id";
+        return {};
+    }
+    if (!std::isfinite(scale) || scale <= 0.0f) {
+        mImpl->lastError = "shared mesh scale must be finite and positive";
+        return {};
+    }
+    const JPH::RefConst<JPH::Shape> &baseShape = mImpl->sharedMeshShapes[shape.value];
+    if (std::fabs(scale - 1.0f) < 1.0e-4f)
+        return AddCreatedShape(*mImpl, baseShape, settings, true);
+    JPH::ShapeSettings::ShapeResult scaled =
+        JPH::ScaledShapeSettings(baseShape, JPH::Vec3::sReplicate(scale)).Create();
+    if (scaled.HasError()) {
+        mImpl->lastError = scaled.GetError();
+        return {};
+    }
+    return AddCreatedShape(*mImpl, scaled.Get(), settings, true);
+}
+
+void PhysicsWorld::OptimizeBroadPhase() {
+    if (mImpl != nullptr)
+        mImpl->system.OptimizeBroadPhase();
 }
 
 BodyId PhysicsWorld::AddHeightField(const std::vector<float> &samples, uint32_t sampleCount, Vec3 offset, Vec3 scale,

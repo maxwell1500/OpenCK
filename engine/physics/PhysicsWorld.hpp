@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -106,12 +107,19 @@ public:
     PhysicsWorld &operator=(const PhysicsWorld &) = delete;
 
     // Rigid bodies. Triangle mesh and height field bodies are static-only (Jolt MustBeStatic).
+    struct MeshShapeId {
+        uint32_t value = std::numeric_limits<uint32_t>::max();
+        bool IsValid() const { return value != std::numeric_limits<uint32_t>::max(); }
+    };
     BodyId AddBox(Vec3 halfExtents, const BodySettings &settings = {});
     BodyId AddSphere(float radius, const BodySettings &settings = {});
     BodyId AddCapsule(float halfHeight, float radius, const BodySettings &settings = {});
     BodyId AddConvexHull(const std::vector<Vec3> &points, const BodySettings &settings = {});
     BodyId AddTriangleMesh(const std::vector<Vec3> &vertices, const std::vector<uint32_t> &indices,
                            const BodySettings &settings = {});
+    MeshShapeId CreateTriangleMeshShape(const std::vector<Vec3> &vertices, const std::vector<uint32_t> &indices);
+    BodyId AddSharedTriangleMesh(MeshShapeId shape, float scale, const BodySettings &settings = {});
+    void OptimizeBroadPhase();
     BodyId AddHeightField(const std::vector<float> &samples, uint32_t sampleCount, Vec3 offset, Vec3 scale,
                           const BodySettings &settings = {});
 

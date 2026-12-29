@@ -85,24 +85,48 @@ bool LoadBytesFromWorld(const GameWorld &world, const std::string &modelRel, std
     out.clear();
     const std::string rel = NormalizeRel(modelRel);
     const std::string dataDir = world.manifest.dataDirPath;
-    for (const std::string &candidate : {dataDir + "/" + rel, dataDir + "/meshes/" + rel}) {
-        if (ReadFileBytes(candidate, out))
+    auto looseMayExist = [&](const std::string &r) {
+        if (!world.looseDirScanned)
             return true;
-    }
+        const size_t slash = r.find('/');
+        if (slash == std::string::npos)
+            return true;
+        return world.existingLooseTopDirs.find(LowerAscii(r.substr(0, slash))) !=
+               world.existingLooseTopDirs.end();
+    };
+    if (looseMayExist(rel) && ReadFileBytes(dataDir + "/" + rel, out))
+        return true;
+    const std::string meshRel = "meshes/" + rel;
+    if (rel.rfind("meshes/", 0) != 0 && looseMayExist(meshRel) && ReadFileBytes(dataDir + "/" + meshRel, out))
+        return true;
     std::vector<std::string> candidates;
     candidates.push_back(rel);
     if (rel.rfind("meshes/", 0) != 0)
-        candidates.push_back("meshes/" + rel);
-    for (const BsaReader &archive : world.bsaArchives) {
-        for (const std::string &candidate : candidates) {
-            if (archive.Extract(candidate, out, nullptr))
+        candidates.push_back(meshRel);
+    // Check BA2 before BSA (matches TryLoadAssetBytes), using O(1) index when built.
+    for (const std::string &candidate : candidates) {
+        const std::string key = LowerAscii(candidate);
+        if (!world.ba2Index.empty()) {
+            const auto it = world.ba2Index.find(key);
+            if (it != world.ba2Index.end() && it->second < world.ba2Archives.size() &&
+                world.ba2Archives[it->second].Extract(candidate, out, nullptr))
                 return true;
+        } else {
+            for (const Ba2Reader &archive : world.ba2Archives) {
+                if (archive.Extract(candidate, out, nullptr))
+                    return true;
+            }
         }
-    }
-    for (const Ba2Reader &archive : world.ba2Archives) {
-        for (const std::string &candidate : candidates) {
-            if (archive.Extract(candidate, out, nullptr))
+        if (!world.bsaIndex.empty()) {
+            const auto it = world.bsaIndex.find(key);
+            if (it != world.bsaIndex.end() && it->second < world.bsaArchives.size() &&
+                world.bsaArchives[it->second].Extract(candidate, out, nullptr))
                 return true;
+        } else {
+            for (const BsaReader &archive : world.bsaArchives) {
+                if (archive.Extract(candidate, out, nullptr))
+                    return true;
+            }
         }
     }
     error = "missing NIF for character model '" + modelRel + "' (not found loose or in BSA/BA2 archives)";
@@ -136,22 +160,41 @@ bool LoadPartModelIndex(GameWorld &world, const std::string &modelPath, size_t &
 bool WorldFileExists(const GameWorld &world, const std::string &relPath)
 {
     const std::string rel = NormalizeRel(relPath);
-    std::error_code ec;
-    if (std::filesystem::is_regular_file(std::filesystem::u8path(world.manifest.dataDirPath + "/" + rel), ec))
-        return true;
+    bool checkLoose = true;
+    if (world.looseDirScanned) {
+        const size_t slash = rel.find('/');
+        if (slash != std::string::npos) {
+            checkLoose = world.existingLooseTopDirs.find(LowerAscii(rel.substr(0, slash))) !=
+                         world.existingLooseTopDirs.end();
+        }
+    }
+    if (checkLoose) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(std::filesystem::u8path(world.manifest.dataDirPath + "/" + rel), ec))
+            return true;
+    }
     std::vector<std::string> candidates{rel};
     if (rel.rfind("textures/", 0) != 0 && rel.rfind("meshes/", 0) != 0)
         candidates.push_back("textures/" + rel);
-    for (const BsaReader &archive : world.bsaArchives) {
-        for (const std::string &candidate : candidates) {
-            if (archive.Contains(candidate))
+    for (const std::string &candidate : candidates) {
+        const std::string key = LowerAscii(candidate);
+        if (!world.ba2Index.empty()) {
+            if (world.ba2Index.find(key) != world.ba2Index.end())
                 return true;
+        } else {
+            for (const Ba2Reader &archive : world.ba2Archives) {
+                if (archive.Contains(candidate))
+                    return true;
+            }
         }
-    }
-    for (const Ba2Reader &archive : world.ba2Archives) {
-        for (const std::string &candidate : candidates) {
-            if (archive.Contains(candidate))
+        if (!world.bsaIndex.empty()) {
+            if (world.bsaIndex.find(key) != world.bsaIndex.end())
                 return true;
+        } else {
+            for (const BsaReader &archive : world.bsaArchives) {
+                if (archive.Contains(candidate))
+                    return true;
+            }
         }
     }
     return false;

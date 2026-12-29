@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace openck {
@@ -82,6 +84,7 @@ struct RenderMesh {
         float alphaCutoff = 0.33f;
         bool alphaBlend = false;  // terrain detail overlays blend with vertex alpha
         bool twoSided = false;
+        bool normalMapSigned = false;
     };
     std::vector<Range> ranges;
 };
@@ -366,6 +369,13 @@ public:
     void SetTextureCacheBudgetBytes(uint64_t bytes);
     size_t CompressedTextureUploadCount() const;
     uint64_t CompressedTextureBytes() const;
+    void SetArchiveLookupContext(const std::unordered_map<std::string, uint32_t> *ba2Index,
+                                 const std::unordered_map<std::string, uint32_t> *bsaIndex,
+                                 const std::unordered_set<std::string> *existingLooseTopDirs,
+                                 const std::string &looseDataDir);
+    void PrefetchTextures(const std::vector<std::string> &texturePaths, const std::string &dataDir,
+                          const std::vector<BsaReader> *bsaArchives = nullptr,
+                          const std::vector<Ba2Reader> *ba2Archives = nullptr);
     void SetViewDistanceMeters(float meters);
     float ViewDistanceMeters() const;
 

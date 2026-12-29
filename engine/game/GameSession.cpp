@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -3596,11 +3597,14 @@ bool GameSession::Impl::LoadCell(const std::string &cellId, std::string *error, 
     std::string loadError;
     newWorld->playerLevel = std::max(1, stats.level);
     newWorld->leveledRngState = rngState;
+    const auto tWorldLoadStart = std::chrono::steady_clock::now();
     const bool loaded = exterior ? LoadGameWorld(gameJsonPath, *newWorld, loadError, cellId, gridX, gridY,
                                                  &carriedEsm, &loadOptions)
                                  : LoadGameWorld(gameJsonPath, *newWorld, loadError, cellId,
                                                  std::numeric_limits<int32_t>::min(),
                                                  std::numeric_limits<int32_t>::min(), &carriedEsm, &loadOptions);
+    const double worldLoadMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tWorldLoadStart).count();
     if (!loaded) {
         if (world != nullptr) {
             if (!newWorld->esm.cells.empty())
@@ -3625,11 +3629,18 @@ bool GameSession::Impl::LoadCell(const std::string &cellId, std::string *error, 
     pendingDoor.active = false;
     RestoreOpenedDoors();
     RestoreDroppedPickups();
+    const auto tNavStart = std::chrono::steady_clock::now();
     std::string navErr;
     if (!BuildNavMesh(&navErr)) {
         if (!navErr.empty())
             std::fprintf(stderr, "openck_engine: navmesh bake skipped: %s\n", navErr.c_str());
         navMesh.Clear(); // NPC-free retail cells still play when navmesh baking has no walkable area
+    }
+    const double navMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tNavStart).count();
+    if (worldLoadMs + navMs >= 500.0) {
+        std::fprintf(stderr, "openck_engine: session_timing: world=%.0fms navmesh=%.0fms\n",
+                     worldLoadMs, navMs);
     }
     if (!InitNpcs(error))
         return false;

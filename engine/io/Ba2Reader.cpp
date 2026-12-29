@@ -438,6 +438,7 @@ void Ba2Reader::Clear()
     mPath.clear();
     if (mFile.is_open())
         mFile.close();
+    mFileMutex.reset();
     mFileSize = 0;
     mFileBacked = false;
     mEntries.clear();
@@ -475,6 +476,7 @@ bool Ba2Reader::LoadFile(const std::string &path, std::string *error)
         return false;
     mPath = path;
     mFile = std::move(source.file);
+    mFileMutex = std::make_unique<std::mutex>();
     mFileSize = source.size;
     mFileBacked = true;
     mVersion = version;
@@ -520,7 +522,8 @@ bool Ba2Reader::Contains(const std::string &relativePath) const
     return mLookup.find(LookupKey(relativePath)) != mLookup.end();
 }
 
-bool Ba2Reader::Extract(const std::string &relativePath, std::vector<uint8_t> &out, std::string *error) const
+bool Ba2Reader::Extract(const std::string &relativePath, std::vector<uint8_t> &out, std::string *error,
+                        uint32_t maxTextureDim) const
 {
     out.clear();
     if (error != nullptr)
@@ -534,11 +537,6 @@ bool Ba2Reader::Extract(const std::string &relativePath, std::vector<uint8_t> &o
         return Fail(err, "BA2 entry not found: '" + relativePath + "'");
     const Entry &entry = mEntries[it->second];
 
-    if (mFileBacked && !mFile.is_open()) {
-        mFile.open(std::filesystem::u8path(mPath), std::ios::binary);
-        if (!mFile)
-            return Fail(err, "cannot reopen BA2 '" + mPath + "'");
-    }
     auto readStored = [&](uint64_t offset, uint64_t size, std::vector<uint8_t> &dst) -> bool {
         if (offset > mFileSize || size > mFileSize - offset)
             return Fail(err, "BA2 entry payload is out of range");
@@ -546,6 +544,14 @@ bool Ba2Reader::Extract(const std::string &relativePath, std::vector<uint8_t> &o
         if (size == 0)
             return true;
         if (mFileBacked) {
+            std::unique_lock<std::mutex> lock;
+            if (mFileMutex)
+                lock = std::unique_lock<std::mutex>(*mFileMutex);
+            if (!mFile.is_open()) {
+                mFile.open(std::filesystem::u8path(mPath), std::ios::binary);
+                if (!mFile)
+                    return Fail(err, "cannot reopen BA2 '" + mPath + "'");
+            }
             mFile.clear();
             mFile.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
             if (!mFile || !mFile.read(reinterpret_cast<char *>(dst.data()), static_cast<std::streamsize>(size)))
@@ -574,17 +580,53 @@ bool Ba2Reader::Extract(const std::string &relativePath, std::vector<uint8_t> &o
         return Fail(err, "BA2 DX10 texture uses unsupported tile mode " + std::to_string(entry.tileMode));
     if (entry.chunks.empty())
         return Fail(err, "BA2 DX10 texture has no chunks");
+    const bool cubemap = (entry.flags & 0x1u) != 0;
+    size_t firstChunk = 0;
+    uint32_t outW = entry.width;
+    uint32_t outH = entry.height;
+    uint8_t outMips = entry.numMips;
+    if (maxTextureDim > 0 && !cubemap && entry.chunks.size() > 1) {
+        bool ordered = true;
+        for (size_t c = 0; c < entry.chunks.size(); ++c) {
+            const Chunk &ch = entry.chunks[c];
+            if (ch.startMip > ch.endMip || ch.endMip >= entry.numMips ||
+                (c > 0 && ch.startMip <= entry.chunks[c - 1].endMip)) {
+                ordered = false;
+                break;
+            }
+        }
+        if (ordered) {
+            while (firstChunk + 1 < entry.chunks.size()) {
+                const uint16_t nextMip = entry.chunks[firstChunk + 1].startMip;
+                const uint32_t nw = std::max<uint32_t>(1u, uint32_t(entry.width) >> nextMip);
+                const uint32_t nh = std::max<uint32_t>(1u, uint32_t(entry.height) >> nextMip);
+                const bool validDim = (nw >= 4u ? (nw % 4u) == 0u : (nw == 1u || nw == 2u)) &&
+                                      (nh >= 4u ? (nh % 4u) == 0u : (nh == 1u || nh == 2u));
+                if (std::max(nw, nh) >= maxTextureDim && validDim)
+                    ++firstChunk;
+                else
+                    break;
+            }
+            if (firstChunk > 0) {
+                const uint16_t skipMips = entry.chunks[firstChunk].startMip;
+                outW = std::max<uint32_t>(1u, uint32_t(entry.width) >> skipMips);
+                outH = std::max<uint32_t>(1u, uint32_t(entry.height) >> skipMips);
+                outMips = static_cast<uint8_t>(entry.numMips - skipMips);
+            }
+        }
+    }
     uint64_t totalPayload = 0;
-    for (const Chunk &chunk : entry.chunks) {
+    for (size_t c = firstChunk; c < entry.chunks.size(); ++c) {
+        const Chunk &chunk = entry.chunks[c];
         if (chunk.unpackedSize > kMaxUncompressedBytes ||
             totalPayload + chunk.unpackedSize > kMaxUncompressedBytes)
             return Fail(err, "BA2 DX10 texture is too large");
         totalPayload += chunk.unpackedSize;
     }
-    const bool cubemap = (entry.flags & 0x1u) != 0;
-    out = BuildDdsHeader(entry.width, entry.height, entry.numMips, entry.dxgiFormat, cubemap);
+    out = BuildDdsHeader(outW, outH, outMips, entry.dxgiFormat, cubemap);
     out.reserve(kDdsHeaderBytes + static_cast<size_t>(totalPayload));
-    for (const Chunk &chunk : entry.chunks) {
+    for (size_t c = firstChunk; c < entry.chunks.size(); ++c) {
+        const Chunk &chunk = entry.chunks[c];
         const uint64_t stored = chunk.packedSize != 0 ? chunk.packedSize : chunk.unpackedSize;
         std::vector<uint8_t> raw;
         if (!readStored(chunk.offset, stored, raw))

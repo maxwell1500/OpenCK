@@ -4,13 +4,16 @@
 #include "render/CharacterAssembly.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -227,6 +230,58 @@ bool ReadLooseFileBytes(const std::string &path, std::vector<uint8_t> &out)
     return static_cast<bool>(file.read(reinterpret_cast<char *>(out.data()), len));
 }
 
+bool LoosePathMayExist(const GameWorld &world, const std::string &dataDir, const std::string &rel)
+{
+    if (!world.looseDirScanned || dataDir != world.manifest.dataDirPath)
+        return true;
+    const size_t slash = rel.find('/');
+    if (slash == std::string::npos)
+        return true;
+    return world.existingLooseTopDirs.find(LowerAscii(rel.substr(0, slash))) !=
+           world.existingLooseTopDirs.end();
+}
+
+bool ExtractFromArchiveIndex(const GameWorld &world, const std::string &cand,
+                             std::vector<uint8_t> &outBytes, std::string &outSource)
+{
+    const std::string key = LowerAscii(cand);
+    if (!world.ba2Index.empty()) {
+        const auto it = world.ba2Index.find(key);
+        if (it != world.ba2Index.end() && it->second < world.ba2Archives.size()) {
+            const Ba2Reader &archive = world.ba2Archives[it->second];
+            if (archive.Extract(cand, outBytes, nullptr)) {
+                outSource = archive.Path() + ":" + cand;
+                return true;
+            }
+        }
+    } else {
+        for (const Ba2Reader &archive : world.ba2Archives) {
+            if (archive.Extract(cand, outBytes, nullptr)) {
+                outSource = archive.Path() + ":" + cand;
+                return true;
+            }
+        }
+    }
+    if (!world.bsaIndex.empty()) {
+        const auto it = world.bsaIndex.find(key);
+        if (it != world.bsaIndex.end() && it->second < world.bsaArchives.size()) {
+            const BsaReader &archive = world.bsaArchives[it->second];
+            if (archive.Extract(cand, outBytes, nullptr)) {
+                outSource = archive.Path() + ":" + cand;
+                return true;
+            }
+        }
+    } else {
+        for (const BsaReader &archive : world.bsaArchives) {
+            if (archive.Extract(cand, outBytes, nullptr)) {
+                outSource = archive.Path() + ":" + cand;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool TryLoadAssetBytes(const std::string &rawRel, const std::string &extraPrefix,
                        const std::string &dataDir, const GameWorld &world,
                        std::vector<uint8_t> &outBytes, std::string &outSource)
@@ -253,6 +308,8 @@ bool TryLoadAssetBytes(const std::string &rawRel, const std::string &extraPrefix
 
     if (!dataDir.empty()) {
         for (const std::string &cand : candidates) {
+            if (!LoosePathMayExist(world, dataDir, cand))
+                continue;
             const std::string full = dataDir + "/" + cand;
             if (FileExists(full) && ReadLooseFileBytes(full, outBytes)) {
                 outSource = full;
@@ -260,21 +317,9 @@ bool TryLoadAssetBytes(const std::string &rawRel, const std::string &extraPrefix
             }
         }
     }
-    for (const Ba2Reader &archive : world.ba2Archives) {
-        for (const std::string &cand : candidates) {
-            if (archive.Extract(cand, outBytes, nullptr)) {
-                outSource = archive.Path() + ":" + cand;
-                return true;
-            }
-        }
-    }
-    for (const BsaReader &archive : world.bsaArchives) {
-        for (const std::string &cand : candidates) {
-            if (archive.Extract(cand, outBytes, nullptr)) {
-                outSource = archive.Path() + ":" + cand;
-                return true;
-            }
-        }
+    for (const std::string &cand : candidates) {
+        if (ExtractFromArchiveIndex(world, cand, outBytes, outSource))
+            return true;
     }
     return false;
 }
@@ -311,10 +356,15 @@ bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, Ga
     }
 
     std::string loosePath;
-    for (const std::string &candidate : {dataDir + "/" + rel, dataDir + "/meshes/" + rel}) {
-        if (!dataDir.empty() && FileExists(candidate)) {
-            loosePath = candidate;
-            break;
+    if (!dataDir.empty()) {
+        for (const std::string &relCand : {rel, std::string("meshes/") + rel}) {
+            if (!LoosePathMayExist(world, dataDir, relCand))
+                continue;
+            const std::string candidate = dataDir + "/" + relCand;
+            if (FileExists(candidate)) {
+                loosePath = candidate;
+                break;
+            }
         }
     }
     if (!loosePath.empty()) {
@@ -324,29 +374,11 @@ bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, Ga
     } else {
         std::vector<uint8_t> bytes;
         bool found = false;
-        // Check BA2 before BSA (matches TryLoadAssetBytes and AssetExistsInWorld).
-        for (const Ba2Reader &archive : world.ba2Archives) {
-            for (const std::string &candidate : {rel, std::string("meshes/") + rel}) {
-                if (archive.Extract(candidate, bytes, nullptr)) {
-                    found = true;
-                    model.path = archive.Path() + ":" + candidate;
-                    break;
-                }
-            }
-            if (found)
+        // Check BA2 before BSA (matches TryLoadAssetBytes and AssetExistsInWorld), using O(1) index when built.
+        for (const std::string &candidate : {rel, std::string("meshes/") + rel}) {
+            if (ExtractFromArchiveIndex(world, candidate, bytes, model.path)) {
+                found = true;
                 break;
-        }
-        if (!found) {
-            for (const BsaReader &archive : world.bsaArchives) {
-                for (const std::string &candidate : {rel, std::string("meshes/") + rel}) {
-                    if (archive.Extract(candidate, bytes, nullptr)) {
-                        found = true;
-                        model.path = archive.Path() + ":" + candidate;
-                        break;
-                    }
-                }
-                if (found)
-                    break;
             }
         }
         if (!found) {
@@ -389,15 +421,24 @@ void RecordModelError(GameWorld &world, const std::string &error)
     world.modelErrors[SummarizeModelError(error)] += 1;
 }
 
-bool LoadBsaArchives(GameWorld &world)
+bool LoadBsaArchives(GameWorld &world, double *outBa2Ms = nullptr, double *outCdbMs = nullptr)
 {
+    const auto tStart = std::chrono::steady_clock::now();
     world.bsaArchives.clear();
     world.ba2Archives.clear();
+    world.bsaIndex.clear();
+    world.ba2Index.clear();
+    world.existingLooseTopDirs.clear();
+    world.looseDirScanned = true;
     std::error_code ec;
     std::vector<std::filesystem::path> paths;
     std::vector<std::filesystem::path> ba2Paths;
     for (std::filesystem::directory_iterator it(std::filesystem::u8path(world.manifest.dataDirPath), ec), end;
          !ec && it != end; it.increment(ec)) {
+        if (it->is_directory(ec)) {
+            world.existingLooseTopDirs.insert(LowerAscii(it->path().filename().u8string()));
+            continue;
+        }
         if (!it->is_regular_file(ec))
             continue;
         std::string ext = it->path().extension().u8string();
@@ -514,20 +555,76 @@ bool LoadBsaArchives(GameWorld &world)
             world.bsaArchives.push_back(std::move(reader));
     }
     std::sort(ba2Paths.begin(), ba2Paths.end(), overrideFirst);
-    for (const std::filesystem::path &path : ba2Paths) {
-        Ba2Reader reader;
-        if (reader.LoadFile(path.u8string(), nullptr))
-            world.ba2Archives.push_back(std::move(reader));
+    if (!ba2Paths.empty()) {
+        std::vector<Ba2Reader> loaded(ba2Paths.size());
+        std::vector<uint8_t> ok(ba2Paths.size(), 0);
+        const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+        const size_t workers = std::min<size_t>({size_t(8), hw, ba2Paths.size()});
+        if (workers <= 1) {
+            for (size_t i = 0; i < ba2Paths.size(); ++i)
+                ok[i] = loaded[i].LoadFile(ba2Paths[i].u8string(), nullptr) ? 1 : 0;
+        } else {
+            std::atomic<size_t> next{0};
+            std::vector<std::thread> threads;
+            threads.reserve(workers);
+            for (size_t t = 0; t < workers; ++t) {
+                threads.emplace_back([&]() {
+                    for (;;) {
+                        const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= ba2Paths.size())
+                            break;
+                        ok[idx] = loaded[idx].LoadFile(ba2Paths[idx].u8string(), nullptr) ? 1 : 0;
+                    }
+                });
+            }
+            for (std::thread &th : threads)
+                th.join();
+        }
+        world.ba2Archives.reserve(ba2Paths.size());
+        for (size_t i = 0; i < ba2Paths.size(); ++i) {
+            if (ok[i])
+                world.ba2Archives.push_back(std::move(loaded[i]));
+        }
     }
+    {
+        size_t totalBsaEntries = 0;
+        for (const BsaReader &a : world.bsaArchives)
+            totalBsaEntries += a.EntryCount();
+        world.bsaIndex.reserve(totalBsaEntries);
+        for (size_t i = 0; i < world.bsaArchives.size(); ++i) {
+            for (const BsaReader::Entry &e : world.bsaArchives[i].Entries())
+                world.bsaIndex.emplace(LowerAscii(e.normalized), static_cast<uint32_t>(i));
+        }
+        size_t totalBa2Entries = 0;
+        for (const Ba2Reader &a : world.ba2Archives)
+            totalBa2Entries += a.EntryCount();
+        world.ba2Index.reserve(totalBa2Entries);
+        for (size_t i = 0; i < world.ba2Archives.size(); ++i) {
+            for (const Ba2Reader::Entry &e : world.ba2Archives[i].Entries())
+                world.ba2Index.emplace(LowerAscii(e.normalized), static_cast<uint32_t>(i));
+        }
+    }
+    const auto tBa2Done = std::chrono::steady_clock::now();
+    if (outBa2Ms != nullptr)
+        *outBa2Ms = std::chrono::duration<double, std::milli>(tBa2Done - tStart).count();
+    const auto tCdbStart = tBa2Done;
     if (!world.starfieldCdb.Loaded()) {
-        for (const Ba2Reader &archive : world.ba2Archives) {
-            std::vector<uint8_t> cdbBytes;
-            if (archive.Extract("materials/materialsbeta.cdb", cdbBytes, nullptr)) {
-                world.starfieldCdb.Load(cdbBytes.data(), cdbBytes.size(), nullptr);
-                break;
+        std::vector<uint8_t> cdbBytes;
+        const auto cdbIt = world.ba2Index.find("materials/materialsbeta.cdb");
+        if (cdbIt != world.ba2Index.end() && cdbIt->second < world.ba2Archives.size() &&
+            world.ba2Archives[cdbIt->second].Extract("materials/materialsbeta.cdb", cdbBytes, nullptr)) {
+            world.starfieldCdb.Load(cdbBytes.data(), cdbBytes.size(), nullptr);
+        } else {
+            for (const Ba2Reader &archive : world.ba2Archives) {
+                if (archive.Extract("materials/materialsbeta.cdb", cdbBytes, nullptr)) {
+                    world.starfieldCdb.Load(cdbBytes.data(), cdbBytes.size(), nullptr);
+                    break;
+                }
             }
         }
     }
+    if (outCdbMs != nullptr)
+        *outCdbMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tCdbStart).count();
     return true;
 }
 
@@ -1834,7 +1931,7 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
             ++info.resolvedRefCount;
             continue;
         }
-        const GameModel &model = world.models[modelIndex];
+        GameModel &model = world.models[modelIndex];
 
         if (base->type == "CREA") {
             // shortcut: creatures use a fixed 0.45x1.1m box collider and static MODL mesh with no skeletal
@@ -1913,12 +2010,15 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
             BodySettings settings;
             settings.position = inst.position;
             settings.rotation = inst.rotation;
-            std::vector<Vec3> positions = ModelPositions(model.nif);
-            if (scale != 1.0f) {
-                for (Vec3 &p : positions)
-                    p = {p.x * scale, p.y * scale, p.z * scale};
+            if (!model.cachedStaticMeshShape.IsValid()) {
+                model.cachedStaticMeshShape =
+                    world.physics.CreateTriangleMeshShape(ModelPositions(model.nif), model.nif.indices);
+                if (!model.cachedStaticMeshShape.IsValid()) {
+                    errorOut = world.physics.GetLastError();
+                    return BodyId{};
+                }
             }
-            const BodyId id = world.physics.AddTriangleMesh(positions, model.nif.indices, settings);
+            const BodyId id = world.physics.AddSharedTriangleMesh(model.cachedStaticMeshShape, scale, settings);
             if (!id.IsValid())
                 errorOut = world.physics.GetLastError();
             return id;
@@ -2274,16 +2374,29 @@ bool AssetExistsInWorld(const std::string &rawPath, const char *category, const 
             candidates.push_back(prefix + rel);
     }
     for (const std::string &cand : candidates) {
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(std::filesystem::u8path(dataDir) / std::filesystem::u8path(cand), ec))
-            return true;
-        for (const Ba2Reader &ba2 : world.ba2Archives) {
-            if (ba2.Contains(cand))
+        if (LoosePathMayExist(world, dataDir, cand)) {
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(std::filesystem::u8path(dataDir) / std::filesystem::u8path(cand), ec))
                 return true;
         }
-        for (const BsaReader &bsa : world.bsaArchives) {
-            if (bsa.Contains(cand))
+        const std::string key = LowerAscii(cand);
+        if (!world.ba2Index.empty()) {
+            if (world.ba2Index.find(key) != world.ba2Index.end())
                 return true;
+        } else {
+            for (const Ba2Reader &ba2 : world.ba2Archives) {
+                if (ba2.Contains(cand))
+                    return true;
+            }
+        }
+        if (!world.bsaIndex.empty()) {
+            if (world.bsaIndex.find(key) != world.bsaIndex.end())
+                return true;
+        } else {
+            for (const BsaReader &bsa : world.bsaArchives) {
+                if (bsa.Contains(cand))
+                    return true;
+            }
         }
     }
     return false;
@@ -2687,7 +2800,10 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
             }
         }
     }
-    LoadBsaArchives(world);
+    const auto tWorldStart = std::chrono::steady_clock::now();
+    double ba2Ms = 0.0, cdbMs = 0.0;
+    LoadBsaArchives(world, &ba2Ms, &cdbMs);
+    const auto tEsmStart = std::chrono::steady_clock::now();
     if (!reusedEsm) {
         const std::vector<std::string> noMasters;
         const std::vector<std::string> &masters =
@@ -2696,6 +2812,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
                                         world.esm, error))
             return false;
     }
+    const double esmMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tEsmStart).count();
 
     const bool hasGridOverride = cellGridX != std::numeric_limits<int32_t>::min() &&
                                  cellGridY != std::numeric_limits<int32_t>::min();
@@ -2730,6 +2847,8 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     const int32_t activeGridY = hasGridOverride ? cellGridY : (sourceCell != nullptr ? sourceCell->gridY : 0);
     world.exteriorWorldspaceFormId = activeExterior && sourceCell != nullptr ? sourceCell->worldspaceFormId : 0;
 
+    const auto tCellsStart = std::chrono::steady_clock::now();
+    double lodMs = 0.0;
     std::unordered_map<std::string, size_t> modelCache;
     if (!activeExterior) {
         StreamedCell info;
@@ -2787,8 +2906,14 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         world.cell.gridX = activeGridX;
         world.cell.gridY = activeGridY;
         world.cell.exterior = true;
+        const auto tLodStart = std::chrono::steady_clock::now();
         UpdateLodTerrainRing(world, activeGridX, activeGridY);
+        lodMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tLodStart).count();
     }
+    const double cellsMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tCellsStart).count() - lodMs;
+    const auto tSpawnStart = std::chrono::steady_clock::now();
+    world.physics.OptimizeBroadPhase();
     RecomputeCounters(world);
 
     // Spawn the player on terrain at the cell center when available, otherwise above nearby collision.
@@ -2886,6 +3011,14 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         std::fprintf(stderr, "openck_engine: player_avatar: spawned=1 skeleton=%s bones=%zu idle=%d walk=%d\n",
                      cm.skeletonKind.c_str(), boneCount, hasIdle, hasWalk);
     }
+    const auto tWorldEnd = std::chrono::steady_clock::now();
+    const double spawnMs = std::chrono::duration<double, std::milli>(tWorldEnd - tSpawnStart).count();
+    const double totalMs = std::chrono::duration<double, std::milli>(tWorldEnd - tWorldStart).count();
+    if (totalMs >= 500.0) {
+        std::fprintf(stderr,
+                     "openck_engine: load_timing: ba2=%.0fms cdb=%.0fms esm=%.0fms cells=%.0fms lod=%.0fms spawn=%.0fms total=%.0fms\n",
+                     ba2Ms, cdbMs, esmMs, cellsMs, lodMs, spawnMs, totalMs);
+    }
     return true;
 }
 
@@ -2974,6 +3107,7 @@ bool StreamExteriorWindow(GameWorld &world, int32_t centerGridX, int32_t centerG
     world.cell.gridX = centerGridX;
     world.cell.gridY = centerGridY;
     world.cell.exterior = true;
+    world.physics.OptimizeBroadPhase();
     RecomputeCounters(world);
     UpdateLodTerrainRing(world, centerGridX, centerGridY);
     changed = true;

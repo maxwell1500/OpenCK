@@ -21,6 +21,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace openck {
@@ -47,6 +48,7 @@ struct GameModel {
     std::string path;         // resolved absolute path
     std::string relativePath; // MODL path from ESM
     NifModel nif;
+    PhysicsWorld::MeshShapeId cachedStaticMeshShape;
 };
 
 // TES3 leveled-list resolution (item LEVI / creature LEVC): returns the concrete base
@@ -194,6 +196,10 @@ struct GameWorld {
     EsmPlugin esm;
     std::vector<BsaReader> bsaArchives; // TES3/BSA fallbacks in Data directory (Morrowind.bsa first)
     std::vector<Ba2Reader> ba2Archives; // Fallout 4 BA2 (GNRL/DX10) fallbacks in Data directory
+    std::unordered_map<std::string, uint32_t> bsaIndex; // lower normalized path -> highest-priority BSA index
+    std::unordered_map<std::string, uint32_t> ba2Index; // lower normalized path -> highest-priority BA2 index
+    std::unordered_set<std::string> existingLooseTopDirs; // lower top-level subdirs under dataDirPath
+    bool looseDirScanned = false;
     StarfieldCdb starfieldCdb;          // Starfield compiled material DB (materialsbeta.cdb)
     BtdReader starfieldBtd;             // Starfield planetary terrain heightmap for active worldspace
     uint32_t starfieldBtdWorldspace = 0;

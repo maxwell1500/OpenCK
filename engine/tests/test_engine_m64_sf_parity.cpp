@@ -3,6 +3,7 @@
 //  DDS DXGI 28/29 RGBA8, BSGeometry bsVersion 173 local transforms, and BtdReader).
 #include "ai/NavMesh.hpp"
 #include "ai/NpcAgent.hpp"
+#include "io/Ba2Reader.hpp"
 #include "io/BtdReader.hpp"
 #include "render/GameWorld.hpp"
 #include "io/EsmReader.hpp"
@@ -15,11 +16,15 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -1286,6 +1291,155 @@ void TestBatch2TangentsTerrainAndNpcAgent()
     std::printf("Batch2 Tangents+VTEX/ATXT+NpcAgent: ok\n");
 }
 
+void TestBa2MipSkipConcurrentAndSharedMeshShape()
+{
+    // 1. Synthetic 2-chunk DX10 BA2 (2048x2048 mip 0 in chunk 0, 1024x1024..1x1 mips 1..11 in chunk 1).
+    auto putU16 = [](std::vector<uint8_t> &v, uint16_t x) {
+        v.push_back(uint8_t(x & 0xFFu));
+        v.push_back(uint8_t((x >> 8) & 0xFFu));
+    };
+    auto putU32 = [](std::vector<uint8_t> &v, uint32_t x) {
+        for (int i = 0; i < 4; ++i)
+            v.push_back(uint8_t((x >> (i * 8)) & 0xFFu));
+    };
+    auto putU64 = [](std::vector<uint8_t> &v, uint64_t x) {
+        for (int i = 0; i < 8; ++i)
+            v.push_back(uint8_t((x >> (i * 8)) & 0xFFu));
+    };
+
+    const std::string texName = "textures/test/mipskip.dds";
+    const std::vector<uint8_t> chunk0(64, 0xA5u); // synthetic mip 0 payload
+    const std::vector<uint8_t> chunk1(32, 0x5Au); // synthetic mip 1..11 payload
+    const uint64_t hdrEnd = 24u + 24u + 2u * 24u;
+    const uint64_t off0 = hdrEnd;
+    const uint64_t off1 = off0 + chunk0.size();
+    const uint64_t nameTableOff = off1 + chunk1.size();
+
+    std::vector<uint8_t> ba2Bytes;
+    ba2Bytes.push_back('B'); ba2Bytes.push_back('T'); ba2Bytes.push_back('D'); ba2Bytes.push_back('X');
+    putU32(ba2Bytes, 1u); // version 1
+    ba2Bytes.push_back('D'); ba2Bytes.push_back('X'); ba2Bytes.push_back('1'); ba2Bytes.push_back('0');
+    putU32(ba2Bytes, 1u); // fileCount
+    putU64(ba2Bytes, nameTableOff);
+    // 24-byte DX10 entry record
+    putU32(ba2Bytes, 0x12345678u); // nameHash
+    ba2Bytes.push_back('d'); ba2Bytes.push_back('d'); ba2Bytes.push_back('s'); ba2Bytes.push_back(0);
+    putU32(ba2Bytes, 0x87654321u); // dirHash
+    ba2Bytes.push_back(0u);        // unk
+    ba2Bytes.push_back(2u);        // numChunks
+    putU16(ba2Bytes, 24u);         // chunkHdrLen
+    putU16(ba2Bytes, 2048u);       // height
+    putU16(ba2Bytes, 2048u);       // width
+    ba2Bytes.push_back(12u);       // numMips (2048..1)
+    ba2Bytes.push_back(98u);       // DXGI BC7_UNORM
+    ba2Bytes.push_back(0u);        // flags (not cubemap)
+    ba2Bytes.push_back(8u);        // tileMode
+    // Chunk 0: mip 0..0 (2048)
+    putU64(ba2Bytes, off0);
+    putU32(ba2Bytes, 0u); // uncompressed
+    putU32(ba2Bytes, static_cast<uint32_t>(chunk0.size()));
+    putU16(ba2Bytes, 0u);
+    putU16(ba2Bytes, 0u);
+    putU32(ba2Bytes, 0xBAADF00Du);
+    // Chunk 1: mip 1..11 (1024..1)
+    putU64(ba2Bytes, off1);
+    putU32(ba2Bytes, 0u); // uncompressed
+    putU32(ba2Bytes, static_cast<uint32_t>(chunk1.size()));
+    putU16(ba2Bytes, 1u);
+    putU16(ba2Bytes, 11u);
+    putU32(ba2Bytes, 0xBAADF00Du);
+    ba2Bytes.insert(ba2Bytes.end(), chunk0.begin(), chunk0.end());
+    ba2Bytes.insert(ba2Bytes.end(), chunk1.begin(), chunk1.end());
+    putU16(ba2Bytes, static_cast<uint16_t>(texName.size() + 1u));
+    ba2Bytes.insert(ba2Bytes.end(), texName.begin(), texName.end());
+    ba2Bytes.push_back(0u);
+
+    // Save to temp file to test both mip-skip AND concurrent file-backed Extract.
+    const std::filesystem::path tmpBa2 =
+        std::filesystem::temp_directory_path() / "openck_test_mipskip_concurrent.ba2";
+    {
+        std::ofstream out(tmpBa2, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(ba2Bytes.data()),
+                  static_cast<std::streamsize>(ba2Bytes.size()));
+    }
+    openck::Ba2Reader ba2;
+    std::string err;
+    Check(ba2.LoadFile(tmpBa2.u8string(), &err), "LoadFile synthetic 2-chunk DX10 BA2");
+
+    std::vector<uint8_t> fullDds, cappedDds;
+    Check(ba2.Extract(texName, fullDds, &err, 0u), "BA2 Extract full resolution succeeds");
+    Check(ba2.Extract(texName, cappedDds, &err, 1024u), "BA2 Extract maxTextureDim=1024 succeeds");
+    Check(cappedDds.size() == 148u + chunk1.size(), "BA2 mip-skip DDS has exact header + chunk1 bytes");
+    Check(fullDds.size() == 148u + chunk0.size() + chunk1.size(), "BA2 full DDS has header + both chunks");
+    Check(cappedDds.size() < fullDds.size(), "BA2 mip-skip output is smaller than full output");
+    const uint32_t ddsH = uint32_t(cappedDds[12]) | (uint32_t(cappedDds[13]) << 8) |
+                          (uint32_t(cappedDds[14]) << 16) | (uint32_t(cappedDds[15]) << 24);
+    const uint32_t ddsW = uint32_t(cappedDds[16]) | (uint32_t(cappedDds[17]) << 8) |
+                          (uint32_t(cappedDds[18]) << 16) | (uint32_t(cappedDds[19]) << 24);
+    const uint32_t ddsMips = uint32_t(cappedDds[28]) | (uint32_t(cappedDds[29]) << 8) |
+                             (uint32_t(cappedDds[30]) << 16) | (uint32_t(cappedDds[31]) << 24);
+    Check(ddsW == 1024u && ddsH == 1024u && ddsMips == 11u, "BA2 mip-skip DDS header is 1024x1024 with 11 mips");
+    Check(std::equal(chunk1.begin(), chunk1.end(), cappedDds.begin() + 148),
+          "BA2 mip-skip DDS payload matches chunk1 bytes exactly");
+
+    // 2. Concurrent multi-threaded Extract on file-backed BA2.
+    std::atomic<int> badCount{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&, t]() {
+            for (int iter = 0; iter < 32; ++iter) {
+                std::vector<uint8_t> got;
+                std::string terr;
+                const uint32_t cap = ((t + iter) % 2 == 0) ? 1024u : 0u;
+                const std::vector<uint8_t> &expected = (cap == 1024u) ? cappedDds : fullDds;
+                if (!ba2.Extract(texName, got, &terr, cap) || got != expected)
+                    badCount.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (std::thread &th : threads)
+        th.join();
+    Check(badCount.load() == 0, "Concurrent file-backed Ba2Reader::Extract produces identical bytes");
+    ba2.Clear();
+    std::error_code rmEc;
+    std::filesystem::remove(tmpBa2, rmEc);
+
+    // 3. PhysicsWorld shared triangle mesh shape at scale 1.0 and 2.0 + OptimizeBroadPhase().
+    openck::PhysicsWorld::InitializeJolt();
+    const size_t leakedBefore = openck::PhysicsWorld::LeakedBodyCount();
+    {
+        openck::PhysicsWorld phys;
+        const std::vector<openck::Vec3> verts = {{-1.0f, 0.0f, -1.0f}, {1.0f, 0.0f, -1.0f},
+                                                 {1.0f, 0.0f, 1.0f}, {-1.0f, 0.0f, 1.0f}};
+        const std::vector<uint32_t> inds = {0, 2, 1, 0, 3, 2};
+        const openck::PhysicsWorld::MeshShapeId shape = phys.CreateTriangleMeshShape(verts, inds);
+        Check(shape.IsValid(), "CreateTriangleMeshShape succeeds");
+        openck::BodySettings s1;
+        s1.position = {0.0f, 0.0f, 0.0f};
+        const openck::BodyId b1 = phys.AddSharedTriangleMesh(shape, 1.0f, s1);
+        openck::BodySettings s2;
+        s2.position = {10.0f, 0.0f, 0.0f};
+        const openck::BodyId b2 = phys.AddSharedTriangleMesh(shape, 2.0f, s2);
+        Check(b1.IsValid() && b2.IsValid(), "AddSharedTriangleMesh valid at scale 1.0 and 2.0");
+        openck::BodySettings sDyn;
+        sDyn.dynamic = true;
+        Check(!phys.AddSharedTriangleMesh(shape, 1.0f, sDyn).IsValid(),
+              "AddSharedTriangleMesh rejects dynamic bodies");
+        phys.OptimizeBroadPhase();
+        // Scale 1.0 covers x in [-1, 1]; scale 2.0 covers x in [8, 12].
+        Check(phys.CastRay({0.5f, 2.0f, 0.0f}, {0.0f, -4.0f, 0.0f}).hit, "Shared mesh scale 1.0 hits inside");
+        Check(!phys.CastRay({1.5f, 2.0f, 0.0f}, {0.0f, -4.0f, 0.0f}).hit, "Shared mesh scale 1.0 misses outside");
+        Check(phys.CastRay({11.5f, 2.0f, 0.0f}, {0.0f, -4.0f, 0.0f}).hit, "Shared mesh scale 2.0 hits scaled edge");
+        Check(!phys.CastRay({12.5f, 2.0f, 0.0f}, {0.0f, -4.0f, 0.0f}).hit, "Shared mesh scale 2.0 misses outside");
+        phys.RemoveBody(b1);
+        phys.RemoveBody(b2);
+    }
+    Check(openck::PhysicsWorld::LeakedBodyCount() == leakedBefore, "Shared mesh shape test leaks 0 bodies");
+    openck::PhysicsWorld::ShutdownJolt();
+
+    std::printf("BA2 mip-skip + concurrent Extract + shared MeshShape: ok\n");
+}
+
 int main()
 {
     TestStarfieldCdb();
@@ -1302,6 +1456,7 @@ int main()
     TestM91AndM92Parity();
     TestBo64AndNavMeshDirect();
     TestBatch2TangentsTerrainAndNpcAgent();
+    TestBa2MipSkipConcurrentAndSharedMeshShape();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

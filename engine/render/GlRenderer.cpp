@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -16,7 +17,9 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1139,6 +1142,10 @@ struct GlRenderer::Impl {
     std::unordered_map<std::string, uint64_t> textureLastUse;
     std::unordered_map<unsigned int, int> textureRefs;
     std::unordered_map<unsigned int, bool> textureIsSigned;
+    const std::unordered_map<std::string, uint32_t> *archiveBa2Index = nullptr;
+    const std::unordered_map<std::string, uint32_t> *archiveBsaIndex = nullptr;
+    const std::unordered_set<std::string> *archiveLooseTopDirs = nullptr;
+    std::string archiveLooseDataDir;
     uint64_t textureClock = 0;
     uint64_t textureBytesTotal = 0;
     uint64_t evictedTextureCount = 0;
@@ -1574,27 +1581,24 @@ struct GlRenderer::Impl {
         return tex;
     }
 
-    unsigned int ResolveTexture(const std::string &texturePath, const std::string &dataDir,
-                                const std::vector<BsaReader> *bsaArchives = nullptr,
-                                const std::vector<Ba2Reader> *ba2Archives = nullptr,
-                                bool logMissing = true)
+    static std::string TextureCacheKey(const std::string &texturePath, const std::string &dataDir)
     {
-        if (texturePath.empty())
-            return 0;
         std::string rel = texturePath;
         std::replace(rel.begin(), rel.end(), '\\', '/');
         while (!rel.empty() && rel.front() == '/')
             rel.erase(rel.begin());
-        std::string full = dataDir + "/" + rel;
-        std::string key = full;
+        std::string key = dataDir + "/" + rel;
         for (char &ch : key)
             ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        auto it = textureCache.find(key);
-        if (it != textureCache.end()) {
-            textureLastUse[key] = ++textureClock;
-            return it->second;
-        }
-        // Morrowind NIFs reference bare TGA names; retail BSAs store textures/<name>.dds.
+        return key;
+    }
+
+    static std::vector<std::string> BuildTextureCandidates(const std::string &texturePath)
+    {
+        std::string rel = texturePath;
+        std::replace(rel.begin(), rel.end(), '\\', '/');
+        while (!rel.empty() && rel.front() == '/')
+            rel.erase(rel.begin());
         auto withDds = [](const std::string &name) {
             if (name.size() >= 4) {
                 std::string ext = name.substr(name.size() - 4);
@@ -1628,12 +1632,143 @@ struct GlRenderer::Impl {
             bases.push_back(rel.substr(textureMarker + 1));
         for (const std::string &base : bases)
             addBase(base);
+        return candidates;
+    }
 
+    static std::string LowerAsciiCopy(const std::string &s)
+    {
+        std::string out = s;
+        for (char &ch : out)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return out;
+    }
+
+    bool LooseTextureMayExist(const std::string &dataDir, const std::string &rel) const
+    {
+        if (archiveLooseTopDirs == nullptr || dataDir != archiveLooseDataDir)
+            return true;
+        const size_t slash = rel.find('/');
+        if (slash == std::string::npos)
+            return true;
+        return archiveLooseTopDirs->find(LowerAsciiCopy(rel.substr(0, slash))) != archiveLooseTopDirs->end();
+    }
+
+    template <typename AcceptFn>
+    bool LoadTextureCandidateBytes(const std::string &texturePath, const std::string &dataDir,
+                                   const std::vector<BsaReader> *bsaArchives,
+                                   const std::vector<Ba2Reader> *ba2Archives,
+                                   std::vector<uint8_t> &outBytes, std::string &outLabel,
+                                   std::string &outError, AcceptFn &&accept) const
+    {
+        outBytes.clear();
+        outLabel.clear();
+        outError.clear();
+        const std::vector<std::string> candidates = BuildTextureCandidates(texturePath);
+        for (const std::string &candidate : candidates) {
+            if (!LooseTextureMayExist(dataDir, candidate))
+                continue;
+            std::string ioError;
+            std::vector<uint8_t> bytes;
+            if (!ReadTextureBytes(dataDir + "/" + candidate, bytes, ioError)) {
+                if (!ioError.empty())
+                    outError = candidate + ": " + ioError;
+                continue;
+            }
+            const std::string label = dataDir + "/" + candidate;
+            if (accept(bytes, label, outError)) {
+                outBytes = std::move(bytes);
+                outLabel = label;
+                return true;
+            }
+        }
+        // Match TryLoadAssetBytes/AssetExistsInWorld order: BA2 before BSA, using O(1) index when set.
+        if (ba2Archives != nullptr) {
+            if (archiveBa2Index != nullptr && !archiveBa2Index->empty()) {
+                for (const std::string &candidate : candidates) {
+                    const auto it = archiveBa2Index->find(LowerAsciiCopy(candidate));
+                    if (it != archiveBa2Index->end() && it->second < ba2Archives->size()) {
+                        const Ba2Reader &archive = (*ba2Archives)[it->second];
+                        std::vector<uint8_t> bytes;
+                        if (!archive.Extract(candidate, bytes, nullptr, maxTextureDim))
+                            continue;
+                        const std::string label = archive.Path() + ":" + candidate;
+                        if (accept(bytes, label, outError)) {
+                            outBytes = std::move(bytes);
+                            outLabel = label;
+                            return true;
+                        }
+                    }
+                }
+            } else {
+                for (const Ba2Reader &archive : *ba2Archives) {
+                    for (const std::string &candidate : candidates) {
+                        std::vector<uint8_t> bytes;
+                        if (!archive.Extract(candidate, bytes, nullptr, maxTextureDim))
+                            continue;
+                        const std::string label = archive.Path() + ":" + candidate;
+                        if (accept(bytes, label, outError)) {
+                            outBytes = std::move(bytes);
+                            outLabel = label;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if (bsaArchives != nullptr) {
+            if (archiveBsaIndex != nullptr && !archiveBsaIndex->empty()) {
+                for (const std::string &candidate : candidates) {
+                    const auto it = archiveBsaIndex->find(LowerAsciiCopy(candidate));
+                    if (it != archiveBsaIndex->end() && it->second < bsaArchives->size()) {
+                        const BsaReader &archive = (*bsaArchives)[it->second];
+                        std::vector<uint8_t> bytes;
+                        if (!archive.Extract(candidate, bytes, nullptr))
+                            continue;
+                        const std::string label = archive.Path() + ":" + candidate;
+                        if (accept(bytes, label, outError)) {
+                            outBytes = std::move(bytes);
+                            outLabel = label;
+                            return true;
+                        }
+                    }
+                }
+            } else {
+                for (const BsaReader &archive : *bsaArchives) {
+                    for (const std::string &candidate : candidates) {
+                        std::vector<uint8_t> bytes;
+                        if (!archive.Extract(candidate, bytes, nullptr))
+                            continue;
+                        const std::string label = archive.Path() + ":" + candidate;
+                        if (accept(bytes, label, outError)) {
+                            outBytes = std::move(bytes);
+                            outLabel = label;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    unsigned int ResolveTexture(const std::string &texturePath, const std::string &dataDir,
+                                const std::vector<BsaReader> *bsaArchives = nullptr,
+                                const std::vector<Ba2Reader> *ba2Archives = nullptr,
+                                bool logMissing = true)
+    {
+        if (texturePath.empty())
+            return 0;
+        const std::string key = TextureCacheKey(texturePath, dataDir);
+        auto it = textureCache.find(key);
+        if (it != textureCache.end()) {
+            textureLastUse[key] = ++textureClock;
+            return it->second;
+        }
         unsigned int tex = 0;
         uint64_t uploadedBytes = 0;
         bool compressedUpload = false;
         std::string error;
-        auto uploadBytes = [&](const std::vector<uint8_t> &bytes, const std::string &label) -> bool {
+        auto uploadBytes = [&](const std::vector<uint8_t> &bytes, const std::string &label, std::string &errOut) -> bool {
             CompressedDdsImage compressed;
             std::string parseError;
             if (ParseCompressedDds(bytes.data(), bytes.size(), compressed, parseError) &&
@@ -1646,10 +1781,10 @@ struct GlRenderer::Impl {
                     tex = candidateTex;
                     uploadedBytes = candidateBytes;
                     compressedUpload = true;
-                    error.clear();
+                    errOut.clear();
                     return true;
                 }
-                error = label + ": " + uploadError;
+                errOut = label + ": " + uploadError;
             }
             RgbaImage decoded;
             std::string decodeError;
@@ -1661,62 +1796,20 @@ struct GlRenderer::Impl {
                     tex = candidateTex;
                     uploadedBytes = candidateBytes;
                     compressedUpload = false;
-                    error.clear();
+                    errOut.clear();
                     return true;
                 }
-                error = label + ": " + uploadError;
+                errOut = label + ": " + uploadError;
                 return false;
             }
-            error = label + ": " +
-                    (!parseError.empty() ? parseError : decodeError);
+            errOut = label + ": " + (!parseError.empty() ? parseError : decodeError);
             return false;
         };
 
-        bool loaded = false;
-        for (const std::string &candidate : candidates) {
-            std::vector<uint8_t> bytes;
-            std::string ioError;
-            if (!ReadTextureBytes(dataDir + "/" + candidate, bytes, ioError)) {
-                if (!ioError.empty())
-                    error = candidate + ": " + ioError;
-                continue;
-            }
-            if (uploadBytes(bytes, dataDir + "/" + candidate)) {
-                loaded = true;
-                break;
-            }
-        }
-    // Match TryLoadAssetBytes/AssetExistsInWorld order: BA2 before BSA.
-        if (!loaded && ba2Archives != nullptr) {
-            for (const Ba2Reader &archive : *ba2Archives) {
-                for (const std::string &candidate : candidates) {
-                    std::vector<uint8_t> bytes;
-                    if (!archive.Extract(candidate, bytes, nullptr))
-                        continue;
-                    if (uploadBytes(bytes, archive.Path() + ":" + candidate)) {
-                        loaded = true;
-                        break;
-                    }
-                }
-                if (loaded)
-                    break;
-            }
-        }
-        if (!loaded && bsaArchives != nullptr) {
-            for (const BsaReader &archive : *bsaArchives) {
-                for (const std::string &candidate : candidates) {
-                    std::vector<uint8_t> bytes;
-                    if (!archive.Extract(candidate, bytes, nullptr))
-                        continue;
-                    if (uploadBytes(bytes, archive.Path() + ":" + candidate)) {
-                        loaded = true;
-                        break;
-                    }
-                }
-                if (loaded)
-                    break;
-            }
-        }
+        std::vector<uint8_t> bytes;
+        std::string label;
+        const bool loaded = LoadTextureCandidateBytes(texturePath, dataDir, bsaArchives, ba2Archives,
+                                                      bytes, label, error, uploadBytes);
         if (!loaded) {
             if (logMissing) {
                 std::fprintf(stderr, "openck_engine: texture skipped: %s\n",
@@ -2154,8 +2247,11 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
         range.normalTexture = normalPath.empty()
                                   ? 0u
                                   : mImpl->ResolveTexture(normalPath, dataDir, bsaArchives, ba2Archives, !normalIsGuessed);
-        if (range.normalTexture != 0)
+        if (range.normalTexture != 0) {
             ++mImpl->textureRefs[range.normalTexture];
+            const auto sit = mImpl->textureIsSigned.find(range.normalTexture);
+            range.normalMapSigned = (sit != mImpl->textureIsSigned.end() && sit->second);
+        }
         range.roughnessTexture = shape.roughnessTexture.empty()
                                      ? 0u
                                      : mImpl->ResolveTexture(shape.roughnessTexture, dataDir, bsaArchives, ba2Archives);
@@ -2288,9 +2384,6 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
     mImpl->gl.glEnableVertexAttribArray(5);
     mImpl->gl.glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, stride,
                                     reinterpret_cast<const void *>(offsetof(SkinnedVertex, boneWeights)));
-    mImpl->gl.glEnableVertexAttribArray(6);
-    mImpl->gl.glVertexAttribPointer(6, 4, GL_FLOAT, GL_FALSE, stride,
-                                    reinterpret_cast<const void *>(offsetof(SkinnedVertex, vertex) + 48));
     mImpl->gl.glBindVertexArray(0);
     mImpl->gl.glBindBuffer(GL_ARRAY_BUFFER, 0);
     mImpl->gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
@@ -2323,8 +2416,11 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
         range.normalTexture = normalPath.empty()
                                   ? 0u
                                   : mImpl->ResolveTexture(normalPath, dataDir, bsaArchives, ba2Archives, !normalIsGuessed);
-        if (range.normalTexture != 0)
+        if (range.normalTexture != 0) {
             ++mImpl->textureRefs[range.normalTexture];
+            const auto sit = mImpl->textureIsSigned.find(range.normalTexture);
+            range.normalMapSigned = (sit != mImpl->textureIsSigned.end() && sit->second);
+        }
         range.roughnessTexture = srcRange.roughnessTexture.empty()
                                      ? 0u
                                      : mImpl->ResolveTexture(srcRange.roughnessTexture, dataDir, bsaArchives, ba2Archives);
@@ -2450,6 +2546,146 @@ uint64_t GlRenderer::EvictedTextureCount() const { return mImpl ? mImpl->evicted
 void GlRenderer::SetTextureCacheBudgetBytes(uint64_t bytes) { if (mImpl) mImpl->textureBudgetBytes = bytes; }
 size_t GlRenderer::CompressedTextureUploadCount() const { return mImpl ? mImpl->compressedTextureUploads : 0; }
 uint64_t GlRenderer::CompressedTextureBytes() const { return mImpl ? mImpl->compressedTextureBytes : 0; }
+void GlRenderer::SetArchiveLookupContext(const std::unordered_map<std::string, uint32_t> *ba2Index,
+                                         const std::unordered_map<std::string, uint32_t> *bsaIndex,
+                                         const std::unordered_set<std::string> *existingLooseTopDirs,
+                                         const std::string &looseDataDir)
+{
+    if (!mImpl)
+        return;
+    mImpl->archiveBa2Index = ba2Index;
+    mImpl->archiveBsaIndex = bsaIndex;
+    mImpl->archiveLooseTopDirs = existingLooseTopDirs;
+    mImpl->archiveLooseDataDir = looseDataDir;
+}
+void GlRenderer::PrefetchTextures(const std::vector<std::string> &texturePaths, const std::string &dataDir,
+                                  const std::vector<BsaReader> *bsaArchives,
+                                  const std::vector<Ba2Reader> *ba2Archives)
+{
+    if (!mImpl || !mImpl->initialized || texturePaths.empty())
+        return;
+    if (mImpl->textureBytesTotal >= mImpl->textureBudgetBytes)
+        return;
+    std::vector<std::pair<std::string, std::string>> unique;
+    std::unordered_set<std::string> seen;
+    unique.reserve(texturePaths.size());
+    seen.reserve(texturePaths.size());
+    for (const std::string &path : texturePaths) {
+        if (path.empty())
+            continue;
+        const std::string key = Impl::TextureCacheKey(path, dataDir);
+        if (mImpl->textureCache.find(key) != mImpl->textureCache.end())
+            continue;
+        if (seen.insert(key).second)
+            unique.emplace_back(path, key);
+    }
+    if (unique.empty())
+        return;
+
+    struct PrefetchedTex {
+        bool found = false;
+        bool isCompressed = false;
+        bool isRgba = false;
+        std::vector<uint8_t> bytes;
+        CompressedDdsImage compressed;
+        RgbaImage rgba;
+        std::string label;
+        std::string error;
+    };
+
+    const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+    constexpr size_t kBatchSize = 64;
+    for (size_t batchStart = 0; batchStart < unique.size(); batchStart += kBatchSize) {
+        if (mImpl->textureBytesTotal >= mImpl->textureBudgetBytes)
+            break;
+        const size_t batchEnd = std::min(unique.size(), batchStart + kBatchSize);
+        const size_t count = batchEnd - batchStart;
+        std::vector<PrefetchedTex> results(count);
+        const size_t workers = std::min<size_t>({size_t(8), hw, count});
+        auto work = [&](size_t localIdx) {
+            PrefetchedTex &res = results[localIdx];
+            const std::string &texPath = unique[batchStart + localIdx].first;
+            auto tryDecode = [&](const std::vector<uint8_t> &bytes, const std::string &label, std::string &errOut) -> bool {
+                std::string parseError;
+                if (ParseCompressedDds(bytes.data(), bytes.size(), res.compressed, parseError) &&
+                    mImpl->SupportsCompressedFormat(res.compressed.format)) {
+                    res.isCompressed = true;
+                    errOut.clear();
+                    return true;
+                }
+                std::string decodeError;
+                if (DecodeTextureMemory(bytes.data(), bytes.size(), res.rgba, decodeError)) {
+                    res.isRgba = true;
+                    errOut.clear();
+                    return true;
+                }
+                errOut = label + ": " + (!parseError.empty() ? parseError : decodeError);
+                return false;
+            };
+            res.found = mImpl->LoadTextureCandidateBytes(texPath, dataDir, bsaArchives, ba2Archives,
+                                                         res.bytes, res.label, res.error, tryDecode);
+            if (res.isRgba)
+                std::vector<uint8_t>().swap(res.bytes);
+        };
+        if (workers <= 1) {
+            for (size_t i = 0; i < count; ++i)
+                work(i);
+        } else {
+            std::atomic<size_t> next{0};
+            std::vector<std::thread> threads;
+            threads.reserve(workers);
+            for (size_t t = 0; t < workers; ++t) {
+                threads.emplace_back([&]() {
+                    for (;;) {
+                        const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= count)
+                            break;
+                        work(i);
+                    }
+                });
+            }
+            for (std::thread &th : threads)
+                th.join();
+        }
+        // Main GL thread uploads decoded textures into the cache without evicting unpinned entries.
+        for (size_t i = 0; i < count; ++i) {
+            PrefetchedTex &res = results[i];
+            const std::string &texPath = unique[batchStart + i].first;
+            const std::string &key = unique[batchStart + i].second;
+            if (mImpl->textureCache.find(key) != mImpl->textureCache.end())
+                continue;
+            unsigned int tex = 0;
+            uint64_t uploadedBytes = 0;
+            bool compressedUpload = false;
+            std::string uploadError;
+            if (res.isCompressed) {
+                tex = mImpl->UploadCompressedTexture(res.compressed, res.bytes, uploadedBytes, uploadError);
+                compressedUpload = (tex != 0);
+            } else if (res.isRgba) {
+                tex = mImpl->UploadRgbaTexture(res.rgba, uploadedBytes, uploadError);
+            }
+            if (tex == 0) {
+                if (!res.found || !res.error.empty() || !uploadError.empty()) {
+                    const std::string &msg = !uploadError.empty() ? uploadError : res.error;
+                    std::fprintf(stderr, "openck_engine: texture skipped: %s\n",
+                                 msg.empty() ? (texPath + " (not found)").c_str() : msg.c_str());
+                }
+                mImpl->textureCache[key] = 0;
+                mImpl->textureBytes[key] = 0;
+                mImpl->textureLastUse[key] = ++mImpl->textureClock;
+                continue;
+            }
+            mImpl->textureCache[key] = tex;
+            mImpl->textureBytes[key] = uploadedBytes;
+            mImpl->textureBytesTotal += uploadedBytes;
+            if (compressedUpload) {
+                ++mImpl->compressedTextureUploads;
+                mImpl->compressedTextureBytes += uploadedBytes;
+            }
+            mImpl->textureLastUse[key] = ++mImpl->textureClock;
+        }
+    }
+}
 void GlRenderer::SetViewDistanceMeters(float meters)
 {
     if (mImpl)
@@ -2563,6 +2799,8 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         glDisable(GL_BLEND);
         glEnable(GL_POLYGON_OFFSET_FILL);
         mImpl->gl.glUseProgram(mImpl->shadowProgram);
+        mImpl->gl.glUniform1i(mImpl->uShadowDiffuse, 0);
+        mImpl->gl.glUniform1i(mImpl->uShadowOpacityMap, 1);
 
         for (int cascade = 0; cascade < Impl::kShadowCascades; ++cascade) {
             const int cascadeRes = Impl::kShadowSizes[cascade];
@@ -2607,7 +2845,45 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                 glPolygonOffset(2.0f, 4.0f);
 
             mImpl->gl.glUniformMatrix4fv(mImpl->uShadowLightViewProj, 1, GL_FALSE, shadowLightViewProj[cascade].m);
+            int lastShadowSkinned = -1;
+            int lastShadowAlphaTest = -1;
+            float lastShadowCutoff = -1.0f;
+            GLuint lastShadowTex0 = 0;
+            GLuint lastShadowTex1 = 0;
+            GLuint lastShadowVao = 0;
+            auto drawShadowRange = [&](const RenderMesh::Range &range) {
+                if (range.alphaTest && (range.opacityTexture != 0 || range.texture != 0)) {
+                    if (lastShadowAlphaTest != 1) {
+                        mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 1);
+                        lastShadowAlphaTest = 1;
+                    }
+                    if (lastShadowCutoff != range.alphaCutoff) {
+                        mImpl->gl.glUniform1f(mImpl->uShadowAlphaCutoff, range.alphaCutoff);
+                        lastShadowCutoff = range.alphaCutoff;
+                    }
+                    const GLuint tex0 = range.texture != 0 ? range.texture : mImpl->whiteTexture;
+                    if (lastShadowTex0 != tex0) {
+                        mImpl->gl.glActiveTexture(GL_TEXTURE0);
+                        glBindTexture(GL_TEXTURE_2D, tex0);
+                        lastShadowTex0 = tex0;
+                    }
+                    mImpl->gl.glUniform1i(mImpl->uShadowHasDiffuse, range.texture != 0 ? 1 : 0);
+                    const GLuint tex1 = range.opacityTexture != 0 ? range.opacityTexture : mImpl->whiteTexture;
+                    if (lastShadowTex1 != tex1) {
+                        mImpl->gl.glActiveTexture(GL_TEXTURE1);
+                        glBindTexture(GL_TEXTURE_2D, tex1);
+                        lastShadowTex1 = tex1;
+                    }
+                    mImpl->gl.glUniform1i(mImpl->uShadowHasOpacityMap, range.opacityTexture != 0 ? 1 : 0);
+                } else if (lastShadowAlphaTest != 0) {
+                    mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 0);
+                    lastShadowAlphaTest = 0;
+                }
+                glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
+                               reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
+            };
             mImpl->gl.glUniform1i(mImpl->uShadowSkinned, 0);
+            lastShadowSkinned = 0;
             for (const GameInstance &inst : world.cell.instances) {
                 if (inst.collected || inst.disabled || inst.modelIndex >= meshes.size() || inst.assembledCharacter)
                     continue;
@@ -2625,27 +2901,14 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                 }
                 const Mat4 model = ModelMatrix(inst.position, inst.rotation, inst.scale);
                 mImpl->gl.glUniformMatrix4fv(mImpl->uShadowModel, 1, GL_FALSE, model.m);
-                mImpl->gl.glBindVertexArray(mesh.vao);
+                if (lastShadowVao != mesh.vao) {
+                    mImpl->gl.glBindVertexArray(mesh.vao);
+                    lastShadowVao = mesh.vao;
+                }
                 for (const RenderMesh::Range &range : mesh.ranges) {
                     if (range.alphaBlend)
                         continue;
-                    if (range.alphaTest && (range.opacityTexture != 0 || range.texture != 0)) {
-                        mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 1);
-                        mImpl->gl.glUniform1f(mImpl->uShadowAlphaCutoff, range.alphaCutoff);
-                        mImpl->gl.glActiveTexture(GL_TEXTURE0);
-                        glBindTexture(GL_TEXTURE_2D, range.texture != 0 ? range.texture : mImpl->whiteTexture);
-                        mImpl->gl.glUniform1i(mImpl->uShadowDiffuse, 0);
-                        mImpl->gl.glUniform1i(mImpl->uShadowHasDiffuse, range.texture != 0 ? 1 : 0);
-                        mImpl->gl.glActiveTexture(GL_TEXTURE1);
-                        glBindTexture(GL_TEXTURE_2D, range.opacityTexture != 0 ? range.opacityTexture : mImpl->whiteTexture);
-                        mImpl->gl.glUniform1i(mImpl->uShadowOpacityMap, 1);
-                        mImpl->gl.glUniform1i(mImpl->uShadowHasOpacityMap, range.opacityTexture != 0 ? 1 : 0);
-                        mImpl->gl.glActiveTexture(GL_TEXTURE0);
-                    } else {
-                        mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 0);
-                    }
-                    glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
-                                   reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
+                    drawShadowRange(range);
                 }
             }
             constexpr size_t kMaxBones = 240;
@@ -2658,33 +2921,35 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                     draw.mesh->maxBoneIndex < 0 || static_cast<size_t>(draw.mesh->maxBoneIndex) >= draw.bonePalette.size())
                     continue;
                 const Mat4 model = ModelMatrix(draw.position, draw.rotation, draw.scale);
+                if (draw.mesh->boundsRadius > 0.0f) {
+                    const Vec3 &bc = draw.mesh->boundsCenter;
+                    const float cx = model.m[0] * bc.x + model.m[4] * bc.y + model.m[8] * bc.z + model.m[12];
+                    const float cy = model.m[1] * bc.x + model.m[5] * bc.y + model.m[9] * bc.z + model.m[13];
+                    const float cz = model.m[2] * bc.x + model.m[6] * bc.y + model.m[10] * bc.z + model.m[14];
+                    const float wr = draw.mesh->boundsRadius * std::fabs(draw.scale);
+                    if (!FrustumIntersectsSphere(lightFrustum, cx, cy, cz, wr)) {
+                        ++mImpl->lastShadowCulled;
+                        continue;
+                    }
+                }
                 mImpl->gl.glUniformMatrix4fv(mImpl->uShadowModel, 1, GL_FALSE, model.m);
                 mImpl->gl.glUniformMatrix4fv(mImpl->uShadowBones, GLsizei(draw.bonePalette.size()), GL_FALSE,
                                              &draw.bonePalette[0].m[0]);
-                mImpl->gl.glUniform1i(mImpl->uShadowSkinned, 1);
-                mImpl->gl.glBindVertexArray(draw.mesh->vao);
+                if (lastShadowSkinned != 1) {
+                    mImpl->gl.glUniform1i(mImpl->uShadowSkinned, 1);
+                    lastShadowSkinned = 1;
+                }
+                if (lastShadowVao != draw.mesh->vao) {
+                    mImpl->gl.glBindVertexArray(draw.mesh->vao);
+                    lastShadowVao = draw.mesh->vao;
+                }
                 for (const RenderMesh::Range &range : draw.mesh->ranges) {
                     if (range.alphaBlend)
                         continue;
-                    if (range.alphaTest && (range.opacityTexture != 0 || range.texture != 0)) {
-                        mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 1);
-                        mImpl->gl.glUniform1f(mImpl->uShadowAlphaCutoff, range.alphaCutoff);
-                        mImpl->gl.glActiveTexture(GL_TEXTURE0);
-                        glBindTexture(GL_TEXTURE_2D, range.texture != 0 ? range.texture : mImpl->whiteTexture);
-                        mImpl->gl.glUniform1i(mImpl->uShadowDiffuse, 0);
-                        mImpl->gl.glUniform1i(mImpl->uShadowHasDiffuse, range.texture != 0 ? 1 : 0);
-                        mImpl->gl.glActiveTexture(GL_TEXTURE1);
-                        glBindTexture(GL_TEXTURE_2D, range.opacityTexture != 0 ? range.opacityTexture : mImpl->whiteTexture);
-                        mImpl->gl.glUniform1i(mImpl->uShadowOpacityMap, 1);
-                        mImpl->gl.glUniform1i(mImpl->uShadowHasOpacityMap, range.opacityTexture != 0 ? 1 : 0);
-                        mImpl->gl.glActiveTexture(GL_TEXTURE0);
-                    } else {
-                        mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 0);
-                    }
-                    glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
-                                   reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
+                    drawShadowRange(range);
                 }
             }
+            mImpl->gl.glActiveTexture(GL_TEXTURE0);
         }
         mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 0);
         mImpl->gl.glUniform1i(mImpl->uShadowSkinned, 0);
@@ -2737,6 +3002,12 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     mImpl->gl.glUniform1f(mImpl->uLitFogStart, env.fogStart);
     mImpl->gl.glUniform1f(mImpl->uLitFogEnd, env.fogEnd);
     mImpl->gl.glUniform1i(mImpl->uLitDiffuse, 0);
+    mImpl->gl.glUniform1i(mImpl->uLitNormalMap, 2);
+    mImpl->gl.glUniform1i(mImpl->uLitRoughnessMap, 4);
+    mImpl->gl.glUniform1i(mImpl->uLitMetalnessMap, 5);
+    mImpl->gl.glUniform1i(mImpl->uLitAoMap, 6);
+    mImpl->gl.glUniform1i(mImpl->uLitEmissiveMap, 7);
+    mImpl->gl.glUniform1i(mImpl->uLitOpacityMap, 8);
     mImpl->gl.glUniform1i(mImpl->uLitAlphaTest, 1);
     mImpl->gl.glUniform1f(mImpl->uLitAlphaCutoff, 0.33f);
     mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
@@ -2837,81 +3108,48 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     std::vector<PendingBlendDraw> pendingBlends;
     pendingBlends.reserve(64);
 
+    GLuint boundTex[9] = {0, mImpl->shadowDepthTex[0], 0, mImpl->shadowDepthTex[1], 0, 0, 0, 0, 0};
+    int lastAlphaTest = 1;
+    float lastAlphaCutoff = 0.33f;
+    int lastHas[9] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};
+    int lastNormalSigned = -1;
+    GLuint boundVao = 0;
+
+    auto bindSlot = [&](int unit, unsigned int tex, int hasLoc, int hasVal) {
+        const GLuint target = tex != 0 ? tex : mImpl->whiteTexture;
+        if (boundTex[unit] != target) {
+            mImpl->gl.glActiveTexture(GL_TEXTURE0 + unit);
+            glBindTexture(GL_TEXTURE_2D, target);
+            boundTex[unit] = target;
+        }
+        if (lastHas[unit] != hasVal) {
+            mImpl->gl.glUniform1i(hasLoc, hasVal);
+            lastHas[unit] = hasVal;
+        }
+    };
+
     auto bindAndDrawRange = [&](const RenderMesh::Range &range) {
-        mImpl->gl.glUniform1i(mImpl->uLitAlphaTest, range.alphaTest ? 1 : 0);
-        mImpl->gl.glUniform1f(mImpl->uLitAlphaCutoff, range.alphaCutoff);
-        if (range.texture != 0) {
-            glBindTexture(GL_TEXTURE_2D, range.texture);
-            mImpl->gl.glUniform1i(mImpl->uLitHasDiffuse, 1);
-        } else {
-            glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
-            mImpl->gl.glUniform1i(mImpl->uLitHasDiffuse, 0);
+        const int wantAlphaTest = range.alphaTest ? 1 : 0;
+        if (lastAlphaTest != wantAlphaTest) {
+            mImpl->gl.glUniform1i(mImpl->uLitAlphaTest, wantAlphaTest);
+            lastAlphaTest = wantAlphaTest;
         }
-        mImpl->gl.glActiveTexture(GL_TEXTURE2);
-        if (range.normalTexture != 0) {
-            glBindTexture(GL_TEXTURE_2D, range.normalTexture);
-            mImpl->gl.glUniform1i(mImpl->uLitHasNormalMap, 1);
-            mImpl->gl.glUniform1i(mImpl->uLitNormalMap, 2);
-            const auto sIt = mImpl->textureIsSigned.find(range.normalTexture);
-            mImpl->gl.glUniform1i(mImpl->uLitNormalMapSigned,
-                                  (sIt != mImpl->textureIsSigned.end() && sIt->second) ? 1 : 0);
-        } else {
-            glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
-            mImpl->gl.glUniform1i(mImpl->uLitHasNormalMap, 0);
-            mImpl->gl.glUniform1i(mImpl->uLitNormalMap, 2);
-            mImpl->gl.glUniform1i(mImpl->uLitNormalMapSigned, 0);
+        if (lastAlphaCutoff != range.alphaCutoff) {
+            mImpl->gl.glUniform1f(mImpl->uLitAlphaCutoff, range.alphaCutoff);
+            lastAlphaCutoff = range.alphaCutoff;
         }
-        mImpl->gl.glActiveTexture(GL_TEXTURE4);
-        if (range.roughnessTexture != 0) {
-            glBindTexture(GL_TEXTURE_2D, range.roughnessTexture);
-            mImpl->gl.glUniform1i(mImpl->uLitHasRoughnessMap, 1);
-            mImpl->gl.glUniform1i(mImpl->uLitRoughnessMap, 4);
-        } else {
-            glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
-            mImpl->gl.glUniform1i(mImpl->uLitHasRoughnessMap, 0);
-            mImpl->gl.glUniform1i(mImpl->uLitRoughnessMap, 4);
+        bindSlot(0, range.texture, mImpl->uLitHasDiffuse, range.texture != 0 ? 1 : 0);
+        bindSlot(2, range.normalTexture, mImpl->uLitHasNormalMap, range.normalTexture != 0 ? 1 : 0);
+        const int wantSigned = (range.normalTexture != 0 && range.normalMapSigned) ? 1 : 0;
+        if (lastNormalSigned != wantSigned) {
+            mImpl->gl.glUniform1i(mImpl->uLitNormalMapSigned, wantSigned);
+            lastNormalSigned = wantSigned;
         }
-        mImpl->gl.glActiveTexture(GL_TEXTURE5);
-        if (range.metalnessTexture != 0) {
-            glBindTexture(GL_TEXTURE_2D, range.metalnessTexture);
-            mImpl->gl.glUniform1i(mImpl->uLitHasMetalnessMap, 1);
-            mImpl->gl.glUniform1i(mImpl->uLitMetalnessMap, 5);
-        } else {
-            glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
-            mImpl->gl.glUniform1i(mImpl->uLitHasMetalnessMap, 0);
-            mImpl->gl.glUniform1i(mImpl->uLitMetalnessMap, 5);
-        }
-        mImpl->gl.glActiveTexture(GL_TEXTURE6);
-        if (range.aoTexture != 0) {
-            glBindTexture(GL_TEXTURE_2D, range.aoTexture);
-            mImpl->gl.glUniform1i(mImpl->uLitHasAoMap, 1);
-            mImpl->gl.glUniform1i(mImpl->uLitAoMap, 6);
-        } else {
-            glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
-            mImpl->gl.glUniform1i(mImpl->uLitHasAoMap, 0);
-            mImpl->gl.glUniform1i(mImpl->uLitAoMap, 6);
-        }
-        mImpl->gl.glActiveTexture(GL_TEXTURE7);
-        if (range.emissiveTexture != 0) {
-            glBindTexture(GL_TEXTURE_2D, range.emissiveTexture);
-            mImpl->gl.glUniform1i(mImpl->uLitHasEmissiveMap, 1);
-            mImpl->gl.glUniform1i(mImpl->uLitEmissiveMap, 7);
-        } else {
-            glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
-            mImpl->gl.glUniform1i(mImpl->uLitHasEmissiveMap, 0);
-            mImpl->gl.glUniform1i(mImpl->uLitEmissiveMap, 7);
-        }
-        mImpl->gl.glActiveTexture(GL_TEXTURE8);
-        if (range.opacityTexture != 0) {
-            glBindTexture(GL_TEXTURE_2D, range.opacityTexture);
-            mImpl->gl.glUniform1i(mImpl->uLitHasOpacityMap, 1);
-            mImpl->gl.glUniform1i(mImpl->uLitOpacityMap, 8);
-        } else {
-            glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
-            mImpl->gl.glUniform1i(mImpl->uLitHasOpacityMap, 0);
-            mImpl->gl.glUniform1i(mImpl->uLitOpacityMap, 8);
-        }
-        mImpl->gl.glActiveTexture(GL_TEXTURE0);
+        bindSlot(4, range.roughnessTexture, mImpl->uLitHasRoughnessMap, range.roughnessTexture != 0 ? 1 : 0);
+        bindSlot(5, range.metalnessTexture, mImpl->uLitHasMetalnessMap, range.metalnessTexture != 0 ? 1 : 0);
+        bindSlot(6, range.aoTexture, mImpl->uLitHasAoMap, range.aoTexture != 0 ? 1 : 0);
+        bindSlot(7, range.emissiveTexture, mImpl->uLitHasEmissiveMap, range.emissiveTexture != 0 ? 1 : 0);
+        bindSlot(8, range.opacityTexture, mImpl->uLitHasOpacityMap, range.opacityTexture != 0 ? 1 : 0);
         glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
                        reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
     };
@@ -2954,7 +3192,10 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         const float distSq = dx * dx + dy * dy + dz * dz;
         const Mat4 model = ModelMatrix(inst.position, inst.rotation, inst.scale);
         mImpl->gl.glUniformMatrix4fv(mImpl->uLitModel, 1, GL_FALSE, model.m);
-        mImpl->gl.glBindVertexArray(mesh.vao);
+        if (boundVao != mesh.vao) {
+            mImpl->gl.glBindVertexArray(mesh.vao);
+            boundVao = mesh.vao;
+        }
         drawMeshOpaqueOrQueueBlend(mesh, model, false, shadowEnabled, nullptr, distSq);
     }
 
@@ -2981,7 +3222,10 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
             const float distSq = dx * dx + dy * dy + dz * dz;
             const Mat4 model = ModelMatrix({0.0f, 0.0f, 0.0f}, Quat{}, 1.0f);
             mImpl->gl.glUniformMatrix4fv(mImpl->uLitModel, 1, GL_FALSE, model.m);
-            mImpl->gl.glBindVertexArray(mesh.vao);
+            if (boundVao != mesh.vao) {
+                mImpl->gl.glBindVertexArray(mesh.vao);
+                boundVao = mesh.vao;
+            }
             drawMeshOpaqueOrQueueBlend(mesh, model, false, false, nullptr, distSq);
         }
         mImpl->gl.glUniform1i(mImpl->uLitShadowEnabled, shadowEnabled ? 1 : 0);
@@ -3015,7 +3259,10 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         mImpl->gl.glUniformMatrix4fv(mImpl->uLitBones, GLsizei(draw.bonePalette.size()), GL_FALSE,
                                      &draw.bonePalette[0].m[0]);
         mImpl->gl.glUniform1i(mImpl->uLitSkinned, 1);
-        mImpl->gl.glBindVertexArray(draw.mesh->vao);
+        if (boundVao != draw.mesh->vao) {
+            mImpl->gl.glBindVertexArray(draw.mesh->vao);
+            boundVao = draw.mesh->vao;
+        }
         drawMeshOpaqueOrQueueBlend(*draw.mesh, model, true, shadowEnabled, &draw.bonePalette, distSq);
     }
     mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
@@ -3033,7 +3280,6 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         glPolygonOffset(-2.0f, -4.0f);
         glFrontFace(GL_CCW);
         glCullFace(GL_BACK);
-        GLuint boundVao = 0;
         for (const PendingBlendDraw &item : pendingBlends) {
             if (item.range->twoSided)
                 glDisable(GL_CULL_FACE);
@@ -3061,6 +3307,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         glDisable(GL_BLEND);
         glDepthMask(GL_TRUE);
     }
+    mImpl->gl.glActiveTexture(GL_TEXTURE0);
 
     if (exteriorCell && world.hasWater) {
         // Exterior sea level: game z = 0 -> engine y = 0, depth-tested against terrain and refs.

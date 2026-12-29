@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -125,6 +126,8 @@ namespace {
         float fogEndScale = 1.0f;
         bool settingsSmoke = false;
         int aiVerifyTicks = 0;
+        int displayIndex = -1;
+        bool listDisplays = false;
         std::vector<std::string> masterPaths;
     };
 
@@ -581,6 +584,7 @@ namespace {
         };
 
         auto destroyMeshes = [&]() {
+            renderer.SetArchiveLookupContext(nullptr, nullptr, nullptr, "");
             for (auto &entry : meshCache) renderer.DestroyMesh(entry.second);
             meshCache.clear();
             cachedKeys.clear();
@@ -623,7 +627,11 @@ namespace {
         };
 
         auto rebuildMeshes = [&](std::string &meshError) -> bool {
+            const auto tUploadStart = std::chrono::steady_clock::now();
             openck::GameWorld &world = session.World();
+            renderer.SetArchiveLookupContext(&world.ba2Index, &world.bsaIndex,
+                                             world.looseDirScanned ? &world.existingLooseTopDirs : nullptr,
+                                             world.manifest.dataDirPath);
             destroyMorphMeshes();
             werewolfModelIndex = -1;
             if (session.IsWerewolf()) {
@@ -652,6 +660,53 @@ namespace {
             }
             const size_t totalMeshCount = world.models.size() + world.lodTerrainTiles.size();
             meshes.resize(totalMeshCount);
+            // Parallel batch-prefetch all textures needed by uncached static/LOD/character meshes.
+            const auto tPrefetchStart = std::chrono::steady_clock::now();
+            {
+                std::vector<std::string> prefetchPaths;
+                auto queueShapeTex = [&](const std::string &p) {
+                    if (!p.empty())
+                        prefetchPaths.push_back(p);
+                };
+                for (size_t i = 0; i < world.models.size(); ++i) {
+                    if (meshCache.find(newKeys[i]) != meshCache.end())
+                        continue;
+                    for (const openck::NifShape &sh : world.models[i].nif.shapes) {
+                        queueShapeTex(sh.diffuseTexture);
+                        queueShapeTex(sh.normalTexture);
+                        queueShapeTex(sh.roughnessTexture);
+                        queueShapeTex(sh.metalnessTexture);
+                        queueShapeTex(sh.aoTexture);
+                        queueShapeTex(sh.emissiveTexture);
+                        queueShapeTex(sh.opacityTexture);
+                    }
+                }
+                for (size_t i = 0; i < world.lodTerrainTiles.size(); ++i) {
+                    if (meshCache.find(newKeys[world.models.size() + i]) != meshCache.end())
+                        continue;
+                    for (const openck::NifShape &sh : world.lodTerrainTiles[i].mesh.shapes) {
+                        queueShapeTex(sh.diffuseTexture);
+                        queueShapeTex(sh.normalTexture);
+                    }
+                }
+                for (const openck::CharacterModel &cm : world.characterModels) {
+                    if (characterMeshCache.find(cm.key) != characterMeshCache.end())
+                        continue;
+                    for (const openck::NifShape &sh : cm.mesh.shapes) {
+                        queueShapeTex(sh.diffuseTexture);
+                        queueShapeTex(sh.normalTexture);
+                        queueShapeTex(sh.roughnessTexture);
+                        queueShapeTex(sh.metalnessTexture);
+                        queueShapeTex(sh.aoTexture);
+                        queueShapeTex(sh.emissiveTexture);
+                        queueShapeTex(sh.opacityTexture);
+                    }
+                }
+                renderer.PrefetchTextures(prefetchPaths, world.manifest.dataDirPath,
+                                          &world.bsaArchives, &world.ba2Archives);
+            }
+            const auto tMeshStart = std::chrono::steady_clock::now();
+            const double prefetchMs = std::chrono::duration<double, std::milli>(tMeshStart - tPrefetchStart).count();
             for (size_t i = 0; i < world.models.size(); ++i) {
                 auto it = meshCache.find(newKeys[i]);
                 if (it == meshCache.end()) {
@@ -688,6 +743,8 @@ namespace {
                         plan.removedKeys.size(), meshCache.size());
             cachedKeys = std::move(newKeys);
 
+            const auto tCharStart = std::chrono::steady_clock::now();
+            const double meshesMs = std::chrono::duration<double, std::milli>(tCharStart - tMeshStart).count();
             // Assembled character skinned meshes (multi-texture, incremental cache).
             std::vector<std::string> newCharacterKeys;
             newCharacterKeys.reserve(world.characterModels.size());
@@ -744,6 +801,14 @@ namespace {
             std::printf("texture uploads: compressed=%zu compressed_bytes=%llu\n",
                         renderer.CompressedTextureUploadCount(),
                         static_cast<unsigned long long>(renderer.CompressedTextureBytes()));
+            const auto tUploadEnd = std::chrono::steady_clock::now();
+            const double charsMs = std::chrono::duration<double, std::milli>(tUploadEnd - tCharStart).count();
+            const double totalUploadMs = std::chrono::duration<double, std::milli>(tUploadEnd - tUploadStart).count();
+            if (totalUploadMs >= 250.0) {
+                std::fprintf(stderr,
+                             "openck_engine: upload_timing: prefetch=%.0fms meshes=%.0fms chars=%.0fms total=%.0fms\n",
+                             prefetchMs, meshesMs, charsMs, totalUploadMs);
+            }
             uploadedRevision = session.WorldRevision();
             return true;
         };
@@ -1201,7 +1266,16 @@ namespace {
             const std::string title = std::string("OpenCK Engine 3.0 - ") +
                                       (session.World().manifest.title.empty() ? session.World().cell.editorId
                                                                               : session.World().manifest.title);
-            window = SDL_CreateWindow(title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+            int winX = SDL_WINDOWPOS_CENTERED;
+            int winY = SDL_WINDOWPOS_CENTERED;
+            if (cli.displayIndex >= 0 && cli.displayIndex < SDL_GetNumVideoDisplays()) {
+                winX = SDL_WINDOWPOS_CENTERED_DISPLAY(cli.displayIndex);
+                winY = SDL_WINDOWPOS_CENTERED_DISPLAY(cli.displayIndex);
+            } else if (cli.displayIndex >= 0) {
+                std::fprintf(stderr, "openck_engine: --display %d out of range (displays=%d), using default\n",
+                             cli.displayIndex, SDL_GetNumVideoDisplays());
+            }
+            window = SDL_CreateWindow(title.c_str(), winX, winY,
                                       session.World().manifest.windowWidth, session.World().manifest.windowHeight,
                                       SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
                                           (travelBenchmarkCells.empty() ? 0 : SDL_WINDOW_HIDDEN));
@@ -3727,6 +3801,8 @@ namespace {
                      "  --auto-smoke [--smoke-shot <file.ppm>]  run scripted interactive UI smoke test and exit\n"
                      "  --settings-smoke                  live-toggle LOD/view/fog settings in one GL session and exit\n"
                      "  --ai-verify <ticks>               step NPC AI for <ticks> frames (1..600) and print ai_verify summary\n"
+                     "  --display <index>                place window on SDL display <index> (see --list-displays)\n"
+                     "  --list-displays                  list detected video displays and exit\n"
                      "  --hour <0..24>                   initial game hour\n"
                      "  --weather <clear|cloudy|foggy|overcast|rain|thunder|ashstorm|snow|blizzard>\n"
                      "  --headless-ticks <n>             legacy M0 box drop check\n"
@@ -3893,12 +3969,43 @@ int main(int argc, char **argv) {
                 return 2;
             }
             cli.masterPaths.push_back(argv[++i]);
+        } else if (arg == "--display") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--display requires a display index\n");
+                return 2;
+            }
+            char *endPtr = nullptr;
+            const long idx = std::strtol(argv[++i], &endPtr, 10);
+            if (endPtr == argv[i] || *endPtr != '\0' || idx < 0 || idx > 64) {
+                std::fprintf(stderr, "invalid --display value: %s\n", argv[i]);
+                return 2;
+            }
+            cli.displayIndex = static_cast<int>(idx);
+        } else if (arg == "--list-displays") {
+            cli.listDisplays = true;
         } else if (!arg.empty() && arg[0] != '-' && gamePath.empty()) {
             gamePath = arg;
         } else {
             PrintUsage();
             return 2;
         }
+    }
+    if (cli.listDisplays) {
+        SDL_SetMainReady();
+        if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+            std::fprintf(stderr, "openck_engine: SDL_Init failed: %s\n", SDL_GetError());
+            return 1;
+        }
+        const int count = SDL_GetNumVideoDisplays();
+        for (int d = 0; d < count; ++d) {
+            SDL_Rect bounds{};
+            SDL_GetDisplayBounds(d, &bounds);
+            const char *name = SDL_GetDisplayName(d);
+            std::printf("display[%d]: name=\"%s\" bounds=(%d,%d,%dx%d)\n",
+                        d, name != nullptr ? name : "", bounds.x, bounds.y, bounds.w, bounds.h);
+        }
+        SDL_Quit();
+        return 0;
     }
     if (!headlessLoadPath.empty()) {
         if (!gamePath.empty()) {
