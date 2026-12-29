@@ -75,9 +75,10 @@ struct NifShape {
     std::string aoTexture;        // optional PBR ambient occlusion map (Starfield _ao.dds)
     std::string emissiveTexture;  // optional PBR emissive map (Starfield _emissive.dds)
     std::string opacityTexture;   // optional opacity map (Starfield _opacity.dds)
-    std::string envCubeTexture;   // optional environment cubemap (Skyrim EyeEnvMap slot 4)
-    std::string envMaskTexture;   // optional environment mask (Skyrim EyeEnvMap slot 5)
-    float envMapScale = 0.0f;     // BSLightingShaderProperty EyeEnvMap scale
+    std::string envCubeTexture;   // optional environment cubemap (Skyrim EnvMap/EyeEnvMap slot 4)
+    std::string envMaskTexture;   // optional environment mask (Skyrim EnvMap/EyeEnvMap slot 5)
+    float envMapScale = 0.0f;     // BSLightingShaderProperty EnvMap/EyeEnvMap scale
+    bool modelSpaceNormals = false; // SLSF1_Model_Space_Normals (0x1000) or *_msn.dds
     bool hasBaseTint = false;
     bool baseTintIsLerp = false;
     float baseTint[3] = {1.0f, 1.0f, 1.0f};

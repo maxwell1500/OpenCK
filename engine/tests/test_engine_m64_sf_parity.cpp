@@ -2168,6 +2168,38 @@ void TestGeometryErrorFixes()
               "SSE BSTriShape sets alphaBlend, src/dst blend, twoSided, slot-1 normal, and EyeEnvMap slots 4/5 + scale");
         Check(m.vertices.size() == 3u && m.vertices[0].r == 1.0f && m.vertices[0].g == 1.0f && m.vertices[0].b == 1.0f,
               "SSE BSTriShape resets black vertex colors when SLSF2_Vertex_Colors is unset");
+
+        // EnvMap (shType=1) with SLSF1_Environment_Mapping (0x80) | SLSF1_Model_Space_Normals (0x1000)
+        {
+            std::vector<uint8_t> shOn = shader;
+            uint32_t t1 = 1u, sf1On = 0x1080u;
+            std::memcpy(shOn.data() + 0u, &t1, 4);
+            std::memcpy(shOn.data() + 16u, &sf1On, 4);
+            float sc175 = 1.75f;
+            std::memcpy(shOn.data() + shOn.size() - 4u, &sc175, 4);
+            const auto nifOn = build20207(100u, {"BSTriShape", "BSLightingShaderProperty", "NiAlphaProperty", "BSShaderTextureSet"},
+                                          {0u, 1u, 2u, 3u}, {shape, shOn, alpha, texSet}, {0u});
+            openck::NifModel mOn;
+            Check(openck::NifReader::Parse(nifOn.data(), nifOn.size(), mOn, err) && mOn.shapes.size() == 1u &&
+                      mOn.shapes[0].modelSpaceNormals &&
+                      mOn.shapes[0].envCubeTexture == "textures/cubemaps/EyeCubeMap.dds" &&
+                      mOn.shapes[0].envMaskTexture == "textures/eyes/EyeEnvironmentMask_M.dds" &&
+                      std::fabs(mOn.shapes[0].envMapScale - 1.75f) < 1e-4f,
+                  "SSE EnvMap (shType=1, sf1=0x1080) parses cubemap, mask, scale=1.75, and modelSpaceNormals");
+
+            std::vector<uint8_t> shOff = shOn;
+            uint32_t sf1Off = 0x0000u;
+            std::memcpy(shOff.data() + 16u, &sf1Off, 4);
+            const auto nifOff = build20207(100u, {"BSTriShape", "BSLightingShaderProperty", "NiAlphaProperty", "BSShaderTextureSet"},
+                                           {0u, 1u, 2u, 3u}, {shape, shOff, alpha, texSet}, {0u});
+            openck::NifModel mOff;
+            Check(openck::NifReader::Parse(nifOff.data(), nifOff.size(), mOff, err) && mOff.shapes.size() == 1u &&
+                      !mOff.shapes[0].modelSpaceNormals &&
+                      mOff.shapes[0].envCubeTexture.empty() &&
+                      mOff.shapes[0].envMaskTexture.empty() &&
+                      mOff.shapes[0].envMapScale == 0.0f,
+                  "SSE EnvMap without SLSF1_Environment_Mapping clears cubemap/mask/scale");
+        }
     }
 
     // 9. Oblivion 20-byte LTEX ICON subrecord normalizes to textures/landscape/...
@@ -2728,7 +2760,7 @@ void TestBatch4CubemapAndLerpTint()
               "CDB child Multiply overrides parent Lerp on inherited Color");
     }
 
-    std::printf("Batch 4 cubemap/LerpTint: ok\n");
+    std::printf("Batch 4 cubemap/LerpTint/EnvMap/MSN: ok\n");
 }
 
 int main()

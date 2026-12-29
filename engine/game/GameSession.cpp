@@ -10683,12 +10683,22 @@ RenderEnvironment GameSession::CurrentEnvironment() const
                         if (f & 0x004u) lt.fogColor = tmpl.fogColor;
                         if (f & 0x008u) lt.fogNear = tmpl.fogNear;
                         if (f & 0x010u) lt.fogFar = tmpl.fogFar;
-                        if (f & 0x020u) lt.directionalRotXY = tmpl.directionalRotXY;
-                        if (f & 0x040u) lt.directionalRotZ = tmpl.directionalRotZ;
-                        if (f & 0x080u) lt.directionalFade = tmpl.directionalFade;
-                        if (f & 0x100u) lt.fogClipDist = tmpl.fogClipDist;
-                        if (f & 0x200u) { lt.fogPower = tmpl.fogPower; lt.fogMax = tmpl.fogMax; }
-                        if (f & 0x400u) { lt.lightFadeStart = tmpl.lightFadeStart; lt.lightFadeEnd = tmpl.lightFadeEnd; }
+                        if (f & 0x020u) { lt.directionalRotXY = tmpl.directionalRotXY; lt.directionalRotZ = tmpl.directionalRotZ; }
+                        if (f & 0x040u) lt.directionalFade = tmpl.directionalFade;
+                        if (f & 0x080u) lt.fogClipDist = tmpl.fogClipDist;
+                        if (f & 0x100u) { lt.fogPower = tmpl.fogPower; lt.fogMax = tmpl.fogMax; }
+                        if (f & 0x200u) { lt.lightFadeStart = tmpl.lightFadeStart; lt.lightFadeEnd = tmpl.lightFadeEnd; }
+                        const bool cellDalcZero =
+                            !lt.hasDalc ||
+                            (lt.dalcColors[0] == 0u && lt.dalcColors[1] == 0u && lt.dalcColors[2] == 0u &&
+                             lt.dalcColors[3] == 0u && lt.dalcColors[4] == 0u && lt.dalcColors[5] == 0u);
+                        if (tmpl.hasDalc && (((f & 0x001u) && cellDalcZero) || (f & 0x400u))) {
+                            lt.hasDalc = true;
+                            for (int di = 0; di < 6; ++di)
+                                lt.dalcColors[di] = tmpl.dalcColors[di];
+                            lt.dalcSpecular = tmpl.dalcSpecular;
+                            lt.dalcFresnelPower = tmpl.dalcFresnelPower;
+                        }
                     }
                 }
             }
@@ -10698,6 +10708,19 @@ RenderEnvironment GameSession::CurrentEnvironment() const
             const float ambPeak = std::max({amb.x, amb.y, amb.z});
             if (ambPeak > 0.01f)
                 env.ambient = {std::max(0.14f, amb.x), std::max(0.14f, amb.y), std::max(0.14f, amb.z)};
+            if (lt.hasDalc) {
+                float dalcPeak = 0.0f;
+                for (int di = 0; di < 6; ++di) {
+                    const Vec3 c = unpackBgr(lt.dalcColors[di]);
+                    env.dalcColors[di] = c;
+                    dalcPeak = std::max({dalcPeak, c.x, c.y, c.z});
+                }
+                if (dalcPeak > 0.01f) {
+                    env.hasDalc = true;
+                    env.dalcSpecular = unpackBgr(lt.dalcSpecular);
+                    env.dalcFresnelPower = lt.dalcFresnelPower > 0.0f ? lt.dalcFresnelPower : 1.0f;
+                }
+            }
             const float dirPeak = std::max({dir.x, dir.y, dir.z});
             if (dirPeak > 0.01f) {
                 const float df = lt.hasInheritFlags ? lt.directionalFade : (lt.directionalFade > 0.0f ? lt.directionalFade : 1.0f);

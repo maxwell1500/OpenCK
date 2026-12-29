@@ -286,6 +286,9 @@ out vec3 vNormal;
 out vec4 vColor;
 out vec2 vUV;
 out vec4 vTangent;
+out vec3 vNormalMat0;
+out vec3 vNormalMat1;
+out vec3 vNormalMat2;
 void main() {
     mat4 skinMatrix = mat4(1.0);
     if (uSkinned != 0) {
@@ -295,11 +298,15 @@ void main() {
                      uBonePalette[aBoneIndices.w] * aBoneWeights.w;
     }
     vec4 world = uModel * (skinMatrix * vec4(aPos, 1.0));
+    mat3 nm = mat3(uModel) * mat3(skinMatrix);
+    vNormalMat0 = nm[0];
+    vNormalMat1 = nm[1];
+    vNormalMat2 = nm[2];
     vWorldPos = world.xyz;
-    vNormal = mat3(uModel) * (mat3(skinMatrix) * aNormal);
+    vNormal = nm * aNormal;
     vColor = aColor;
     vUV = aUV;
-    vTangent = vec4(mat3(uModel) * (mat3(skinMatrix) * aTangent.xyz), aTangent.w);
+    vTangent = vec4(nm * aTangent.xyz, aTangent.w);
     gl_Position = uViewProj * world;
 }
 )GLSL";
@@ -355,10 +362,15 @@ in vec3 vNormal;
 in vec4 vColor;
 in vec2 vUV;
 in vec4 vTangent;
+in vec3 vNormalMat0;
+in vec3 vNormalMat1;
+in vec3 vNormalMat2;
 uniform vec3 uCameraPos;
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
 uniform vec3 uAmbient;
+uniform int uHasDalc;
+uniform vec4 uDalcColors[6];
 uniform vec3 uFogColor;
 uniform vec3 uSkyZenith;
 uniform vec3 uSkyHorizon;
@@ -370,6 +382,7 @@ uniform int uHasDiffuse;
 uniform sampler2D uNormalMap;
 uniform int uHasNormalMap;
 uniform int uNormalMapSigned;
+uniform int uNormalMapModelSpace;
 uniform sampler2D uRoughnessMap;
 uniform int uHasRoughnessMap;
 uniform sampler2D uMetalnessMap;
@@ -504,28 +517,40 @@ void main() {
         N = -N;
     }
     if (uHasNormalMap != 0) {
-        vec2 nraw = texture(uNormalMap, vUV).rg;
-        // Starfield BC5 (_normal.dds, signed) uses DirectX Y-down tangent normals.
-        vec2 tnxy = (uNormalMapSigned != 0) ? vec2(nraw.x, -nraw.y) : (nraw * 2.0 - 1.0);
-        float tnz = sqrt(clamp(1.0 - dot(tnxy, tnxy), 0.0, 1.0));
-        vec3 mapN = vec3(tnxy, tnz);
-        if (abs(vTangent.w) > 0.5 && dot(vTangent.xyz, vTangent.xyz) > 1e-6) {
-            vec3 T = normalize(vTangent.xyz - N * dot(vTangent.xyz, N));
-            vec3 B = cross(N, T) * vTangent.w;
-            N = normalize(mat3(T, B, N) * mapN);
+        if (uNormalMapModelSpace != 0) {
+            vec3 nraw3 = texture(uNormalMap, vUV).rgb * 2.0 - 1.0;
+            // Object-space game Z-up (x,y,z) -> engine Y-up (x,z,-y), transformed by model+skin basis.
+            vec3 nEng = vec3(nraw3.x, nraw3.z, -nraw3.y);
+            vec3 mN = mat3(vNormalMat0, vNormalMat1, vNormalMat2) * nEng;
+            float mLen = length(mN);
+            if (mLen > 1e-5) {
+                N = mN / mLen;
+                if (!gl_FrontFacing) N = -N;
+            }
         } else {
-            vec3 dp1 = dFdx(vWorldPos);
-            vec3 dp2 = dFdy(vWorldPos);
-            vec2 duv1 = dFdx(vUV);
-            vec2 duv2 = dFdy(vUV);
-            vec3 dp2perp = cross(dp2, N);
-            vec3 dp1perp = cross(N, dp1);
-            vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
-            vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
-            float maxLen = max(dot(T, T), dot(B, B));
-            if (maxLen > 1e-8) {
-                float invmax = inversesqrt(maxLen);
-                N = normalize(mat3(T * invmax, B * invmax, N) * mapN);
+            vec2 nraw = texture(uNormalMap, vUV).rg;
+            // Starfield BC5 (_normal.dds, signed) uses DirectX Y-down tangent normals.
+            vec2 tnxy = (uNormalMapSigned != 0) ? vec2(nraw.x, -nraw.y) : (nraw * 2.0 - 1.0);
+            float tnz = sqrt(clamp(1.0 - dot(tnxy, tnxy), 0.0, 1.0));
+            vec3 mapN = vec3(tnxy, tnz);
+            if (abs(vTangent.w) > 0.5 && dot(vTangent.xyz, vTangent.xyz) > 1e-6) {
+                vec3 T = normalize(vTangent.xyz - N * dot(vTangent.xyz, N));
+                vec3 B = cross(N, T) * vTangent.w;
+                N = normalize(mat3(T, B, N) * mapN);
+            } else {
+                vec3 dp1 = dFdx(vWorldPos);
+                vec3 dp2 = dFdy(vWorldPos);
+                vec2 duv1 = dFdx(vUV);
+                vec2 duv2 = dFdy(vUV);
+                vec3 dp2perp = cross(dp2, N);
+                vec3 dp1perp = cross(N, dp1);
+                vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+                vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+                float maxLen = max(dot(T, T), dot(B, B));
+                if (maxLen > 1e-8) {
+                    float invmax = inversesqrt(maxLen);
+                    N = normalize(mat3(T * invmax, B * invmax, N) * mapN);
+                }
             }
         }
     }
@@ -585,9 +610,21 @@ void main() {
     vec3 groundLin = toLinear(uGroundColor);
     float upFactor = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
     // Warm bounce from ground, cool sky fill from zenith -> real sunlight vs shadow separation.
-    vec3 skyIrradiance = mix(groundLin * 0.55 + uAmbient * 0.35,
-                             mix(skyHorLin, skyZenLin, 0.45) * 0.65 + uAmbient * 0.45,
-                             upFactor);
+    vec3 skyIrradiance;
+    if (uHasDalc != 0) {
+        // Inverse of GameToEnginePoint(x,y,z) = (x,z,-y). Skyrim stores Z- (index 5) as bright top/ceiling
+        // fill and Z+ (index 4) as dark bottom/floor underside.
+        vec3 nGame = vec3(N.x, -N.z, N.y);
+        vec3 n2 = nGame * nGame;
+        vec3 dx = toLinear((nGame.x >= 0.0 ? uDalcColors[0] : uDalcColors[1]).rgb);
+        vec3 dy = toLinear((nGame.y >= 0.0 ? uDalcColors[2] : uDalcColors[3]).rgb);
+        vec3 dz = toLinear((nGame.z >= 0.0 ? uDalcColors[5] : uDalcColors[4]).rgb);
+        skyIrradiance = (dx * n2.x + dy * n2.y + dz * n2.z) * 1.4;
+    } else {
+        skyIrradiance = mix(groundLin * 0.55 + uAmbient * 0.35,
+                            mix(skyHorLin, skyZenLin, 0.45) * 0.65 + uAmbient * 0.45,
+                            upFactor);
+    }
     vec3 sunHdr = uSunColor * 2.15;
 
     // Direct sun: Cook-Torrance GGX microfacet BRDF with zero sun leak inside cast shadows.
@@ -1127,8 +1164,9 @@ struct GlRenderer::Impl {
     size_t lightCacheSize = 0;
 
     int uLitModel = -1, uLitViewProj = -1, uLitCameraPos = -1, uLitSunDir = -1, uLitSunColor = -1, uLitAmbient = -1;
+    int uLitHasDalc = -1, uLitDalcColors = -1;
     int uLitFogColor = -1, uLitSkyZenith = -1, uLitSkyHorizon = -1, uLitGroundColor = -1;
-    int uLitFogStart = -1, uLitFogEnd = -1, uLitDiffuse = -1, uLitHasDiffuse = -1, uLitNormalMap = -1, uLitHasNormalMap = -1, uLitNormalMapSigned = -1;
+    int uLitFogStart = -1, uLitFogEnd = -1, uLitDiffuse = -1, uLitHasDiffuse = -1, uLitNormalMap = -1, uLitHasNormalMap = -1, uLitNormalMapSigned = -1, uLitNormalMapModelSpace = -1;
     int uLitRoughnessMap = -1, uLitHasRoughnessMap = -1, uLitMetalnessMap = -1, uLitHasMetalnessMap = -1;
     int uLitAoMap = -1, uLitHasAoMap = -1, uLitEmissiveMap = -1, uLitHasEmissiveMap = -1;
     int uLitOpacityMap = -1, uLitHasOpacityMap = -1;
@@ -2065,6 +2103,8 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitSunDir = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSunDir");
     mImpl->uLitSunColor = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSunColor");
     mImpl->uLitAmbient = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAmbient");
+    mImpl->uLitHasDalc = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasDalc");
+    mImpl->uLitDalcColors = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uDalcColors[0]");
     mImpl->uLitFogColor = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uFogColor");
     mImpl->uLitSkyZenith = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSkyZenith");
     mImpl->uLitSkyHorizon = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSkyHorizon");
@@ -2076,6 +2116,7 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitNormalMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uNormalMap");
     mImpl->uLitHasNormalMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasNormalMap");
     mImpl->uLitNormalMapSigned = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uNormalMapSigned");
+    mImpl->uLitNormalMapModelSpace = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uNormalMapModelSpace");
     mImpl->uLitRoughnessMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uRoughnessMap");
     mImpl->uLitHasRoughnessMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasRoughnessMap");
     mImpl->uLitMetalnessMap = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uMetalnessMap");
@@ -2360,14 +2401,15 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
                     normalPath = stem + "_n.dds";
             }
         }
-        // Skip Skyrim model-space normal maps (*_msn.dds): shader expects tangent-space normals.
-        if (!normalPath.empty()) {
+        bool isMsnPath = shape.modelSpaceNormals;
+        if (!normalPath.empty() && !isMsnPath) {
             std::string ln = normalPath;
             for (char &ch : ln)
                 ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             if (ln.size() >= 8 && ln.substr(ln.size() - 8) == "_msn.dds")
-                normalPath.clear();
+                isMsnPath = true;
         }
+        range.modelSpaceNormals = isMsnPath;
         range.normalTexture = normalPath.empty()
                                   ? 0u
                                   : mImpl->ResolveTexture(normalPath, dataDir, bsaArchives, ba2Archives, !normalIsGuessed);
@@ -2560,14 +2602,15 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
                     normalPath = stem + "_n.dds";
             }
         }
-        // Skip Skyrim model-space normal maps (*_msn.dds): shader expects tangent-space normals.
-        if (!normalPath.empty()) {
+        bool isMsnPath = srcRange.modelSpaceNormals;
+        if (!normalPath.empty() && !isMsnPath) {
             std::string ln = normalPath;
             for (char &ch : ln)
                 ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             if (ln.size() >= 8 && ln.substr(ln.size() - 8) == "_msn.dds")
-                normalPath.clear();
+                isMsnPath = true;
         }
+        range.modelSpaceNormals = isMsnPath;
         range.normalTexture = normalPath.empty()
                                   ? 0u
                                   : mImpl->ResolveTexture(normalPath, dataDir, bsaArchives, ba2Archives, !normalIsGuessed);
@@ -3192,6 +3235,17 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     mImpl->gl.glUniform3f(mImpl->uLitSunDir, sunDir.x, sunDir.y, sunDir.z);
     mImpl->gl.glUniform3f(mImpl->uLitSunColor, env.sunColor.x, env.sunColor.y, env.sunColor.z);
     mImpl->gl.glUniform3f(mImpl->uLitAmbient, env.ambient.x, env.ambient.y, env.ambient.z);
+    mImpl->gl.glUniform1i(mImpl->uLitHasDalc, (!exteriorCell && env.hasDalc) ? 1 : 0);
+    if (!exteriorCell && env.hasDalc && mImpl->uLitDalcColors >= 0) {
+        float dalcFlat[24];
+        for (int di = 0; di < 6; ++di) {
+            dalcFlat[di * 4 + 0] = env.dalcColors[di].x;
+            dalcFlat[di * 4 + 1] = env.dalcColors[di].y;
+            dalcFlat[di * 4 + 2] = env.dalcColors[di].z;
+            dalcFlat[di * 4 + 3] = 1.0f;
+        }
+        mImpl->gl.glUniform4fv(mImpl->uLitDalcColors, 6, dalcFlat);
+    }
     mImpl->gl.glUniform3f(mImpl->uLitFogColor, env.fogColor.x, env.fogColor.y, env.fogColor.z);
     const Vec3 iblZenith =
         exteriorCell ? env.skyZenith
@@ -3341,6 +3395,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     float lastAlphaCutoff = 0.33f;
     int lastHas[11] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     int lastNormalSigned = -1;
+    int lastNormalModelSpace = -1;
     float lastEnvMapScale = -1.0f;
     int lastBaseTintMode = -1;
     float lastBaseTint[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
@@ -3375,6 +3430,11 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         if (lastNormalSigned != wantSigned) {
             mImpl->gl.glUniform1i(mImpl->uLitNormalMapSigned, wantSigned);
             lastNormalSigned = wantSigned;
+        }
+        const int wantMsn = (range.normalTexture != 0 && range.modelSpaceNormals) ? 1 : 0;
+        if (lastNormalModelSpace != wantMsn) {
+            mImpl->gl.glUniform1i(mImpl->uLitNormalMapModelSpace, wantMsn);
+            lastNormalModelSpace = wantMsn;
         }
         bindSlot(4, range.roughnessTexture, mImpl->uLitHasRoughnessMap, range.roughnessTexture != 0 ? 1 : 0);
         bindSlot(5, range.metalnessTexture, mImpl->uLitHasMetalnessMap, range.metalnessTexture != 0 ? 1 : 0);

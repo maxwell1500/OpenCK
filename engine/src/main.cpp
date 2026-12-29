@@ -622,6 +622,7 @@ namespace {
                 range.envCubeTexture = shape.envCubeTexture;
                 range.envMaskTexture = shape.envMaskTexture;
                 range.envMapScale = shape.envMapScale;
+                range.modelSpaceNormals = shape.modelSpaceNormals;
                 range.baseTint[0] = shape.baseTint[0];
                 range.baseTint[1] = shape.baseTint[1];
                 range.baseTint[2] = shape.baseTint[2];

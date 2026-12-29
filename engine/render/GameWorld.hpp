@@ -42,6 +42,10 @@ struct RenderEnvironment {
     Vec3 weatherColor{0.58f, 0.66f, 0.78f};
     float cloudCover = 0.0f;
     bool moonRed = false; // TurnMoonRed / TurnMoonWhite script state
+    bool hasDalc = false;
+    Vec3 dalcColors[6]{}; // [0]+X, [1]-X, [2]+Y, [3]-Y, [4]+Z(down/floor), [5]-Z(up/ceiling)
+    Vec3 dalcSpecular{};
+    float dalcFresnelPower = 1.0f;
 };
 
 struct GameModel {

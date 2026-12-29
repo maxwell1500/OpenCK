@@ -994,8 +994,8 @@ bool ParseShaderTexturePath(const Header &h, int32_t shaderRef, std::string &out
             return true;
         return Fail(error, "truncated BSLightingShaderProperty");
     }
-    if (shaderType == 16u && outMeta != nullptr && c.Has(60u)) {
-        // EyeEnvMap (shType=16): 56 bytes after textureSetRef, followed by float envMapScale.
+    if ((shaderType == 1u || shaderType == 16u) && outMeta != nullptr && c.Has(60u)) {
+        // EnvMap (shType=1) and EyeEnvMap (shType=16): 56 bytes after textureSetRef, then float envMapScale.
         c.Skip(56u);
         const float es = c.F32();
         if (c.ok && std::isfinite(es))
@@ -1205,7 +1205,7 @@ bool AppendParsedShape(BuildContext &ctx, const NodeHeader &shape, const ParsedS
                        const std::string &diffuse, const std::string *materialPath, const Xform &parent,
                        std::string &error, const std::string *normal = nullptr,
                        const std::string *envCube = nullptr, const std::string *envMask = nullptr,
-                       float envMapScale = 0.0f)
+                       float envMapScale = 0.0f, bool modelSpaceNormals = false)
 {
     const Xform world =
         data.preSkinned ? Xform{} : (data.hasBindXform ? data.bindXform : MulXform(parent, LocalXform(shape)));
@@ -1294,6 +1294,7 @@ bool AppendParsedShape(BuildContext &ctx, const NodeHeader &shape, const ParsedS
     if (envMask != nullptr && !envMask->empty())
         outShape.envMaskTexture = *envMask;
     outShape.envMapScale = envMapScale;
+    outShape.modelSpaceNormals = modelSpaceNormals;
     if (materialPath != nullptr)
         outShape.materialPath = *materialPath;
     outShape.alphaTest = shape.alphaTest;
@@ -3031,8 +3032,11 @@ bool ParseSseTriShape(BuildContext &ctx, uint32_t blockIndex, const Xform &paren
     if (!ParseShaderTexturePath(ctx.h, shaderRef, diffuse, &materialPath, error, &shaderMeta, &normal,
                                 &envCube, &envMask))
         return Fail(error, block.type + " '" + shape.name + "': " + error);
-    const bool isEyeEnvMap = shaderMeta.valid && shaderMeta.shaderType == 16u;
-    if (!isEyeEnvMap) {
+    const bool isEnvMap = shaderMeta.valid &&
+                          (shaderMeta.shaderType == 16u ||
+                           (shaderMeta.shaderType == 1u && (shaderMeta.shaderFlags1 & 0x80u) != 0u));
+    const bool isMsn = shaderMeta.valid && (shaderMeta.shaderFlags1 & 0x1000u) != 0u;
+    if (!isEnvMap) {
         envCube.clear();
         envMask.clear();
     }
@@ -3046,8 +3050,8 @@ bool ParseSseTriShape(BuildContext &ctx, uint32_t blockIndex, const Xform &paren
         ctx.collisionXform = MulXform(parent, LocalXform(shape));
     }
     if (!AppendParsedShape(ctx, shape, data, diffuse, &materialPath, parent, error, &normal,
-                           isEyeEnvMap ? &envCube : nullptr, isEyeEnvMap ? &envMask : nullptr,
-                           isEyeEnvMap ? shaderMeta.envMapScale : 0.0f))
+                           isEnvMap ? &envCube : nullptr, isEnvMap ? &envMask : nullptr,
+                           isEnvMap ? shaderMeta.envMapScale : 0.0f, isMsn))
         return false;
     ctx.state[blockIndex] = 2;
     return true;
@@ -3226,15 +3230,19 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
         std::string normal;
         std::string envCube;
         std::string envMask;
-        bool isEyeEnvMap = false;
-        float eyeEnvScale = 0.0f;
+        bool isEnvMap = false;
+        bool isMsn = false;
+        float envMapScale = 0.0f;
         if (ctx.h.bsVersion > kNifBsVersionFallout3) {
             ShaderMeta shaderMeta;
             if (!ParseShaderTexturePath(ctx.h, shaderRef, diffuse, nullptr, error, &shaderMeta, &normal,
                                         &envCube, &envMask))
                 return Fail(error, block.type + " '" + shape.name + "': " + error);
-            isEyeEnvMap = shaderMeta.valid && shaderMeta.shaderType == 16u;
-            eyeEnvScale = isEyeEnvMap ? shaderMeta.envMapScale : 0.0f;
+            isEnvMap = shaderMeta.valid &&
+                       (shaderMeta.shaderType == 16u ||
+                        (shaderMeta.shaderType == 1u && (shaderMeta.shaderFlags1 & 0x80u) != 0u));
+            isMsn = shaderMeta.valid && (shaderMeta.shaderFlags1 & 0x1000u) != 0u;
+            envMapScale = isEnvMap ? shaderMeta.envMapScale : 0.0f;
             if (shaderMeta.valid) {
                 shape.twoSided = (shaderMeta.shaderFlags2 & 0x10u) != 0u;
                 if ((shaderMeta.shaderFlags2 & 0x20u) == 0u)
@@ -3246,7 +3254,7 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
         }
 
         if (!AppendParsedShape(ctx, shape, data, diffuse, nullptr, parent, error, &normal,
-                               isEyeEnvMap ? &envCube : nullptr, isEyeEnvMap ? &envMask : nullptr, eyeEnvScale))
+                               isEnvMap ? &envCube : nullptr, isEnvMap ? &envMask : nullptr, envMapScale, isMsn))
             return false;
         ctx.state[blockIndex] = 2;
         return true;

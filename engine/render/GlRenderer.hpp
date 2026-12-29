@@ -93,6 +93,7 @@ struct RenderMesh {
         uint8_t alphaDstBlend = 7; // NiAlphaProperty dst blend mode (7 = INV_SRC_ALPHA)
         bool twoSided = false;
         bool normalMapSigned = false;
+        bool modelSpaceNormals = false;
     };
     std::vector<Range> ranges;
 };
@@ -135,6 +136,7 @@ struct SkinnedMeshRange {
     bool twoSided = false;
     bool alphaTest = true;
     float alphaCutoff = 0.33f;
+    bool modelSpaceNormals = false;
 };
 
 struct RenderCamera {

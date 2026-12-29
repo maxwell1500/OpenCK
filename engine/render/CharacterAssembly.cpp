@@ -845,6 +845,7 @@ bool MergePartModel(GameWorld &world, const CharacterAnimSet &animSet, const std
         outShape.envCubeTexture = shape.envCubeTexture;
         outShape.envMaskTexture = shape.envMaskTexture;
         outShape.envMapScale = shape.envMapScale;
+        outShape.modelSpaceNormals = shape.modelSpaceNormals;
         outShape.hasBaseTint = shape.hasBaseTint;
         outShape.baseTintIsLerp = shape.baseTintIsLerp;
         outShape.baseTint[0] = shape.baseTint[0];
@@ -1316,6 +1317,7 @@ void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape 
     outShape.envCubeTexture = shape.envCubeTexture;
     outShape.envMaskTexture = shape.envMaskTexture;
     outShape.envMapScale = shape.envMapScale;
+    outShape.modelSpaceNormals = shape.modelSpaceNormals;
     outShape.hasBaseTint = shape.hasBaseTint;
     outShape.baseTintIsLerp = shape.baseTintIsLerp;
     outShape.baseTint[0] = shape.baseTint[0];
@@ -1462,6 +1464,7 @@ bool AppendSkyrimAttachmentModel(CharacterModel &cm, const NifModel &part, const
         outShape.envCubeTexture = shape.envCubeTexture;
         outShape.envMaskTexture = shape.envMaskTexture;
         outShape.envMapScale = shape.envMapScale;
+        outShape.modelSpaceNormals = shape.modelSpaceNormals;
         outShape.hasBaseTint = shape.hasBaseTint;
         outShape.baseTintIsLerp = shape.baseTintIsLerp;
         outShape.baseTint[0] = shape.baseTint[0];
