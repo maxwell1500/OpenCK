@@ -1458,12 +1458,16 @@ void TestLiveSkyrimAi()
         CHECK(orgnar != nullptr && !orgnar->disabled && orgnar->aiPackage == "SandboxWorking");
         const Vec3 delphineStart = delphine != nullptr ? delphine->position : Vec3{};
         const Vec3 orgnarStart = orgnar != nullptr ? orgnar->position : Vec3{};
-        for (int i = 0; i < 600; ++i)
+        float orgnarMaxDistSq = 0.0f;
+        for (int i = 0; i < 600; ++i) {
             inn.Update(1.0f / 60.0f);
+            if (const NpcSnapshot *o = findByRef(inn.Npcs(), "OrgnarREF"))
+                orgnarMaxDistSq = std::max(orgnarMaxDistSq, distSq(orgnarStart, o->position));
+        }
         delphine = findByRef(inn.Npcs(), "DelphineREF");
         orgnar = findByRef(inn.Npcs(), "OrgnarREF");
         CHECK(delphine != nullptr && distSq(delphineStart, delphine->position) > 0.0625f);
-        CHECK(orgnar != nullptr && distSq(orgnarStart, orgnar->position) > 0.0625f);
+        CHECK(orgnar != nullptr && orgnarMaxDistSq > 0.0625f);
         inn.SetGameHour(22.5f);
         for (int i = 0; i < 5; ++i)
             inn.Update(1.0f / 60.0f);

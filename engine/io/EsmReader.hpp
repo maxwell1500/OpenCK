@@ -882,6 +882,7 @@ struct EsmNavMeshRef {
     uint64_t fileOffset = 0;
     uint32_t payloadSize = 0;
     uint32_t flags = 0;
+    std::string sourcePath; // owning plugin path for overlay safety
 };
 
 struct EsmNavMeshData {
@@ -1037,6 +1038,11 @@ public:
                          EsmLandData &out, std::string *error = nullptr);
     // Parses a Starfield NVNM v17 subrecord payload into engine Y-up vertices and triangle indices.
     static bool ParseStarfieldNvnm(const uint8_t *data, size_t size, EsmNavMeshData &out, std::string &error);
+    // Version-dispatched NVNM parser (SSE v12, FO4 v15, Starfield v17) -> engine Y-up metres.
+    static bool ParseNvnm(const uint8_t *data, size_t size, EsmPlugin::Format format, EsmNavMeshData &out,
+                          std::string &error);
+    // Parses FO3/FNV NAVM record payload (NVVX 12B/vert + NVTR 16B/tri) -> engine Y-up metres.
+    static bool ParseFo3Navm(const uint8_t *data, size_t size, EsmNavMeshData &out, std::string &error);
     // Lazy-loads and parses all indexed NAVM records belonging to cellFormId from plugin.sourcePath.
     static bool LoadCellNavMeshes(const EsmPlugin &plugin, uint32_t cellFormId, std::vector<EsmNavMeshData> &out,
                                   std::string *error = nullptr);

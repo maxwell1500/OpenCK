@@ -1344,6 +1344,146 @@ bool TranslateHknpPhysicsSystem(const uint8_t *data, size_t size, BhkShapeDesc &
         return Fail(error, "invalid bhkPhysicsSystem data length");
     }
     if (std::memcmp(data + 8, "TAG0", 4) != 0) {
+        // Detect FO4 Havok 2014 binary packfile (magic 0x57E0E057 / 0x10C0C010).
+        if (dataLength >= 64u && size_t(4u) + 64u <= size &&
+            LeU32(data + 4) == 0x57E0E057u && LeU32(data + 8) == 0x10C0C010u) {
+            const uint8_t *pkf = data + 4;
+            const size_t pkfSize = size_t(dataLength);
+            const int32_t fileVer = static_cast<int32_t>(LeU32(pkf + 12));
+            const int32_t numSecs = static_cast<int32_t>(LeU32(pkf + 20));
+            const int32_t cnSec = static_cast<int32_t>(LeU32(pkf + 32));
+            const int32_t dSec = static_cast<int32_t>(LeU32(pkf + 24));
+            if (fileVer < 10 || numSecs < 3 || numSecs > 16 || cnSec < 0 || cnSec >= numSecs ||
+                dSec < 0 || dSec >= numSecs || size_t(64u) + size_t(numSecs) * 64u > pkfSize) {
+                return Fail(error, "invalid hk_2014 packfile header");
+            }
+            const uint8_t *cnHdr = pkf + 64u + size_t(cnSec) * 64u;
+            const uint8_t *dHdr = pkf + 64u + size_t(dSec) * 64u;
+            const uint32_t cnAbs = LeU32(cnHdr + 20);
+            const uint32_t cnEnd = LeU32(cnHdr + 44);
+            const uint32_t dAbs = LeU32(dHdr + 20);
+            const uint32_t dLoc = LeU32(dHdr + 24);
+            const uint32_t dGlob = LeU32(dHdr + 28);
+            const uint32_t dVir = LeU32(dHdr + 32);
+            const uint32_t dEnd = LeU32(dHdr + 44);
+            if (uint64_t(cnAbs) + cnEnd > pkfSize || uint64_t(dAbs) + dEnd > pkfSize ||
+                dLoc > dGlob || dGlob > dVir || dVir > dEnd) {
+                return Fail(error, "hk_2014 packfile section bounds out of range");
+            }
+            const uint8_t *secData = pkf + dAbs;
+            auto readClassName = [&](uint32_t cOff) -> std::string {
+                if (cOff >= cnEnd)
+                    return {};
+                const char *s = reinterpret_cast<const char *>(pkf + cnAbs + cOff);
+                const size_t maxLen = cnEnd - cOff;
+                size_t n = 0;
+                while (n < maxLen && s[n] != '\0')
+                    ++n;
+                return std::string(s, n);
+            };
+            std::string rootClass;
+            uint32_t cmsdOff = UINT32_MAX;
+            for (uint32_t vf = dVir; vf + 12u <= dEnd; vf += 12u) {
+                const uint32_t src = LeU32(secData + vf);
+                if (src == 0xFFFFFFFFu)
+                    break;
+                const std::string cls = readClassName(LeU32(secData + vf + 8u));
+                if (rootClass.empty())
+                    rootClass = cls;
+                if (cmsdOff == UINT32_MAX && cls == "hknpCompressedMeshShapeData")
+                    cmsdOff = src;
+            }
+            if (cmsdOff == UINT32_MAX || cmsdOff > dLoc || dLoc - cmsdOff < 144u) {
+                return Fail(error, "hk_2014 packfile validated (root=" +
+                                       (rootClass.empty() ? std::string("unknown") : rootClass) +
+                                       "); no hknpCompressedMeshShapeData found");
+            }
+            auto findLocalFixup = [&](uint32_t srcOff, uint32_t &dstOut) -> bool {
+                for (uint32_t lf = dLoc; lf + 8u <= dGlob; lf += 8u) {
+                    const uint32_t s = LeU32(secData + lf);
+                    if (s == 0xFFFFFFFFu)
+                        break;
+                    if (s == srcOff) {
+                        dstOut = LeU32(secData + lf + 4u);
+                        return true;
+                    }
+                }
+                return false;
+            };
+            uint32_t sectionsOff = 0, primsOff = 0, vertsOff = 0;
+            const uint32_t sectionCount = LeU32(secData + cmsdOff + 88u);
+            const uint32_t primCount = LeU32(secData + cmsdOff + 104u);
+            const uint32_t vertCount = LeU32(secData + cmsdOff + 136u);
+            if (!findLocalFixup(cmsdOff + 80u, sectionsOff) ||
+                !findLocalFixup(cmsdOff + 96u, primsOff) ||
+                !findLocalFixup(cmsdOff + 128u, vertsOff) ||
+                sectionCount == 0u || sectionCount > 4096u ||
+                primCount == 0u || primCount > 200000u ||
+                vertCount == 0u || vertCount > kMaxVertices ||
+                uint64_t(sectionsOff) + uint64_t(sectionCount) * 96u > dLoc ||
+                uint64_t(primsOff) + uint64_t(primCount) * 4u > dLoc ||
+                uint64_t(vertsOff) + uint64_t(vertCount) * 4u > dLoc) {
+                return Fail(error, "hk_2014 hknpCompressedMeshShapeData arrays out of range");
+            }
+
+            BhkShapeDesc shape;
+            shape.kind = BhkShapeKind::Mesh;
+            shape.points.reserve(vertCount);
+            shape.indices.reserve(primCount * 6u);
+            uint32_t primCursor = 0u;
+            for (uint32_t si = 0; si < sectionCount; ++si) {
+                const uint8_t *sec = secData + sectionsOff + size_t(si) * 96u;
+                const float ox = LeF32(sec + 48u);
+                const float oy = LeF32(sec + 52u);
+                const float oz = LeF32(sec + 56u);
+                const float sx = LeF32(sec + 60u);
+                const float sy = LeF32(sec + 64u);
+                const float sz = LeF32(sec + 68u);
+                if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz) ||
+                    !std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(sz)) {
+                    return Fail(error, "hk_2014 compressed mesh section has non-finite transform");
+                }
+                const uint32_t firstVert = LeU32(sec + 72u);
+                const uint32_t numPackedVerts = sec[76u];
+                const uint32_t numPrims = sec[80u];
+                if (uint64_t(firstVert) + numPackedVerts > vertCount ||
+                    uint64_t(primCursor) + numPrims > primCount) {
+                    return Fail(error, "hk_2014 compressed mesh section counts out of range");
+                }
+                const uint32_t baseOutVert = static_cast<uint32_t>(shape.points.size());
+                for (uint32_t vi = 0; vi < numPackedVerts; ++vi) {
+                    const uint32_t pv = LeU32(secData + vertsOff + size_t(firstVert + vi) * 4u);
+                    const uint32_t qx = pv & 0x7FFu;
+                    const uint32_t qy = (pv >> 11u) & 0x7FFu;
+                    const uint32_t qz = (pv >> 22u) & 0x3FFu;
+                    shape.points.push_back({ox + static_cast<float>(qx) * sx,
+                                            oy + static_cast<float>(qy) * sy,
+                                            oz + static_cast<float>(qz) * sz});
+                }
+                for (uint32_t pi = 0; pi < numPrims; ++pi) {
+                    const uint8_t *pr = secData + primsOff + size_t(primCursor + pi) * 4u;
+                    const uint32_t i0 = pr[0], i1 = pr[1], i2 = pr[2], i3 = pr[3];
+                    if (i0 >= numPackedVerts || i1 >= numPackedVerts ||
+                        i2 >= numPackedVerts || i3 >= numPackedVerts) {
+                        continue; // Skip shared-vertex refs outside local section range.
+                    }
+                    shape.indices.push_back(baseOutVert + i0);
+                    shape.indices.push_back(baseOutVert + i1);
+                    shape.indices.push_back(baseOutVert + i2);
+                    if (i2 != i3) {
+                        shape.indices.push_back(baseOutVert + i0);
+                        shape.indices.push_back(baseOutVert + i2);
+                        shape.indices.push_back(baseOutVert + i3);
+                    }
+                }
+                primCursor += numPrims;
+            }
+            if (shape.points.size() < 3u || shape.indices.size() < 3u) {
+                return Fail(error, "hk_2014 compressed mesh decoded zero valid triangles");
+            }
+            out = std::move(shape);
+            return true;
+        }
         return Fail(error, "bhkPhysicsSystem missing TAG0 chunk");
     }
     const uint32_t tag0Size = BeU32(data + 4) & 0xffffffu;

@@ -2923,6 +2923,177 @@ void TestStage4BethReflectionAndMultiLayer()
     std::printf("Stage 4 BethReflection + multi-layer: ok\n");
 }
 
+void TestStage5LegacyNavmAndHk2014()
+{
+    // 1. SSE NVNM ver=12 and FO4 NVNM ver=15 (12B/vert, 16B/tri, scaled by 0.01 -> metres)
+    for (uint32_t ver : {12u, 15u}) {
+        std::vector<uint8_t> nv;
+        PushU32(nv, ver);
+        PushU32(nv, 0xA5E9A03Cu);
+        PushU32(nv, 0u);
+        PushU32(nv, 0x1234u);
+        PushU32(nv, 3u); // numVerts
+        PushF32(nv, 100.0f); PushF32(nv, 200.0f); PushF32(nv, 300.0f);
+        PushF32(nv, 400.0f); PushF32(nv, 200.0f); PushF32(nv, 300.0f);
+        PushF32(nv, 100.0f); PushF32(nv, 500.0f); PushF32(nv, 300.0f);
+        PushU32(nv, 1u); // numTris
+        PushU16(nv, 0u); PushU16(nv, 1u); PushU16(nv, 2u);
+        nv.resize(nv.size() + 10u, 0u); // edges + flags + coverFlags
+        openck::EsmNavMeshData nm;
+        std::string err;
+        const auto fmt = (ver == 12u) ? openck::EsmPlugin::SkyrimSE : openck::EsmPlugin::Fallout4;
+        Check(openck::EsmReader::ParseNvnm(nv.data(), nv.size(), fmt, nm, err) &&
+                  nm.vertices.size() == 3u && nm.indices.size() == 3u &&
+                  std::fabs(nm.vertices[0].x - 1.0f) < 1e-4f &&
+                  std::fabs(nm.vertices[0].y - 3.0f) < 1e-4f &&
+                  std::fabs(nm.vertices[0].z - (-2.0f)) < 1e-4f,
+              "ParseNvnm decodes SSE v12 / FO4 v15 in engine Y-up metres");
+    }
+
+    // 2. FO3 NAVM (NVVX 12B/vert + NVTR 16B/tri)
+    {
+        std::vector<uint8_t> rec;
+        auto pushSub = [&](const char *sig, const std::vector<uint8_t> &pl) {
+            PushRaw(rec, sig, 4);
+            PushU16(rec, static_cast<uint16_t>(pl.size()));
+            rec.insert(rec.end(), pl.begin(), pl.end());
+        };
+        std::vector<uint8_t> nvvx;
+        PushF32(nvvx, 0.0f); PushF32(nvvx, 0.0f); PushF32(nvvx, 100.0f);
+        PushF32(nvvx, 200.0f); PushF32(nvvx, 0.0f); PushF32(nvvx, 100.0f);
+        PushF32(nvvx, 0.0f); PushF32(nvvx, 300.0f); PushF32(nvvx, 100.0f);
+        std::vector<uint8_t> nvtr(16u, 0u);
+        uint16_t v0 = 0, v1 = 1, v2 = 2;
+        std::memcpy(nvtr.data(), &v0, 2);
+        std::memcpy(nvtr.data() + 2, &v1, 2);
+        std::memcpy(nvtr.data() + 4, &v2, 2);
+        pushSub("NVVX", nvvx);
+        pushSub("NVTR", nvtr);
+        openck::EsmNavMeshData nm;
+        std::string err;
+        Check(openck::EsmReader::ParseFo3Navm(rec.data(), rec.size(), nm, err) &&
+                  nm.vertices.size() == 3u && nm.indices.size() == 3u &&
+                  std::fabs(nm.vertices[1].x - 2.0f) < 1e-4f &&
+                  std::fabs(nm.vertices[0].y - 1.0f) < 1e-4f &&
+                  std::fabs(nm.vertices[2].z - (-3.0f)) < 1e-4f,
+              "ParseFo3Navm decodes NVVX/NVTR in engine Y-up metres");
+    }
+
+    // 3. FO4 hk_2014.1.0-r1 packfile header + virtual fixup root class validation
+    {
+        std::vector<uint8_t> pkf(64u + 3u * 64u + 32u + 16u, 0u);
+        auto put32 = [&](size_t off, uint32_t v) { std::memcpy(pkf.data() + off, &v, 4); };
+        put32(0u, 0x57E0E057u);
+        put32(4u, 0x10C0C010u);
+        put32(12u, 11u); // fileVersion
+        put32(20u, 3u);  // numSections
+        put32(24u, 2u);  // contentsSectionIndex (__data__)
+        put32(32u, 0u);  // contentsClassNameSectionIndex (__classnames__)
+        const uint32_t cnAbs = 256u;
+        const char *cls = "hknpPhysicsSystemData";
+        const uint32_t cnEnd = static_cast<uint32_t>(std::strlen(cls) + 1u);
+        const uint32_t dAbs = cnAbs + 32u;
+        put32(64u + 20u, cnAbs);
+        put32(64u + 44u, cnEnd);
+        put32(64u + 128u + 20u, dAbs);
+        put32(64u + 128u + 24u, 0u);  // dLoc
+        put32(64u + 128u + 28u, 0u);  // dGlob
+        put32(64u + 128u + 32u, 0u);  // dVir
+        put32(64u + 128u + 44u, 16u); // dEnd
+        std::memcpy(pkf.data() + cnAbs, cls, cnEnd);
+        put32(dAbs + 8u, 0u); // virtual fixup className offset 0
+        std::vector<uint8_t> wrapped;
+        PushU32(wrapped, static_cast<uint32_t>(pkf.size()));
+        wrapped.insert(wrapped.end(), pkf.begin(), pkf.end());
+        openck::BhkShapeDesc sh;
+        std::string err;
+        const bool ok = openck::TranslateHknpPhysicsSystem(wrapped.data(), wrapped.size(), sh, err);
+        Check(!ok && err.find("hknpPhysicsSystemData") != std::string::npos,
+              "TranslateHknpPhysicsSystem validates hk_2014 packfile and reports root class");
+    }
+
+    // 4. FO4 hk_2014.1.0-r1 hknpCompressedMeshShapeData 11-11-10 quad decoder
+    {
+        const uint32_t cmsdSize = 144u;
+        const uint32_t secOff = cmsdSize;
+        const uint32_t primOff = secOff + 96u;
+        const uint32_t vertOff = primOff + 16u;
+        const uint32_t dLoc = vertOff + 16u;
+        const uint32_t lfixSize = 3u * 8u;
+        const uint32_t dGlob = dLoc + lfixSize;
+        const uint32_t dVir = dGlob;
+        const uint32_t vfixSize = 12u;
+        const uint32_t dEnd = dVir + vfixSize;
+        const uint32_t cnAbs = 256u;
+        const char *cls = "hknpCompressedMeshShapeData";
+        const uint32_t cnEnd = static_cast<uint32_t>(std::strlen(cls) + 1u);
+        const uint32_t dAbs = cnAbs + 48u;
+        std::vector<uint8_t> pkf(dAbs + dEnd, 0u);
+        auto put32 = [&](size_t off, uint32_t v) { std::memcpy(pkf.data() + off, &v, 4); };
+        auto putF32 = [&](size_t off, float v) { std::memcpy(pkf.data() + off, &v, 4); };
+        put32(0u, 0x57E0E057u);
+        put32(4u, 0x10C0C010u);
+        put32(12u, 11u);
+        put32(20u, 3u);
+        put32(24u, 2u);
+        put32(32u, 0u);
+        put32(64u + 20u, cnAbs);
+        put32(64u + 44u, cnEnd);
+        put32(64u + 128u + 20u, dAbs);
+        put32(64u + 128u + 24u, dLoc);
+        put32(64u + 128u + 28u, dGlob);
+        put32(64u + 128u + 32u, dVir);
+        put32(64u + 128u + 44u, dEnd);
+        std::memcpy(pkf.data() + cnAbs, cls, cnEnd);
+        // cmsd counts
+        put32(dAbs + 88u, 1u);  // sectionCount
+        put32(dAbs + 104u, 1u); // primCount
+        put32(dAbs + 136u, 4u); // vertCount
+        // section[0]: off=(0,0,0), scale=(1/2047, 1/2047, 1/1023)
+        putF32(dAbs + secOff + 60u, 1.0f / 2047.0f);
+        putF32(dAbs + secOff + 64u, 1.0f / 2047.0f);
+        putF32(dAbs + secOff + 68u, 1.0f / 1023.0f);
+        put32(dAbs + secOff + 72u, 0u); // firstVert
+        pkf[dAbs + secOff + 76u] = 4u;  // numPackedVerts
+        pkf[dAbs + secOff + 80u] = 1u;  // numPrims
+        // 1 quad (0,1,2,3)
+        pkf[dAbs + primOff + 0u] = 0u;
+        pkf[dAbs + primOff + 1u] = 1u;
+        pkf[dAbs + primOff + 2u] = 2u;
+        pkf[dAbs + primOff + 3u] = 3u;
+        // 4 packed 11-11-10 unit-square vertices at z=1023 (1.0m)
+        auto pack11_11_10 = [](uint32_t x, uint32_t y, uint32_t z) {
+            return (x & 0x7FFu) | ((y & 0x7FFu) << 11u) | ((z & 0x3FFu) << 22u);
+        };
+        put32(dAbs + vertOff + 0u, pack11_11_10(0u, 0u, 1023u));
+        put32(dAbs + vertOff + 4u, pack11_11_10(2047u, 0u, 1023u));
+        put32(dAbs + vertOff + 8u, pack11_11_10(2047u, 2047u, 1023u));
+        put32(dAbs + vertOff + 12u, pack11_11_10(0u, 2047u, 1023u));
+        // local fixups
+        put32(dAbs + dLoc + 0u, 80u);  put32(dAbs + dLoc + 4u, secOff);
+        put32(dAbs + dLoc + 8u, 96u);  put32(dAbs + dLoc + 12u, primOff);
+        put32(dAbs + dLoc + 16u, 128u); put32(dAbs + dLoc + 20u, vertOff);
+        // virtual fixup -> cmsd at data+0
+        put32(dAbs + dVir + 0u, 0u);
+        put32(dAbs + dVir + 4u, 0u);
+        put32(dAbs + dVir + 8u, 0u);
+        std::vector<uint8_t> wrapped;
+        PushU32(wrapped, static_cast<uint32_t>(pkf.size()));
+        wrapped.insert(wrapped.end(), pkf.begin(), pkf.end());
+        openck::BhkShapeDesc sh;
+        std::string err;
+        const bool ok = openck::TranslateHknpPhysicsSystem(wrapped.data(), wrapped.size(), sh, err);
+        Check(ok && sh.kind == openck::BhkShapeKind::Mesh &&
+                  sh.points.size() == 4u && sh.indices.size() == 6u &&
+                  std::fabs(sh.points[2].x - 1.0f) < 1e-4f &&
+                  std::fabs(sh.points[2].y - 1.0f) < 1e-4f &&
+                  std::fabs(sh.points[2].z - 1.0f) < 1e-4f,
+              "TranslateHknpPhysicsSystem decodes hk_2014 hknpCompressedMeshShapeData quad into Jolt mesh");
+    }
+
+    std::printf("Stage 5 Legacy NAVM + hk_2014: ok\n");
+}
+
 int main()
 {
     TestStarfieldCdb();
@@ -2945,6 +3116,7 @@ int main()
     TestBatch3BinaryParsers();
     TestBatch4CubemapAndLerpTint();
     TestStage4BethReflectionAndMultiLayer();
+    TestStage5LegacyNavmAndHk2014();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

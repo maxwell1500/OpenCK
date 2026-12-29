@@ -484,10 +484,10 @@ void VerifyMainPlugin(const EsmPlugin &esm)
     CHECK(esm.cellRecordCount == 2);
     CHECK(esm.refRecordCount == 4);
     CHECK(esm.worldspaceRecordCount == 1);
-    CHECK(esm.unknownRecordCount == 2);
-    CHECK(esm.unknownRecordTypes.size() == 2);
+    CHECK(esm.unknownRecordCount == 1);
+    CHECK(esm.unknownRecordTypes.size() == 1);
     CHECK(esm.unknownRecordTypes.count("ZZZZ") == 1);
-    CHECK(esm.unknownRecordTypes.count("NAVM") == 1);
+    CHECK(esm.navMeshes.size() == 1);
 
     const EsmObject *stat = esm.FindObject(0x00001001);
     CHECK(stat != nullptr);

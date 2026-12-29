@@ -2889,8 +2889,8 @@ bool GameSession::Impl::BuildNavMesh(std::string *error)
         return Fail(error, "no world loaded for navmesh bake");
     std::vector<Vec3> vertices;
     std::vector<uint32_t> indices;
-    bool usedStarfieldNavm = false;
-    if (world->esm.format == EsmPlugin::Starfield) {
+    bool usedDirectNavm = false;
+    if (EsmPlugin::IsTes4Family(world->esm.format) && world->esm.format != EsmPlugin::Oblivion) {
         std::vector<uint32_t> cellIds;
         if (world->cell.exterior) {
             for (const StreamedCell &sc : world->streamedCells) {
@@ -2924,8 +2924,8 @@ bool GameSession::Impl::BuildNavMesh(std::string *error)
             }
         }
         if (navmCount > 0 && !indices.empty()) {
-            usedStarfieldNavm = true;
-            std::fprintf(stderr, "openck_engine: navmesh source: starfield NAVM meshes=%zu verts=%zu tris=%zu\n",
+            usedDirectNavm = true;
+            std::fprintf(stderr, "openck_engine: navmesh source: NAVM meshes=%zu verts=%zu tris=%zu\n",
                          navmCount, vertices.size(), indices.size() / 3u);
             NavMeshConfig directCfg;
             std::string directErr;
@@ -2937,7 +2937,7 @@ bool GameSession::Impl::BuildNavMesh(std::string *error)
         }
     }
     bool hasCollisionBackedSource = false;
-    if (!usedStarfieldNavm && EsmPlugin::IsTes4Family(world->esm.format) &&
+    if (!usedDirectNavm && EsmPlugin::IsTes4Family(world->esm.format) &&
         world->esm.format != EsmPlugin::Starfield) {
         for (const GameInstance &inst : world->cell.instances) {
             if (!world->cell.exterior && !world->IsInActiveCell(inst))
@@ -2955,7 +2955,7 @@ bool GameSession::Impl::BuildNavMesh(std::string *error)
         }
     }
     for (const GameInstance &inst : world->cell.instances) {
-        if (usedStarfieldNavm && !inst.isTerrain)
+        if (usedDirectNavm && !inst.isTerrain)
             continue;
         if (!world->cell.exterior && !world->IsInActiveCell(inst))
             continue;

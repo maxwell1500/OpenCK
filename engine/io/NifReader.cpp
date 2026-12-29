@@ -5294,20 +5294,43 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
             }
         }
     } else if (h.bsVersion >= kNifBsVersionFallout4) {
+        // Prefer bhkNPCollisionObject -> dataRef -> bhkPhysicsSystem when present.
+        int32_t physSysRef = -1;
         for (const Block &b : h.blocks) {
-            if (b.type == "bhkPhysicsSystem" && b.data != nullptr && b.size >= 8) {
-                BhkShapeDesc hknpShape;
-                std::string hknpError;
-                if (TranslateHknpPhysicsSystem(b.data, b.size, hknpShape, hknpError)) {
-                    BhkBodyDesc body;
-                    body.shape = std::move(hknpShape);
-                    body.dynamic = false;
-                    ConvertBhkToEngine(body, h.bsVersion);
-                    ApplyCollisionOwnerXform(ctx.collisionXform, body);
-                    out.collision = std::move(body);
-                    out.hasCollision = true;
+            if (b.type == "bhkNPCollisionObject" && b.data != nullptr && b.size >= 10) {
+                const uint32_t dRaw = uint32_t(b.data[6]) | (uint32_t(b.data[7]) << 8) |
+                                      (uint32_t(b.data[8]) << 16) | (uint32_t(b.data[9]) << 24);
+                const int32_t dRef = static_cast<int32_t>(dRaw);
+                if (dRef >= 0 && static_cast<size_t>(dRef) < h.blocks.size() &&
+                    h.blocks[static_cast<size_t>(dRef)].type == "bhkPhysicsSystem") {
+                    physSysRef = dRef;
                     break;
                 }
+            }
+        }
+        auto tryPhysSys = [&](const Block &b) -> bool {
+            if (b.type != "bhkPhysicsSystem" || b.data == nullptr || b.size < 8)
+                return false;
+            BhkShapeDesc hknpShape;
+            std::string hknpError;
+            if (TranslateHknpPhysicsSystem(b.data, b.size, hknpShape, hknpError)) {
+                BhkBodyDesc body;
+                body.shape = std::move(hknpShape);
+                body.dynamic = false;
+                ConvertBhkToEngine(body, h.bsVersion);
+                ApplyCollisionOwnerXform(ctx.collisionXform, body);
+                out.collision = std::move(body);
+                out.hasCollision = true;
+                return true;
+            }
+            return false;
+        };
+        if (physSysRef >= 0) {
+            tryPhysSys(h.blocks[static_cast<size_t>(physSysRef)]);
+        } else {
+            for (const Block &b : h.blocks) {
+                if (tryPhysSys(b))
+                    break;
             }
         }
     }
