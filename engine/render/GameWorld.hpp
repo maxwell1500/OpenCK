@@ -280,6 +280,7 @@ struct GameWorldLoadOptions {
     Vec3 spawnPosition{};                 // engine-space metres (x, y, z)
     bool groundSnap = true;               // snap spawn to the floor below unless --no-ground-snap
     int lodRadius = 3;                    // distant LOD ring radius (0 = disabled)
+    std::string stringsLanguage = "en";   // .strings language code (falls back to en)
 };
 
 // Spawns the cell (or 3x3 exterior neighborhood) as Jolt bodies and a character above the ground.

@@ -3708,7 +3708,8 @@ public:
     }
 };
 
-bool LoadPluginFile(const std::string &path, EsmPlugin &out, std::string &error, bool requireCells)
+bool LoadPluginFile(const std::string &path, EsmPlugin &out, std::string &error, bool requireCells,
+                    const std::string &stringsLanguage = "en")
 {
     out = EsmPlugin{};
     error.clear();
@@ -3767,7 +3768,7 @@ bool LoadPluginFile(const std::string &path, EsmPlugin &out, std::string &error,
     out.recordHeaderSize = static_cast<uint8_t>(headerSize);
     out.localized = (LeU32(header.data() + 8) & 0x80u) != 0;
     if (out.localized)
-        EsmReader::LoadStringsForPlugin(path, "en", out.stringsTable);
+        EsmReader::LoadStringsForPlugin(path, stringsLanguage, out.stringsTable);
     const auto tWalkStart = std::chrono::steady_clock::now();
     {
         DiskParser parser(path, out, out.localized, headerSize);
@@ -5553,7 +5554,8 @@ bool EsmReader::ApplyOverlay(EsmPlugin &base, const EsmPlugin &patch, std::strin
 }
 
 bool EsmReader::LoadWithOverlay(const std::string &path, const std::vector<std::string> &explicitMasterPaths,
-                                const std::string &searchDir, EsmPlugin &out, std::string &error)
+                                const std::string &searchDir, EsmPlugin &out, std::string &error,
+                                const std::string &stringsLanguage)
 {
     out = EsmPlugin{};
     error.clear();
@@ -5603,7 +5605,7 @@ bool EsmReader::LoadWithOverlay(const std::string &path, const std::vector<std::
         }
     }
     if (resolvedMasters.empty())
-        return LoadPluginFile(path, out, error, true);
+        return LoadPluginFile(path, out, error, true, stringsLanguage);
 
     std::vector<std::string> overlayChain;
     overlayChain.reserve(resolvedMasters.size());
@@ -5626,6 +5628,22 @@ struct OverlayLoadSlot {
 
 bool IsLightPluginPath(const std::string &path)
 {
+    // Read the actual TES4 header flags (0x200 = light/ESL master) instead of relying
+    // on the file extension. Falls back to the .esl extension if the header can't be parsed.
+    std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
+    if (f) {
+        char magic[4] = {0, 0, 0, 0};
+        if (f.read(magic, 4) && std::memcmp(magic, "TES4", 4) == 0) {
+            uint32_t size = 0, flags = 0;
+            f.read(reinterpret_cast<char *>(&size), 4);
+            f.read(reinterpret_cast<char *>(&flags), 4);
+            if (f && (flags & 0x200u) != 0u)
+                return true;
+            if (f && (flags & 0x200u) == 0u && (flags & 0x00000001u) == 0u) {
+                // Not a master and no light flag: fall through to extension check.
+            }
+        }
+    }
     std::string ext = std::filesystem::u8path(path).extension().u8string();
     return LowerAscii(ext) == ".esl";
 }
@@ -5763,14 +5781,14 @@ void RemapTes4PluginFormIds(EsmPlugin &plugin, const std::vector<OverlayLoadSlot
 }
 
 bool EsmReader::LoadWithOverlays(const std::string &masterPath, const std::vector<std::string> &overlayPaths,
-                                 EsmPlugin &out, std::string *error)
+                                 EsmPlugin &out, std::string *error, const std::string &stringsLanguage)
 {
     out = EsmPlugin{};
     if (error != nullptr)
         error->clear();
     std::string localError;
     EsmPlugin merged;
-    if (!LoadPluginFile(masterPath, merged, localError, true)) {
+    if (!LoadPluginFile(masterPath, merged, localError, true, stringsLanguage)) {
         if (error != nullptr)
             *error = "master '" + masterPath + "': " + localError;
         return false;
@@ -5779,20 +5797,32 @@ bool EsmReader::LoadWithOverlays(const std::string &masterPath, const std::vecto
     std::unordered_map<std::string, OverlayLoadSlot> loadedSlots;
     uint32_t nextFullSlot = 0u;
     uint32_t nextLightSlot = 0u;
+    auto readHeaderFlags = [](const std::string &p) -> uint32_t {
+        std::ifstream f(std::filesystem::u8path(p), std::ios::binary);
+        if (!f) return 0u;
+        char magic[4] = {0, 0, 0, 0};
+        if (!f.read(magic, 4) || std::memcmp(magic, "TES4", 4) != 0) return 0u;
+        uint32_t size = 0, flags = 0;
+        if (!f.read(reinterpret_cast<char *>(&size), 4)) return 0u;
+        if (!f.read(reinterpret_cast<char *>(&flags), 4)) return 0u;
+        return flags;
+    };
     auto registerSlot = [&](const std::string &pluginPath, OverlayLoadSlot &outSlot) -> bool {
-        const bool isLight = IsLightPluginPath(pluginPath);
+        const uint32_t flags = readHeaderFlags(pluginPath);
+        const bool isLight = (flags & 0x200u) != 0u || IsLightPluginPath(pluginPath);
+        const bool isMedium = (flags & 0x400u) != 0u;
         if (isLight) {
             if (nextLightSlot >= 4096u) {
                 localError = "light plugin (.esl) slot limit exceeded";
                 return false;
             }
-            outSlot = OverlayLoadSlot{true, nextLightSlot++, true};
+            outSlot = OverlayLoadSlot{true, nextLightSlot++, true, isMedium};
         } else {
             if (nextFullSlot >= 255u) {
                 localError = "plugin load-order slot limit (255) exceeded";
                 return false;
             }
-            outSlot = OverlayLoadSlot{false, nextFullSlot++, true};
+            outSlot = OverlayLoadSlot{false, nextFullSlot++, true, isMedium};
         }
         loadedSlots[LowerAscii(MasterBaseName(pluginPath))] = outSlot;
         return true;
@@ -5818,7 +5848,7 @@ bool EsmReader::LoadWithOverlays(const std::string &masterPath, const std::vecto
             return false;
         }
         EsmPlugin patch;
-        if (!LoadPluginFile(overlayPath, patch, localError, false)) {
+        if (!LoadPluginFile(overlayPath, patch, localError, false, stringsLanguage)) {
             if (error != nullptr)
                 *error = "overlay '" + overlayPath + "': " + localError;
             return false;
@@ -5834,7 +5864,12 @@ bool EsmReader::LoadWithOverlays(const std::string &masterPath, const std::vecto
             masterSlots.reserve(overlayMasters.size());
             for (const std::string &rawMaster : overlayMasters) {
                 const auto it = loadedSlots.find(LowerAscii(MasterBaseName(rawMaster)));
-                masterSlots.push_back(it != loadedSlots.end() ? it->second : OverlayLoadSlot{});
+                if (it == loadedSlots.end()) {
+                    localError = "missing required master '" + MasterBaseName(rawMaster) + "'";
+                    if (error != nullptr) *error = localError;
+                    return false;
+                }
+                masterSlots.push_back(it->second);
             }
             RemapTes4PluginFormIds(patch, masterSlots, selfSlot, true);
         }
@@ -5850,9 +5885,9 @@ bool EsmReader::LoadWithOverlays(const std::string &masterPath, const std::vecto
     return true;
 }
 
-bool EsmReader::LoadFile(const std::string &path, EsmPlugin &out, std::string &error)
+bool EsmReader::LoadFile(const std::string &path, EsmPlugin &out, std::string &error, const std::string &stringsLanguage)
 {
-    return LoadPluginFile(path, out, error, true);
+    return LoadPluginFile(path, out, error, true, stringsLanguage);
 }
 
 } // namespace openck

@@ -1011,15 +1011,18 @@ struct EsmPlugin {
 
 class EsmReader {
 public:
-    static bool LoadFile(const std::string &path, EsmPlugin &out, std::string &error);
+    static bool LoadFile(const std::string &path, EsmPlugin &out, std::string &error,
+                         const std::string &stringsLanguage = "en");
     // Resolves MAST entries from explicit master paths or searchDir (case-insensitive filename search),
     // loads masters first and overlays the plugin on top. Standalone plugins load unchanged.
     static bool LoadWithOverlay(const std::string &path, const std::vector<std::string> &explicitMasterPaths,
-                                const std::string &searchDir, EsmPlugin &out, std::string &error);
+                                const std::string &searchDir, EsmPlugin &out, std::string &error,
+                                const std::string &stringsLanguage = "en");
     // Stacks a master plugin and 0..N .esp/.esl overlays in order with last-wins record override
     // and FormID load-order remapping.
     static bool LoadWithOverlays(const std::string &masterPath, const std::vector<std::string> &overlayPaths,
-                                 EsmPlugin &out, std::string *error = nullptr);
+                                 EsmPlugin &out, std::string *error = nullptr,
+                                 const std::string &stringsLanguage = "en");
     // Merges patch onto base: TES3 by case-insensitive editorId, TES4/TES5 by formId.
     static bool ApplyOverlay(EsmPlugin &base, const EsmPlugin &patch, std::string &error);
     static bool ReadMasterNames(const std::string &path, std::vector<std::string> &out, std::string &error);

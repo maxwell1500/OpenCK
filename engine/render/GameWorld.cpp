@@ -3145,8 +3145,11 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         const std::vector<std::string> noMasters;
         const std::vector<std::string> &masters =
             loadOptions != nullptr ? loadOptions->masterPaths : noMasters;
+        const std::string stringsLanguage = (loadOptions != nullptr && !loadOptions->stringsLanguage.empty())
+                                                ? loadOptions->stringsLanguage
+                                                : std::string("en");
         if (!EsmReader::LoadWithOverlay(world.manifest.pluginPath, masters, world.manifest.dataDirPath,
-                                        world.esm, error))
+                                        world.esm, error, stringsLanguage))
             return false;
     }
     const double esmMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tEsmStart).count();

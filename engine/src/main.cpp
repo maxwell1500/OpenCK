@@ -129,6 +129,7 @@ namespace {
         int displayIndex = -1;
         bool listDisplays = false;
         std::vector<std::string> masterPaths;
+        std::string stringsLanguage = "en";
     };
 
     bool ParseFiniteFloat(const std::string &text, float &out) {
@@ -368,6 +369,7 @@ namespace {
             loadOptions.spawnPosition = cli.spawn;
             loadOptions.groundSnap = cli.groundSnap;
             loadOptions.lodRadius = cli.lodRadius;
+            loadOptions.stringsLanguage = cli.stringsLanguage;
             std::printf("openck_engine %s --headless-load\n", kEngineVersion);
             if (!openck::LoadGameWorld(gameJson, world, error, cellOverride,
                                        std::numeric_limits<int32_t>::min(),
@@ -478,6 +480,7 @@ namespace {
         worldOptions.spawnPosition = cli.spawn;
         worldOptions.groundSnap = cli.groundSnap;
         worldOptions.lodRadius = cli.lodRadius;
+        worldOptions.stringsLanguage = cli.stringsLanguage;
         if (!session.Initialize(gameJson, &error, cellOverride, &worldOptions)) {
             std::fprintf(stderr, "openck_engine: load failed: %s\n", error.c_str());
             openck::PhysicsWorld::ShutdownJolt();
@@ -3954,6 +3957,12 @@ int main(int argc, char **argv) {
                 return 2;
             }
             cli.dataDir = argv[++i];
+        } else if (arg == "--lang" || arg == "--language") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--lang requires a language code\n");
+                return 2;
+            }
+            cli.stringsLanguage = argv[++i];
         } else if (arg == "--lod-radius") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "--lod-radius requires a value 0..8\n");
