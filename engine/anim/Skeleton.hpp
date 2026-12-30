@@ -86,6 +86,8 @@ struct AnimationClip {
     float duration = 0.0f;
     bool loop = true;
     std::vector<BoneTrack> tracks;
+    Vec3 rootMotionDelta{}; // extracted Root translation delta (engine Y-up metres)
+    bool hasRootMotion = false;
 
     // Samples the clip at time (loop wraps, otherwise clamps). Channels without
     // keys keep the skeleton's local bind pose values.

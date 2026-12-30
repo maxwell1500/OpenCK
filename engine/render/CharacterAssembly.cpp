@@ -2338,7 +2338,13 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
                                     const Quat dq{rk.qx, rk.qz, -rk.qy, rk.qw};
                                     track.rotation.push_back({t, mulQuat(bind.rotation, dq)});
                                 }
-                                if (!skipTranslation) {
+                                if (skipTranslation && dt.posKeys.size() >= 2u) {
+                                    // Preserve extracted root motion delta on the clip while keeping the capsule locked.
+                                    const StarfieldAfPosKey &p0 = dt.posKeys.front();
+                                    const StarfieldAfPosKey &p1 = dt.posKeys.back();
+                                    outClip.rootMotionDelta = {p1.x - p0.x, p1.z - p0.z, -(p1.y - p0.y)};
+                                    outClip.hasRootMotion = true;
+                                } else if (!skipTranslation) {
                                     // Convert all bone local position deltas from game Z-up (x, y, z) -> engine Y-up (x, z, -y).
                                     for (const StarfieldAfPosKey &pk : dt.posKeys) {
                                         const float t = static_cast<float>(pk.frame) / 30.0f;
