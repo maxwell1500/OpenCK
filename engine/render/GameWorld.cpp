@@ -2864,6 +2864,8 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                     shape.alphaTest = false;
                     shape.alphaBlend = false;
                 }
+                if (matInfo.isDecal)
+                    shape.isDecal = true;
                 if (matInfo.twoSided)
                     shape.twoSided = true;
                 if (matInfo.hasBaseTint) {

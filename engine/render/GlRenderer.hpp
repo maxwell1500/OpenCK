@@ -95,6 +95,7 @@ struct RenderMesh {
         bool alphaTest = true;    // NIF cutouts use diffuse alpha; terrain/opaque meshes skip it
         float alphaCutoff = 0.33f;
         bool alphaBlend = false;  // terrain detail overlays blend with vertex alpha
+        bool isDecal = false;     // scope GL_POLYGON_OFFSET_FILL strictly to decals
         uint8_t alphaSrcBlend = 6; // NiAlphaProperty src blend mode (6 = SRC_ALPHA)
         uint8_t alphaDstBlend = 7; // NiAlphaProperty dst blend mode (7 = INV_SRC_ALPHA)
         bool twoSided = false;
@@ -137,6 +138,7 @@ struct SkinnedMeshRange {
     float baseTintWeight = 1.0f;
     uint8_t baseTintMode = 0; // 0 = none, 1 = Multiply, 2 = Lerp
     bool alphaBlend = false;
+    bool isDecal = false;
     uint8_t alphaSrcBlend = 6;
     uint8_t alphaDstBlend = 7;
     bool twoSided = false;

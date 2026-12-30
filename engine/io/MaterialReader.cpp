@@ -160,7 +160,16 @@ bool ReadBaseMaterialHeader(BinaryReader &r, uint32_t expectedMagic, uint32_t &o
 
     out.alphaTest = alphaTest != 0;
     out.alphaRef = static_cast<float>(alphaTestRef) / 255.0f;
+    out.alphaBlend = alphaBlendMode != 0;
+    out.isDecal = decal != 0;
     out.twoSided = twoSided != 0;
+    out.ssr = ssr != 0;
+    out.wetnessSsr = wetnessSsr != 0;
+    out.decalNoFade = decalNoFade != 0;
+    out.nonOccluder = nonOccluder != 0;
+    out.refraction = refraction != 0;
+    out.refractionFalloff = refractionFalloff != 0;
+    out.refractionPower = refractionPower;
     return true;
 }
 

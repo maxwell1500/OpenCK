@@ -434,6 +434,92 @@ bool DecodeDds(const uint8_t *data, size_t size, RgbaImage &out, std::string &er
                 }
                 return true;
             }
+            case 10u: // R16G16B16A16_FLOAT (HDR cubemaps / LUTs / linear float maps)
+            {
+                auto halfToFloat = [](uint16_t h) -> float {
+                    const uint32_t sign = uint32_t(h & 0x8000u) << 16u;
+                    const uint32_t exp = (h >> 10u) & 0x1Fu;
+                    const uint32_t mant = h & 0x03FFu;
+                    uint32_t bits = 0;
+                    if (exp == 0u) {
+                        if (mant == 0u) {
+                            bits = sign;
+                        } else {
+                            int e = -14;
+                            uint32_t m = mant;
+                            while ((m & 0x0400u) == 0u) {
+                                m <<= 1u;
+                                --e;
+                            }
+                            m &= 0x03FFu;
+                            bits = sign | (uint32_t(e + 127) << 23u) | (m << 13u);
+                        }
+                    } else if (exp == 31u) {
+                        bits = sign | 0x7F800000u | (mant << 13u);
+                    } else {
+                        bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+                    }
+                    float f = 0.0f;
+                    std::memcpy(&f, &bits, sizeof(f));
+                    return f;
+                };
+                const size_t count = size_t(width) * size_t(height);
+                if (size < 148u + count * 8u)
+                    return Fail(error, "truncated DDS R16G16B16A16F payload");
+                out.width = width;
+                out.height = height;
+                out.pixels.resize(count * 4u);
+                const uint8_t *src = data + 148u;
+                for (size_t i = 0; i < count; ++i) {
+                    const uint16_t r = uint16_t(src[i * 8u + 0]) | (uint16_t(src[i * 8u + 1]) << 8u);
+                    const uint16_t g = uint16_t(src[i * 8u + 2]) | (uint16_t(src[i * 8u + 3]) << 8u);
+                    const uint16_t b = uint16_t(src[i * 8u + 4]) | (uint16_t(src[i * 8u + 5]) << 8u);
+                    const uint16_t a = uint16_t(src[i * 8u + 6]) | (uint16_t(src[i * 8u + 7]) << 8u);
+                    auto toU8 = [](float v) -> uint8_t {
+                        if (!std::isfinite(v) || v <= 0.0f) return 0u;
+                        return static_cast<uint8_t>(std::lround(std::min(1.0f, v) * 255.0f));
+                    };
+                    out.pixels[i * 4u + 0] = toU8(halfToFloat(r));
+                    out.pixels[i * 4u + 1] = toU8(halfToFloat(g));
+                    out.pixels[i * 4u + 2] = toU8(halfToFloat(b));
+                    out.pixels[i * 4u + 3] = toU8(halfToFloat(a));
+                }
+                return true;
+            }
+            case 26u: // R11G11B10_FLOAT
+            {
+                auto ufToFloat = [](uint32_t raw, uint32_t mantBits) -> float {
+                    const uint32_t mantMask = (1u << mantBits) - 1u;
+                    const uint32_t exp = (raw >> mantBits) & 0x1Fu;
+                    const uint32_t mant = raw & mantMask;
+                    if (exp == 0u) {
+                        if (mant == 0u) return 0.0f;
+                        return std::ldexp(static_cast<float>(mant), -14 - static_cast<int>(mantBits));
+                    }
+                    if (exp == 31u) return mant == 0u ? 65504.0f : 0.0f;
+                    return std::ldexp(1.0f + static_cast<float>(mant) / static_cast<float>(1u << mantBits),
+                                      static_cast<int>(exp) - 15);
+                };
+                const size_t count = size_t(width) * size_t(height);
+                if (size < 148u + count * 4u)
+                    return Fail(error, "truncated DDS R11G11B10F payload");
+                out.width = width;
+                out.height = height;
+                out.pixels.resize(count * 4u);
+                const uint8_t *src = data + 148u;
+                for (size_t i = 0; i < count; ++i) {
+                    const uint32_t p = LeU32(src + i * 4u);
+                    auto toU8 = [](float v) -> uint8_t {
+                        if (!std::isfinite(v) || v <= 0.0f) return 0u;
+                        return static_cast<uint8_t>(std::lround(std::min(1.0f, v) * 255.0f));
+                    };
+                    out.pixels[i * 4u + 0] = toU8(ufToFloat(p & 0x7FFu, 6u));
+                    out.pixels[i * 4u + 1] = toU8(ufToFloat((p >> 11u) & 0x7FFu, 6u));
+                    out.pixels[i * 4u + 2] = toU8(ufToFloat((p >> 22u) & 0x3FFu, 5u));
+                    out.pixels[i * 4u + 3] = 255u;
+                }
+                return true;
+            }
             case 49u: // R8G8_UNORM
             {
                 const size_t count = size_t(width) * size_t(height);

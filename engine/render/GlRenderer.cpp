@@ -2538,6 +2538,7 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
         range.alphaTest = shape.name.rfind("terrain_", 0) == 0 ? false : shape.alphaTest;
         range.alphaCutoff = shape.alphaThreshold;
         range.alphaBlend = shape.alphaBlend;
+        range.isDecal = shape.isDecal;
         range.alphaSrcBlend = shape.alphaSrcBlend;
         range.alphaDstBlend = shape.alphaDstBlend;
         range.twoSided = shape.twoSided;
@@ -2739,6 +2740,7 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
         range.alphaTest = srcRange.alphaTest;
         range.alphaCutoff = srcRange.alphaCutoff;
         range.alphaBlend = srcRange.alphaBlend;
+        range.isDecal = srcRange.isDecal;
         range.alphaSrcBlend = srcRange.alphaSrcBlend;
         range.alphaDstBlend = srcRange.alphaDstBlend;
         range.twoSided = srcRange.twoSided;
@@ -3715,11 +3717,19 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         GLenum lastDst = GL_ONE_MINUS_SRC_ALPHA;
         glBlendFunc(lastSrc, lastDst);
         glDepthMask(GL_FALSE);
-        glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(-2.0f, -4.0f);
+        bool lastDecalOffset = false;
         glFrontFace(GL_CCW);
         glCullFace(GL_BACK);
         for (const PendingBlendDraw &item : pendingBlends) {
+            if (item.range->isDecal != lastDecalOffset) {
+                if (item.range->isDecal) {
+                    glEnable(GL_POLYGON_OFFSET_FILL);
+                    glPolygonOffset(-2.0f, -4.0f);
+                } else {
+                    glDisable(GL_POLYGON_OFFSET_FILL);
+                }
+                lastDecalOffset = item.range->isDecal;
+            }
             const GLenum srcFactor = nifBlendToGl(item.range->alphaSrcBlend, GL_SRC_ALPHA);
             const GLenum dstFactor = nifBlendToGl(item.range->alphaDstBlend, GL_ONE_MINUS_SRC_ALPHA);
             if (srcFactor != lastSrc || dstFactor != lastDst) {

@@ -27,6 +27,14 @@ struct MaterialInfo {
     bool isEffectRoute = false;
     bool twoSided = false;
     bool isGlow = false;
+    // Fallout 4 BGSM flags exposed cleanly for renderer/shader consumption.
+    bool ssr = false;
+    bool wetnessSsr = false;
+    bool decalNoFade = false;
+    bool nonOccluder = false;
+    bool refraction = false;
+    bool refractionFalloff = false;
+    float refractionPower = 0.0f;
     bool hasBaseTint = false;
     bool baseTintIsLerp = false;
     float baseTint[3] = {1.0f, 1.0f, 1.0f};
