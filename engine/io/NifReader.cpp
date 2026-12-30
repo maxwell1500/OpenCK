@@ -641,6 +641,21 @@ Xform LocalXform(const NodeHeader &n)
 
 namespace {
 
+float ReadLeF32At(const uint8_t *p, size_t off)
+{
+    const uint32_t raw = uint32_t(p[off]) | (uint32_t(p[off + 1]) << 8) | (uint32_t(p[off + 2]) << 16) |
+                         (uint32_t(p[off + 3]) << 24);
+    float v = 0.0f;
+    std::memcpy(&v, &raw, sizeof(v));
+    return v;
+}
+
+int32_t ReadLeI32At(const uint8_t *p, size_t off)
+{
+    return static_cast<int32_t>(uint32_t(p[off]) | (uint32_t(p[off + 1]) << 8) | (uint32_t(p[off + 2]) << 16) |
+                                (uint32_t(p[off + 3]) << 24));
+}
+
 // Post-pass over legacy block payloads: resolves node world transforms and reads authored
 // NiPSys* emitter / modifier / controller parameters for NiParticleSystem descriptors.
 void ExtractLegacyParticlesImpl(Header &h)
@@ -724,15 +739,102 @@ void ExtractLegacyParticlesImpl(Header &h)
     for (uint32_t root : h.rootIndices)
         visit(root, Xform{}, 0);
 
+    struct FloatCurveInfo {
+        bool hasKeys = false;
+        uint32_t interpolation = 0;
+        std::vector<NifParticleFloatKey> keys;
+        bool hasConstant = false;
+        float constant = 0.0f;
+    };
+    std::vector<FloatCurveInfo> floatCurves(n);
+    auto parseFloatData = [&](size_t dataIndex, FloatCurveInfo &out) -> bool {
+        if (dataIndex >= n || h.blocks[dataIndex].type != "NiFloatData")
+            return false;
+        Cursor c(h.blocks[dataIndex].data, h.blocks[dataIndex].size);
+        const uint32_t nk = c.U32();
+        if (!c.ok || nk == 0u || nk > 100000u)
+            return false;
+        const uint32_t interp = c.U32();
+        if (!c.ok)
+            return false;
+        size_t stride = 0u;
+        if (interp == 1u || interp == 5u)
+            stride = 8u;
+        else if (interp == 2u)
+            stride = 16u;
+        else if (interp == 3u)
+            stride = 20u;
+        else
+            return false;
+        if (!c.Has(size_t(nk) * stride))
+            return false;
+        out.interpolation = interp;
+        out.keys.clear();
+        out.keys.reserve(nk);
+        for (uint32_t k = 0; k < nk; ++k) {
+            NifParticleFloatKey key;
+            key.time = c.F32();
+            key.value = c.F32();
+            if (interp == 2u) {
+                key.outTan = c.F32(); // forward
+                key.inTan = c.F32();  // backward
+            } else if (interp == 3u) {
+                if (!c.Skip(16u))
+                    return false;
+            }
+            if (!c.ok || !std::isfinite(key.time) || !std::isfinite(key.value))
+                return false;
+            out.keys.push_back(key);
+        }
+        out.hasKeys = !out.keys.empty();
+        std::sort(out.keys.begin(), out.keys.end(),
+                  [](const NifParticleFloatKey &a, const NifParticleFloatKey &b) { return a.time < b.time; });
+        return out.hasKeys;
+    };
+    for (size_t i = 0; i < n; ++i) {
+        const Block &b = h.blocks[i];
+        if (b.type == "NiFloatInterpolator" && b.size >= 8u) {
+            const float value = ReadLeF32At(b.data, 0);
+            const int32_t dataRef = ReadLeI32At(b.data, 4);
+            if (dataRef >= 0 && static_cast<size_t>(dataRef) < n)
+                parseFloatData(static_cast<size_t>(dataRef), floatCurves[i]);
+            if (!floatCurves[i].hasKeys && std::isfinite(value) && value > -3.0e38f) {
+                floatCurves[i].hasConstant = true;
+                floatCurves[i].constant = value;
+            }
+        } else if (b.type == "NiBlendFloatInterpolator" && b.size >= 10u) {
+            // 20.0.0.x layout (version >= 167837808): flags(u8), arraySize(u8), weight(f32), value(f32).
+            const uint8_t flags = b.data[0];
+            if ((flags & 1u) != 0u) {
+                const float value = ReadLeF32At(b.data, 6);
+                if (std::isfinite(value) && value > -3.0e38f) {
+                    floatCurves[i].hasConstant = true;
+                    floatCurves[i].constant = value;
+                }
+            } else if (b.size >= 14u && (flags & 1u) == 0u) {
+                // Non-manager blend: single_interpolator ref follows the 2-byte header.
+                const int32_t singleRef = ReadLeI32At(b.data, 2);
+                if (singleRef >= 0 && static_cast<size_t>(singleRef) < n) {
+                    floatCurves[i] = floatCurves[static_cast<size_t>(singleRef)];
+                }
+            }
+        }
+    }
+
     struct ControllerInfo {
         int32_t target = -1;
         float start = 0.0f;
         float stop = 0.0f;
+        int32_t interpolator = -1;
+        bool speed = false;
+        std::string modifierName;
     };
     std::vector<ControllerInfo> controllers;
     for (size_t i = 0; i < n; ++i) {
         const Block &b = h.blocks[i];
-        if (b.type != "NiPSysEmitterCtlr" || h.version < kNifVersion10200)
+        const bool emitterCtlr = b.type == "NiPSysEmitterCtlr";
+        const bool speedCtlr = b.type == "NiPSysEmitterSpeedCtlr";
+        if ((!emitterCtlr && !speedCtlr) || b.size < 30u)
             continue;
         Cursor c(b.data, b.size);
         c.U32(); // next controller
@@ -744,8 +846,48 @@ void ExtractLegacyParticlesImpl(Header &h)
         const int32_t target = c.I32();
         if (!c.ok || !std::isfinite(start) || !std::isfinite(stop))
             continue;
-        controllers.push_back({target, std::max(0.0f, start), std::max(0.0f, stop)});
+        if (h.version < kNifVersion10200)
+            c.U8(); // pre-10.2 extra controller byte before interpolator
+        const int32_t interpolator = c.I32();
+        std::string err;
+        std::string modName;
+        if (!c.ok || !ReadNifString(c, h, modName, err))
+            continue;
+        ControllerInfo info;
+        info.target = target;
+        info.start = std::max(0.0f, start);
+        info.stop = std::max(0.0f, stop);
+        info.interpolator = interpolator;
+        info.speed = speedCtlr;
+        info.modifierName = modName;
+        controllers.push_back(std::move(info));
     }
+
+    auto applyCurve = [&](NifParticleEmitter &em, const FloatCurveInfo &curve, bool speed) {
+        std::vector<NifParticleFloatKey> keys = curve.keys;
+        uint32_t interp = curve.interpolation;
+        if (keys.empty() && curve.hasConstant) {
+            keys.push_back({0.0f, curve.constant, 0.0f, 0.0f});
+            interp = 1u;
+        }
+        if (keys.empty())
+            return;
+        if (speed) {
+            em.speedKeys = std::move(keys);
+            em.speedInterp = interp;
+            em.hasSpeedCurve = true;
+        } else {
+            em.birthRateKeys = std::move(keys);
+            em.birthRateInterp = interp;
+            em.hasBirthRateCurve = true;
+        }
+    };
+    std::unordered_map<std::string, size_t> modifierToEmitter;
+    auto lowerKey = [](std::string s) {
+        for (char &ch : s)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return s;
+    };
 
     for (size_t i = 0; i < n; ++i) {
         if (!recs[i].isParticle)
@@ -771,9 +913,11 @@ void ExtractLegacyParticlesImpl(Header &h)
                  profile.find("glow") != std::string::npos || profile.find("magic") != std::string::npos)
             em.style = 2;
         for (const ControllerInfo &ctl : controllers) {
-            if (ctl.target == static_cast<int32_t>(i)) {
+            if (!ctl.speed && ctl.target == static_cast<int32_t>(i)) {
                 em.controllerStart = ctl.start;
                 em.controllerStop = ctl.stop;
+                if (ctl.interpolator >= 0 && static_cast<size_t>(ctl.interpolator) < n)
+                    applyCurve(em, floatCurves[static_cast<size_t>(ctl.interpolator)], false);
                 break;
             }
         }
@@ -837,9 +981,19 @@ void ExtractLegacyParticlesImpl(Header &h)
             for (float &d : em.boxSize)
                 d = fin(d, em.initialRadius, 0.0f, 100000.0f);
             em.hasAuthoredParams = true;
+            modifierToEmitter[lowerKey(modName)] = h.particleEmitters.size();
             break; // first emitter modifier on the particle system wins
         }
         h.particleEmitters.push_back(std::move(em));
+    }
+    // Speed controllers reference their emitter modifier by name; attach the keyed curve.
+    for (const ControllerInfo &ctl : controllers) {
+        if (!ctl.speed || ctl.interpolator < 0 || static_cast<size_t>(ctl.interpolator) >= n)
+            continue;
+        const auto it = modifierToEmitter.find(lowerKey(ctl.modifierName));
+        if (it == modifierToEmitter.end() || it->second >= h.particleEmitters.size())
+            continue;
+        applyCurve(h.particleEmitters[it->second], floatCurves[static_cast<size_t>(ctl.interpolator)], true);
     }
 }
 
@@ -1450,6 +1604,8 @@ void ConvertBhkToEngine(BhkBodyDesc &body, uint32_t bsVersion = kNifBsVersionFal
         body.shape.pointA = point(body.shape.pointA);
         body.shape.pointB = point(body.shape.pointB);
         body.shape.radius *= k;
+        body.shape.radius1 *= k;
+        body.shape.radius2 *= k;
         break;
     case BhkShapeKind::ConvexHull:
     case BhkShapeKind::Mesh:
@@ -1457,6 +1613,23 @@ void ConvertBhkToEngine(BhkBodyDesc &body, uint32_t bsVersion = kNifBsVersionFal
             pt = point(pt);
         break;
     }
+}
+
+void ConvertConstraintToEngine(BhkConstraintDesc &c, uint32_t bsVersion)
+{
+    const float k = (bsVersion >= 173u)
+                        ? 1.0f
+                        : ((bsVersion > 0u && bsVersion <= kNifBsVersionOblivion) ? 0.07f : kNifHavokToMeters);
+    auto point = [k](Vec3 v) { return Vec3{v.x * k, v.z * k, -v.y * k}; };
+    auto axis = [](Vec3 v) { return Vec3{v.x, v.z, -v.y}; };
+    c.pivotA = point(c.pivotA);
+    c.pivotB = point(c.pivotB);
+    c.axisA = axis(c.axisA);
+    c.axisB = axis(c.axisB);
+    c.planeAxisA = axis(c.planeAxisA);
+    c.planeAxisB = axis(c.planeAxisB);
+    c.minDistance *= k;
+    c.maxDistance *= k;
 }
 
 // bhkCollisionObject hangs off a NiAVObject and inherits that node's world transform.
@@ -1479,6 +1652,8 @@ void ApplyCollisionOwnerXform(const Xform &node, BhkBodyDesc &body)
         return;
     BhkShapeDesc &s = body.shape;
     s.radius *= sx;
+    s.radius1 *= sx;
+    s.radius2 *= sx;
     s.halfExtents = {s.halfExtents.x * sx, s.halfExtents.y * sx, s.halfExtents.z * sx};
     s.pointA = {s.pointA.x * sx, s.pointA.y * sx, s.pointA.z * sx};
     s.pointB = {s.pointB.x * sx, s.pointB.y * sx, s.pointB.z * sx};
@@ -1492,8 +1667,20 @@ struct BuildContext {
     std::vector<uint8_t> state;
     int32_t collisionRef = -1;
     Xform collisionXform;
+    std::unordered_map<int32_t, Xform> collisionOwners;
     Xform identity;
 };
+
+void RecordCollisionOwner(BuildContext &ctx, int32_t collisionObject, const Xform &xform)
+{
+    if (collisionObject < 0)
+        return;
+    if (ctx.collisionRef < 0) {
+        ctx.collisionRef = collisionObject;
+        ctx.collisionXform = xform;
+    }
+    ctx.collisionOwners.emplace(collisionObject, xform);
+}
 
 bool AppendParsedShape(BuildContext &ctx, const NodeHeader &shape, const ParsedShapeData &data,
                        const std::string &diffuse, const std::string *materialPath, const Xform &parent,
@@ -3863,10 +4050,7 @@ bool ParseSseTriShape(BuildContext &ctx, uint32_t blockIndex, const Xform &paren
         if ((shaderMeta.shaderFlags2 & 0x20u) == 0u)              // SLSF2_Vertex_Colors unset
             std::fill(data.colors.begin(), data.colors.end(), 1.0f);
     }
-    if (shape.collisionObject >= 0 && ctx.collisionRef < 0) {
-        ctx.collisionRef = shape.collisionObject;
-        ctx.collisionXform = MulXform(parent, LocalXform(shape));
-    }
+    RecordCollisionOwner(ctx, shape.collisionObject, MulXform(parent, LocalXform(shape)));
     if (!AppendParsedShape(ctx, shape, data, diffuse, &materialPath, parent, error, &normal,
                            isEnvMap ? &envCube : nullptr, isEnvMap ? &envMask : nullptr,
                            isEnvMap ? shaderMeta.envMapScale : 0.0f, isMsn))
@@ -3976,10 +4160,7 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
         if (ctx.model.rootName.empty())
             ctx.model.rootName = node.name;
         const Xform world = MulXform(parent, LocalXform(node));
-        if (node.collisionObject >= 0 && ctx.collisionRef < 0) {
-            ctx.collisionRef = node.collisionObject;
-            ctx.collisionXform = world;
-        }
+        RecordCollisionOwner(ctx, node.collisionObject, world);
         ParseExtraDataConnectPoints(ctx.h, block, ctx.model);
         for (int32_t child : children) {
             if (child < 0)
@@ -4011,10 +4192,7 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
             return true;
         }
         (void)skinRef;
-        if (shape.collisionObject >= 0 && ctx.collisionRef < 0) {
-            ctx.collisionRef = shape.collisionObject;
-            ctx.collisionXform = MulXform(parent, LocalXform(shape));
-        }
+        RecordCollisionOwner(ctx, shape.collisionObject, MulXform(parent, LocalXform(shape)));
         if (ctx.h.bsVersion > kNifBsVersionFallout3) {
             bool hasAlpha = false;
             uint16_t alphaFlags = 0;
@@ -4085,10 +4263,7 @@ bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent,
         if (!ReadObjectPrefix(c, ctx.h, shape, error))
             return false;
         (void)parent;
-        if (shape.collisionObject >= 0 && ctx.collisionRef < 0) {
-            ctx.collisionRef = shape.collisionObject;
-            ctx.collisionXform = MulXform(parent, LocalXform(shape));
-        }
+        RecordCollisionOwner(ctx, shape.collisionObject, MulXform(parent, LocalXform(shape)));
         // Starfield BSGeometry: boundingSphere(16) + boundMinMax(24) + skinRef(4) + shaderRef(4) + alphaRef(4)
         if (!c.Skip(40u))
             return Fail(error, "truncated BSGeometry bounds");
@@ -6113,17 +6288,69 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
             views.reserve(h.blocks.size());
             for (const Block &b : h.blocks)
                 views.push_back(BhkBlockView{b.type.c_str(), b.data, b.size});
+            auto collisionBodyBlock = [&](uint32_t collisionObjectIndex) -> uint32_t {
+                if (collisionObjectIndex >= h.blocks.size())
+                    return 0xffffffffu;
+                const Block &cb = h.blocks[collisionObjectIndex];
+                if (cb.data == nullptr || cb.size < 10u)
+                    return 0xffffffffu;
+                return uint32_t(cb.data[6]) | (uint32_t(cb.data[7]) << 8) |
+                       (uint32_t(cb.data[8]) << 16) | (uint32_t(cb.data[9]) << 24);
+            };
             BhkBodyDesc body;
             std::string bhkError;
             if (TranslateBhkCollisionObject(views.data(), views.size(), static_cast<uint32_t>(ctx.collisionRef),
                                             h.bsVersion, body, bhkError)) {
                 ConvertBhkToEngine(body, h.bsVersion);
                 ApplyCollisionOwnerXform(ctx.collisionXform, body);
-                out.collision = std::move(body);
+                out.collision = body;
                 out.hasCollision = true;
+                out.primaryCollisionBodyBlock = collisionBodyBlock(static_cast<uint32_t>(ctx.collisionRef));
+                out.collisionBodies.push_back(std::move(body));
+                out.collisionBodyBlocks.push_back(out.primaryCollisionBodyBlock);
             } else if (h.bsVersion < kNifBsVersionSkyrimSe && h.bsVersion != kNifBsVersionOblivion &&
                        h.version > 0x0A000102u && bhkError.find("bhkAabbPhantom") == std::string::npos) {
                 return Fail(error, "bhk collision translation failed: " + bhkError);
+            }
+            // Additional collision bodies owned by reachable nodes (ragdolls, carts, articulated props).
+            std::vector<int32_t> ownerObjects;
+            ownerObjects.reserve(ctx.collisionOwners.size());
+            for (const auto &entry : ctx.collisionOwners)
+                ownerObjects.push_back(entry.first);
+            std::sort(ownerObjects.begin(), ownerObjects.end());
+            for (int32_t collisionObject : ownerObjects) {
+                if (collisionObject < 0 || static_cast<size_t>(collisionObject) >= h.blocks.size() ||
+                    collisionObject == ctx.collisionRef)
+                    continue;
+                BhkBodyDesc extra;
+                std::string extraError;
+                if (!TranslateBhkCollisionObject(views.data(), views.size(),
+                                                 static_cast<uint32_t>(collisionObject), h.bsVersion, extra,
+                                                 extraError))
+                    continue;
+                const uint32_t bodyBlock = collisionBodyBlock(static_cast<uint32_t>(collisionObject));
+                if (bodyBlock == 0xffffffffu ||
+                    std::find(out.collisionBodyBlocks.begin(), out.collisionBodyBlocks.end(), bodyBlock) !=
+                        out.collisionBodyBlocks.end())
+                    continue;
+                ConvertBhkToEngine(extra, h.bsVersion);
+                ApplyCollisionOwnerXform(ctx.collisionOwners[collisionObject], extra);
+                out.collisionBodies.push_back(std::move(extra));
+                out.collisionBodyBlocks.push_back(bodyBlock);
+            }
+            std::vector<BhkConstraintDesc> rawConstraints;
+            std::string constraintError;
+            if (!out.collisionBodies.empty() &&
+                TranslateBhkConstraints(views.data(), views.size(), h.bsVersion, rawConstraints, constraintError)) {
+                for (BhkConstraintDesc &c : rawConstraints) {
+                    if (std::find(out.collisionBodyBlocks.begin(), out.collisionBodyBlocks.end(), c.entityBlockA) ==
+                            out.collisionBodyBlocks.end() ||
+                        std::find(out.collisionBodyBlocks.begin(), out.collisionBodyBlocks.end(), c.entityBlockB) ==
+                            out.collisionBodyBlocks.end())
+                        continue;
+                    ConvertConstraintToEngine(c, h.bsVersion);
+                    out.constraints.push_back(c);
+                }
             }
         }
     } else if (h.bsVersion >= kNifBsVersionFallout4) {

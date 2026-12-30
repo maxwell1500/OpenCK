@@ -658,6 +658,18 @@ void TestHknpConvex()
     CHECK(hit.body.value == id.value);
     CHECK_NEAR(hit.point.y, 1.2, 0.02); // plane x+y+z=2 at x=z=0.4
     CHECK(!world.CastRay({3.0f, 5.0f, 3.0f}, {0.0f, -20.0f, 0.0f}).hit);
+
+    // Mis-decoded/out-of-range or degenerate TAG0 hulls are rejected (caller falls back to mesh).
+    const std::vector<Vec3> huge = {{0.0f, 0.0f, 0.0f}, {1.0e30f, 0.0f, 0.0f}, {0.0f, 2.0f, 0.0f}, {0.0f, 0.0f, 2.0f}};
+    const std::vector<uint8_t> hugePayload = MakeHknpPayload(huge, 4);
+    BhkShapeDesc rejected;
+    error.clear();
+    CHECK(!TranslateHknpPhysicsSystem(hugePayload.data(), hugePayload.size(), rejected, error));
+    CHECK(error.find("out of range") != std::string::npos);
+    const std::vector<Vec3> degenerate = {{1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f}};
+    const std::vector<uint8_t> degeneratePayload = MakeHknpPayload(degenerate, 4);
+    error.clear();
+    CHECK(!TranslateHknpPhysicsSystem(degeneratePayload.data(), degeneratePayload.size(), rejected, error));
     std::printf("hknp: convex hull ray y=%.2f, payload=%zu bytes\n", hit.point.y, payload.size());
 }
 
@@ -1313,6 +1325,207 @@ void TestM94ShapesAndDynamics()
     std::printf("M94 list/packed/phantom/gravity: ok\n");
 }
 
+void TestPhase4ShapesAndConstraints()
+{
+    auto putLeF32 = [](std::vector<uint8_t> &v, size_t off, float f) {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4);
+        v[off + 0] = static_cast<uint8_t>(u & 0xffu);
+        v[off + 1] = static_cast<uint8_t>((u >> 8) & 0xffu);
+        v[off + 2] = static_cast<uint8_t>((u >> 16) & 0xffu);
+        v[off + 3] = static_cast<uint8_t>((u >> 24) & 0xffu);
+    };
+    auto pushVec4 = [](std::vector<uint8_t> &b, Vec3 v, float w) {
+        F32(b, v.x); F32(b, v.y); F32(b, v.z); F32(b, w);
+    };
+    auto pushConstraintHeader = [&](std::vector<uint8_t> &b, uint32_t a, uint32_t c, uint32_t prio) {
+        U32(b, 2u); U32(b, a); U32(b, c); U32(b, prio);
+    };
+
+    // bhkMoppBvTreeShape.scale is applied to the unwrapped child shape (non-unit scale = 2).
+    {
+        std::vector<TestBlock> blocks(4);
+        blocks[0] = TestBlock{"bhkCollisionObject", MakeCollisionObject(0, 1, 1)};
+        blocks[1] = TestBlock{"bhkRigidBodyT", MakeRigidBody(83, 2, 7, kZero, kIdentity)};
+        std::vector<uint8_t> mopp = MakeMoppShape(3, true);
+        putLeF32(mopp, 16u, 2.0f); // mopp scale
+        blocks[2] = TestBlock{"bhkMoppBvTreeShape", mopp};
+        blocks[3] = TestBlock{"bhkBoxShape", MakeBoxShape({1.0f, 0.5f, 2.0f})};
+        const std::vector<BhkBlockView> views = MakeViews(blocks);
+        BhkBodyDesc desc;
+        std::string error;
+        CHECK(TranslateBhkCollisionObject(views.data(), views.size(), 0, 83u, desc, error));
+        CHECK_NEAR(desc.shape.halfExtents.x, 2.0, 1e-4);
+        CHECK_NEAR(desc.shape.halfExtents.y, 1.0, 1e-4);
+        CHECK_NEAR(desc.shape.halfExtents.z, 4.0, 1e-4);
+    }
+
+    // bhkCapsuleShape per-end radii are decoded and spawn as a tapered capsule hull.
+    {
+        BhkBodyDesc desc;
+        std::string error;
+        CHECK(TranslateSingle(83u, "bhkCapsuleShape",
+                              MakeCapsuleShape(0.3f, {-1.0f, 0.0f, 0.0f}, 0.5f, {1.0f, 0.0f, 0.0f}, 0.2f), 7,
+                              kZero, kIdentity, desc, error));
+        CHECK(desc.shape.kind == BhkShapeKind::Capsule);
+        CHECK_NEAR(desc.shape.radius1, 0.5, 1e-5);
+        CHECK_NEAR(desc.shape.radius2, 0.2, 1e-5);
+        PhysicsWorld world;
+        const BodyId body = SpawnBhkBody(world, desc, error);
+        CHECK(body.IsValid());
+        if (body.IsValid()) {
+            const RayHit left = world.CastRay({-1.0f, 1.0f, 0.0f}, {0.0f, -1.0f, 0.0f});
+            const RayHit right = world.CastRay({1.0f, 1.0f, 0.0f}, {0.0f, -1.0f, 0.0f});
+            CHECK(left.hit && right.hit);
+            CHECK_NEAR(left.point.y, 0.5, 0.03);
+            CHECK_NEAR(right.point.y, 0.2, 0.03);
+        }
+    }
+
+    // Constraint block translation: hinge, limited hinge, ragdoll, fixed, prismatic, malleable.
+    {
+        std::vector<TestBlock> blocks;
+        // 0: hinge (modern 8-vector layout: axisA, perp1A, perp2A, pivotA, axisB, perp1B, perp2B, pivotB)
+        {
+            std::vector<uint8_t> b;
+            pushConstraintHeader(b, 10, 11, 1);
+            pushVec4(b, {0, 1, 0}, 0); pushVec4(b, {1, 0, 0}, 0); pushVec4(b, {0, 0, 1}, 0);
+            pushVec4(b, {0.5f, 0, 0}, 0);
+            pushVec4(b, {0, 1, 0}, 0); pushVec4(b, {1, 0, 0}, 0); pushVec4(b, {0, 0, 1}, 0);
+            pushVec4(b, {0.5f, 0, 0}, 0);
+            blocks.push_back(TestBlock{"bhkHingeConstraint", b});
+        }
+        // 1: limited hinge
+        {
+            std::vector<uint8_t> b;
+            pushConstraintHeader(b, 10, 11, 1);
+            pushVec4(b, {0, 1, 0}, 0); pushVec4(b, {1, 0, 0}, 0); pushVec4(b, {0, 0, 1}, 0);
+            pushVec4(b, {0, 1, 0}, 0);
+            pushVec4(b, {0, 1, 0}, 0); pushVec4(b, {1, 0, 0}, 0); pushVec4(b, {0, 0, 1}, 0);
+            pushVec4(b, {0, 1, 0}, 0);
+            F32(b, -0.5f); F32(b, 0.75f); F32(b, 2.0f); U8(b, 0u);
+            blocks.push_back(TestBlock{"bhkLimitedHingeConstraint", b});
+        }
+        // 2: ragdoll
+        {
+            std::vector<uint8_t> b;
+            pushConstraintHeader(b, 10, 11, 1);
+            pushVec4(b, {0, 1, 0}, 0); pushVec4(b, {1, 0, 0}, 0); pushVec4(b, kZero, 0);
+            pushVec4(b, {0, 0.5f, 0}, 0);
+            pushVec4(b, {0, 1, 0}, 0); pushVec4(b, {1, 0, 0}, 0); pushVec4(b, kZero, 0);
+            pushVec4(b, {0, 0.5f, 0}, 0);
+            F32(b, 0.6f); F32(b, -0.2f); F32(b, 0.2f); F32(b, -0.4f); F32(b, 0.4f); F32(b, 10.0f); U8(b, 0u);
+            blocks.push_back(TestBlock{"bhkRagdollConstraint", b});
+        }
+        // 3: fixed
+        {
+            std::vector<uint8_t> b;
+            pushConstraintHeader(b, 10, 11, 1);
+            blocks.push_back(TestBlock{"bhkFixedConstraint", b});
+        }
+        // 4: prismatic
+        {
+            std::vector<uint8_t> b;
+            pushConstraintHeader(b, 10, 11, 1);
+            pushVec4(b, {1, 0, 0}, 0); pushVec4(b, {0, 1, 0}, 0); pushVec4(b, {0, 0, 1}, 0);
+            pushVec4(b, {0, 0, 0}, 0);
+            pushVec4(b, {1, 0, 0}, 0); pushVec4(b, {0, 1, 0}, 0); pushVec4(b, {0, 0, 1}, 0);
+            pushVec4(b, {0, 0, 0}, 0);
+            F32(b, -1.0f); F32(b, 2.0f); F32(b, 0.5f); U8(b, 0u);
+            blocks.push_back(TestBlock{"bhkPrismaticConstraint", b});
+        }
+        // 5: malleable wrapping a limited hinge (modern wrapper layout)
+        {
+            std::vector<uint8_t> b;
+            pushConstraintHeader(b, 10, 11, 1); // outer bhkConstraint
+            U32(b, 2u);                         // inner type: limited hinge
+            pushConstraintHeader(b, 20, 21, 1); // inner BhkConstraintCInfo
+            pushVec4(b, {0, 1, 0}, 0); pushVec4(b, {1, 0, 0}, 0); pushVec4(b, {0, 0, 1}, 0);
+            pushVec4(b, {0, 0, 0}, 0);
+            pushVec4(b, {0, 1, 0}, 0); pushVec4(b, {1, 0, 0}, 0); pushVec4(b, {0, 0, 1}, 0);
+            pushVec4(b, {0, 0, 0}, 0);
+            F32(b, -1.0f); F32(b, 1.25f); F32(b, 0.0f);
+            blocks.push_back(TestBlock{"bhkMalleableConstraint", b});
+        }
+        const std::vector<BhkBlockView> views = MakeViews(blocks);
+        std::vector<BhkConstraintDesc> out;
+        std::string error;
+        CHECK(TranslateBhkConstraints(views.data(), views.size(), 100u, out, error));
+        CHECK(error.empty());
+        CHECK(out.size() == 6u);
+        if (out.size() == 6u) {
+            CHECK(out[0].kind == BhkConstraintKind::Hinge);
+            CHECK(out[0].entityBlockA == 10u && out[0].entityBlockB == 11u);
+            CHECK_NEAR(out[0].axisA.y, 1.0, 1e-5);
+            CHECK_NEAR(out[0].planeAxisA.x, 1.0, 1e-5);
+            CHECK_NEAR(out[0].pivotA.x, 0.5, 1e-5);
+            CHECK(out[1].kind == BhkConstraintKind::LimitedHinge);
+            CHECK_NEAR(out[1].minAngle, -0.5, 1e-5);
+            CHECK_NEAR(out[1].maxAngle, 0.75, 1e-5);
+            CHECK_NEAR(out[1].maxFriction, 2.0, 1e-5);
+            CHECK(out[2].kind == BhkConstraintKind::Ragdoll);
+            CHECK_NEAR(out[2].coneMaxAngle, 0.6, 1e-5);
+            CHECK_NEAR(out[2].twistMinAngle, -0.4, 1e-5);
+            CHECK_NEAR(out[2].maxFriction, 10.0, 1e-5);
+            CHECK(out[3].kind == BhkConstraintKind::Fixed);
+            CHECK(out[4].kind == BhkConstraintKind::Prismatic);
+            CHECK_NEAR(out[4].minDistance, -1.0, 1e-5);
+            CHECK_NEAR(out[4].maxDistance, 2.0, 1e-5);
+            CHECK(out[5].kind == BhkConstraintKind::LimitedHinge);
+            CHECK(out[5].entityBlockA == 20u && out[5].entityBlockB == 21u);
+            CHECK_NEAR(out[5].maxAngle, 1.25, 1e-5);
+        }
+    }
+
+    // Instantiate translated constraint descriptors into Jolt and verify anchor/limits.
+    {
+        PhysicsWorld world;
+        BodySettings anchorSettings;
+        anchorSettings.position = {-2.0f, 1.0f, 0.0f}; // clear of the door's swing radius
+        const BodyId anchor = world.AddBox({0.1f, 0.1f, 0.1f}, anchorSettings);
+        BodySettings doorSettings;
+        doorSettings.dynamic = true;
+        doorSettings.position = {0.5f, 1.0f, 0.0f};
+        doorSettings.linearDamping = 0.0f;
+        doorSettings.angularDamping = 0.0f;
+        const BodyId door = world.AddBox({0.5f, 1.0f, 0.1f}, doorSettings);
+        BhkConstraintDesc hinge;
+        hinge.kind = BhkConstraintKind::LimitedHinge;
+        hinge.pivotA = {2.0f, 0.0f, 0.0f}; // anchor world = (-2,1,0) + (2,0,0) = hinge at (0,1,0)
+        hinge.axisA = {0.0f, 1.0f, 0.0f};
+        hinge.planeAxisA = {1.0f, 0.0f, 0.0f};
+        hinge.minAngle = 0.0f;
+        hinge.maxAngle = 0.5f;
+        std::string error;
+        CHECK(InstantiateBhkConstraint(world, hinge, anchor, door, error));
+        world.SetAngularVelocity(door, {0.0f, 4.0f, 0.0f});
+        for (int i = 0; i < 120; ++i)
+            world.StepFixed();
+        const Quat rot = world.GetRotation(door);
+        const float angle = 2.0f * std::atan2(rot.y, rot.w);
+        CHECK(angle > 0.4f && angle < 0.62f);
+        const Vec3 pos = world.GetPosition(door);
+        CHECK_NEAR(pos.y, 1.0, 0.05);
+        CHECK_NEAR(std::sqrt(pos.x * pos.x + pos.z * pos.z), 0.5, 0.06);
+
+        // Ragdoll descriptor maps to SwingTwist; fixed descriptor anchors two bodies.
+        BhkConstraintDesc rag;
+        rag.kind = BhkConstraintKind::Ragdoll;
+        rag.axisA = {0.0f, 1.0f, 0.0f};
+        rag.planeAxisA = {1.0f, 0.0f, 0.0f};
+        rag.coneMaxAngle = 0.4f;
+        rag.twistMinAngle = -0.5f;
+        rag.twistMaxAngle = 0.5f;
+        CHECK(InstantiateBhkConstraint(world, rag, anchor, door, error));
+        BhkConstraintDesc fixedC;
+        fixedC.kind = BhkConstraintKind::Fixed;
+        CHECK(InstantiateBhkConstraint(world, fixedC, anchor, door, error));
+        CHECK(!InstantiateBhkConstraint(world, fixedC, anchor, anchor, error));
+        CHECK(!error.empty());
+    }
+    std::printf("Phase4 shapes/constraints: mopp scale, tapered capsule, 6 constraint kinds, Jolt wiring ok\n");
+}
+
 } // namespace
 
 int main()
@@ -1327,6 +1540,7 @@ int main()
     TestMoppAndLegacyLayouts();
     TestMalformedAndUnsupported();
     TestM94ShapesAndDynamics();
+    TestPhase4ShapesAndConstraints();
     PhysicsWorld::ShutdownJolt();
 
     if (g_failures != 0) {

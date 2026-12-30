@@ -146,6 +146,8 @@ void ScaleBhkBody(BhkBodyDesc &body, float scale)
     body.shape.halfExtents = {body.shape.halfExtents.x * scale, body.shape.halfExtents.y * scale,
                               body.shape.halfExtents.z * scale};
     body.shape.radius *= scale;
+    body.shape.radius1 *= scale;
+    body.shape.radius2 *= scale;
     body.shape.pointA = {body.shape.pointA.x * scale, body.shape.pointA.y * scale, body.shape.pointA.z * scale};
     body.shape.pointB = {body.shape.pointB.x * scale, body.shape.pointB.y * scale, body.shape.pointB.z * scale};
     for (Vec3 &p : body.shape.points)
@@ -1321,6 +1323,9 @@ void RecomputeCounters(GameWorld &world)
     world.staticBodies = 0;
     world.dynamicBodies = 0;
     world.nifWithBhk = 0;
+    world.collisionHknpDecoded = 0;
+    world.collisionBhkDecoded = 0;
+    world.visualMeshFallbackBodies = 0;
     world.terrainCells = 0;
     world.placeholderNpcs = 0;
     world.assembledNpcs = 0;
@@ -1336,6 +1341,17 @@ void RecomputeCounters(GameWorld &world)
         if (!inst.assembledCharacter && inst.modelIndex < world.models.size() &&
             world.models[inst.modelIndex].nif.hasCollision)
             ++world.nifWithBhk;
+        if (!inst.assembledCharacter && inst.modelIndex < world.models.size() && inst.body.IsValid()) {
+            const NifModel &nif = world.models[inst.modelIndex].nif;
+            if (inst.bhkCollision) {
+                if (nif.bsVersion >= 130u)
+                    ++world.collisionHknpDecoded;
+                else
+                    ++world.collisionBhkDecoded;
+            } else if (!inst.isTerrain) {
+                ++world.visualMeshFallbackBodies;
+            }
+        }
         if (inst.isTerrain)
             ++world.terrainCells;
     }
@@ -2320,15 +2336,8 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
             Vec3 halfExtents = creature ? Vec3{0.45f * scale, 0.55f * scale, 0.45f * scale}
                                         : Vec3{0.28f * scale, 0.85f * scale, 0.28f * scale};
             float centerY = (creature ? 0.55f : 0.85f) * scale;
-            Vec3 boundsMin{}, boundsMax{};
-            if (creature && meshBounds(character.mesh, boundsMin, boundsMax)) {
-                halfExtents = {(boundsMax.x - boundsMin.x) * 0.5f * scale, (boundsMax.y - boundsMin.y) * 0.5f * scale,
-                               (boundsMax.z - boundsMin.z) * 0.5f * scale};
-                halfExtents.x = std::max(halfExtents.x, 0.08f);
-                halfExtents.y = std::max(halfExtents.y, 0.08f);
-                halfExtents.z = std::max(halfExtents.z, 0.08f);
-                centerY = (boundsMin.y + boundsMax.y) * 0.5f * scale;
-            }
+            if (creature)
+                (void)ComputeCreatureColliderBounds(character.mesh, scale, halfExtents, centerY);
             settings.position = {inst.position.x, inst.position.y + centerY, inst.position.z};
             const BodyId id = world.physics.AddBox(halfExtents, settings);
             if (!id.IsValid()) {
@@ -2362,15 +2371,7 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
         if (base->type == "CREA") {
             Vec3 halfExtents{0.45f * scale, 0.55f * scale, 0.45f * scale};
             float centerY = 0.55f * scale;
-            Vec3 boundsMin{}, boundsMax{};
-            if (meshBounds(model.nif, boundsMin, boundsMax)) {
-                halfExtents = {(boundsMax.x - boundsMin.x) * 0.5f * scale, (boundsMax.y - boundsMin.y) * 0.5f * scale,
-                               (boundsMax.z - boundsMin.z) * 0.5f * scale};
-                halfExtents.x = std::max(halfExtents.x, 0.08f);
-                halfExtents.y = std::max(halfExtents.y, 0.08f);
-                halfExtents.z = std::max(halfExtents.z, 0.08f);
-                centerY = (boundsMin.y + boundsMax.y) * 0.5f * scale;
-            }
+            (void)ComputeCreatureColliderBounds(model.nif, scale, halfExtents, centerY);
             BodySettings settings;
             settings.position = {inst.position.x, inst.position.y + centerY, inst.position.z};
             settings.rotation = inst.rotation;
@@ -2480,6 +2481,52 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                 inst.dynamic = body.dynamic;
                 inst.bhkCollision = true;
                 inst.body = id;
+                // Multi-body constrained NIF (ragdoll/cart/articulated prop): spawn the remaining
+                // collision bodies and wire their authored bhk constraints into Jolt.
+                if (model.nif.collisionBodies.size() > 1u && !model.nif.constraints.empty()) {
+                    std::vector<BodyId> graphBodies(model.nif.collisionBodies.size(), BodyId{});
+                    for (size_t bi = 0; bi < model.nif.collisionBodies.size(); ++bi) {
+                        if (bi < model.nif.collisionBodyBlocks.size() &&
+                            model.nif.collisionBodyBlocks[bi] == model.nif.primaryCollisionBodyBlock) {
+                            graphBodies[bi] = id;
+                            continue;
+                        }
+                        BhkBodyDesc extra = model.nif.collisionBodies[bi];
+                        if (EsmPlugin::IsTes4Family(world.esm.format) &&
+                            (base->type == "STAT" || base->type == "SCOL" || base->type == "TREE" ||
+                             base->type == "ACTI"))
+                            extra.dynamic = false;
+                        ScaleBhkBody(extra, scale);
+                        extra.position = Add(inst.position, Rotate(inst.rotation, extra.position));
+                        extra.rotation = Multiply(inst.rotation, extra.rotation);
+                        extra.linearVelocity = Rotate(inst.rotation, extra.linearVelocity);
+                        extra.angularVelocity = Rotate(inst.rotation, extra.angularVelocity);
+                        std::string extraError;
+                        const BodyId extraId = SpawnBhkBody(world.physics, extra, extraError);
+                        if (extraId.IsValid()) {
+                            graphBodies[bi] = extraId;
+                            inst.extraBodies.push_back(extraId);
+                        }
+                    }
+                    auto bodyForBlock = [&](uint32_t blockIndex) -> BodyId {
+                        for (size_t bi = 0; bi < model.nif.collisionBodyBlocks.size() && bi < graphBodies.size(); ++bi) {
+                            if (model.nif.collisionBodyBlocks[bi] == blockIndex)
+                                return graphBodies[bi];
+                        }
+                        return BodyId{};
+                    };
+                    for (const BhkConstraintDesc &authored : model.nif.constraints) {
+                        BhkConstraintDesc c = authored;
+                        c.pivotA = {c.pivotA.x * scale, c.pivotA.y * scale, c.pivotA.z * scale};
+                        c.pivotB = {c.pivotB.x * scale, c.pivotB.y * scale, c.pivotB.z * scale};
+                        const BodyId a = bodyForBlock(c.entityBlockA);
+                        const BodyId b = bodyForBlock(c.entityBlockB);
+                        if (!a.IsValid() || !b.IsValid() || a.value == b.value)
+                            continue;
+                        std::string constraintError;
+                        (void)InstantiateBhkConstraint(world.physics, c, a, b, constraintError);
+                    }
+                }
             } else if (pickup) {
                 // Static-only bhk mesh/convex hulls cannot be dynamic; use a bounds box for pickups.
                 std::string pickupError;
@@ -2865,6 +2912,25 @@ bool AssetExistsInWorld(const std::string &rawPath, const char *category, const 
 }
 
 } // namespace
+
+bool ComputeCreatureColliderBounds(const NifModel &nif, float scale, Vec3 &halfExtents, float &centerY)
+{
+    if (nif.vertices.empty())
+        return false;
+    float minX = nif.vertices[0].px, maxX = minX;
+    float minY = nif.vertices[0].py, maxY = minY;
+    float minZ = nif.vertices[0].pz, maxZ = minZ;
+    for (const NifVertex &v : nif.vertices) {
+        minX = std::min(minX, v.px); maxX = std::max(maxX, v.px);
+        minY = std::min(minY, v.py); maxY = std::max(maxY, v.py);
+        minZ = std::min(minZ, v.pz); maxZ = std::max(maxZ, v.pz);
+    }
+    halfExtents = {std::max(0.5f * (maxX - minX) * scale, 0.08f),
+                   std::max(0.5f * (maxY - minY) * scale, 0.08f),
+                   std::max(0.5f * (maxZ - minZ) * scale, 0.08f)};
+    centerY = 0.5f * (minY + maxY) * scale;
+    return true;
+}
 
 void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir, NifModel &model)
 {
@@ -3277,6 +3343,9 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     world.staticBodies = 0;
     world.dynamicBodies = 0;
     world.nifWithBhk = 0;
+    world.collisionHknpDecoded = 0;
+    world.collisionBhkDecoded = 0;
+    world.visualMeshFallbackBodies = 0;
     world.terrainCells = 0;
     world.lodTerrainTileCount = 0;
     world.lodTerrainTiles.clear();
@@ -3737,6 +3806,18 @@ bool PrepareCellModels(const GameWorld &world, int32_t gx, int32_t gy, std::vect
     return true;
 }
 
+void RemoveInstanceBodies(GameWorld &world, GameInstance &inst)
+{
+    if (inst.body.IsValid())
+        world.physics.RemoveBody(inst.body);
+    for (BodyId extra : inst.extraBodies) {
+        if (extra.IsValid())
+            world.physics.RemoveBody(extra);
+    }
+    inst.body = BodyId{};
+    inst.extraBodies.clear();
+}
+
 } // namespace
 
 class AsyncCellStreamer {
@@ -3959,8 +4040,7 @@ bool StreamExteriorWindow(GameWorld &world, int32_t centerGridX, int32_t centerG
             const int32_t ugy = it->gridY;
             for (auto iit = world.cell.instances.begin(); iit != world.cell.instances.end();) {
                 if (iit->cellExterior && iit->cellGridX == ugx && iit->cellGridY == ugy) {
-                    if (iit->body.IsValid())
-                        world.physics.RemoveBody(iit->body);
+                    RemoveInstanceBodies(world, *iit);
                     iit = world.cell.instances.erase(iit);
                 } else {
                     ++iit;
@@ -4074,8 +4154,7 @@ bool StreamExteriorWindowAsync(GameWorld &world, int32_t centerGridX, int32_t ce
             const int32_t ugy = it->gridY;
             for (auto iit = world.cell.instances.begin(); iit != world.cell.instances.end();) {
                 if (iit->cellExterior && iit->cellGridX == ugx && iit->cellGridY == ugy) {
-                    if (iit->body.IsValid())
-                        world.physics.RemoveBody(iit->body);
+                    RemoveInstanceBodies(world, *iit);
                     iit = world.cell.instances.erase(iit);
                 } else {
                     ++iit;
@@ -4393,7 +4472,12 @@ GameWorld::~GameWorld()
     for (GameInstance &inst : cell.instances) {
         if (inst.body.IsValid())
             physics.RemoveBody(inst.body);
+        for (BodyId extra : inst.extraBodies) {
+            if (extra.IsValid())
+                physics.RemoveBody(extra);
+        }
         inst.body = BodyId{};
+        inst.extraBodies.clear();
     }
     cell.instances.clear();
 }

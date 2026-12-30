@@ -308,6 +308,8 @@ namespace {
                     world.placeholderNpcs, streamedRefs, streamedResolved, streamedSkipped);
         std::printf("nifs: models=%zu vertices=%zu triangles=%zu bhk_instances=%zu\n", world.models.size(),
                     totalVertices, totalTriangles, world.nifWithBhk);
+        std::printf("collision: hknp_decoded=%zu bhk_decoded=%zu visual_mesh_fallback=%zu\n",
+                    world.collisionHknpDecoded, world.collisionBhkDecoded, world.visualMeshFallbackBodies);
         if (world.spaceshipActive) {
             const openck::ShipRuntime &rt = world.shipRuntime;
             std::printf("ship: runtime=%d kinematic_parent=%d ship_instances=%zu targets=%zu seat=(%.2f,%.2f,%.2f) "

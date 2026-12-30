@@ -26,6 +26,23 @@ void BlendPosesWeighted(std::vector<Transform> &accPose, float &accWeight, const
     accWeight += weight;
 }
 
+Quat MulQuat(const Quat &a, const Quat &b)
+{
+    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+            a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+
+Quat NormalizeOrIdentity(Quat q)
+{
+    const float len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (len <= 1.0e-8f || !std::isfinite(len))
+        return {0.0f, 0.0f, 0.0f, 1.0f};
+    const float inv = 1.0f / len;
+    return {q.x * inv, q.y * inv, q.z * inv, q.w * inv};
+}
+
 } // namespace
 
 void AnimBlendSpace1D::AddSample(float x, const AnimationClip &clip)
@@ -277,6 +294,82 @@ void AnimStateMachine::AddEvent(const std::string &stateName, float time, const 
     mEvents[stateName].push_back({std::max(0.0f, time), eventName});
 }
 
+void AnimStateMachine::AddTransition(const AnimTransition &transition)
+{
+    if (transition.toState.empty())
+        return;
+    AnimTransition stored = transition;
+    if (!std::isfinite(stored.blendDuration) || stored.blendDuration < 0.0f)
+        stored.blendDuration = 0.0f;
+    // Keep the latest authored entry for the same key.
+    for (AnimTransition &existing : mTransitions) {
+        if (existing.fromState == stored.fromState && existing.toState == stored.toState &&
+            existing.eventName == stored.eventName) {
+            existing = stored;
+            return;
+        }
+    }
+    mTransitions.push_back(std::move(stored));
+}
+
+void AnimStateMachine::ClearTransitions()
+{
+    mTransitions.clear();
+}
+
+void AnimStateMachine::SetTwistBone(int32_t boneIndex, int32_t driverIndex, float share, Vec3 localAxis)
+{
+    if (boneIndex < 0 || driverIndex < 0 || boneIndex == driverIndex ||
+        static_cast<size_t>(boneIndex) >= mSkeleton.bones.size() ||
+        static_cast<size_t>(driverIndex) >= mSkeleton.bones.size())
+        return;
+    if (!std::isfinite(share))
+        share = 0.5f;
+    if (!(localAxis.x * localAxis.x + localAxis.y * localAxis.y + localAxis.z * localAxis.z > 1.0e-8f))
+        localAxis = {0.0f, 1.0f, 0.0f};
+    for (AnimTwistBone &existing : mTwistBones) {
+        if (existing.boneIndex == boneIndex) {
+            existing = {boneIndex, driverIndex, share, localAxis};
+            return;
+        }
+    }
+    mTwistBones.push_back({boneIndex, driverIndex, share, localAxis});
+}
+
+float AnimStateMachine::TransitionBlend(const std::string &fromState, const std::string &toState,
+                                        float fallback) const
+{
+    for (const AnimTransition &tr : mTransitions) {
+        if (!tr.eventName.empty())
+            continue;
+        const bool fromMatch = tr.fromState.empty() || tr.fromState == "*" || tr.fromState == fromState;
+        if (fromMatch && tr.toState == toState)
+            return tr.blendDuration;
+    }
+    return fallback;
+}
+
+bool AnimStateMachine::TriggerEvent(const std::string &eventName)
+{
+    if (eventName.empty())
+        return false;
+    for (const AnimTransition &tr : mTransitions) {
+        if (tr.eventName != eventName || tr.toState.empty())
+            continue;
+        const bool fromMatch = tr.fromState.empty() || tr.fromState == "*" || tr.fromState == mCurrentState;
+        if (!fromMatch)
+            continue;
+        if (tr.toState == mCurrentState && !tr.allowSelfTransition)
+            continue;
+        if (!TransitionTo(tr.toState, tr.blendDuration))
+            continue;
+        if (mEventCallback)
+            mEventCallback(tr.toState, eventName);
+        return true;
+    }
+    return false;
+}
+
 void AnimStateMachine::Update(float deltaSeconds, const AnimParameters &params)
 {
     if (mCurrentState.empty()) {
@@ -324,18 +417,18 @@ void AnimStateMachine::Update(float deltaSeconds, const AnimParameters &params)
 
     if (params.isDead) {
         if (HasClip(Dead))
-            TransitionTo(Dead, mDefaultCrossFade);
+            TransitionTo(Dead, TransitionBlend(mCurrentState, Dead, mDefaultCrossFade));
         return;
     }
 
     if (mCurrentState == Idle || mCurrentState == Walk) {
         if (params.isAttacking && HasClip(Attack)) {
-            TransitionTo(Attack, mDefaultCrossFade);
+            TransitionTo(Attack, TransitionBlend(mCurrentState, Attack, mDefaultCrossFade));
             return;
         }
         const char *target = params.speed > mWalkSpeedThreshold ? Walk : Idle;
         if (mCurrentState != target && HasClip(target)) {
-            TransitionTo(target, mDefaultCrossFade);
+            TransitionTo(target, TransitionBlend(mCurrentState, target, mDefaultCrossFade));
             return;
         }
         return;
@@ -347,7 +440,7 @@ void AnimStateMachine::Update(float deltaSeconds, const AnimParameters &params)
         if (mStateTime >= duration && !params.isAttacking) {
             const char *target = params.speed > mWalkSpeedThreshold ? Walk : Idle;
             if (HasClip(target))
-                TransitionTo(target, mDefaultCrossFade);
+                TransitionTo(target, TransitionBlend(mCurrentState, target, mDefaultCrossFade));
         }
         return;
     }
@@ -421,6 +514,27 @@ bool AnimStateMachine::SamplePose(std::vector<Transform> &localOut) const
                 localOut[i].scale.z += dS.z * mAdditiveWeight;
             }
         }
+    }
+    // Independent twist bones: extract the driver's swing-twist twist component around the
+    // bone's local roll axis and apply its fractional share to the bind pose.
+    for (const AnimTwistBone &tb : mTwistBones) {
+        if (tb.boneIndex < 0 || tb.driverIndex < 0 ||
+            static_cast<size_t>(tb.boneIndex) >= localOut.size() ||
+            static_cast<size_t>(tb.driverIndex) >= localOut.size())
+            continue;
+        const Transform &driverBind = mSkeleton.bones[static_cast<size_t>(tb.driverIndex)].localBindPose;
+        const Quat invBind{-driverBind.rotation.x, -driverBind.rotation.y, -driverBind.rotation.z,
+                           driverBind.rotation.w};
+        Quat delta = NormalizeOrIdentity(MulQuat(invBind, localOut[static_cast<size_t>(tb.driverIndex)].rotation));
+        if (delta.w < 0.0f)
+            delta = {-delta.x, -delta.y, -delta.z, -delta.w};
+        const Vec3 axis = tb.localAxis;
+        const float proj = delta.x * axis.x + delta.y * axis.y + delta.z * axis.z;
+        const float twistAngle = 2.0f * std::atan2(proj, delta.w);
+        const float share = std::clamp(tb.share, 0.0f, 1.0f);
+        const Quat twist = Quat::FromAxisAngle(axis, twistAngle * share);
+        const Transform &boneBind = mSkeleton.bones[static_cast<size_t>(tb.boneIndex)].localBindPose;
+        localOut[static_cast<size_t>(tb.boneIndex)].rotation = NormalizeOrIdentity(MulQuat(boneBind.rotation, twist));
     }
     return !localOut.empty();
 }

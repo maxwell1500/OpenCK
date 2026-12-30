@@ -100,6 +100,7 @@ struct GameInstance {
     Vec3 position{}; // engine-space model origin (updated from body when dynamic)
     Quat rotation{}; // engine-space model rotation
     BodyId body;
+    std::vector<BodyId> extraBodies; // additional bhk bodies in a multi-body constrained NIF
     Vec3 bodyToModelPos{}; // local offset from body pose to model origin
     Quat bodyToModelRot{}; // local rotation from body pose to model rotation
     bool assembledCharacter = false; // drawn through GameWorld::characterInstances
@@ -155,6 +156,7 @@ struct CharacterAnimSet {
     anim::AnimationClip walk;
     anim::AnimationClip attack;
     anim::AnimationClip dead;
+    std::vector<anim::AnimTwistBone> twistBones; // Starfield skeleton.rig twist/helper bone bindings
     bool hasIdle = false;
     bool hasWalk = false;
     bool hasAttack = false;
@@ -254,6 +256,9 @@ struct GameWorld {
     int playerLevel = 1;
     uint32_t leveledRngState = 0x1234567u;
     size_t nifWithBhk = 0;
+    size_t collisionHknpDecoded = 0; // Starfield/FO4 hknp/bhkPhysicsSystem bodies spawned
+    size_t collisionBhkDecoded = 0;  // legacy bhk bodies spawned
+    size_t visualMeshFallbackBodies = 0; // bodies using visual triangle-mesh fallback
     size_t terrainCells = 0;
     size_t lodTerrainTileCount = 0; // distant low-res LAND ring tiles (no collision bodies)
     int lodRadius = 3; // distant LOD ring radius in cells beyond the active 3x3 window (0 disables)
@@ -312,6 +317,10 @@ struct GameWorldLoadOptions {
     int spaceshipView = 0;                // 0 = exterior modules, 1 = interior modules
     bool playerAvatar = false;            // opt-in first-person player avatar rig/visibility (Starfield)
 };
+
+// Sizes a CREA box collider from the creature mesh vertex bounds; returns false (and leaves the
+// caller's defaults untouched) when the mesh has no vertices.
+bool ComputeCreatureColliderBounds(const NifModel &nif, float scale, Vec3 &halfExtents, float &centerY);
 
 // Spawns the cell (or 3x3 exterior neighborhood) as Jolt bodies and a character above the ground.
 // PhysicsWorld::InitializeJolt() must have been called first. When cellGridX/cellGridY are provided

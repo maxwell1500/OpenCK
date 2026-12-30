@@ -1,8 +1,10 @@
 #include "BhkToJolt.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -78,6 +80,19 @@ Quat FromTo(Vec3 from, Vec3 to) {
 }
 
 bool IsNonZero(Vec3 v) { return v.x * v.x + v.y * v.y + v.z * v.z > 1.0e-8f; }
+
+float Dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+
+void ScaleShape(BhkShapeDesc &shape, float scale) {
+    shape.halfExtents = {shape.halfExtents.x * scale, shape.halfExtents.y * scale, shape.halfExtents.z * scale};
+    shape.radius *= scale;
+    shape.radius1 *= scale;
+    shape.radius2 *= scale;
+    shape.pointA = {shape.pointA.x * scale, shape.pointA.y * scale, shape.pointA.z * scale};
+    shape.pointB = {shape.pointB.x * scale, shape.pointB.y * scale, shape.pointB.z * scale};
+    for (Vec3 &p : shape.points)
+        p = {p.x * scale, p.y * scale, p.z * scale};
+}
 
 struct Reader {
     const uint8_t *data;
@@ -246,13 +261,16 @@ bool TranslateCapsuleShape(const BhkBlockView &block, BhkShapeDesc &out, std::st
     if (!IsFinite(firstPoint) || !IsFinite(secondPoint)) {
         return Fail(error, "bhkCapsuleShape points must be finite");
     }
+    if (radius1 < 0.0f || radius2 < 0.0f) {
+        return Fail(error, "bhkCapsuleShape per-end radius must be non-negative");
+    }
     out = BhkShapeDesc{};
     out.kind = BhkShapeKind::Capsule;
     out.radius = radius;
+    out.radius1 = radius1 > 0.0f ? radius1 : radius;
+    out.radius2 = radius2 > 0.0f ? radius2 : radius;
     out.pointA = firstPoint;
     out.pointB = secondPoint;
-    // shortcut: per-end radius_1/radius_2 are validated but ignored; Jolt capsules
-    // are uniform-radius. Revisit if asymmetric capsules need a compound shape.
     return true;
 }
 
@@ -666,9 +684,13 @@ bool TranslateMoppShape(const BhkBlockView *blocks, size_t blockCount, const Bhk
     if (!r.Has(dataSize)) {
         return Fail(error, "truncated bhkMoppBvTreeShape MOPP data");
     }
-    // shortcut: bhkMoppBvTreeShape.scale is validated but not applied (Blender import
-    // also ignores it); apply it if real content shows non-unit MOPP scales.
-    return TranslateShape(blocks, blockCount, childRef, bsVersion, out, error, depth + 1);
+    if (!TranslateShape(blocks, blockCount, childRef, bsVersion, out, error, depth + 1)) {
+        return false;
+    }
+    if (scale != 1.0f) {
+        ScaleShape(out, scale);
+    }
+    return true;
 }
 
 bool TranslateListShape(const BhkBlockView *blocks, size_t blockCount, const BhkBlockView &block, uint32_t bsVersion,
@@ -742,6 +764,13 @@ bool TranslateTransformShape(const BhkBlockView *blocks, size_t blockCount, cons
     } else if (out.kind == BhkShapeKind::Capsule) {
         out.pointA = xformPt(out.pointA);
         out.pointB = xformPt(out.pointB);
+    } else if (out.kind == BhkShapeKind::Box) {
+        const Vec3 axisX{m[0], m[1], m[2]};
+        const Vec3 axisY{m[4], m[5], m[6]};
+        const Vec3 axisZ{m[8], m[9], m[10]};
+        out.halfExtents = {std::fabs(out.halfExtents.x) * std::sqrt(Dot(axisX, axisX)),
+                           std::fabs(out.halfExtents.y) * std::sqrt(Dot(axisY, axisY)),
+                           std::fabs(out.halfExtents.z) * std::sqrt(Dot(axisZ, axisZ))};
     }
     return true;
 }
@@ -1231,6 +1260,9 @@ bool ValidateBodyDesc(const BhkBodyDesc &body, std::string &error) {
         if (!IsFinite(shape.radius) || shape.radius <= 0.0f) {
             return Fail(error, "capsule radius must be finite and positive");
         }
+        if (!IsFinite(shape.radius1) || !IsFinite(shape.radius2) || shape.radius1 < 0.0f || shape.radius2 < 0.0f) {
+            return Fail(error, "capsule per-end radius must be finite and non-negative");
+        }
         if (!IsFinite(shape.pointA) || !IsFinite(shape.pointB)) {
             return Fail(error, "capsule points must be finite");
         }
@@ -1266,7 +1298,386 @@ bool ValidateBodyDesc(const BhkBodyDesc &body, std::string &error) {
     return true;
 }
 
+struct ConstraintVec {
+    Vec3 pivotA{}, pivotB{};
+    Vec3 axisA{}, axisB{};
+    Vec3 planeA{}, planeB{};
+};
+
+bool ReadConstraintVectors(Reader &r, const int order[8], int count, ConstraintVec &v, std::string &error,
+                           const char *what) {
+    Vec3 vec[8];
+    for (int i = 0; i < count; ++i) {
+        vec[i] = r.V3SkipW();
+        if (!r.ok)
+            return Fail(error, std::string("truncated ") + what);
+        if (!IsFinite(vec[i]))
+            return Fail(error, std::string("non-finite vector in ") + what);
+    }
+    for (int i = 0; i < count; ++i) {
+        switch (order[i]) {
+        case 0: v.pivotA = vec[i]; break;
+        case 1: v.pivotB = vec[i]; break;
+        case 2: v.axisA = vec[i]; break;
+        case 3: v.axisB = vec[i]; break;
+        case 4: v.planeA = vec[i]; break;
+        case 5: v.planeB = vec[i]; break;
+        case 6: break; // motor vector / unused
+        default: break;
+        }
+    }
+    return true;
+}
+
+bool ParseConstraintSubtype(Reader &r, uint32_t typeCode, bool legacy, bool allowMotor, BhkConstraintDesc &out,
+                            std::string &error) {
+    ConstraintVec v;
+    switch (typeCode) {
+    case 0: { // ball and socket -> fixed point (pivotA, pivotB)
+        const int order[2] = {0, 1};
+        if (!ReadConstraintVectors(r, order, 2, v, error, "bhkBallAndSocketConstraint"))
+            return false;
+        out.kind = BhkConstraintKind::Fixed;
+        out.pivotA = v.pivotA;
+        out.pivotB = v.pivotB;
+        return true;
+    }
+    case 1: { // hinge
+        if (legacy) {
+            const int order[5] = {0, 4, 6, 1, 3};
+            if (!ReadConstraintVectors(r, order, 5, v, error, "bhkHingeConstraint"))
+                return false;
+            out.axisA = Cross(v.planeA, {0.0f, 0.0f, 1.0f});
+            if (!IsNonZero(out.axisA))
+                out.axisA = {1.0f, 0.0f, 0.0f};
+            out.planeAxisB = v.planeA;
+        } else {
+            const int order[8] = {2, 4, 6, 0, 3, 5, 6, 1};
+            if (!ReadConstraintVectors(r, order, 8, v, error, "bhkHingeConstraint"))
+                return false;
+        }
+        out.kind = BhkConstraintKind::Hinge;
+        out.pivotA = v.pivotA;
+        out.pivotB = v.pivotB;
+        out.axisA = v.axisA;
+        out.axisB = v.axisB;
+        out.planeAxisA = v.planeA;
+        out.planeAxisB = v.planeB;
+        return true;
+    }
+    case 2: { // limited hinge
+        if (legacy) {
+            const int order[7] = {0, 2, 4, 6, 1, 3, 5};
+            if (!ReadConstraintVectors(r, order, 7, v, error, "bhkLimitedHingeConstraint"))
+                return false;
+            out.planeAxisB = v.planeB;
+        } else {
+            const int order[8] = {2, 4, 6, 0, 3, 5, 6, 1};
+            if (!ReadConstraintVectors(r, order, 8, v, error, "bhkLimitedHingeConstraint"))
+                return false;
+        }
+        out.kind = BhkConstraintKind::LimitedHinge;
+        out.pivotA = v.pivotA;
+        out.pivotB = v.pivotB;
+        out.axisA = v.axisA;
+        out.axisB = v.axisB;
+        out.planeAxisA = v.planeA;
+        out.planeAxisB = v.planeB;
+        out.minAngle = r.F32();
+        out.maxAngle = r.F32();
+        out.maxFriction = r.F32();
+        if (!r.ok)
+            return Fail(error, "truncated bhkLimitedHingeConstraint limits");
+        if (!IsFinite(out.minAngle) || !IsFinite(out.maxAngle) || !IsFinite(out.maxFriction))
+            return Fail(error, "non-finite bhkLimitedHingeConstraint limits");
+        if (allowMotor && r.Has(1u))
+            (void)r.U8(); // BhkConstraintMotorCInfo type byte (motor not simulated)
+        return true;
+    }
+    case 6: { // prismatic
+        if (legacy) {
+            const int order[8] = {0, 6, 4, 2, 3, 1, 6, 5};
+            if (!ReadConstraintVectors(r, order, 8, v, error, "bhkPrismaticConstraint"))
+                return false;
+        } else {
+            const int order[8] = {2, 6, 4, 0, 3, 6, 5, 1};
+            if (!ReadConstraintVectors(r, order, 8, v, error, "bhkPrismaticConstraint"))
+                return false;
+        }
+        out.kind = BhkConstraintKind::Prismatic;
+        out.pivotA = v.pivotA;
+        out.pivotB = v.pivotB;
+        out.axisA = v.axisA;
+        out.axisB = v.axisB;
+        out.planeAxisA = v.planeA;
+        out.planeAxisB = v.planeB;
+        out.minDistance = r.F32();
+        out.maxDistance = r.F32();
+        out.maxFriction = r.F32();
+        if (!r.ok || !IsFinite(out.minDistance) || !IsFinite(out.maxDistance) || !IsFinite(out.maxFriction))
+            return Fail(error, "invalid bhkPrismaticConstraint limits");
+        if (allowMotor && r.Has(1u))
+            (void)r.U8();
+        return true;
+    }
+    case 7: { // ragdoll
+        if (legacy) {
+            const int order[6] = {0, 1, 4, 2, 3, 5};
+            if (!ReadConstraintVectors(r, order, 6, v, error, "bhkRagdollConstraint"))
+                return false;
+        } else {
+            const int order[8] = {2, 4, 6, 0, 3, 5, 6, 1};
+            if (!ReadConstraintVectors(r, order, 8, v, error, "bhkRagdollConstraint"))
+                return false;
+        }
+        out.kind = BhkConstraintKind::Ragdoll;
+        out.pivotA = v.pivotA;
+        out.pivotB = v.pivotB;
+        out.axisA = v.axisA;
+        out.axisB = v.axisB;
+        out.planeAxisA = v.planeA;
+        out.planeAxisB = v.planeB;
+        out.coneMaxAngle = r.F32();
+        out.planeMinAngle = r.F32();
+        out.planeMaxAngle = r.F32();
+        out.twistMinAngle = r.F32();
+        out.twistMaxAngle = r.F32();
+        out.maxFriction = r.F32();
+        if (!r.ok || !IsFinite(out.coneMaxAngle) || !IsFinite(out.planeMinAngle) || !IsFinite(out.planeMaxAngle) ||
+            !IsFinite(out.twistMinAngle) || !IsFinite(out.twistMaxAngle) || !IsFinite(out.maxFriction))
+            return Fail(error, "invalid bhkRagdollConstraint limits");
+        if (allowMotor && r.Has(1u))
+            (void)r.U8();
+        return true;
+    }
+    case 8: { // stiff spring -> fixed point at pivot A
+        const int order[2] = {0, 1};
+        if (!ReadConstraintVectors(r, order, 2, v, error, "bhkStiffSpringConstraint"))
+            return false;
+        const float length = r.F32();
+        if (!r.ok || !IsFinite(length))
+            return Fail(error, "invalid bhkStiffSpringConstraint length");
+        out.kind = BhkConstraintKind::Fixed;
+        out.pivotA = v.pivotA;
+        out.pivotB = v.pivotB;
+        return true;
+    }
+    default:
+        return Fail(error, "unsupported constraint type " + std::to_string(typeCode));
+    }
+}
+
+bool ParseConstraintBlock(const BhkBlockView &block, uint32_t bsVersion, BhkConstraintDesc &out, std::string &error) {
+    const std::string type(block.type);
+    Reader r(block.data, block.size);
+    if (type == "bhkMalleableConstraint") {
+        if (!r.Has(4u))
+            return Fail(error, "truncated bhkMalleableConstraint");
+        const uint32_t first = r.U32();
+        uint32_t innerType = first;
+        uint32_t entityA = 0xffffffffu, entityB = 0xffffffffu;
+        if (first == 2u) {
+            // Modern wrapper: outer BhkConstraintCInfo (num_entities=2, eA, eB, priority),
+            // then BhkMalleableConstraintCInfo (type, inner constraint info, subtype payload...).
+            if (!r.Has(24u))
+                return Fail(error, "truncated bhkMalleableConstraint");
+            const uint32_t outerA = r.U32();
+            const uint32_t outerB = r.U32();
+            r.U32(); // outer priority
+            innerType = r.U32();
+            r.U32(); // inner num_entities
+            entityA = r.U32();
+            entityB = r.U32();
+            r.U32(); // inner priority
+            if (entityA == 0xffffffffu || entityB == 0xffffffffu) {
+                entityA = outerA;
+                entityB = outerB;
+            }
+        } else {
+            // Legacy layout: innerType, entityA, entityB, priority, subType, inner header.
+            entityA = r.U32();
+            entityB = r.U32();
+            r.U32(); // priority
+            if (!r.ok || !r.Has(4u))
+                return Fail(error, "truncated bhkMalleableConstraint");
+            const uint32_t subType = r.U32();
+            if (subType >= 1u && subType <= 13u)
+                innerType = subType;
+            r.Skip(16u);
+        }
+        if (!r.ok)
+            return Fail(error, "truncated bhkMalleableConstraint");
+        out = BhkConstraintDesc{};
+        out.entityBlockA = entityA;
+        out.entityBlockB = entityB;
+        const bool allowMotor = (bsVersion > 16u);
+        if (!ParseConstraintSubtype(r, innerType, bsVersion <= 16u, allowMotor, out, error))
+            return false;
+        return true;
+    }
+    const uint32_t numEntities = r.U32();
+    if (!r.ok)
+        return Fail(error, "truncated " + type);
+    if (numEntities != 2u)
+        return Fail(error, type + " must reference exactly two entities");
+    const uint32_t entityA = r.U32();
+    const uint32_t entityB = r.U32();
+    r.U32(); // priority
+    if (!r.ok)
+        return Fail(error, "truncated " + type);
+    out = BhkConstraintDesc{};
+    out.entityBlockA = entityA;
+    out.entityBlockB = entityB;
+    const bool legacy = bsVersion <= 16u;
+    uint32_t typeCode = 0;
+    if (type == "bhkHingeConstraint")
+        typeCode = 1;
+    else if (type == "bhkLimitedHingeConstraint")
+        typeCode = 2;
+    else if (type == "bhkPrismaticConstraint")
+        typeCode = 6;
+    else if (type == "bhkRagdollConstraint")
+        typeCode = 7;
+    else if (type == "bhkStiffSpringConstraint")
+        typeCode = 8;
+    else if (type == "bhkBallAndSocketConstraint")
+        typeCode = 0;
+    else if (type == "bhkFixedConstraint") {
+        out.kind = BhkConstraintKind::Fixed;
+        out.pivotA = {};
+        out.pivotB = {};
+        return true;
+    } else {
+        return Fail(error, "unsupported constraint block '" + type + "'");
+    }
+    if (!ParseConstraintSubtype(r, typeCode, legacy, !legacy, out, error))
+        return false;
+    if (out.kind == BhkConstraintKind::Fixed && type == "bhkBallAndSocketConstraint")
+        return true;
+    return true;
+}
+
 } // namespace
+
+bool TranslateBhkConstraints(const BhkBlockView *blocks, size_t blockCount, uint32_t bsVersion,
+                             std::vector<BhkConstraintDesc> &out, std::string &error) {
+    out.clear();
+    error.clear();
+    if (blocks == nullptr && blockCount != 0u)
+        return Fail(error, "no block table provided");
+    for (size_t i = 0; i < blockCount; ++i) {
+        const BhkBlockView &block = blocks[i];
+        if (block.type == nullptr)
+            continue;
+        const std::string_view type(block.type);
+        const bool isConstraint = type == "bhkHingeConstraint" || type == "bhkLimitedHingeConstraint" ||
+                                  type == "bhkRagdollConstraint" || type == "bhkFixedConstraint" ||
+                                  type == "bhkPrismaticConstraint" || type == "bhkMalleableConstraint" ||
+                                  type == "bhkBallAndSocketConstraint" || type == "bhkStiffSpringConstraint";
+        if (!isConstraint)
+            continue;
+        if (block.data == nullptr && block.size != 0)
+            return Fail(error, std::string("constraint block ") + std::string(block.type) + " has null data");
+        BhkConstraintDesc desc;
+        std::string parseError;
+        if (!ParseConstraintBlock(block, bsVersion, desc, parseError))
+            return Fail(error, std::string(block.type) + " block " + std::to_string(i) + ": " + parseError);
+        out.push_back(desc);
+    }
+    return true;
+}
+
+bool InstantiateBhkConstraint(PhysicsWorld &world, const BhkConstraintDesc &constraint, BodyId bodyA, BodyId bodyB,
+                              std::string &error) {
+    error.clear();
+    if (!bodyA.IsValid() || !bodyB.IsValid() || bodyA.value == bodyB.value) {
+        error = "constraint requires two distinct live bodies";
+        return false;
+    }
+    const Vec3 posA = world.GetPosition(bodyA);
+    const Quat rotA = world.GetRotation(bodyA);
+    const Vec3 localPivot = Rotate(rotA, constraint.pivotA);
+    const Vec3 anchor{posA.x + localPivot.x, posA.y + localPivot.y, posA.z + localPivot.z};
+    auto orthonormal = [](Vec3 axis, Vec3 ref) -> Vec3 {
+        const float len = std::sqrt(Dot(axis, axis));
+        if (len <= 1.0e-8f)
+            return {};
+        axis = {axis.x / len, axis.y / len, axis.z / len};
+        ref = {ref.x - axis.x * Dot(ref, axis), ref.y - axis.y * Dot(ref, axis), ref.z - axis.z * Dot(ref, axis)};
+        const float rlen = std::sqrt(Dot(ref, ref));
+        if (rlen <= 1.0e-8f)
+            return {};
+        return {ref.x / rlen, ref.y / rlen, ref.z / rlen};
+    };
+    auto makeNormal = [&](Vec3 hinge) -> Vec3 {
+        Vec3 candidate = Rotate(rotA, constraint.planeAxisA);
+        Vec3 n = orthonormal(hinge, candidate);
+        if (IsNonZero(n))
+            return n;
+        candidate = std::fabs(hinge.x) < 0.9f ? Vec3{1.0f, 0.0f, 0.0f} : Vec3{0.0f, 1.0f, 0.0f};
+        return orthonormal(hinge, candidate);
+    };
+    switch (constraint.kind) {
+    case BhkConstraintKind::Hinge:
+    case BhkConstraintKind::LimitedHinge: {
+        const Vec3 hinge = Rotate(rotA, constraint.axisA);
+        if (!IsNonZero(hinge)) {
+            error = "hinge axis is zero";
+            return false;
+        }
+        const Vec3 normal = makeNormal(hinge);
+        if (!IsNonZero(normal)) {
+            error = "hinge normal axis is degenerate";
+            return false;
+        }
+        float limMin = -3.14159265f;
+        float limMax = 3.14159265f;
+        if (constraint.kind == BhkConstraintKind::LimitedHinge) {
+            limMin = constraint.minAngle;
+            limMax = constraint.maxAngle;
+        }
+        return world.AddHinge(bodyA, bodyB, anchor, hinge, normal, limMin, limMax);
+    }
+    case BhkConstraintKind::Ragdoll: {
+        Vec3 twist = Rotate(rotA, constraint.axisA);
+        const float tlen = std::sqrt(Dot(twist, twist));
+        if (tlen <= 1.0e-8f) {
+            error = "ragdoll twist axis is zero";
+            return false;
+        }
+        twist = {twist.x / tlen, twist.y / tlen, twist.z / tlen};
+        Vec3 plane = orthonormal(twist, Rotate(rotA, constraint.planeAxisA));
+        if (!IsNonZero(plane)) {
+            const Vec3 alt = std::fabs(twist.x) < 0.9f ? Vec3{1.0f, 0.0f, 0.0f} : Vec3{0.0f, 1.0f, 0.0f};
+            plane = orthonormal(twist, alt);
+        }
+        if (!IsNonZero(plane)) {
+            error = "ragdoll plane axis is degenerate";
+            return false;
+        }
+        return world.AddSwingTwist(bodyA, bodyB, anchor, twist, plane, constraint.coneMaxAngle,
+                                   constraint.twistMinAngle, constraint.twistMaxAngle);
+    }
+    case BhkConstraintKind::Fixed:
+        return world.AddFixed(bodyA, bodyB, anchor);
+    case BhkConstraintKind::Prismatic: {
+        // PhysicsWorld exposes hinge/fixed/swing-twist only; a prismatic joint is approximated by a
+        // locked hinge (rotation fixed, translation not free) until a slider bridge is added.
+        Vec3 axis = Rotate(rotA, constraint.axisA);
+        if (!IsNonZero(axis))
+            axis = {1.0f, 0.0f, 0.0f};
+        const Vec3 normal = makeNormal(axis);
+        if (!IsNonZero(normal)) {
+            error = "prismatic axis is degenerate";
+            return false;
+        }
+        return world.AddHinge(bodyA, bodyB, anchor, axis, normal, 0.0f, 0.0f);
+    }
+    default:
+        error = "unsupported constraint kind";
+        return false;
+    }
+}
 
 bool TranslateBhkCollisionObject(const BhkBlockView *blocks, size_t blockCount, uint32_t collisionObjectIndex,
                                  uint32_t bsVersion, BhkBodyDesc &out, std::string &error) {
@@ -1704,13 +2115,26 @@ bool TranslateHknpPhysicsSystem(const uint8_t *data, size_t size, BhkShapeDesc &
     shape.kind = BhkShapeKind::ConvexHull;
     shape.points.reserve(vertexItem->count);
     const uint8_t *vertices = dataChunk + vertexItem->dataOff;
+    Vec3 minPt{1.0e30f, 1.0e30f, 1.0e30f}, maxPt{-1.0e30f, -1.0e30f, -1.0e30f};
     for (uint32_t i = 0; i < vertexItem->count; ++i) {
         const Vec3 point{LeF32(vertices + size_t(i) * 12u), LeF32(vertices + size_t(i) * 12u + 4u),
                          LeF32(vertices + size_t(i) * 12u + 8u)};
         if (!IsFinite(point)) {
             return Fail(error, "hknp convex shape has a non-finite vertex");
         }
+        // Some retail TAG0 objects use a different header layout than the convex-polytope
+        // assumption above; reject implausible coordinate magnitudes instead of spawning a
+        // garbage collision hull (caller falls back to the visual mesh).
+        if (std::fabs(point.x) > 1.0e6f || std::fabs(point.y) > 1.0e6f || std::fabs(point.z) > 1.0e6f) {
+            return Fail(error, "hknp convex shape vertex magnitude out of range");
+        }
+        minPt.x = std::min(minPt.x, point.x); minPt.y = std::min(minPt.y, point.y); minPt.z = std::min(minPt.z, point.z);
+        maxPt.x = std::max(maxPt.x, point.x); maxPt.y = std::max(maxPt.y, point.y); maxPt.z = std::max(maxPt.z, point.z);
         shape.points.push_back(point);
+    }
+    const float extent = std::max(maxPt.x - minPt.x, std::max(maxPt.y - minPt.y, maxPt.z - minPt.z));
+    if (!(extent > 1.0e-4f) || extent > 1.0e6f) {
+        return Fail(error, "hknp convex shape is degenerate");
     }
     out = std::move(shape);
     return true;
@@ -1743,10 +2167,32 @@ BodyId SpawnBhkBody(PhysicsWorld &world, const BhkBodyDesc &body, std::string &e
     case BhkShapeKind::Capsule: {
         const Vec3 &a = body.shape.pointA;
         const Vec3 &b = body.shape.pointB;
+        const float radiusA = body.shape.radius1 > 0.0f ? body.shape.radius1 : body.shape.radius;
+        const float radiusB = body.shape.radius2 > 0.0f ? body.shape.radius2 : body.shape.radius;
         const Vec3 delta{b.x - a.x, b.y - a.y, b.z - a.z};
         const float length = std::sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
         const Vec3 center{0.5f * (a.x + b.x), 0.5f * (a.y + b.y), 0.5f * (a.z + b.z)};
         const Quat bodyRotation = NormalizeOrIdentity(body.rotation);
+        if (std::fabs(radiusA - radiusB) > 1.0e-4f) {
+            // Jolt has no tapered capsule; the convex hull of the two end spheres is the exact
+            // Havok tapered-capsule shape and works for both static and dynamic bodies.
+            const Vec3 dirs[14] = {{1, 0, 0},  {-1, 0, 0}, {0, 1, 0},  {0, -1, 0}, {0, 0, 1},
+                                   {0, 0, -1}, {0.57735f, 0.57735f, 0.57735f},
+                                   {-0.57735f, 0.57735f, 0.57735f}, {0.57735f, -0.57735f, 0.57735f},
+                                   {-0.57735f, -0.57735f, 0.57735f}, {0.57735f, 0.57735f, -0.57735f},
+                                   {-0.57735f, 0.57735f, -0.57735f}, {0.57735f, -0.57735f, -0.57735f},
+                                   {-0.57735f, -0.57735f, -0.57735f}};
+            std::vector<Vec3> points;
+            points.reserve(28u);
+            for (const Vec3 &d : dirs) {
+                points.push_back({a.x + d.x * radiusA, a.y + d.y * radiusA, a.z + d.z * radiusA});
+                points.push_back({b.x + d.x * radiusB, b.y + d.y * radiusB, b.z + d.z * radiusB});
+            }
+            settings.position = body.position;
+            settings.rotation = bodyRotation;
+            id = world.AddConvexHull(points, settings);
+            break;
+        }
         const Vec3 offset = Rotate(bodyRotation, center);
         settings.position = {body.position.x + offset.x, body.position.y + offset.y, body.position.z + offset.z};
         if (length > 1.0e-6f) {
@@ -1755,7 +2201,7 @@ BodyId SpawnBhkBody(PhysicsWorld &world, const BhkBodyDesc &body, std::string &e
         } else {
             settings.rotation = bodyRotation;
         }
-        id = world.AddCapsule(0.5f * length, body.shape.radius, settings);
+        id = world.AddCapsule(0.5f * length, std::max(radiusA, radiusB), settings);
         break;
     }
     case BhkShapeKind::ConvexHull:

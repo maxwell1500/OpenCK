@@ -194,6 +194,12 @@ struct NifModel {
     bool hasCollision = false;
     // Bhk collision from the node collision_object graph, converted to engine space.
     BhkBodyDesc collision;
+    // All reachable collision bodies (multi-body ragdolls/vehicles) and their source block indices.
+    std::vector<BhkBodyDesc> collisionBodies;
+    std::vector<uint32_t> collisionBodyBlocks;
+    uint32_t primaryCollisionBodyBlock = 0xffffffffu;
+    // Parsed bhk constraints in engine-space local body coordinates (entity indices are block indices).
+    std::vector<BhkConstraintDesc> constraints;
     uint32_t sanitizedVertexCount = 0; // non-finite vertex positions clamped during parse (logged)
     std::vector<NifParticleEmitter> particleEmitters; // parsed NiParticleSystem emitter profiles
 };

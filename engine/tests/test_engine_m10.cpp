@@ -884,6 +884,50 @@ void TestNpcPlaceholderAndRnam(const std::filesystem::path &tempDir)
     }
 }
 
+void TestCreatureColliderBounds()
+{
+    // CREA colliders derive from real mesh bounds instead of the old 0.45 x 0.55 x 0.45 box.
+    NifModel tall;
+    NifVertex v0{};
+    v0.px = -0.2f; v0.py = 0.0f; v0.pz = -0.3f;
+    NifVertex v1 = v0;
+    v1.px = 0.2f; v1.py = 1.8f; v1.pz = 0.3f;
+    tall.vertices = {v0, v1};
+    Vec3 halfExtents{0.45f, 0.55f, 0.45f};
+    float centerY = 0.55f;
+    CHECK(ComputeCreatureColliderBounds(tall, 1.0f, halfExtents, centerY));
+    CHECK_NEAR(halfExtents.x, 0.2, 1e-4);
+    CHECK_NEAR(halfExtents.y, 0.9, 1e-4);
+    CHECK_NEAR(halfExtents.z, 0.3, 1e-4);
+    CHECK_NEAR(centerY, 0.9, 1e-4);
+
+    NifModel wide;
+    NifVertex w0{};
+    w0.px = -1.25f; w0.py = 0.25f; w0.pz = -0.6f;
+    NifVertex w1 = w0;
+    w1.px = 1.25f; w1.py = 0.85f; w1.pz = 0.6f;
+    wide.vertices = {w0, w1};
+    Vec3 wideHalf{0.45f, 0.55f, 0.45f};
+    float wideCenterY = 0.55f;
+    CHECK(ComputeCreatureColliderBounds(wide, 1.0f, wideHalf, wideCenterY));
+    CHECK_NEAR(wideHalf.x, 1.25, 1e-4);
+    CHECK_NEAR(wideHalf.y, 0.3, 1e-4);
+    CHECK_NEAR(wideHalf.z, 0.6, 1e-4);
+    CHECK(wideHalf.x > halfExtents.x * 4.0f);
+    CHECK(std::fabs(wideHalf.y - halfExtents.y) > 0.4f);
+    CHECK_NEAR(wideCenterY, 0.55, 1e-4);
+
+    // Empty mesh leaves caller defaults untouched.
+    NifModel empty;
+    Vec3 unchanged{0.45f, 0.55f, 0.45f};
+    float unchangedCenter = 0.55f;
+    CHECK(!ComputeCreatureColliderBounds(empty, 2.0f, unchanged, unchangedCenter));
+    CHECK_NEAR(unchanged.x, 0.45, 1e-5);
+    CHECK_NEAR(unchangedCenter, 0.55, 1e-5);
+    std::printf("CREA collider bounds: tall=(%.2f,%.2f,%.2f) wide=(%.2f,%.2f,%.2f) defaults=ok\n",
+                halfExtents.x, halfExtents.y, halfExtents.z, wideHalf.x, wideHalf.y, wideHalf.z);
+}
+
 void TestRealMorrowindSmoke()
 {
     const std::vector<OwnershipInstall> installs = OwnershipGuard::ScanLicensedInstalls();
@@ -1048,6 +1092,7 @@ int main()
     TestStreaming3x3(tempDir);
     TestDodtExactGridTeleport(tempDir);
     TestNpcPlaceholderAndRnam(tempDir);
+    TestCreatureColliderBounds();
     TestRealMorrowindSmoke();
     PhysicsWorld::ShutdownJolt();
 

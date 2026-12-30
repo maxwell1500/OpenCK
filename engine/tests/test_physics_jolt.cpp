@@ -1,4 +1,5 @@
 // Standalone Jolt physics core test (no QtTest). Exits 0 on pass, non-zero on failure.
+#include "BhkToJolt.hpp"
 #include "PhysicsWorld.hpp"
 
 #include <cmath>
@@ -680,6 +681,67 @@ void TestMovingParentFrames() {
     CHECK(world.DetachCharacterFromParent(c));
 }
 
+void TestBhkConstraintBridge() {
+    using namespace openck;
+    {
+        PhysicsWorld world;
+        BodySettings anchorSettings;
+        anchorSettings.position = {0.0f, 5.0f, 0.0f};
+        const BodyId anchor = world.AddBox({0.2f, 0.2f, 0.2f}, anchorSettings);
+        BodySettings plankSettings;
+        plankSettings.dynamic = true;
+        plankSettings.position = {1.0f, 5.0f, 0.0f};
+        plankSettings.linearDamping = 0.0f;
+        plankSettings.angularDamping = 0.0f;
+        const BodyId plank = world.AddBox({0.5f, 0.1f, 0.1f}, plankSettings);
+        BhkConstraintDesc fixed;
+        fixed.kind = BhkConstraintKind::Fixed;
+        fixed.pivotA = {0.5f, 0.0f, 0.0f};
+        std::string error;
+        CHECK(InstantiateBhkConstraint(world, fixed, anchor, plank, error));
+        for (int i = 0; i < 120; ++i) world.StepFixed();
+        const Vec3 p = world.GetPosition(plank);
+        CHECK_NEAR(p.x, 1.0, 0.05);
+        CHECK_NEAR(p.y, 5.0, 0.05);
+        CHECK_NEAR(p.z, 0.0, 0.05);
+    }
+    {
+        PhysicsWorld world;
+        BodySettings anchorSettings;
+        anchorSettings.position = {-2.0f, 1.0f, 0.0f}; // clear of the door's swing radius
+        const BodyId anchor = world.AddBox({0.1f, 0.1f, 0.1f}, anchorSettings);
+        BodySettings doorSettings;
+        doorSettings.dynamic = true;
+        doorSettings.position = {0.5f, 1.0f, 0.0f};
+        doorSettings.linearDamping = 0.0f;
+        doorSettings.angularDamping = 0.0f;
+        const BodyId door = world.AddBox({0.5f, 1.0f, 0.1f}, doorSettings);
+        BhkConstraintDesc hinge;
+        hinge.kind = BhkConstraintKind::LimitedHinge;
+        hinge.pivotA = {2.0f, 0.0f, 0.0f}; // anchor world = (0,1,0)
+        hinge.axisA = {0.0f, 1.0f, 0.0f};
+        hinge.planeAxisA = {1.0f, 0.0f, 0.0f};
+        hinge.minAngle = 0.0f;
+        hinge.maxAngle = 0.75f;
+        std::string error;
+        CHECK(InstantiateBhkConstraint(world, hinge, anchor, door, error));
+        world.SetAngularVelocity(door, {0.0f, 5.0f, 0.0f});
+        float maxAngle = 0.0f;
+        for (int i = 0; i < 180; ++i) {
+            world.StepFixed();
+            const Quat rot = world.GetRotation(door);
+            const float angle = 2.0f * std::atan2(rot.y, rot.w);
+            if (angle > maxAngle) maxAngle = angle;
+        }
+        const Quat rot = world.GetRotation(door);
+        const float finalAngle = 2.0f * std::atan2(rot.y, rot.w);
+        CHECK(finalAngle > 0.6f);
+        CHECK(maxAngle <= 0.75f + 0.15f);
+        CHECK_NEAR(world.GetPosition(door).y, 1.0, 0.05);
+    }
+    std::printf("bhk constraint bridge: fixed pivot + limited-hinge angle ok\n");
+}
+
 } // namespace
 
 int main() {
@@ -696,6 +758,7 @@ int main() {
     TestCharacterStairs();
     TestMovingParentFrames();
     TestKinematicMoveAndCleanup();
+    TestBhkConstraintBridge();
     PhysicsWorld::ShutdownJolt();
 
     if (g_failures != 0) {

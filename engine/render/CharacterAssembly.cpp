@@ -2215,6 +2215,46 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
             }
         }
         if (!set.skeleton.bones.empty()) {
+            if (world.esm.format == EsmPlugin::Starfield) {
+                // Bind twist/helper bones (skeleton.rig twistFlag/driverBone) to fractional shares of
+                // their driver's local twist delta. Multiple twist bones per driver get chain weights.
+                const std::string skelRel = LowerAscii(NormalizeRel(kind.substr(7)));
+                const size_t caPos = skelRel.find("/characterassets/");
+                if (caPos != std::string::npos) {
+                    std::vector<uint8_t> rigBytes;
+                    std::string rigErr;
+                    StarfieldRigInfo rigInfo;
+                    if (LoadBytesFromWorld(world, skelRel.substr(0, caPos) + "/characterassets/skeleton.rig",
+                                           rigBytes, rigErr) &&
+                        ParseStarfieldRig(rigBytes.data(), rigBytes.size(), rigInfo, nullptr)) {
+                        std::unordered_map<int32_t, std::vector<int32_t>> twistByDriver;
+                        for (size_t bi = 0; bi < rigInfo.bones.size(); ++bi) {
+                            const StarfieldRigBone &rb = rigInfo.bones[bi];
+                            if (rb.name.empty() || rb.twistFlag == 0 || rb.driverBone < 0 ||
+                                static_cast<size_t>(rb.driverBone) >= rigInfo.bones.size())
+                                continue;
+                            if (FindBoneIndexCI(set.skeleton, rb.name) < 0)
+                                continue;
+                            twistByDriver[rb.driverBone].push_back(static_cast<int32_t>(bi));
+                        }
+                        for (const auto &group : twistByDriver) {
+                            const std::vector<int32_t> &twists = group.second;
+                            const int32_t driverIdx = FindBoneIndexCI(
+                                set.skeleton, rigInfo.bones[static_cast<size_t>(group.first)].name);
+                            if (driverIdx < 0)
+                                continue;
+                            for (size_t k = 0; k < twists.size(); ++k) {
+                                const StarfieldRigBone &rb = rigInfo.bones[static_cast<size_t>(twists[k])];
+                                const int32_t boneIdx = FindBoneIndexCI(set.skeleton, rb.name);
+                                if (boneIdx < 0 || boneIdx == driverIdx)
+                                    continue;
+                                const float share = static_cast<float>(k + 1) / static_cast<float>(twists.size() + 1);
+                                set.twistBones.push_back({boneIdx, driverIdx, share, {0.0f, 1.0f, 0.0f}});
+                            }
+                        }
+                    }
+                }
+            }
             FillSkyrimClips(world, kind.substr(7), set);
             if (world.esm.format == EsmPlugin::Starfield && !set.hasIdle) {
                 auto mulQuat = [](Quat a, Quat b) -> Quat {
@@ -2906,6 +2946,8 @@ std::unique_ptr<anim::AnimStateMachine> CreateCharacterAnimator(const GameWorld 
         machine->SetClip(anim::AnimStateMachine::Attack, animSet->attack);
     if (animSet->hasDead)
         machine->SetClip(anim::AnimStateMachine::Dead, animSet->dead);
+    for (const anim::AnimTwistBone &tb : animSet->twistBones)
+        machine->SetTwistBone(tb.boneIndex, tb.driverIndex, tb.share, tb.localAxis);
     if (animSet->hasIdle)
         machine->Start(anim::AnimStateMachine::Idle, 0.0f);
     return machine;

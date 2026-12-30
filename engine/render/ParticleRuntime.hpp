@@ -12,6 +12,13 @@
 
 namespace openck {
 
+struct NifParticleFloatKey {
+    float time = 0.0f;
+    float value = 0.0f;
+    float inTan = 0.0f;  // backward tangent (NiQuadraticKey backward)
+    float outTan = 0.0f; // forward tangent (NiQuadraticKey forward)
+};
+
 // Authored NIF particle emitter descriptor. Legacy NiPSysBox/Sphere/CylinderEmitter parameters
 // and NiPSysGravityModifier / NiPSysEmitterCtlr timing are filled from parsed block payloads
 // (hasAuthoredParams); position/scale come from the resolved node world transform in engine space.
@@ -39,6 +46,14 @@ struct NifParticleEmitter {
     Vec3 gravityDir{0.0f, 0.0f, -1.0f}; // NIF game space (Z up)
     float controllerStart = 0.0f;      // seconds
     float controllerStop = 0.0f;       // seconds (stop > start -> finite emission window)
+    // Animated birth rate (NiPSysEmitterCtlr NiFloatInterpolator/NiFloatData) and emitter speed
+    // (NiPSysEmitterSpeedCtlr). Times in controller seconds, speed values in NIF cm/s.
+    std::vector<NifParticleFloatKey> birthRateKeys;
+    uint32_t birthRateInterp = 0;
+    bool hasBirthRateCurve = false;
+    std::vector<NifParticleFloatKey> speedKeys;
+    uint32_t speedInterp = 0;
+    bool hasSpeedCurve = false;
 };
 
 struct ParticleEmitterDesc {
@@ -69,7 +84,47 @@ struct ParticleEmitterDesc {
     int maxParticles = 48;
     float duration = 0.0f; // 0 = infinite emission window
     float startTime = 0.0f; // controller start offset in seconds
+    // Keyed controller curves (engine units: birth rate particles/s, speed m/s).
+    std::vector<NifParticleFloatKey> birthRateKeys;
+    uint32_t birthRateInterp = 0;
+    bool hasBirthRateCurve = false;
+    std::vector<NifParticleFloatKey> speedKeys;
+    uint32_t speedInterp = 0;
+    bool hasSpeedCurve = false;
+    float speedVariation = 0.0f; // relative speed variation (speedVar / speed)
 };
+
+inline float SampleParticleCurve(const std::vector<NifParticleFloatKey> &keys, uint32_t interp, float time,
+                                 float fallback)
+{
+    if (keys.empty())
+        return fallback;
+    if (time <= keys.front().time)
+        return keys.front().value;
+    if (time >= keys.back().time)
+        return keys.back().value;
+    for (size_t i = 1; i < keys.size(); ++i) {
+        if (time > keys[i].time)
+            continue;
+        const NifParticleFloatKey &a = keys[i - 1];
+        const NifParticleFloatKey &b = keys[i];
+        const float span = b.time - a.time;
+        if (span <= 1.0e-6f)
+            return b.value;
+        const float t = (time - a.time) / span;
+        if (interp == 2u) {
+            const float t2 = t * t;
+            const float t3 = t2 * t;
+            const float h00 = 2.0f * t3 - 3.0f * t2 + 1.0f;
+            const float h10 = t3 - 2.0f * t2 + t;
+            const float h01 = -2.0f * t3 + 3.0f * t2;
+            const float h11 = t3 - t2;
+            return h00 * a.value + h10 * span * a.outTan + h01 * b.value + h11 * span * b.inTan;
+        }
+        return a.value + (b.value - a.value) * t;
+    }
+    return keys.back().value;
+}
 
 struct RuntimeParticle {
     Vec3 position{};
@@ -146,6 +201,24 @@ inline ParticleEmitterDesc MakeParticleEmitterPreset(const NifParticleEmitter &s
         if (src.controllerStop > src.controllerStart)
             d.duration = src.controllerStop - src.controllerStart;
         d.startTime = std::max(0.0f, src.controllerStart);
+        d.speedVariation = (src.speed > 1.0e-4f) ? std::clamp(src.speedVar / src.speed, 0.0f, 2.0f) : 0.0f;
+        if (!src.birthRateKeys.empty() && src.hasBirthRateCurve) {
+            d.birthRateKeys = src.birthRateKeys;
+            d.birthRateInterp = src.birthRateInterp;
+            d.hasBirthRateCurve = true;
+            d.spawnRate = SampleParticleCurve(d.birthRateKeys, d.birthRateInterp, d.startTime, d.spawnRate);
+        }
+        if (!src.speedKeys.empty() && src.hasSpeedCurve) {
+            // Authored speed keys are in NIF cm/s; convert values/tangents to engine m/s.
+            d.speedKeys = src.speedKeys;
+            for (NifParticleFloatKey &k : d.speedKeys) {
+                k.value *= 0.01f;
+                k.inTan *= 0.01f;
+                k.outTan *= 0.01f;
+            }
+            d.speedInterp = src.speedInterp;
+            d.hasSpeedCurve = true;
+        }
     }
     return d;
 }
@@ -208,7 +281,11 @@ public:
             const int allowed = std::max(0, std::min(em.desc.maxParticles, int(mPoolCap) - int(mParticles.size())));
             if (allowed <= 0)
                 continue;
-            em.accumulator += std::max(0.0f, em.desc.spawnRate) * dt;
+            const float spawnRate = em.desc.hasBirthRateCurve
+                                        ? SampleParticleCurve(em.desc.birthRateKeys, em.desc.birthRateInterp, em.age,
+                                                              em.desc.spawnRate)
+                                        : em.desc.spawnRate;
+            em.accumulator += std::max(0.0f, spawnRate) * dt;
             int burst = static_cast<int>(em.accumulator);
             em.accumulator -= float(burst);
             burst = std::min(burst, std::max(0, std::min(allowed, em.desc.maxParticles - activeForEmitter)));
@@ -244,7 +321,13 @@ public:
                     p.position.z -= rr * std::sin(a);
                 }
                 if (em.desc.useConeEmission) {
-                    const float speed = Lerp(em.desc.speedMin, em.desc.speedMax, Rand01());
+                    float speed = Lerp(em.desc.speedMin, em.desc.speedMax, Rand01());
+                    if (em.desc.hasSpeedCurve) {
+                        const float center = SampleParticleCurve(
+                            em.desc.speedKeys, em.desc.speedInterp, em.age, 0.5f * (em.desc.speedMin + em.desc.speedMax));
+                        const float variation = em.desc.speedVariation;
+                        speed = std::max(0.0f, center * Lerp(1.0f - variation, 1.0f + variation, Rand01()));
+                    }
                     const float decl = em.desc.declination + Lerp(-em.desc.declinationVar, em.desc.declinationVar, Rand01());
                     const float planar =
                         em.desc.planarAngle + Lerp(-em.desc.planarAngleVar, em.desc.planarAngleVar, Rand01());

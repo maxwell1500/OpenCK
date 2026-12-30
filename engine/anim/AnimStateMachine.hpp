@@ -23,6 +23,24 @@ struct AnimEvent {
     std::string name;
 };
 
+// Behavior-graph transition: optional event trigger plus the blend duration. An empty eventName
+// installs a blend-duration override for the matching params-driven (from, to) transition.
+struct AnimTransition {
+    std::string fromState;
+    std::string toState;
+    std::string eventName;
+    float blendDuration = 0.2f;
+    bool allowSelfTransition = false;
+};
+
+// Independent twist bone driven by a driver bone's local rotation delta (swing-twist share).
+struct AnimTwistBone {
+    int32_t boneIndex = -1;
+    int32_t driverIndex = -1;
+    float share = 0.5f;
+    Vec3 localAxis{0.0f, 1.0f, 0.0f};
+};
+
 // Data-driven locomotion blend spaces (1D speed axis, 2D speed/strafe grid).
 class AnimBlendSpace1D {
 public:
@@ -92,6 +110,20 @@ public:
     void AddEvent(const std::string &stateName, float time, const std::string &eventName);
     void SetEventCallback(EventCallback callback) { mEventCallback = std::move(callback); }
 
+    // Behavior-graph transitions parsed from .agx/.hkx: TriggerEvent() starts the matching
+    // transition using its authored blend duration; non-event entries override hardcoded blends.
+    void AddTransition(const AnimTransition &transition);
+    void ClearTransitions();
+    size_t TransitionCount() const { return mTransitions.size(); }
+    bool TriggerEvent(const std::string &eventName);
+    const std::vector<AnimTransition> &Transitions() const { return mTransitions; }
+
+    // Twist/helper bones that follow a driver bone's local rotation delta by a fractional share.
+    void SetTwistBone(int32_t boneIndex, int32_t driverIndex, float share,
+                      Vec3 localAxis = {0.0f, 1.0f, 0.0f});
+    void ClearTwistBones() { mTwistBones.clear(); }
+    const std::vector<AnimTwistBone> &TwistBones() const { return mTwistBones; }
+
     // Explicit state entry, used for custom states (crossFade < 0 picks the default).
     bool Start(const std::string &stateName, float crossFade = -1.0f);
 
@@ -111,6 +143,7 @@ public:
 private:
     bool TransitionTo(const std::string &stateName, float crossFade);
     void EvaluateStateLocal(const std::string &stateName, float time, std::vector<Transform> &localOut) const;
+    float TransitionBlend(const std::string &fromState, const std::string &toState, float fallback) const;
 
     const Skeleton &mSkeleton;
     std::unordered_map<std::string, AnimationClip> mClips;
@@ -142,6 +175,8 @@ private:
 
     std::unordered_map<std::string, std::vector<AnimEvent>> mEvents;
     EventCallback mEventCallback;
+    std::vector<AnimTransition> mTransitions;
+    std::vector<AnimTwistBone> mTwistBones;
 };
 
 } // namespace anim

@@ -10,8 +10,11 @@
 #include "anim/AnimStateMachine.hpp"
 #include "io/HkxReader.hpp"
 #include "io/NifReader.hpp"
+#include "io/StarfieldAnimReader.hpp"
 #include "render/ParticleRuntime.hpp"
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 
 #include <algorithm>
 #include <cmath>
@@ -25,6 +28,14 @@
 using namespace openck;
 
 namespace {
+
+Quat MulQuatTest(const Quat &a, const Quat &b)
+{
+    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+            a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
 
 int g_checks = 0;
 int g_failures = 0;
@@ -1181,6 +1192,493 @@ void TestPhase4ParticleController()
     }
 }
 
+Bytes MakeLegacyParticleCurveNif()
+{
+    const std::vector<std::string> types = {
+        "NiNode", "NiParticleSystem", "NiPSysSphereEmitter", "NiPSysEmitterCtlr",
+        "NiFloatInterpolator", "NiFloatData", "NiPSysEmitterSpeedCtlr",
+        "NiFloatInterpolator", "NiFloatData", "NiTriShape", "NiTriShapeData"};
+    auto appendObjectNet = [](Bytes &p, const std::string &name) {
+        NifSizedString(p, name);
+        p.U32(0u);
+        p.I32(-1);
+    };
+    std::vector<Bytes> payloads(types.size());
+
+    // 0: NiNode root -> particle system (1) + quad shape (9)
+    {
+        Bytes &p = payloads[0];
+        appendObjectNet(p, "CurveRoot");
+        p.U16(0u);
+        AppendIdentityTransform(p);
+        p.U32(0u);
+        p.I32(-1);
+        p.U32(2u);
+        p.I32(1);
+        p.I32(9);
+        p.U32(0u);
+    }
+    // 1: NiParticleSystem -> modifier 2
+    {
+        Bytes &p = payloads[1];
+        appendObjectNet(p, "CurveParticles");
+        p.U16(0u);
+        AppendIdentityTransform(p);
+        p.U32(0u);
+        p.I32(-1);
+        p.I32(-1); // data
+        p.I32(-1); // skin
+        p.U8(0u);  // has shader
+        p.U8(1u);  // world space
+        p.U32(1u);
+        p.I32(2); // emitter modifier
+    }
+    // 2: NiPSysSphereEmitter (name must match the speed controller's modifier_name)
+    {
+        Bytes &p = payloads[2];
+        NifSizedString(p, "NiPSysSphereEmitter:0");
+        p.U32(0u); // order
+        p.I32(1);  // target
+        p.U8(1u);  // active
+        // NiPSysEmitter: speed..radiusVar (11 floats) + radiusEvolve + radiusEvolveSpeed
+        const float fl[12] = {100.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.5f, 1.5f, 4.0f, 0.0f, 1.0f, 0.0f};
+        for (float f : fl) p.F32(f);
+        p.Zeros(12u); // base emitter tail
+        p.F32(50.0f); // sphere radius
+    }
+    // 3: NiPSysEmitterCtlr (birth rate -> interpolator 4, modifier_name)
+    {
+        Bytes &p = payloads[3];
+        p.I32(-1); // next
+        p.U16(0x4Cu);
+        p.F32(1.0f); p.F32(0.0f); p.F32(0.0f); p.F32(5.0f);
+        p.I32(1); // target particle system
+        p.I32(4); // interpolator -> NiFloatInterpolator
+        NifSizedString(p, "NiPSysSphereEmitter:0");
+        p.I32(-1); // visibility interpolator
+    }
+    // 4: NiFloatInterpolator (value, dataRef 5)
+    {
+        Bytes &p = payloads[4];
+        p.F32(0.0f);
+        p.I32(5);
+    }
+    // 5: NiFloatData quadratic keys: rate 10 -> 60 over 1s with linear tangents
+    {
+        Bytes &p = payloads[5];
+        p.U32(2u);
+        p.U32(2u); // QUADRATIC_KEY
+        p.F32(0.0f); p.F32(10.0f); p.F32(50.0f); p.F32(50.0f);
+        p.F32(1.0f); p.F32(60.0f); p.F32(50.0f); p.F32(50.0f);
+    }
+    // 6: NiPSysEmitterSpeedCtlr (speed -> interpolator 7)
+    {
+        Bytes &p = payloads[6];
+        p.I32(-1);
+        p.U16(0x4Cu);
+        p.F32(1.0f); p.F32(0.0f); p.F32(0.0f); p.F32(5.0f);
+        p.I32(1);
+        p.I32(7);
+        NifSizedString(p, "NiPSysSphereEmitter:0");
+    }
+    // 7: NiFloatInterpolator -> dataRef 8
+    {
+        Bytes &p = payloads[7];
+        p.F32(0.0f);
+        p.I32(8);
+    }
+    // 8: NiFloatData linear speed keys 100 -> 400 cm/s over 5s
+    {
+        Bytes &p = payloads[8];
+        p.U32(2u);
+        p.U32(1u); // LINEAR_KEY
+        p.F32(0.0f); p.F32(100.0f);
+        p.F32(5.0f); p.F32(400.0f);
+    }
+    // 9: NiTriShape (quad so the NIF has render geometry)
+    {
+        Bytes &p = payloads[9];
+        appendObjectNet(p, "CurveQuad");
+        p.U16(0u);
+        AppendIdentityTransform(p);
+        p.U32(0u);
+        p.I32(-1);
+        p.I32(10); // data
+        p.I32(-1); // skin
+        p.U8(0u);  // has shader
+    }
+    // 10: NiTriShapeData (unit quad)
+    {
+        Bytes &p = payloads[10];
+        p.I32(0);
+        p.U16(4u);
+        p.U8(0u); p.U8(0u); p.U8(1u);
+        const float pos[4][3] = {{0, 0, 0}, {100, 0, 0}, {100, 100, 0}, {0, 100, 0}};
+        for (const auto &v : pos) { p.F32(v[0]); p.F32(v[1]); p.F32(v[2]); }
+        p.U16(1u);
+        p.U8(1u);
+        for (int i = 0; i < 4; ++i) { p.F32(0.0f); p.F32(0.0f); p.F32(1.0f); }
+        p.F32(0.0f); p.F32(0.0f); p.F32(0.0f); p.F32(100.0f);
+        p.U8(0u);
+        const float uvs[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        for (const auto &uv : uvs) { p.F32(uv[0]); p.F32(uv[1]); }
+        p.U16(0u);
+        p.I32(-1);
+        p.U16(2u); p.U32(6u); p.U8(1u);
+        const uint16_t idx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+        for (uint16_t v : idx) p.U16(v);
+        p.U16(0u);
+    }
+    Bytes out;
+    out.Str("Gamebryo File Format, Version 20.0.0.5\n");
+    out.U32(0x14000005u);
+    out.U8(1u);
+    out.U32(11u);
+    out.U32(static_cast<uint32_t>(payloads.size()));
+    out.U32(11u);
+    ExportString(out, "OpenCK");
+    ExportString(out, "");
+    ExportString(out, "");
+    out.U16(static_cast<uint16_t>(types.size()));
+    for (const std::string &t : types)
+        NifSizedString(out, t);
+    for (uint32_t i = 0; i < payloads.size(); ++i)
+        out.U16(static_cast<uint16_t>(i));
+    out.U32(0u);
+    for (const Bytes &p : payloads)
+        out.Append(p);
+    out.U32(1u);
+    out.I32(0);
+    return out;
+}
+
+void TestPhase4bParticleCurves()
+{
+    using namespace openck;
+    // Linear + quadratic curve sampling.
+    std::vector<NifParticleFloatKey> linear = {{0.0f, 10.0f, 0.0f, 0.0f}, {2.0f, 30.0f, 0.0f, 0.0f}};
+    CHECK_NEAR(SampleParticleCurve(linear, 1u, 0.0f, 0.0f), 10.0, 1e-4);
+    CHECK_NEAR(SampleParticleCurve(linear, 1u, 1.0f, 0.0f), 20.0, 1e-4);
+    CHECK_NEAR(SampleParticleCurve(linear, 1u, 5.0f, 0.0f), 30.0, 1e-4);
+    std::vector<NifParticleFloatKey> quad = {{0.0f, 0.0f, 0.0f, 2.0f}, {1.0f, 1.0f, 2.0f, 0.0f}};
+    CHECK_NEAR(SampleParticleCurve(quad, 2u, 0.5f, 0.0f), 0.5, 1e-4); // tangents cancel at midpoint
+    CHECK_NEAR(SampleParticleCurve(quad, 2u, 0.25f, 0.0f), 0.34375, 1e-3);
+
+    // Birth-rate keys vary emission: first half sparse, second half dense.
+    ParticleEmitterDesc desc;
+    desc.spawnRate = 10.0f;
+    desc.lifetime = 5.0f;
+    desc.maxParticles = 400;
+    desc.useConeEmission = true;
+    desc.speedMin = desc.speedMax = 1.0f;
+    desc.hasBirthRateCurve = true;
+    desc.birthRateInterp = 1u;
+    desc.birthRateKeys = {{0.0f, 10.0f, 0.0f, 0.0f}, {1.0f, 100.0f, 0.0f, 0.0f}};
+    ParticleRuntime rt;
+    rt.SetPoolCap(1000);
+    rt.AddEmitter(desc);
+    for (int i = 0; i < 5; ++i) rt.Step(0.1f, {0.0f, 0.0f, 0.0f});
+    const size_t firstHalf = rt.Particles().size();
+    for (int i = 0; i < 5; ++i) rt.Step(0.1f, {0.0f, 0.0f, 0.0f});
+    const size_t secondHalf = rt.Particles().size() - firstHalf;
+    CHECK(firstHalf > 10u);
+    CHECK(secondHalf > firstHalf * 3u / 2u);
+
+    // Speed keys scale spawned particle speed across time.
+    NifParticleEmitter src;
+    src.position = {0.0f, 0.0f, 0.0f};
+    src.hasAuthoredParams = true;
+    src.shape = 0;
+    src.speed = 100.0f;
+    src.speedVar = 0.0f;
+    src.minLife = 3.0f;
+    src.maxLife = 3.0f;
+    src.hasSpeedCurve = true;
+    src.speedInterp = 1u;
+    src.speedKeys = {{0.0f, 100.0f, 0.0f, 0.0f}, {1.0f, 500.0f, 0.0f, 0.0f}};
+    const ParticleEmitterDesc preset = MakeParticleEmitterPreset(src);
+    CHECK(preset.hasSpeedCurve && preset.speedKeys.size() == 2u);
+    CHECK_NEAR(preset.speedKeys[1].value, 5.0, 1e-5); // cm/s -> m/s
+    ParticleRuntime rt2;
+    rt2.SetPoolCap(128);
+    rt2.AddEmitter(preset);
+    rt2.Step(0.1f, {0.0f, 0.0f, 0.0f});
+    bool speedNear14 = !rt2.Particles().empty();
+    for (const RuntimeParticle &p : rt2.Particles()) {
+        const float spd = std::sqrt(p.velocity.x * p.velocity.x + p.velocity.y * p.velocity.y +
+                                    p.velocity.z * p.velocity.z);
+        if (std::fabs(spd - 1.4f) > 0.05f)
+            speedNear14 = false;
+    }
+    CHECK(speedNear14);
+    for (int i = 0; i < 8; ++i) rt2.Step(0.1f, {0.0f, 0.0f, 0.0f});
+    rt2.Step(0.1f, {0.0f, 0.0f, 0.0f}); // newly emitted near t=0.9-1.0s use ~4.6-5 m/s
+    bool sawFast = false;
+    for (const RuntimeParticle &p : rt2.Particles()) {
+        if (p.age < 0.12f) {
+            const float spd = std::sqrt(p.velocity.x * p.velocity.x + p.velocity.y * p.velocity.y +
+                                        p.velocity.z * p.velocity.z);
+            if (spd > 4.2f)
+                sawFast = true;
+        }
+    }
+    CHECK(sawFast);
+
+    // Legacy NIF fixture: NiPSysEmitterCtlr -> NiFloatInterpolator/NiFloatData birth-rate curve
+    // and NiPSysEmitterSpeedCtlr -> NiFloatInterpolator/NiFloatData speed curve.
+    const Bytes nif = MakeLegacyParticleCurveNif();
+    NifModel model;
+    std::string error;
+    CHECK(NifReader::Parse(nif.b.data(), nif.b.size(), model, error));
+    if (!error.empty())
+        std::fprintf(stderr, "legacy particle curve fixture error: %s\n", error.c_str());
+    CHECK(model.particleEmitters.size() == 1u);
+    if (model.particleEmitters.size() == 1u) {
+        const NifParticleEmitter &em = model.particleEmitters[0];
+        CHECK(em.hasAuthoredParams && em.shape == 2);
+        CHECK(em.hasBirthRateCurve && em.birthRateKeys.size() == 2u && em.birthRateInterp == 2u);
+        CHECK(em.hasSpeedCurve && em.speedKeys.size() == 2u && em.speedInterp == 1u);
+        if (em.birthRateKeys.size() == 2u) {
+            CHECK_NEAR(em.birthRateKeys[0].value, 10.0, 1e-4);
+            CHECK_NEAR(em.birthRateKeys[1].value, 60.0, 1e-4);
+            CHECK_NEAR(SampleParticleCurve(em.birthRateKeys, em.birthRateInterp, 0.25f, 0.0f), 22.5, 1e-3);
+        }
+        if (em.speedKeys.size() == 2u) {
+            CHECK_NEAR(em.speedKeys[0].value, 100.0, 1e-4);
+            CHECK_NEAR(em.speedKeys[1].value, 400.0, 1e-4);
+        }
+        const ParticleEmitterDesc runtimePreset = MakeParticleEmitterPreset(em);
+        CHECK(runtimePreset.hasBirthRateCurve && runtimePreset.hasSpeedCurve);
+        CHECK_NEAR(runtimePreset.speedKeys[1].value, 4.0, 1e-4);
+    }
+    std::printf("M48 Phase4b particle curves: sampling + runtime rate/speed + legacy NIF fixture ok\n");
+}
+
+void TestPhase4bTwistBones()
+{
+    using namespace openck;
+    using namespace openck::anim;
+    Skeleton skel = MakeHumanoidSkeleton();
+    const int32_t driver = skel.FindBone("spine");
+    CHECK(driver >= 0);
+    if (driver < 0)
+        return;
+    const int32_t parent = skel.bones[static_cast<size_t>(driver)].parentIndex;
+    const Quat driverBind = skel.bones[static_cast<size_t>(driver)].localBindPose.rotation;
+    std::vector<int32_t> twistIdx;
+    for (int k = 0; k < 3; ++k) {
+        Bone tb;
+        tb.name = "spine_twist_" + std::to_string(k);
+        tb.parentIndex = parent;
+        tb.localBindPose.translation = {0.0f, 0.0f, 0.0f};
+        tb.localBindPose.rotation = {0.0f, 0.0f, 0.0f, 1.0f};
+        skel.bones.push_back(tb);
+        twistIdx.push_back(static_cast<int32_t>(skel.bones.size() - 1));
+    }
+    CHECK(skel.ComputeBindPose());
+
+    auto makePoseClip = [&](Quat driverDelta) {
+        AnimationClip clip;
+        clip.name = "Pose";
+        clip.loop = true;
+        clip.duration = 1.0f;
+        BoneTrack track;
+        track.boneIndex = driver;
+        const Transform &bind = skel.bones[static_cast<size_t>(driver)].localBindPose;
+        track.rotation.push_back({0.0f, MulQuatTest(bind.rotation, driverDelta)});
+        track.rotation.push_back({1.0f, MulQuatTest(bind.rotation, driverDelta)});
+        track.translation.push_back({0.0f, bind.translation});
+        track.translation.push_back({1.0f, bind.translation});
+        clip.tracks.push_back(std::move(track));
+        return clip;
+    };
+    auto quatAngleY = [](const Quat &q) { return 2.0f * std::atan2(q.y, q.w); };
+
+    const float driverAngle = 1.2f;
+    const Quat driverDelta = Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, driverAngle);
+    const AnimationClip clip = makePoseClip(driverDelta);
+    AnimStateMachine sm(skel, 0.1f);
+    sm.SetClip("Pose", clip);
+    CHECK(sm.Start("Pose", 0.0f));
+    const float shares[3] = {0.25f, 0.5f, 0.75f};
+    for (int k = 0; k < 3; ++k)
+        sm.SetTwistBone(twistIdx[static_cast<size_t>(k)], driver, shares[k], {0.0f, 1.0f, 0.0f});
+    CHECK(sm.TwistBones().size() == 3u);
+    std::vector<Transform> local;
+    CHECK(sm.SamplePose(local));
+    CHECK(local.size() == skel.bones.size());
+    float lastAngle = -1.0f;
+    bool monotonic = true;
+    for (int k = 0; k < 3; ++k) {
+        const Quat q = local[static_cast<size_t>(twistIdx[static_cast<size_t>(k)])].rotation;
+        const float angle = quatAngleY(q);
+        const float expected = driverAngle * shares[k];
+        CHECK(q.w > 0.0f);
+        CHECK_NEAR(angle, expected, 1e-4);
+        CHECK(angle > 0.0f && angle < driverAngle);
+        if (angle <= lastAngle)
+            monotonic = false;
+        lastAngle = angle;
+    }
+    CHECK(monotonic);
+
+    // Swing-only driver rotation (about X) produces zero twist on the local Y roll axis.
+    const AnimationClip swingClip = makePoseClip(Quat::FromAxisAngle({1.0f, 0.0f, 0.0f}, 0.7f));
+    AnimStateMachine sm2(skel, 0.1f);
+    sm2.SetClip("Pose", swingClip);
+    CHECK(sm2.Start("Pose", 0.0f));
+    sm2.SetTwistBone(twistIdx[1], driver, 0.5f, {0.0f, 1.0f, 0.0f});
+    std::vector<Transform> local2;
+    CHECK(sm2.SamplePose(local2));
+    const Quat tq = local2[static_cast<size_t>(twistIdx[1])].rotation;
+    CHECK_NEAR(std::fabs(quatAngleY(tq)), 0.0, 1e-5);
+    std::printf("M48 Phase4b twist bones: 3 shares monotonic between bind and driver, swing zero-twist ok\n");
+}
+
+void TestPhase4bBehaviorGraph()
+{
+    using namespace openck;
+    using namespace openck::anim;
+    const std::string agx =
+        "<root><Name>Test\\Graph.agx</Name>"
+        "<node><node_type>NT_STATE_MACHINE_EMBEDDED</node_type><name>State Machine Embedded</name>"
+        "<property_sheet><row><prop><type>2</type><value>State Machine Name</value></prop>"
+        "<prop><type>2</type><value>Test_SM</value></prop></row></property_sheet>"
+        "<graph><node><node_type>NT_ANIMATION_NODE</node_type><name>Anim</name>"
+        "<property_sheet><row><prop><type>2</type><value>TagName</value></prop>"
+        "<prop><type>2</type><value>WalkForward</value></prop></row>"
+        "<row><prop><type>2</type><value>Speed Multiplier</value></prop>"
+        "<prop><type>1</type><value>1.5</value></prop></row>"
+        "<row><prop><type>2</type><value>Send Event On End</value></prop>"
+        "<prop><type>2</type><value>WalkDone</value></prop></row></property_sheet>"
+        "</node></graph>"
+        "<input><name></name><id>1</id><idx>0</idx><link><node>2</node><output>0</output>"
+        "<property_sheet>"
+        "<row><prop><type>2</type><value>Event</value></prop><prop><type>2</type><value>GoWalk</value></prop></row>"
+        "<row><prop><type>2</type><value>Blend Time</value></prop><prop><type>1</type><value>0.35</value></prop></row>"
+        "<row><prop><type>2</type><value>Allow Self Transition</value></prop><prop><type>3</type><value>False</value></prop></row>"
+        "<row><prop><type>2</type><value>Transition Type</value></prop><prop><type>2</type><value>Smooth</value></prop></row>"
+        "</property_sheet></link></input></node></root>";
+    StarfieldAgxInfo info;
+    std::string error;
+    CHECK(ParseStarfieldAgx(reinterpret_cast<const uint8_t *>(agx.data()), agx.size(), info, &error));
+    CHECK(info.stateMachines.size() == 1u && info.stateMachines[0] == "Test_SM");
+    CHECK(info.states.size() == 1u && info.states[0].name == "WalkForward");
+    if (info.states.size() == 1u) {
+        CHECK_NEAR(info.states[0].speedMultiplier, 1.5, 1e-4);
+        CHECK(info.states[0].sendEventOnEnd == "WalkDone");
+    }
+    CHECK(info.transitions.size() == 1u);
+    if (info.transitions.size() == 1u) {
+        CHECK(info.transitions[0].fromNode == "2");
+        CHECK(info.transitions[0].eventName == "GoWalk");
+        CHECK_NEAR(info.transitions[0].blendTime, 0.35, 1e-4);
+        CHECK(!info.transitions[0].allowSelfTransition);
+        CHECK(info.transitions[0].transitionType == "Smooth");
+    }
+
+    // Live retail Starfield ladder.agx probe (transition events + blend times + animation states).
+    const std::filesystem::path liveAgx =
+        "F:/XboxGames/Starfield/Content/Data/meshes/animtextdata/tables/graphs/ladder.agx";
+    if (std::filesystem::is_regular_file(liveAgx)) {
+        std::ifstream in(liveAgx, std::ios::binary);
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        StarfieldAgxInfo live;
+        std::string liveErr;
+        CHECK(ParseStarfieldAgx(bytes.data(), bytes.size(), live, &liveErr));
+        bool sawExit = false, sawEnterUp = false, sawSmooth = false, sawLadderSm = false;
+        for (const StarfieldAgxTransition &tr : live.transitions) {
+            if (tr.eventName == "LadderExit" && std::fabs(tr.blendTime - 0.1f) < 1e-4f)
+                sawExit = true;
+            if (tr.eventName == "LadderEnterClimbUp" && std::fabs(tr.blendTime - 0.3f) < 1e-4f)
+                sawEnterUp = true;
+            if (tr.transitionType == "Smooth")
+                sawSmooth = true;
+        }
+        for (const std::string &smName : live.stateMachines) {
+            if (smName == "Ladder_SM")
+                sawLadderSm = true;
+        }
+        CHECK(live.transitions.size() >= 20u);
+        CHECK(live.states.size() >= 5u);
+        CHECK(sawExit && sawEnterUp && sawSmooth && sawLadderSm);
+        std::printf("M48 live Starfield ladder.agx: nodes=%zu states=%zu transitions=%zu events=%zu sm=%zu\n",
+                    live.nodes.size(), live.states.size(), live.transitions.size(), live.events.size(),
+                    live.stateMachines.size());
+    } else {
+        std::printf("M48 live Starfield ladder.agx skipped (not installed)\n");
+    }
+
+    // AnimStateMachine event-driven transition uses the authored blend duration.
+    Skeleton skel = MakeHumanoidSkeleton();
+    auto makeClip = [&](const char *name, float dx) {
+        AnimationClip c;
+        c.name = name;
+        c.loop = true;
+        c.duration = 1.0f;
+        BoneTrack t;
+        t.boneIndex = 0;
+        const Transform &bind = skel.bones[0].localBindPose;
+        t.translation.push_back({0.0f, {bind.translation.x + dx, bind.translation.y, bind.translation.z}});
+        t.translation.push_back({1.0f, {bind.translation.x + dx, bind.translation.y, bind.translation.z}});
+        c.tracks.push_back(std::move(t));
+        return c;
+    };
+    AnimStateMachine sm(skel, 0.2f);
+    sm.SetClip(AnimStateMachine::Idle, makeClip("idle", 0.0f));
+    sm.SetClip(AnimStateMachine::Walk, makeClip("walk", 1.0f));
+    CHECK(sm.Start(AnimStateMachine::Idle, 0.0f));
+    AnimTransition tr;
+    tr.fromState = AnimStateMachine::Idle;
+    tr.toState = AnimStateMachine::Walk;
+    tr.eventName = "GoWalk";
+    tr.blendDuration = 0.8f;
+    sm.AddTransition(tr);
+    CHECK(sm.TransitionCount() == 1u);
+    CHECK(sm.TriggerEvent("GoWalk"));
+    CHECK(sm.CurrentState() == AnimStateMachine::Walk);
+    CHECK(sm.IsCrossFading());
+    AnimParameters p;
+    p.speed = 1.0f; // stay in Walk while measuring the cross-fade
+    sm.Update(0.4f, p);
+    CHECK(sm.IsCrossFading());
+    CHECK_NEAR(sm.CrossFadeAlpha(), 0.5, 0.06);
+    sm.Update(0.45f, p);
+    CHECK(!sm.IsCrossFading());
+    // Self transitions are rejected unless allowed.
+    AnimTransition selfTr;
+    selfTr.fromState = AnimStateMachine::Walk;
+    selfTr.toState = AnimStateMachine::Walk;
+    selfTr.eventName = "Restart";
+    selfTr.blendDuration = 0.0f;
+    selfTr.allowSelfTransition = false;
+    sm.AddTransition(selfTr);
+    CHECK(!sm.TriggerEvent("Restart"));
+    selfTr.allowSelfTransition = true;
+    sm.AddTransition(selfTr);
+    sm.Update(0.3f, p);
+    CHECK(sm.StateTime() > 0.2f);
+    CHECK(sm.TriggerEvent("Restart"));
+    CHECK_NEAR(sm.StateTime(), 0.0, 1e-6);
+    // Non-event transition entry overrides the hardcoded Walk -> Idle blend duration.
+    AnimTransition blendTr;
+    blendTr.fromState = AnimStateMachine::Walk;
+    blendTr.toState = AnimStateMachine::Idle;
+    blendTr.eventName = "";
+    blendTr.blendDuration = 0.6f;
+    sm.AddTransition(blendTr);
+    p.speed = 0.0f;
+    sm.Update(0.016f, p);
+    CHECK(sm.CurrentState() == AnimStateMachine::Idle);
+    CHECK(sm.IsCrossFading());
+    sm.Update(0.3f, p);
+    CHECK(sm.IsCrossFading());
+    CHECK_NEAR(sm.CrossFadeAlpha(), 0.5, 0.08);
+    sm.Update(0.35f, p);
+    CHECK(!sm.IsCrossFading());
+    std::printf("M48 Phase4b behavior graph: agx XML transitions/events/blend durations -> state machine ok\n");
+}
+
 void TestPhase4AnimBlendAndRootMotion()
 {
     anim::Skeleton skel = anim::MakeHumanoidSkeleton();
@@ -1256,6 +1754,62 @@ void TestPhase4AnimBlendAndRootMotion()
         CHECK(sm.TakeRootMotionDelta(0.5f).x == 0.0f);
     }
     std::printf("M48 Phase4 anim state machine: 1D/2D blend spaces + opt-in root motion ok\n");
+}
+
+void TestPhase4bLiveBhkConstraints()
+{
+    using namespace openck;
+    const std::filesystem::path wheel =
+        "C:/XboxGames/The Elder Scrolls V- Skyrim Special Edition (PC)/Content/Data/.openck_cache/Clutter/Carts/"
+        "HandCart01Wheel.nif";
+    if (std::filesystem::is_regular_file(wheel)) {
+        NifModel model;
+        std::string error;
+        CHECK(NifReader::LoadFile(wheel.u8string(), model, error));
+        if (!error.empty())
+            std::fprintf(stderr, "live HandCart parse error: %s\n", error.c_str());
+        CHECK(model.hasCollision && model.collisionBodies.size() >= 2u);
+        CHECK(model.constraints.size() >= 2u);
+        bool sawHinge = false;
+        for (const BhkConstraintDesc &c : model.constraints) {
+            if (c.kind == BhkConstraintKind::Hinge)
+                sawHinge = true;
+            bool aKnown = false, bKnown = false;
+            for (uint32_t block : model.collisionBodyBlocks) {
+                if (block == c.entityBlockA) aKnown = true;
+                if (block == c.entityBlockB) bKnown = true;
+            }
+            CHECK(aKnown && bKnown);
+        }
+        CHECK(sawHinge);
+        std::printf("M48 live Skyrim HandCart: bodies=%zu constraints=%zu\n", model.collisionBodies.size(),
+                    model.constraints.size());
+    } else {
+        std::printf("M48 live Skyrim HandCart probe skipped (retail NIF not present)\n");
+    }
+    const std::filesystem::path dead =
+        "C:/XboxGames/The Elder Scrolls V- Skyrim Special Edition (PC)/Content/Data/.openck_cache/Clutter/DeadSoldiers/"
+        "DesecratedImperial.nif";
+    if (std::filesystem::is_regular_file(dead)) {
+        NifModel model;
+        std::string error;
+        CHECK(NifReader::LoadFile(dead.u8string(), model, error));
+        CHECK(model.hasCollision && model.collisionBodies.size() >= 2u);
+        bool sawLimited = false, sawRagdoll = false;
+        for (const BhkConstraintDesc &c : model.constraints) {
+            if (c.kind == BhkConstraintKind::LimitedHinge) {
+                sawLimited = true;
+                CHECK(std::isfinite(c.minAngle) && std::isfinite(c.maxAngle));
+            }
+            if (c.kind == BhkConstraintKind::Ragdoll) {
+                sawRagdoll = true;
+                CHECK(c.coneMaxAngle > 0.0f && c.twistMaxAngle >= c.twistMinAngle);
+            }
+        }
+        CHECK(sawLimited && sawRagdoll);
+        std::printf("M48 live Skyrim DesecratedImperial: bodies=%zu constraints=%zu limited=%d ragdoll=%d\n",
+                    model.collisionBodies.size(), model.constraints.size(), int(sawLimited), int(sawRagdoll));
+    }
 }
 
 void TestBigEndianHkxPackfile()
@@ -1394,6 +1948,10 @@ int main()
     TestOblivion20005ExpandedWalker();
     TestPhase3ParticleRuntime();
     TestPhase4ParticleController();
+    TestPhase4bParticleCurves();
+    TestPhase4bTwistBones();
+    TestPhase4bBehaviorGraph();
+    TestPhase4bLiveBhkConstraints();
     TestPhase4AnimBlendAndRootMotion();
 
     if (g_failures != 0) {

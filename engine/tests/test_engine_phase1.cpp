@@ -146,6 +146,30 @@ int main()
         }
     }
 
+    // --- DiscoverLoadOrder: deterministic .ccc filename ordering (reverse-created files) ---
+    {
+        const auto dir = root / "loadorder_ccc_order";
+        CHECK(WriteText(dir / "plugins.txt", "*Base.esp\n"));
+        CHECK(WriteFile(dir / "Base.esp", MakeMinimalTes4(0x1u)));
+        CHECK(WriteFile(dir / "Alpha.esp", MakeMinimalTes4(0x0u)));
+        CHECK(WriteFile(dir / "Zeta.esp", MakeMinimalTes4(0x0u)));
+        // Created in reverse filename order: PluginB.ccc first, PluginA.ccc second.
+        CHECK(WriteText(dir / "PluginB.ccc", "Zeta.esp\n"));
+        CHECK(WriteText(dir / "PluginA.ccc", "Alpha.esp\n"));
+        std::vector<std::string> order;
+        std::string err;
+        CHECK(EsmReader::DiscoverLoadOrder(dir.u8string(), order, &err));
+        CHECK(order.size() == 3u);
+        auto baseName = [](const std::string &p) {
+            return std::filesystem::u8path(p).filename().u8string();
+        };
+        if (order.size() == 3u) {
+            CHECK(baseName(order[0]) == "Base.esp");
+            CHECK(baseName(order[1]) == "Alpha.esp"); // PluginA.ccc before PluginB.ccc
+            CHECK(baseName(order[2]) == "Zeta.esp");
+        }
+    }
+
     // --- DiscoverLoadOrder: implicit masters, empty plugins.txt, pre-SE '*'less lists ---
     {
         auto hasBase = [](const std::vector<std::string> &order, const char *name) {

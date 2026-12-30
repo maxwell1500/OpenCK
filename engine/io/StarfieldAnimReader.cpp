@@ -1,5 +1,6 @@
 #include "io/StarfieldAnimReader.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -80,6 +81,100 @@ bool ParseStarfieldAfx(const uint8_t *data, size_t size, StarfieldAfxInfo &out, 
     return true;
 }
 
+namespace {
+
+std::string TrimXmlText(std::string s)
+{
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n'))
+        ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n'))
+        --b;
+    return s.substr(a, b - a);
+}
+
+// Depth-aware element extraction so nested <node> tags inside <link> do not truncate a parent.
+bool FindXmlElement(const std::string &xml, const std::string &tag, size_t startPos, std::string &body, size_t &endPos)
+{
+    const std::string open = "<" + tag + ">";
+    const std::string close = "</" + tag + ">";
+    size_t pos = xml.find(open, startPos);
+    if (pos == std::string::npos)
+        return false;
+    const size_t bodyStart = pos + open.size();
+    size_t scan = bodyStart;
+    int depth = 1;
+    while (scan < xml.size()) {
+        const size_t nextOpen = xml.find(open, scan);
+        const size_t nextClose = xml.find(close, scan);
+        if (nextClose == std::string::npos)
+            return false;
+        if (nextOpen != std::string::npos && nextOpen < nextClose) {
+            ++depth;
+            scan = nextOpen + open.size();
+        } else {
+            --depth;
+            if (depth == 0) {
+                body = xml.substr(bodyStart, nextClose - bodyStart);
+                endPos = nextClose + close.size();
+                return true;
+            }
+            scan = nextClose + close.size();
+        }
+    }
+    return false;
+}
+
+std::vector<std::pair<std::string, std::string>> ParsePropertyRows(const std::string &sheet)
+{
+    std::vector<std::pair<std::string, std::string>> rows;
+    size_t pos = 0;
+    while (pos < sheet.size() && rows.size() < 512u) {
+        const size_t rowOpen = sheet.find("<row>", pos);
+        if (rowOpen == std::string::npos)
+            break;
+        const size_t rowClose = sheet.find("</row>", rowOpen);
+        if (rowClose == std::string::npos)
+            break;
+        const std::string row = sheet.substr(rowOpen + 5u, rowClose - rowOpen - 5u);
+        pos = rowClose + 6u;
+        size_t p = 0;
+        std::string values[2];
+        int count = 0;
+        while (p < row.size() && count < 2) {
+            const size_t propOpen = row.find("<prop>", p);
+            if (propOpen == std::string::npos)
+                break;
+            const size_t propClose = row.find("</prop>", propOpen);
+            if (propClose == std::string::npos)
+                break;
+            const std::string prop = row.substr(propOpen + 6u, propClose - propOpen - 6u);
+            p = propClose + 7u;
+            size_t vOpen = prop.find("<value>");
+            if (vOpen == std::string::npos)
+                continue;
+            vOpen += 7u;
+            const size_t vClose = prop.find("</value>", vOpen);
+            if (vClose == std::string::npos)
+                continue;
+            values[count++] = TrimXmlText(prop.substr(vOpen, vClose - vOpen));
+        }
+        if (count == 2)
+            rows.emplace_back(values[0], values[1]);
+    }
+    return rows;
+}
+
+void AppendUniqueString(std::vector<std::string> &list, const std::string &value)
+{
+    if (value.empty())
+        return;
+    if (std::find(list.begin(), list.end(), value) == list.end())
+        list.push_back(value);
+}
+
+} // namespace
+
 bool ParseStarfieldAgx(const uint8_t *data, size_t size, StarfieldAgxInfo &out, std::string *error)
 {
     out = StarfieldAgxInfo{};
@@ -97,15 +192,132 @@ bool ParseStarfieldAgx(const uint8_t *data, size_t size, StarfieldAgxInfo &out, 
     while (search < xml.size() && out.nodes.size() < 4096u) {
         std::string nodeBody;
         size_t nodeEnd = 0;
-        if (!ExtractXmlTag(xml, "node", search, nodeBody, nodeEnd))
+        const size_t nodeOpen = xml.find("<node>", search);
+        if (nodeOpen == std::string::npos)
             break;
+        if (!FindXmlElement(xml, "node", search, nodeBody, nodeEnd))
+            break;
+        search = nodeOpen + 6u; // also visit nested <graph><node> children
         StarfieldAgxNode node;
         size_t dummy = 0;
         ExtractXmlTag(nodeBody, "node_type", 0, node.nodeType, dummy);
         ExtractXmlTag(nodeBody, "name", 0, node.name, dummy);
         if (!node.nodeType.empty() || !node.name.empty())
-            out.nodes.push_back(std::move(node));
-        search = nodeEnd;
+            out.nodes.push_back(node);
+
+        // Property sheets attached directly to this node (skip nested <graph> bodies for state rows).
+        const std::string topBody = nodeBody.substr(0, nodeBody.find("<graph>") == std::string::npos
+                                                           ? nodeBody.size()
+                                                           : nodeBody.find("<graph>"));
+        if (node.nodeType == "NT_ANIMATION_NODE") {
+            StarfieldAgxState state;
+            state.nodeType = node.nodeType;
+            for (const std::string *source : {&topBody}) {
+                size_t p = 0;
+                while (p < source->size()) {
+                    const size_t sheetOpen = source->find("<property_sheet>", p);
+                    if (sheetOpen == std::string::npos)
+                        break;
+                    const size_t sheetClose = source->find("</property_sheet>", sheetOpen);
+                    if (sheetClose == std::string::npos)
+                        break;
+                    const std::string sheet =
+                        source->substr(sheetOpen + 16u, sheetClose - sheetOpen - 16u);
+                    for (const auto &row : ParsePropertyRows(sheet)) {
+                        if (row.first == "TagName")
+                            state.name = row.second;
+                        else if (row.first == "Speed Multiplier")
+                            state.speedMultiplier = std::strtof(row.second.c_str(), nullptr);
+                        else if (row.first == "Send Event On End")
+                            state.sendEventOnEnd = row.second;
+                    }
+                    p = sheetClose + 17u;
+                }
+            }
+            if (!state.name.empty() || !state.sendEventOnEnd.empty()) {
+                AppendUniqueString(out.events, state.sendEventOnEnd);
+                out.states.push_back(std::move(state));
+            }
+        } else if (node.nodeType == "NT_STATE_MACHINE_EMBEDDED") {
+            size_t p = 0;
+            while (p < topBody.size()) {
+                const size_t sheetOpen = topBody.find("<property_sheet>", p);
+                if (sheetOpen == std::string::npos)
+                    break;
+                const size_t sheetClose = topBody.find("</property_sheet>", sheetOpen);
+                if (sheetClose == std::string::npos)
+                    break;
+                const std::string sheet = topBody.substr(sheetOpen + 16u, sheetClose - sheetOpen - 16u);
+                for (const auto &row : ParsePropertyRows(sheet)) {
+                    if (row.first == "State Machine Name") {
+                        if (row.second.empty())
+                            AppendUniqueString(out.stateMachines, node.name);
+                        else
+                            AppendUniqueString(out.stateMachines, row.second);
+                    } else if (row.first == "Event") {
+                        AppendUniqueString(out.events, row.second);
+                    } else if (row.first == "Blend Time") {
+                        // The node-level property sheet carries the default blend time.
+                    }
+                }
+                p = sheetClose + 17u;
+            }
+        }
+    }
+
+    // Transition links: <input> ... <link><node>N</node>...<property_sheet>rows</property_sheet></link></input>
+    size_t inPos = 0;
+    while (inPos < xml.size() && out.transitions.size() < 4096u) {
+        const size_t inOpen = xml.find("<input>", inPos);
+        if (inOpen == std::string::npos)
+            break;
+        const size_t inClose = xml.find("</input>", inOpen);
+        if (inClose == std::string::npos)
+            break;
+        const std::string inputBody = xml.substr(inOpen + 7u, inClose - inOpen - 7u);
+        inPos = inClose + 8u;
+        size_t linkPos = 0;
+        while (linkPos < inputBody.size() && out.transitions.size() < 4096u) {
+            std::string linkBody;
+            size_t linkEnd = 0;
+            if (!FindXmlElement(inputBody, "link", linkPos, linkBody, linkEnd))
+                break;
+            linkPos = linkEnd;
+            StarfieldAgxTransition tr;
+            size_t d = 0;
+            ExtractXmlTag(linkBody, "node", 0, tr.fromNode, d);
+            tr.fromNode = TrimXmlText(tr.fromNode);
+            bool sawTransitionRow = false;
+            size_t p = 0;
+            while (p < linkBody.size()) {
+                const size_t sheetOpen = linkBody.find("<property_sheet>", p);
+                if (sheetOpen == std::string::npos)
+                    break;
+                const size_t sheetClose = linkBody.find("</property_sheet>", sheetOpen);
+                if (sheetClose == std::string::npos)
+                    break;
+                const std::string sheet = linkBody.substr(sheetOpen + 16u, sheetClose - sheetOpen - 16u);
+                for (const auto &row : ParsePropertyRows(sheet)) {
+                    if (row.first == "Event") {
+                        tr.eventName = row.second;
+                        sawTransitionRow = true;
+                    } else if (row.first == "Blend Time") {
+                        tr.blendTime = std::strtof(row.second.c_str(), nullptr);
+                        sawTransitionRow = true;
+                    } else if (row.first == "Allow Self Transition") {
+                        tr.allowSelfTransition = (row.second == "True" || row.second == "true");
+                    } else if (row.first == "Transition Type") {
+                        tr.transitionType = row.second;
+                        sawTransitionRow = true;
+                    }
+                }
+                p = sheetClose + 17u;
+            }
+            if (sawTransitionRow) {
+                AppendUniqueString(out.events, tr.eventName);
+                out.transitions.push_back(std::move(tr));
+            }
+        }
     }
     return true;
 }

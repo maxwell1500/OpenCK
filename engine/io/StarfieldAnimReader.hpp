@@ -25,10 +25,31 @@ struct StarfieldAgxNode {
     std::string name;
 };
 
+// Transition link property sheet (Event / Blend Time / Transition Type / Allow Self Transition)
+// and animation-node state metadata extracted from a retail Starfield .agx XML behavior graph.
+struct StarfieldAgxTransition {
+    std::string fromNode;
+    std::string eventName;
+    float blendTime = 0.0f;
+    bool allowSelfTransition = false;
+    std::string transitionType;
+};
+
+struct StarfieldAgxState {
+    std::string name; // animation TagName
+    std::string nodeType;
+    float speedMultiplier = 1.0f;
+    std::string sendEventOnEnd;
+};
+
 struct StarfieldAgxInfo {
     std::string name;
     std::string category;
     std::vector<StarfieldAgxNode> nodes;
+    std::vector<StarfieldAgxTransition> transitions;
+    std::vector<std::string> events;
+    std::vector<StarfieldAgxState> states;
+    std::vector<std::string> stateMachines;
 };
 
 struct StarfieldRigBone {
