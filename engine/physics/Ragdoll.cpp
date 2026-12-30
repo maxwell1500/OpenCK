@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <cctype>
 #include <cmath>
 #include <string>
@@ -146,6 +147,12 @@ int32_t FindPartBone(const anim::Skeleton &skeleton, const std::string &partName
 
 } // namespace
 
+namespace {
+std::mutex gRagdollLayerMutex;
+std::vector<uint32_t> gRagdollFreeLayers;
+std::atomic<uint32_t> gRagdollNextLayer{2};
+} // namespace
+
 Ragdoll::~Ragdoll()
 {
     if (mWorld == nullptr)
@@ -156,6 +163,11 @@ Ragdoll::~Ragdoll()
         part.body = BodyId{};
     }
     mParts.clear();
+    if (mLayer != 0) {
+        std::lock_guard<std::mutex> lock(gRagdollLayerMutex);
+        gRagdollFreeLayers.push_back(mLayer);
+    }
+    mLayer = 0;
     mWorld = nullptr;
 }
 
@@ -184,9 +196,17 @@ bool Ragdoll::Create(PhysicsWorld &world, const anim::Skeleton &skeleton,
             return Fail(error, std::string("ragdoll skeleton is missing bone '") + kPartSpecs[p].name + "'");
     }
 
-    static std::atomic<uint32_t> sNextLayer{2};
-    const uint32_t layer = sNextLayer.fetch_add(1, std::memory_order_relaxed);
-    if (layer > 60000u)
+    uint32_t layer = 0;
+    {
+        std::lock_guard<std::mutex> lock(gRagdollLayerMutex);
+        if (!gRagdollFreeLayers.empty()) {
+            layer = gRagdollFreeLayers.back();
+            gRagdollFreeLayers.pop_back();
+        } else {
+            layer = gRagdollNextLayer.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (layer == 0 || layer > 60000u)
         return Fail(error, "ragdoll isolating collision layer space exhausted");
     mLayer = static_cast<uint16_t>(layer);
 

@@ -147,12 +147,13 @@ struct PhysicsWorld::Impl {
     std::unordered_map<uint32_t, JPH::ObjectLayer> disabledLayers;
     double accumulator = 0.0;
     std::string lastError;
+    float gravity = PhysicsWorld::DefaultGravity;
 
     Impl()
         : jobSystem(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers,
                     std::thread::hardware_concurrency() > 1 ? int(std::thread::hardware_concurrency()) - 1 : 1) {
         system.Init(16384, 0, 32768, 4096, broadPhaseLayers, objectVsBroadPhase, objectPairs);
-        system.SetGravity(JPH::Vec3(0.0f, PhysicsWorld::Gravity, 0.0f));
+        system.SetGravity(JPH::Vec3(0.0f, PhysicsWorld::DefaultGravity, 0.0f));
     }
 };
 
@@ -253,7 +254,7 @@ void StepCharacter(PhysicsWorld::Impl &impl, CharacterEntry &entry) {
         verticalSpeed += (verticalTarget - verticalSpeed) * blend;
         const JPH::Vec3 horizontal(input.velocity.x * 0.6f, 0.0f, input.velocity.z * 0.6f);
         character.SetLinearVelocity(up * verticalSpeed + horizontal);
-        const JPH::Vec3 waterGravity(0.0f, PhysicsWorld::Gravity * 0.1f, 0.0f);
+        const JPH::Vec3 waterGravity(0.0f, impl.gravity * 0.1f, 0.0f);
         JPH::CharacterVirtual::ExtendedUpdateSettings updateSettings;
         updateSettings.mStickToFloorStepDown = JPH::Vec3::sZero();
         updateSettings.mWalkStairsStepUp = JPH::Vec3::sZero();
@@ -287,7 +288,7 @@ void StepCharacter(PhysicsWorld::Impl &impl, CharacterEntry &entry) {
     } else {
         velocity = up * currentVelocity.Dot(up) + horizontal;
     }
-    const JPH::Vec3 gravity(0.0f, PhysicsWorld::Gravity, 0.0f);
+    const JPH::Vec3 gravity(0.0f, impl.gravity, 0.0f);
     velocity += gravity * PhysicsWorld::FixedDeltaSeconds;
     character.SetLinearVelocity(velocity);
 
@@ -881,6 +882,16 @@ CharacterState PhysicsWorld::GetCharacterState(CharacterId character) const {
     return state;
 }
 
+void PhysicsWorld::SetGravity(float gravity) {
+    if (!mImpl) return;
+    mImpl->gravity = gravity;
+    mImpl->system.SetGravity(JPH::Vec3(0.0f, gravity, 0.0f));
+}
+
+float PhysicsWorld::Gravity() const {
+    return mImpl ? mImpl->gravity : DefaultGravity;
+}
+
 void PhysicsWorld::StepFixed() {
     for (const std::unique_ptr<CharacterEntry> &entry : mImpl->characters) {
         StepCharacter(*mImpl, *entry);
@@ -892,8 +903,8 @@ void PhysicsWorld::Advance(float deltaSeconds) {
     if (deltaSeconds <= 0.0f) {
         return;
     }
-    constexpr int kMaxSubsteps = 8;
-    const double clampedDelta = std::min(double(deltaSeconds), 0.25);
+    constexpr int kMaxSubsteps = 64;
+    const double clampedDelta = std::min(double(deltaSeconds), 1.0);
     mImpl->accumulator += clampedDelta;
     int steps = 0;
     // 1e-9 absorbs binary rounding of 1/60 so 1.0 s runs 60 ticks, not 59.

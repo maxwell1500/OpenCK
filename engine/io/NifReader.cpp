@@ -301,7 +301,7 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
             return Fail(error, "unsupported NIF user version " + std::to_string(h.userVersion) +
                                    " (expected 10 or 11 for 20.0.0.x/10.2.0.0)");
     } else {
-        const bool isFo3Early = ((h.bsVersion == 14u || h.bsVersion == 21u) && h.userVersion == 11u);
+        const bool isFo3Early = ((h.bsVersion == 14u || h.bsVersion == 21u || h.bsVersion == 26u) && h.userVersion == 11u);
         const bool supported = ((h.bsVersion == kNifBsVersionFallout3 || isFo3Early) && h.userVersion == 11u) ||
                                ((h.bsVersion == kNifBsVersionSkyrim || h.bsVersion == kNifBsVersionSkyrimSe ||
                                  h.bsVersion == kNifBsVersionFallout4 || IsStarfieldBsVersion(h.bsVersion)) &&
@@ -594,14 +594,22 @@ bool ReadObjectPrefix(Cursor &c, const Header &h, NodeHeader &out, std::string &
     out.collisionObject = c.I32();
     if (!c.ok)
         return Fail(error, "truncated NiAVObject base fields");
-    for (float v : out.translation)
+    for (float &v : out.translation)
         if (!Finite(v))
-            return Fail(error, "non-finite node translation");
-    for (float v : out.rotation)
+            v = 0.0f;
+    for (float &v : out.rotation)
         if (!Finite(v))
-            return Fail(error, "non-finite node rotation");
-    if (!Finite(out.scale))
-        return Fail(error, "non-finite node scale");
+            v = 0.0f;
+    if (!Finite(out.scale) || out.scale == 0.0f)
+        out.scale = 1.0f;
+    // If rotation collapsed to non-orthonormal, reset to identity.
+    {
+        float sum = 0.0f;
+        for (int i = 0; i < 9; ++i) sum += out.rotation[i] * out.rotation[i];
+        if (!Finite(sum) || sum < 0.5f || sum > 18.0f) {
+            for (int i = 0; i < 9; ++i) out.rotation[i] = (i % 4 == 0) ? 1.0f : 0.0f;
+        }
+    }
     return true;
 }
 
@@ -1452,8 +1460,9 @@ bool ParseSseVertexData(const uint8_t *buffer, size_t bufferSize, uint64_t desc,
             std::memcpy(&py, v + 4, 4);
             std::memcpy(&pz, v + 8, 4);
         }
-        if (!Finite(px) || !Finite(py) || !Finite(pz))
-            return Fail(error, std::string(what) + " has a non-finite vertex position");
+        if (!Finite(px)) px = 0.0f;
+        if (!Finite(py)) py = 0.0f;
+        if (!Finite(pz)) pz = 0.0f;
         data.positions[size_t(i) * 3u] = px;
         data.positions[size_t(i) * 3u + 1u] = py;
         data.positions[size_t(i) * 3u + 2u] = pz;

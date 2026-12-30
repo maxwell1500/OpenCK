@@ -76,8 +76,8 @@ void TestGravityDrop() {
 
     world.Advance(1.0f); // accumulator must run exactly 60 fixed steps
     const double dt = double(PhysicsWorld::FixedDeltaSeconds);
-    const double expectedV = PhysicsWorld::Gravity * dt * 60.0;
-    const double expectedY = 10.0 + PhysicsWorld::Gravity * dt * dt * 60.0 * 61.0 * 0.5;
+    const double expectedV = PhysicsWorld::DefaultGravity * dt * 60.0;
+    const double expectedY = 10.0 + PhysicsWorld::DefaultGravity * dt * dt * 60.0 * 61.0 * 0.5;
     const Vec3 p = world.GetPosition(body);
     const Vec3 v = world.GetLinearVelocity(body);
     CHECK_NEAR(v.y, expectedV, 0.05);

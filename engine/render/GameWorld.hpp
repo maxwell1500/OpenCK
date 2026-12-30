@@ -246,7 +246,8 @@ struct GameWorld {
     size_t assembledNpcs = 0;  // NPC refs rendered from assembled BODY meshes
     bool hasWater = false;
     float waterLevel = 0.0f;   // engine-space Y of the water surface (Set/ModWaterLevel)
-    float gravity = PhysicsWorld::Gravity; // per-world/cell gravity metadata (m/s^2; Starfield low-G/zero-G)
+    float gravity = PhysicsWorld::DefaultGravity; // per-world/cell gravity metadata (m/s^2; Starfield low-G/zero-G)
+    uint64_t droppedSerial = 1; // per-world dropped pickup serial (deterministic per loaded world)
     bool directPlugin = false;
     uint32_t exteriorWorldspaceFormId = 0; // active Skyrim exterior WRLD form id
     bool hasDefaultYaw = false;            // authored XTEL/PGRD exterior spawn yaw

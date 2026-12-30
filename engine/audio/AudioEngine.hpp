@@ -39,7 +39,7 @@ struct WemVorbisInfo {
 };
 
 // Optional external ww2ogg packed_codebooks_aoTuV_603.bin path for decoding Wwise Vorbis (0xFFFF) WEMs.
-// Falls back to the OPENCK_WW2OGG_CODEBOOKS environment variable if empty. No codebook blob is bundled.
+// Falls back to the OPENCK_WW2OGG_CODEBOOKS environment variable if empty; aoTuV 6.03 codebooks are bundled in wwise_codebooks_aotuv603.h.
 void SetWwiseCodebooksPath(const std::string &path);
 std::string WwiseCodebooksPath();
 

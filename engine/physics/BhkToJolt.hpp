@@ -41,7 +41,7 @@ struct BhkBodyDesc {
     float linearDamping = 0.0f;
     float angularDamping = 0.0f;
     float mass = 1.0f;         // parsed; Jolt derives mass from the shape in SpawnBhkBody
-    float gravityFactor = 1.0f; // parsed; SpawnBhkBody uses the world gravity
+    float gravityFactor = 1.0f; // parsed; SpawnBhkBody forwards body.gravityFactor to Jolt
 };
 
 struct BhkBlockView {

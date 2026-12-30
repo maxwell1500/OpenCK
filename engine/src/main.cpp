@@ -47,7 +47,7 @@ namespace {
     constexpr const char *kEngineVersion = "3.0.0";
 #endif
 
-    constexpr float kGravity = openck::PhysicsWorld::Gravity;
+    constexpr float kGravity = openck::PhysicsWorld::DefaultGravity;
     constexpr float kFloorHalfHeight = 1.0f;
     constexpr float kBoxHalfExtent = 0.5f;
     constexpr float kBoxStartY = 10.0f;
@@ -1966,14 +1966,16 @@ namespace {
                             }
                         }
                     } else if (event.type == SDL_MOUSEMOTION && uiState == UiState::Playing && relativeMouse &&
-                               !uiBlocksCapture() && session.PlayerLookingEnabled()) {
+                               !uiBlocksCapture() && !(imguiInit && ImGui::GetIO().WantCaptureMouse) &&
+                               session.PlayerLookingEnabled()) {
                         yaw += float(event.motion.xrel) * 0.0022f * sensitivity;
                         pitch -= float(event.motion.yrel) * 0.0022f * sensitivity;
                         pitch = std::max(-1.5f, std::min(1.5f, pitch));
                         session.SetPlayerAim(yaw, pitch);
                     } else if (event.type == SDL_MOUSEBUTTONDOWN && uiState == UiState::Playing &&
                                event.button.button == SDL_BUTTON_LEFT && !session.Dialogue().active &&
-                               session.PlayerFightingEnabled() && !session.IsParalyzed() && !uiBlocksCapture()) {
+                               session.PlayerFightingEnabled() && !session.IsParalyzed() && !uiBlocksCapture() &&
+                               !(imguiInit && ImGui::GetIO().WantCaptureMouse)) {
                         if (session.Genre() == openck::GenreMode::Rpg) {
                             if (session.IsMarksmanEquipped()) {
                                 std::string attackError;
@@ -1995,6 +1997,7 @@ namespace {
                     } else if (event.type == SDL_MOUSEBUTTONDOWN && uiState == UiState::Playing &&
                                event.button.button == SDL_BUTTON_RIGHT && !session.Dialogue().active &&
                                session.PlayerFightingEnabled() && !session.IsParalyzed() && !uiBlocksCapture() &&
+                               !(imguiInit && ImGui::GetIO().WantCaptureMouse) &&
                                session.Genre() == openck::GenreMode::Rpg) {
                         if (session.Block())
                             triggerSfx("Sound/OpenCK/UI/Click");
@@ -2054,8 +2057,8 @@ namespace {
                     const Uint8 *keys = SDL_GetKeyboardState(nullptr);
                     const bool alive = !session.Stats().dead;
                     const bool talking = session.Dialogue().active;
-                    const bool canMove =
-                        alive && !talking && !session.IsParalyzed() && session.PlayerMovementEnabled();
+                    const bool canMove = alive && !talking && !session.IsParalyzed() && session.PlayerMovementEnabled() &&
+                                         !(imguiInit && ImGui::GetIO().WantCaptureKeyboard);
                     const float fwdInput =
                         canMove ? ((keys[SDL_SCANCODE_W] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_S] ? 1.0f : 0.0f))
                                 : 0.0f;

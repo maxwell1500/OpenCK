@@ -406,6 +406,8 @@ uniform int uBaseTintMode;
 uniform int uLayer1BlendMode;
 uniform vec4 uLayer1UvScaleOffset;
 uniform sampler2D uLayer1Diffuse;
+uniform sampler2D uLayer1Normal;
+uniform sampler2D uLayer1Rough;
 uniform sampler2D uBlendMask;
 uniform int uAlphaTest;
 uniform float uAlphaCutoff;
@@ -566,7 +568,7 @@ void main() {
         }
     }
     vec4 base = vColor;
-    if (uHasDiffuse != 0) {
+)GLSL" R"GLSL(    if (uHasDiffuse != 0) {
         vec4 texel = texture(uDiffuse, vUV);
         base.rgb *= texel.rgb;
         base.a *= texel.a;
@@ -581,6 +583,10 @@ void main() {
         float w1 = (uLayer1BlendMode == 5) ? texture(uBlendMask, vUV).r : clamp(vColor.a, 0.0, 1.0);
         vec3 l1 = texture(uLayer1Diffuse, uv1).rgb;
         base.rgb = mix(base.rgb, l1, w1);
+        vec2 lnxy = texture(uLayer1Normal, uv1).rg * 2.0 - 1.0;
+        float lnz = sqrt(clamp(1.0 - dot(lnxy, lnxy), 0.0, 1.0));
+        vec3 l1n = vec3(lnxy, lnz);
+        N = normalize(mix(N, l1n, w1));
     }
     float sunLen = length(uSunDir);
     vec3 L = sunLen > 1e-5 ? (uSunDir / sunLen) : vec3(0.35, 0.80, 0.45);
@@ -616,6 +622,12 @@ void main() {
     float ao = uHasAoMap != 0 ? clamp(texture(uAoMap, vUV).r, 0.15, 1.0) : 1.0;
     float metal = uHasMetalnessMap != 0 ? clamp(texture(uMetalnessMap, vUV).r, 0.0, 1.0) : 0.0;
     float rough = uHasRoughnessMap != 0 ? clamp(texture(uRoughnessMap, vUV).r, 0.06, 1.0) : 0.68;
+    if (uLayer1BlendMode != 0) {
+        vec2 uv1r = vUV * uLayer1UvScaleOffset.xy + uLayer1UvScaleOffset.zw;
+        float w1r = (uLayer1BlendMode == 5) ? texture(uBlendMask, vUV).r : clamp(vColor.a, 0.0, 1.0);
+        float lr = texture(uLayer1Rough, uv1r).r;
+        rough = mix(rough, clamp(lr, 0.06, 1.0), w1r);
+    }
     vec3 toCam = uCameraPos - vWorldPos;
     float vLen = length(toCam);
     vec3 V = vLen > 1e-5 ? (toCam / vLen) : vec3(0.0, 0.0, 1.0);
@@ -1251,6 +1263,7 @@ struct GlRenderer::Impl {
     unsigned int vfxVao = 0;
     unsigned int vfxVbo = 0;
     unsigned int whiteTexture = 0;
+    unsigned int defaultNormalTexture = 0;
     unsigned int blackCubeTexture = 0;
     uint64_t lastCulledInstances = 0;
     uint64_t lastShadowCulled = 0;
@@ -1259,6 +1272,7 @@ struct GlRenderer::Impl {
     std::vector<Vec3> cachedLightColors;
     const void *lightCacheData = nullptr;
     size_t lightCacheSize = 0;
+    uint64_t lightCacheSignature = 0;
 
     int uLitModel = -1, uLitViewProj = -1, uLitCameraPos = -1, uLitSunDir = -1, uLitSunColor = -1, uLitAmbient = -1;
     int uLitHasDalc = -1, uLitDalcColors = -1;
@@ -1272,7 +1286,7 @@ struct GlRenderer::Impl {
     int uLitEnvMaskMap = -1, uLitHasEnvMaskMap = -1;
     int uLitEnvMapScale = -1;
     int uLitBaseTint = -1, uLitBaseTintMode = -1;
-    int uLitLayer1BlendMode = -1, uLitLayer1UvScaleOffset = -1, uLitLayer1Diffuse = -1, uLitBlendMask = -1;
+    int uLitLayer1BlendMode = -1, uLitLayer1UvScaleOffset = -1, uLitLayer1Diffuse = -1, uLitLayer1Normal = -1, uLitLayer1Rough = -1, uLitBlendMask = -1;
     int uLitAlphaTest = -1,
         uLitAlphaCutoff = -1;
     int uLitBones = -1, uLitSkinned = -1;
@@ -1282,6 +1296,7 @@ struct GlRenderer::Impl {
     int uShadowDiffuse = -1, uShadowHasDiffuse = -1, uShadowOpacityMap = -1, uShadowHasOpacityMap = -1;
     int uShadowAlphaTest = -1, uShadowAlphaCutoff = -1;
     int uLitPointCount = -1, uLitPointPosRadius = -1, uLitPointColor = -1;
+    int uLitSpotCount = -1, uLitSpotPosRadius = -1, uLitSpotDirCos = -1, uLitSpotColor = -1;
     int uSkyForward = -1, uSkyRight = -1, uSkyUp = -1, uSkyTanHalfFov = -1, uSkyAspect = -1;
     int uSkyZenith = -1, uSkyHorizon = -1, uSkyGround = -1, uSkyFogColor = -1;
     int uSkySunDir = -1, uSkySunColor = -1, uSkyDayFactor = -1, uSkyCloudCover = -1;
@@ -2252,6 +2267,8 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitLayer1BlendMode = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLayer1BlendMode");
     mImpl->uLitLayer1UvScaleOffset = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLayer1UvScaleOffset");
     mImpl->uLitLayer1Diffuse = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLayer1Diffuse");
+    mImpl->uLitLayer1Normal = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLayer1Normal");
+    mImpl->uLitLayer1Rough = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLayer1Rough");
     mImpl->uLitBlendMask = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBlendMask");
     mImpl->uLitAlphaTest = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaTest");
     mImpl->uLitAlphaCutoff = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaCutoff");
@@ -2277,6 +2294,10 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitPointCount = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uPointLightCount");
     mImpl->uLitPointPosRadius = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uPointLightPosRadius[0]");
     mImpl->uLitPointColor = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uPointLightColor[0]");
+    mImpl->uLitSpotCount = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSpotLightCount");
+    mImpl->uLitSpotPosRadius = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSpotLightPosRadius[0]");
+    mImpl->uLitSpotDirCos = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSpotLightDirCos[0]");
+    mImpl->uLitSpotColor = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSpotLightColor[0]");
     mImpl->uSkyForward = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uCamForward");
     mImpl->uSkyRight = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uCamRight");
     mImpl->uSkyUp = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uCamUp");
@@ -2338,6 +2359,13 @@ bool GlRenderer::Initialize(std::string &error)
     glBindTexture(GL_TEXTURE_2D, mImpl->whiteTexture);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    const uint8_t flatNormal[4] = {128, 128, 255, 255};
+    glGenTextures(1, &mImpl->defaultNormalTexture);
+    glBindTexture(GL_TEXTURE_2D, mImpl->defaultNormalTexture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, flatNormal);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glBindTexture(GL_TEXTURE_2D, 0);
@@ -2591,6 +2619,16 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
             range.layer1Diffuse = mImpl->ResolveTexture(shape.layer1Diffuse, dataDir, bsaArchives, ba2Archives);
             if (range.layer1Diffuse != 0)
                 ++mImpl->textureRefs[range.layer1Diffuse];
+            if (!shape.layer1Normal.empty()) {
+                range.layer1Normal = mImpl->ResolveTexture(shape.layer1Normal, dataDir, bsaArchives, ba2Archives);
+                if (range.layer1Normal != 0)
+                    ++mImpl->textureRefs[range.layer1Normal];
+            }
+            if (!shape.layer1Roughness.empty()) {
+                range.layer1Rough = mImpl->ResolveTexture(shape.layer1Roughness, dataDir, bsaArchives, ba2Archives);
+                if (range.layer1Rough != 0)
+                    ++mImpl->textureRefs[range.layer1Rough];
+            }
             if (!shape.blendMaskTexture.empty()) {
                 range.blendMask = mImpl->ResolveTexture(shape.blendMaskTexture, dataDir, bsaArchives, ba2Archives);
                 if (range.blendMask != 0)
@@ -3437,6 +3475,8 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     mImpl->gl.glUniform1i(mImpl->uLitEnvCubeMap, 9);
     mImpl->gl.glUniform1i(mImpl->uLitEnvMaskMap, 10);
     mImpl->gl.glUniform1i(mImpl->uLitLayer1Diffuse, 11);
+    mImpl->gl.glUniform1i(mImpl->uLitLayer1Normal, 12);
+    mImpl->gl.glUniform1i(mImpl->uLitLayer1Rough, 13);
     mImpl->gl.glUniform1i(mImpl->uLitBlendMask, 14);
     mImpl->gl.glUniform1i(mImpl->uLitAlphaTest, 1);
     mImpl->gl.glUniform1f(mImpl->uLitAlphaCutoff, 0.33f);
@@ -3451,8 +3491,26 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         Vec3 color{1.0f, 0.85f, 0.65f};
     };
     const auto &lightInstances = world.cell.instances;
+    uint64_t lightSig = lightInstances.size();
+    for (size_t i = 0; i < lightInstances.size(); ++i) {
+        const GameInstance &inst = lightInstances[i];
+        if (inst.baseType != "LIGH")
+            continue;
+        uint64_t h = static_cast<uint64_t>(i);
+        h ^= static_cast<uint64_t>(inst.collected) << 1;
+        h ^= static_cast<uint64_t>(inst.disabled) << 2;
+        uint32_t px = 0, py = 0, pz = 0;
+        std::memcpy(&px, &inst.position.x, sizeof(px));
+        std::memcpy(&py, &inst.position.y, sizeof(py));
+        std::memcpy(&pz, &inst.position.z, sizeof(pz));
+        h ^= static_cast<uint64_t>(px) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<uint64_t>(py) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<uint64_t>(pz) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        lightSig += h * 0x9e3779b97f4a7c15ULL;
+    }
     bool rebuildLights = mImpl->lightCacheData != lightInstances.data() ||
-                         mImpl->lightCacheSize != lightInstances.size();
+                         mImpl->lightCacheSize != lightInstances.size() ||
+                         mImpl->lightCacheSignature != lightSig;
     if (!rebuildLights) {
         for (size_t idx : mImpl->cachedLightIndices) {
             if (idx >= lightInstances.size() || lightInstances[idx].baseType != "LIGH") {
@@ -3507,6 +3565,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         }
         mImpl->lightCacheData = lightInstances.data();
         mImpl->lightCacheSize = lightInstances.size();
+        mImpl->lightCacheSignature = lightSig;
     }
     std::vector<PointLightCandidate> lightCandidates;
     for (size_t lightSlot = 0; lightSlot < mImpl->cachedLightIndices.size(); ++lightSlot) {
@@ -3546,6 +3605,78 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     if (pointLightCount > 0) {
         mImpl->gl.glUniform4fv(mImpl->uLitPointPosRadius, pointLightCount, pointPosRadius);
         mImpl->gl.glUniform4fv(mImpl->uLitPointColor, pointLightCount, pointColors);
+    }
+
+    int spotLightCount = 0;
+    float spotPosRadius[16 * 4] = {};
+    float spotDirCos[16 * 4] = {};
+    float spotColors[16 * 4] = {};
+    for (size_t i = 0; i < lightInstances.size() && spotLightCount < 16; ++i) {
+        const GameInstance &inst = lightInstances[i];
+        if (inst.baseType != "LIGH" || inst.collected || inst.disabled)
+            continue;
+        const EsmObject *base = world.esm.FindObjectByEditorId(inst.baseEditorId);
+        if (base == nullptr || base->type != "LIGH" || !base->light.present)
+            continue;
+        const float fovDeg = base->light.fov;
+        if (!(fovDeg > 0.0f && fovDeg < 179.9f))
+            continue;
+        float radius = 4.0f;
+        Vec3 color{1.0f, 0.85f, 0.65f};
+        const float unitScale = GameUnitToMetersForEsm(world.esm);
+        radius = std::clamp(static_cast<float>(base->light.radius) * unitScale, 0.75f, 30.0f);
+        const float fade = (std::isfinite(base->light.fadeValue) && base->light.fadeValue > 0.0f)
+                               ? std::clamp(base->light.fadeValue, 0.25f, 4.0f)
+                               : 1.0f;
+        auto srgbToLin = [](float v) { return std::pow(std::clamp(v, 0.0f, 1.0f), 2.2f); };
+        const uint32_t packed = base->light.color;
+        const float r = srgbToLin(float(packed & 0xffu) / 255.0f);
+        const float g = srgbToLin(float((packed >> 8) & 0xffu) / 255.0f);
+        const float b = srgbToLin(float((packed >> 16) & 0xffu) / 255.0f);
+        const float intensity = (base->light.intensityLumens > 0.0f)
+                                    ? std::clamp(base->light.intensityLumens / 1000.0f, 0.25f, 4.0f)
+                                    : 0.5f;
+        color = {std::min(2.5f, r * intensity * fade * 0.73f),
+                 std::min(2.5f, g * intensity * fade * 0.73f),
+                 std::min(2.5f, b * intensity * fade * 0.73f)};
+        const float outerCos = std::cos(fovDeg * 3.14159265f / 180.0f);
+        const Quat &qr = inst.rotation;
+        const float qlen = std::sqrt(qr.x * qr.x + qr.y * qr.y + qr.z * qr.z + qr.w * qr.w);
+        Vec3 dir{0.0f, 0.0f, -1.0f};
+        if (qlen > 1e-8f) {
+            const float inv = 1.0f / qlen;
+            const Vec3 u{qr.x * inv, qr.y * inv, qr.z * inv};
+            const float w = qr.w * inv;
+            const Vec3 uv{u.y * (-1.0f) - u.z * 0.0f, u.z * 0.0f - u.x * (-1.0f), u.x * 0.0f - u.y * 0.0f};
+            const Vec3 uuv{u.y * uv.z - u.z * uv.y, u.z * uv.x - u.x * uv.z, u.x * uv.y - u.y * uv.x};
+            dir = {-1.0f + 2.0f * (w * uv.x + uuv.x), 0.0f + 2.0f * (w * uv.y + uuv.y),
+                   0.0f + 2.0f * (w * uv.z + uuv.z)};
+        }
+        const float dl = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+        if (dl > 1e-6f) {
+            dir.x /= dl; dir.y /= dl; dir.z /= dl;
+        } else {
+            dir = {0.0f, -1.0f, 0.0f};
+        }
+        const int s = spotLightCount++;
+        spotPosRadius[s * 4 + 0] = inst.position.x;
+        spotPosRadius[s * 4 + 1] = inst.position.y + 0.3f;
+        spotPosRadius[s * 4 + 2] = inst.position.z;
+        spotPosRadius[s * 4 + 3] = radius;
+        spotDirCos[s * 4 + 0] = dir.x;
+        spotDirCos[s * 4 + 1] = dir.y;
+        spotDirCos[s * 4 + 2] = dir.z;
+        spotDirCos[s * 4 + 3] = outerCos;
+        spotColors[s * 4 + 0] = color.x;
+        spotColors[s * 4 + 1] = color.y;
+        spotColors[s * 4 + 2] = color.z;
+        spotColors[s * 4 + 3] = 1.0f;
+    }
+    mImpl->gl.glUniform1i(mImpl->uLitSpotCount, spotLightCount);
+    if (spotLightCount > 0) {
+        mImpl->gl.glUniform4fv(mImpl->uLitSpotPosRadius, spotLightCount, spotPosRadius);
+        mImpl->gl.glUniform4fv(mImpl->uLitSpotDirCos, spotLightCount, spotDirCos);
+        mImpl->gl.glUniform4fv(mImpl->uLitSpotColor, spotLightCount, spotColors);
     }
 
     struct PendingBlendDraw {
@@ -3655,6 +3786,18 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                 mImpl->gl.glActiveTexture(GL_TEXTURE0 + 11);
                 glBindTexture(GL_TEXTURE_2D, range.layer1Diffuse);
                 boundTex[11] = range.layer1Diffuse;
+            }
+            const GLuint normalTarget = range.layer1Normal != 0 ? range.layer1Normal : mImpl->defaultNormalTexture;
+            if (boundTex[12] != normalTarget) {
+                mImpl->gl.glActiveTexture(GL_TEXTURE0 + 12);
+                glBindTexture(GL_TEXTURE_2D, normalTarget);
+                boundTex[12] = normalTarget;
+            }
+            const GLuint roughTarget = range.layer1Rough != 0 ? range.layer1Rough : mImpl->whiteTexture;
+            if (boundTex[13] != roughTarget) {
+                mImpl->gl.glActiveTexture(GL_TEXTURE0 + 13);
+                glBindTexture(GL_TEXTURE_2D, roughTarget);
+                boundTex[13] = roughTarget;
             }
             const GLuint maskTarget = range.blendMask != 0 ? range.blendMask : mImpl->whiteTexture;
             if (boundTex[14] != maskTarget) {

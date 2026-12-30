@@ -3085,7 +3085,9 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     world.assembledNpcs = 0;
     world.hasWater = false;
     world.waterLevel = 0.0f;
-    world.gravity = PhysicsWorld::Gravity;
+    world.gravity = PhysicsWorld::DefaultGravity;
+    world.droppedSerial = 1;
+    world.physics.SetGravity(world.gravity);
     world.player = CharacterId{};
     world.directPlugin = false;
     world.exteriorWorldspaceFormId = 0;
@@ -3618,8 +3620,7 @@ long long SpawnDroppedPickup(GameWorld &world, const EsmObject &base, Vec3 posit
                            std::max(0.5f * (mx[2] - mn[2]), minHalfExtent)};
     GameInstance inst;
     inst.modelIndex = modelIndex;
-    static uint64_t droppedSerial = 1;
-    inst.refEditorId = "__dropped_" + std::to_string(droppedSerial++);
+    inst.refEditorId = "__dropped_" + std::to_string(world.droppedSerial++);
     inst.baseEditorId = base.editorId;
     inst.baseType = base.type;
     inst.cellExterior = world.cell.exterior;

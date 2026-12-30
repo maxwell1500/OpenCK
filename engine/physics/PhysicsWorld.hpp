@@ -95,7 +95,11 @@ struct CharacterState {
 class PhysicsWorld {
 public:
     static constexpr float FixedDeltaSeconds = 1.0f / 60.0f;
-    static constexpr float Gravity = -9.81f;
+    static constexpr float DefaultGravity = -9.81f;
+
+    // Per-world gravity (m/s^2). Defaults to DefaultGravity. Forwards to Jolt PhysicsSystem.
+    void SetGravity(float gravity);
+    float Gravity() const;
 
     // Process-wide Jolt setup; call once before creating worlds and shutdown after destroying them.
     static void InitializeJolt();
