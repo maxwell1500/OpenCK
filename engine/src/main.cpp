@@ -132,6 +132,7 @@ namespace {
         std::vector<std::string> masterPaths;
         std::string stringsLanguage = "en";
         bool shipTest = false;
+        bool shipFire = false; // scripted in-flight firing capture with HUD
         uint32_t shipFormId = 0x0000b730u;
         int shipView = 0; // 0 exterior, 1 interior
     };
@@ -306,6 +307,16 @@ namespace {
                     world.placeholderNpcs, streamedRefs, streamedResolved, streamedSkipped);
         std::printf("nifs: models=%zu vertices=%zu triangles=%zu bhk_instances=%zu\n", world.models.size(),
                     totalVertices, totalTriangles, world.nifWithBhk);
+        if (world.spaceshipActive) {
+            const openck::ShipRuntime &rt = world.shipRuntime;
+            std::printf("ship: runtime=%d kinematic_parent=%d ship_instances=%zu targets=%zu seat=(%.2f,%.2f,%.2f) "
+                        "spawn=(%.2f,%.2f,%.2f) filtered_helpers=%zu\n",
+                        rt.active ? 1 : 0, rt.body.IsValid() ? 1 : 0, rt.shipInstances.size(), rt.targets.size(),
+                        rt.seatLocal.x, rt.seatLocal.y, rt.seatLocal.z, rt.spawnLocal.x, rt.spawnLocal.y,
+                        rt.spawnLocal.z, world.shipFilteredHelpers.size());
+            for (const std::string &line : world.shipFilteredHelpers)
+                std::printf("  ship_helper_skipped: %s\n", line.c_str());
+        }
         size_t characterVertices = 0, characterTriangles = 0, characterShapes = 0, characterWeapons = 0,
                characterShields = 0;
         for (const openck::CharacterModel &cm : world.characterModels) {
@@ -356,6 +367,134 @@ namespace {
             if (errors.size() > shown)
                 std::printf("  ... %zu more error types omitted\n", errors.size() - shown);
         }
+    }
+
+    void CollectShipVfxParticles(const openck::ShipRuntime &rt, std::vector<openck::RenderVfxParticle> &out) {
+        auto push = [&](openck::Vec3 pos, float r, float g, float b, float a, float size) {
+            openck::RenderVfxParticle p;
+            p.position = pos;
+            p.r = r;
+            p.g = g;
+            p.b = b;
+            p.a = std::clamp(a, 0.0f, 1.0f);
+            p.size = size;
+            out.push_back(p);
+        };
+        for (const openck::ShipBolt &b : rt.bolts) {
+            const float age = b.maxLife - b.life;
+            const float maxBack = age * b.speed;
+            const int trail = b.group == 0 ? 16 : (b.group == 1 ? 10 : 12);
+            const float spacing = b.group == 2 ? 0.55f : 1.1f;
+            for (int i = 0; i < trail; ++i) {
+                const float d = float(i) * spacing;
+                if (d > maxBack)
+                    break;
+                const float fade = 1.0f - 0.62f * float(i) / float(trail);
+                const openck::Vec3 p{b.position.x - b.direction.x * d, b.position.y - b.direction.y * d,
+                                     b.position.z - b.direction.z * d};
+                push(p, b.r, b.g, b.b, 0.95f * fade, b.size * 6.5f * fade);
+            }
+            push(b.position, b.r, b.g, b.b, 1.0f, b.size * 9.0f);
+        }
+        for (int g = 0; g < 3; ++g) {
+            if (rt.muzzleLife[g] <= 0.0f)
+                continue;
+            const float t = std::clamp(rt.muzzleLife[g] / 0.11f, 0.0f, 1.0f);
+            const float cr = g == 0 ? 0.55f : 1.0f;
+            const float cg = g == 0 ? 0.92f : 0.68f;
+            const float cb = g == 0 ? 1.0f : 0.28f;
+            push(rt.muzzlePos[g], cr, cg, cb, t, 2.2f * t + 0.45f);
+        }
+        for (const openck::ShipImpact &im : rt.impacts) {
+            const float t = std::clamp(im.life / std::max(0.01f, im.maxLife), 0.0f, 1.0f);
+            push(im.position, im.r, im.g, im.b, t, im.size * (2.6f + 2.6f * t));
+            for (int i = 0; i < 10; ++i) {
+                const float a = float(i) * 0.6283185f + 0.3f;
+                const float radius = (1.0f - t) * im.size * 2.2f + 0.25f;
+                const openck::Vec3 p{im.position.x + std::cos(a) * radius,
+                                     im.position.y + std::sin(a * 1.3f) * radius,
+                                     im.position.z + std::sin(a) * radius};
+                push(p, im.r, im.g, im.b, 0.9f * t, im.size * 0.7f * (0.4f + 0.6f * t));
+            }
+        }
+    }
+
+    void DrawShipHud(const openck::GameWorld &world) {
+        if (!world.spaceshipActive)
+            return;
+        const openck::ShipRuntime &rt = world.shipRuntime;
+        const openck::SpaceshipStats &st = world.spaceship.stats;
+        const float speed = std::sqrt(rt.flight.velocity.x * rt.flight.velocity.x +
+                                      rt.flight.velocity.y * rt.flight.velocity.y +
+                                      rt.flight.velocity.z * rt.flight.velocity.z);
+        const float boostMul = 1.0f + 0.5f * std::max(0.0f, st.boostSpeed);
+        const float maxSpeed = std::max(1.0f, st.maxForwardSpeed);
+        const float hullFrac = st.hullHealth > 0.0f ? std::clamp(rt.hull / st.hullHealth, 0.0f, 1.0f) : 0.0f;
+        const float shieldFrac =
+            st.shieldCapacity > 0.0f ? std::clamp(rt.shield / st.shieldCapacity, 0.0f, 1.0f) : 0.0f;
+        const float speedFrac = std::clamp(speed / (maxSpeed * boostMul), 0.0f, 1.0f);
+
+        ImGui::SetNextWindowPos(ImVec2(18.0f, 18.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(440.0f, 254.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowBgAlpha(0.82f);
+        ImGui::Begin("Ship HUD", nullptr,
+                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove |
+                         ImGuiWindowFlags_NoSavedSettings);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.36f, 0.88f, 1.0f, 1.0f));
+        ImGui::Text("FRONTIER // PILOTING");
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", (rt.interiorView && !rt.thirdPerson) ? "COCKPIT 1ST-PERSON" : "CHASE CAM 3RD-PERSON");
+        ImGui::Separator();
+
+        char label[128];
+        auto bar = [&](const char *text, float frac, const ImVec4 &col, float width, float height) {
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, col);
+            ImGui::ProgressBar(std::clamp(frac, 0.0f, 1.0f), ImVec2(width, height), text);
+            ImGui::PopStyleColor();
+        };
+        std::snprintf(label, sizeof(label), "SPEED  %.1f m/s  (cap %.0f / boost %.0f)", speed, maxSpeed,
+                      maxSpeed * boostMul);
+        bar(label, speedFrac, ImVec4(0.20f, 0.70f, 0.86f, 1.0f), 360.0f, 15.0f);
+        std::snprintf(label, sizeof(label), "HULL  %.0f / %.0f", rt.hull, st.hullHealth);
+        bar(label, hullFrac, ImVec4(0.78f, 0.26f, 0.22f, 1.0f), 178.0f, 14.0f);
+        ImGui::SameLine();
+        std::snprintf(label, sizeof(label), "SHIELD  %.0f / %.0f", rt.shield, st.shieldCapacity);
+        bar(label, shieldFrac, ImVec4(0.22f, 0.62f, 0.92f, 1.0f), 178.0f, 14.0f);
+        ImGui::Text("MASS %.0f   THRUST %.0f   CREW %.0f   FUEL %.0f   REACTOR %.0f", st.mass, st.engineThrust,
+                    st.crewSlots, st.fuel, st.reactorPower);
+        std::snprintf(label, sizeof(label), "BOOST  %.0f%%", rt.flight.boostFuel * 100.0f);
+        bar(label, rt.flight.boostFuel, ImVec4(0.92f, 0.62f, 0.18f, 1.0f), 178.0f, 12.0f);
+        ImGui::SameLine();
+        if (rt.dampeners)
+            ImGui::TextColored(ImVec4(0.35f, 0.9f, 0.5f, 1.0f), "DAMPENERS ON");
+        else
+            ImGui::TextColored(ImVec4(0.98f, 0.55f, 0.25f, 1.0f), "NEWTONIAN DRIFT");
+        ImGui::Separator();
+        static const char *kWeaponNames[3] = {"LMB LASER", "RMB BALLISTIC", "G  MISSILE"};
+        static const float kBaseCooldown[3] = {0.08f, 0.25f, 1.2f};
+        static const ImVec4 kWeaponCol[3] = {ImVec4(0.22f, 0.78f, 1.0f, 1.0f), ImVec4(0.96f, 0.70f, 0.24f, 1.0f),
+                                             ImVec4(0.96f, 0.36f, 0.18f, 1.0f)};
+        for (int g = 0; g < 3; ++g) {
+            const float ready = 1.0f - std::clamp(rt.weapons.cooldown[g] / kBaseCooldown[g], 0.0f, 1.0f);
+            if (rt.weapons.ammo[g] >= 100000)
+                std::snprintf(label, sizeof(label), "%s [%u]  READY  AMMO INF", kWeaponNames[g],
+                              world.spaceship.shwb[g]);
+            else
+                std::snprintf(label, sizeof(label), "%s [%u]  READY  AMMO %d", kWeaponNames[g],
+                              world.spaceship.shwb[g], rt.weapons.ammo[g]);
+            bar(label, ready, kWeaponCol[g], 360.0f, 13.0f);
+        }
+        int aliveTargets = 0;
+        for (const openck::ShipTarget &t : rt.targets)
+            aliveTargets += t.alive ? 1 : 0;
+        ImGui::Text("TARGETS %d / %zu   HITS %d   DAMAGE %.0f", aliveTargets, rt.targets.size(), rt.hits,
+                    rt.damageDealt);
+        ImGui::Separator();
+        ImGui::TextDisabled("W/S thrust  A/D strafe  SPACE/CTRL vertical  Q/E roll");
+        ImGui::TextDisabled("MOUSE pitch+yaw  SHIFT boost  X dampeners  V camera  C seat");
+        ImGui::TextDisabled("LMB laser  RMB ballistic  G missile  E board near seat");
+        ImGui::End();
     }
 
     int RunHeadlessLoad(const std::string &gameJson, const std::string &cellOverride,
@@ -1489,10 +1628,58 @@ namespace {
                 openck::GameWorld &world = session.World();
                 openck::CharacterInput idle;
                 for (int i = 0; i < 30; ++i) {
-                    world.physics.SetCharacterInput(world.player, idle);
-                    world.physics.StepFixed();
+                    if (world.spaceshipActive) {
+                        openck::ShipFlightInput idleShip;
+                        idleShip.dampeners = true;
+                        openck::TickShip(world, idleShip, 0, openck::PhysicsWorld::FixedDeltaSeconds);
+                    } else {
+                        world.physics.SetCharacterInput(world.player, idle);
+                        world.physics.StepFixed();
+                    }
                 }
                 openck::SyncDynamicInstances(world);
+                if (cli.shipFire && world.spaceshipActive) {
+                    openck::ShipRuntime &rt = world.shipRuntime;
+                    rt.thirdPerson = true;
+                    rt.piloting = true;
+                    const float dt = openck::PhysicsWorld::FixedDeltaSeconds;
+                    const openck::Vec3 startPos = rt.flight.position;
+                    openck::ShipFlightInput thrustIn;
+                    thrustIn.forward = 1.0f;
+                    thrustIn.dampeners = true;
+                    for (int i = 0; i < 36; ++i)
+                        openck::TickShip(world, thrustIn, 0, dt);
+                    const openck::Vec3 thrustPos = rt.flight.position;
+                    const openck::Vec3 thrustVel = rt.flight.velocity;
+                    openck::ShipFlightInput coastIn;
+                    coastIn.dampeners = true;
+                    for (int i = 0; i < 60; ++i) {
+                        int mask = 0;
+                        if (i == 48)
+                            mask |= 7; // laser + ballistic + missile
+                        if (i == 53)
+                            mask |= 3; // laser + ballistic
+                        if (i == 58)
+                            mask |= 1; // laser
+                        openck::TickShip(world, coastIn, mask, dt);
+                    }
+                    std::printf("ship-telemetry: start=(%.2f,%.2f,%.2f) after_thrust=(%.2f,%.2f,%.2f) "
+                                "vel=(%.2f,%.2f,%.2f) final=(%.2f,%.2f,%.2f) speed=%.2f\n",
+                                startPos.x, startPos.y, startPos.z, thrustPos.x, thrustPos.y, thrustPos.z,
+                                thrustVel.x, thrustVel.y, thrustVel.z, rt.flight.position.x,
+                                rt.flight.position.y, rt.flight.position.z,
+                                std::sqrt(rt.flight.velocity.x * rt.flight.velocity.x +
+                                          rt.flight.velocity.y * rt.flight.velocity.y +
+                                          rt.flight.velocity.z * rt.flight.velocity.z));
+                    std::printf("ship-weapons: hits=%d damage=%.0f bolts=%zu impacts=%zu ammo=[%d,%d,%d]\n", rt.hits,
+                                rt.damageDealt, rt.bolts.size(), rt.impacts.size(), rt.weapons.ammo[0],
+                                rt.weapons.ammo[1], rt.weapons.ammo[2]);
+                    for (size_t ti = 0; ti < rt.targets.size(); ++ti)
+                        std::printf("ship-target[%zu]: pos=(%.1f,%.1f,%.1f) health=%.0f/%.0f alive=%d\n", ti,
+                                    rt.targets[ti].position.x, rt.targets[ti].position.y,
+                                    rt.targets[ti].position.z, rt.targets[ti].health, rt.targets[ti].maxHealth,
+                                    rt.targets[ti].alive ? 1 : 0);
+                }
                 const openck::CharacterState st = world.physics.GetCharacterState(world.player);
                 int dw = 0, dh = 0;
                 SDL_GL_GetDrawableSize(window, &dw, &dh);
@@ -1503,13 +1690,29 @@ namespace {
                                         : (world.hasDefaultYaw ? world.defaultYaw : session.PlayerYaw());
                 camera.pitch = cli.hasPitch ? cli.pitch : -0.04f;
                 if (cli.shipTest) {
-                    const openck::Vec3 target{0.0f, 0.0f, 0.0f};
-                    const openck::Vec3 eye{cli.shipView != 0 ? 0.0f : 20.0f, cli.shipView != 0 ? 1.5f : 9.0f,
-                                           cli.shipView != 0 ? 0.0f : 24.0f};
+                    openck::Vec3 eye{}, target{};
+                    if (world.spaceshipActive && cli.shipFire) {
+                        const openck::ShipRuntime &rt = world.shipRuntime;
+                        openck::Quat wr;
+                        world.physics.LocalToWorld(rt.body, {42.0f, 10.0f, -2.0f}, openck::Quat{}, eye, wr);
+                        world.physics.LocalToWorld(rt.body, {0.0f, 1.0f, -18.0f}, openck::Quat{}, target, wr);
+                    } else if (world.spaceshipActive && cli.shipView != 0) {
+                        // Cockpit interior view: stand behind the pilot seat looking forward at the chair.
+                        const openck::ShipRuntime &rt = world.shipRuntime;
+                        eye = {rt.seatLocal.x, rt.seatLocal.y + 1.45f, rt.seatLocal.z + 4.2f};
+                        target = {rt.seatLocal.x, rt.seatLocal.y + 0.85f, rt.seatLocal.z - 0.2f};
+                    } else {
+                        eye = {20.0f, 9.0f, 24.0f};
+                        target = {0.0f, 0.0f, 0.0f};
+                    }
                     camera.eye = eye;
                     const openck::Vec3 dir{target.x - eye.x, target.y - eye.y, target.z - eye.z};
                     camera.yaw = std::atan2(dir.x, -dir.z);
                     camera.pitch = std::atan2(dir.y, std::sqrt(dir.x * dir.x + dir.z * dir.z));
+                    if (world.spaceshipActive && cli.shipView != 0 && !cli.shipFire) {
+                        // Use the seated camera pitch floor so the cockpit chair horizon is centered.
+                        camera.pitch = std::max(-0.35f, std::min(0.35f, camera.pitch));
+                    }
                 }
                 // Frame an assembled character with a clear line of sight so the screenshot shows real bodies.
                 std::vector<const openck::GameInstance *> characterInstances;
@@ -1559,18 +1762,35 @@ namespace {
                 openck::RenderEnvironment screenshotEnvironment = session.CurrentEnvironment();
                 if (cli.shipTest) {
                     screenshotEnvironment.spaceMode = true;
-                    screenshotEnvironment.ambient = {0.16f, 0.18f, 0.22f};
+                    screenshotEnvironment.ambient = {0.32f, 0.34f, 0.38f};
                     screenshotEnvironment.sunDirection = {-0.55f, 0.12f, -0.82f};
                     screenshotEnvironment.sunColor = {1.35f, 1.25f, 1.05f};
+                    if (cli.shipView != 0) {
+                        screenshotEnvironment.ambient = {0.20f, 0.20f, 0.22f};
+                        screenshotEnvironment.sunColor = {0.55f, 0.50f, 0.42f};
+                    }
                     screenshotEnvironment.planetDir = {0.62f, 0.32f, -0.72f};
                     screenshotEnvironment.planetRadius = 0.085f;
                     screenshotEnvironment.fogStart = 5000.0f;
                     screenshotEnvironment.fogEnd = 20000.0f;
                 }
+                // Static exterior hero shot: hide the firing-range targets for a clean ship view
+                // (they stay live for interactive --ship-test and --ship-fire).
+                if (world.spaceshipActive && cli.shipTest && !cli.shipFire && cli.shipView == 0) {
+                    for (const openck::ShipTarget &t : world.shipRuntime.targets) {
+                        if (t.instanceIndex >= 0 &&
+                            static_cast<size_t>(t.instanceIndex) < world.cell.instances.size())
+                            world.cell.instances[static_cast<size_t>(t.instanceIndex)].disabled = true;
+                    }
+                }
                 openck::ApplyViewDistanceFog(screenshotEnvironment.fogStart, screenshotEnvironment.fogEnd,
                                              fogEndScale, viewDistanceMeters, screenshotEnvironment.fogStart,
                                              screenshotEnvironment.fogEnd);
-                renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &screenshotEnvironment);
+                std::vector<openck::RenderVfxParticle> shipVfx;
+                if (world.spaceshipActive && cli.shipFire)
+                    CollectShipVfxParticles(world.shipRuntime, shipVfx);
+                renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &screenshotEnvironment, 0.0f,
+                                     shipVfx);
                 glFinish();
                 const Uint64 benchFreq = SDL_GetPerformanceFrequency();
                 const Uint64 benchStart = SDL_GetPerformanceCounter();
@@ -1581,8 +1801,26 @@ namespace {
                 const Uint64 benchEnd = SDL_GetPerformanceCounter();
                 const double avgFrameMs = double(benchEnd - benchStart) * 1000.0 /
                                           double(benchFreq ? benchFreq : 1) / double(kBenchFrames);
-                renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &screenshotEnvironment);
+                renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &screenshotEnvironment, 0.0f,
+                                     shipVfx);
                 glFinish();
+                if (world.spaceshipActive && cli.shipFire) {
+                    if (!imguiInit) {
+                        IMGUI_CHECKVERSION();
+                        ImGui::CreateContext();
+                        ImGui::StyleColorsDark();
+                        ImGui_ImplSDL2_InitForOpenGL(window, glContext);
+                        ImGui_ImplOpenGL3_Init("#version 330 core");
+                        imguiInit = true;
+                    }
+                    ImGui_ImplOpenGL3_NewFrame();
+                    ImGui_ImplSDL2_NewFrame();
+                    ImGui::NewFrame();
+                    DrawShipHud(world);
+                    ImGui::Render();
+                    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+                    glFinish();
+                }
                 std::vector<unsigned char> pixels(size_t(dw) * size_t(dh) * 4u);
                 glPixelStorei(GL_PACK_ALIGNMENT, 1);
                 glReadBuffer(GL_BACK);
@@ -1680,6 +1918,11 @@ namespace {
             int screenshotSerial = 0;
             bool windowFocused = true;
             double accumulator = 0.0;
+            int shipFireMask = 0;
+            float shipYawLast = 0.0f;
+            float shipPitchLast = 0.0f;
+            openck::Vec3 chaseEye{};
+            bool chaseInit = false;
             openck::Vec3 lastFootPos{};
             float footstepDistance = 0.0f;
             bool footstepLeft = false;
@@ -1935,7 +2178,54 @@ namespace {
                             showMap = !showMap;
                             triggerSfx("Sound/OpenCK/UI/Click");
                         } else if (uiState == UiState::Playing) {
-                            if (sym == SDLK_SPACE) {
+                            bool shipKeyHandled = false;
+                            openck::GameWorld &shipWorld = session.World();
+                            if (shipWorld.spaceshipActive) {
+                                openck::ShipRuntime &rt = shipWorld.shipRuntime;
+                                auto seatDistanceSq = [&]() {
+                                    openck::Vec3 lp;
+                                    openck::Quat lr;
+                                    const openck::CharacterState cs =
+                                        shipWorld.physics.GetCharacterState(shipWorld.player);
+                                    if (!shipWorld.physics.WorldToLocal(rt.body, cs.position, openck::Quat{}, lp, lr))
+                                        return 1e9f;
+                                    const float dx = lp.x - rt.seatLocal.x, dy = lp.y - rt.seatLocal.y,
+                                                dz = lp.z - rt.seatLocal.z;
+                                    return dx * dx + dy * dy + dz * dz;
+                                };
+                                auto setSeated = [&](bool seated) {
+                                    rt.piloting = seated;
+                                    openck::Vec3 wp;
+                                    openck::Quat wr;
+                                    const openck::Vec3 anchor = seated ? rt.seatLocal : rt.standLocal;
+                                    if (shipWorld.physics.LocalToWorld(rt.body, anchor, openck::Quat{}, wp, wr))
+                                        shipWorld.physics.SetCharacterPosition(shipWorld.player, wp);
+                                    openck::MaintainShipCharacterAnchor(shipWorld.physics, shipWorld.player, rt.body,
+                                                                        seated, rt.seatLocal);
+                                    chaseInit = false;
+                                    shipYawLast = yaw;
+                                    shipPitchLast = pitch;
+                                };
+                                if (sym == SDLK_v && rt.piloting) {
+                                    rt.thirdPerson = !rt.thirdPerson;
+                                    shipKeyHandled = true;
+                                } else if (sym == SDLK_x && rt.piloting) {
+                                    rt.dampeners = !rt.dampeners;
+                                    shipKeyHandled = true;
+                                } else if (sym == SDLK_g && rt.piloting) {
+                                    shipFireMask |= 4;
+                                    shipKeyHandled = true;
+                                } else if (sym == SDLK_c) {
+                                    setSeated(!rt.piloting);
+                                    shipKeyHandled = true;
+                                } else if (sym == SDLK_e && !rt.piloting && seatDistanceSq() < 9.0f) {
+                                    setSeated(true);
+                                    shipKeyHandled = true;
+                                }
+                            }
+                            if (shipKeyHandled) {
+                                triggerSfx("Sound/OpenCK/UI/Click");
+                            } else if (sym == SDLK_SPACE) {
                                 if (session.PlayerMovementEnabled())
                                     jumpQueued = true;
                             } else if (sym == SDLK_r) {
@@ -1993,6 +2283,13 @@ namespace {
                                 }
                             }
                         }
+                    } else if (event.type == SDL_MOUSEBUTTONDOWN && uiState == UiState::Playing &&
+                               session.World().spaceshipActive && session.World().shipRuntime.piloting &&
+                               !uiBlocksCapture() && !(imguiInit && ImGui::GetIO().WantCaptureMouse)) {
+                        if (event.button.button == SDL_BUTTON_LEFT)
+                            shipFireMask |= 1;
+                        else if (event.button.button == SDL_BUTTON_RIGHT)
+                            shipFireMask |= 2;
                     } else if (event.type == SDL_MOUSEMOTION && uiState == UiState::Playing && relativeMouse &&
                                !uiBlocksCapture() && !(imguiInit && ImGui::GetIO().WantCaptureMouse) &&
                                session.PlayerLookingEnabled()) {
@@ -2085,8 +2382,9 @@ namespace {
                     const Uint8 *keys = SDL_GetKeyboardState(nullptr);
                     const bool alive = !session.Stats().dead;
                     const bool talking = session.Dialogue().active;
+                    const bool shipPiloting = world.spaceshipActive && world.shipRuntime.piloting;
                     const bool canMove = alive && !talking && !session.IsParalyzed() && session.PlayerMovementEnabled() &&
-                                         !(imguiInit && ImGui::GetIO().WantCaptureKeyboard);
+                                         !shipPiloting && !(imguiInit && ImGui::GetIO().WantCaptureKeyboard);
                     const float fwdInput =
                         canMove ? ((keys[SDL_SCANCODE_W] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_S] ? 1.0f : 0.0f))
                                 : 0.0f;
@@ -2161,7 +2459,50 @@ namespace {
                         jumpQueued = false;
                         input.jumpMultiplier = session.JumpMultiplier();
                         world.physics.SetCharacterInput(world.player, input);
-                        world.physics.StepFixed();
+                        if (world.spaceshipActive) {
+                            openck::ShipRuntime &rt = world.shipRuntime;
+                            openck::ShipFlightInput shipIn;
+                            shipIn.dampeners = rt.dampeners;
+                            int fire = 0;
+                            if (rt.piloting) {
+                                const bool uiBlocks = imguiInit && ImGui::GetIO().WantCaptureKeyboard;
+                                shipIn.forward = uiBlocks ? 0.0f
+                                                          : ((keys[SDL_SCANCODE_W] ? 1.0f : 0.0f) -
+                                                             (keys[SDL_SCANCODE_S] ? 1.0f : 0.0f));
+                                shipIn.strafe = uiBlocks ? 0.0f
+                                                         : ((keys[SDL_SCANCODE_D] ? 1.0f : 0.0f) -
+                                                            (keys[SDL_SCANCODE_A] ? 1.0f : 0.0f));
+                                shipIn.vertical = uiBlocks ? 0.0f
+                                                           : ((keys[SDL_SCANCODE_SPACE] ? 1.0f : 0.0f) -
+                                                              (keys[SDL_SCANCODE_LCTRL] ? 1.0f : 0.0f));
+                                shipIn.roll = uiBlocks ? 0.0f
+                                                       : ((keys[SDL_SCANCODE_Q] ? 1.0f : 0.0f) -
+                                                          (keys[SDL_SCANCODE_E] ? 1.0f : 0.0f));
+                                shipIn.boost = !uiBlocks && keys[SDL_SCANCODE_LSHIFT];
+                                const float invDt = 1.0f / float(openck::PhysicsWorld::FixedDeltaSeconds);
+                                auto wrapDelta = [](float a) { return std::atan2(std::sin(a), std::cos(a)); };
+                                shipIn.yaw =
+                                    std::clamp(wrapDelta(yaw - shipYawLast) * invDt * 0.12f, -1.0f, 1.0f);
+                                shipIn.pitch =
+                                    std::clamp((pitch - shipPitchLast) * invDt * 0.12f, -1.0f, 1.0f);
+                                fire = shipFireMask;
+                                shipYawLast = yaw;
+                                shipPitchLast = pitch;
+                                shipFireMask = 0;
+                            }
+                            const int hitsBefore = rt.hits;
+                            openck::TickShip(world, shipIn, fire, float(openck::PhysicsWorld::FixedDeltaSeconds));
+                            if (rt.hits > hitsBefore) {
+                                int aliveTargets = 0;
+                                for (const openck::ShipTarget &t : rt.targets)
+                                    aliveTargets += t.alive ? 1 : 0;
+                                std::printf("ship weapon hit: hits=%d damage=%.0f targets_alive=%d/%zu\n", rt.hits,
+                                            rt.damageDealt, aliveTargets, rt.targets.size());
+                                std::fflush(stdout);
+                            }
+                        } else {
+                            world.physics.StepFixed();
+                        }
                         session.Update(float(openck::PhysicsWorld::FixedDeltaSeconds));
                         if (uploadedRevision != session.WorldRevision()) {
                             // Teleport/script cell load replaced the GameWorld; `world` is dangling.
@@ -2227,6 +2568,43 @@ namespace {
                               st.position.z};
                 camera.yaw = yaw;
                 camera.pitch = std::max(-1.5f, std::min(1.5f, pitch + session.RecoilOffset()));
+                if (world.spaceshipActive && world.shipRuntime.piloting) {
+                    const openck::ShipRuntime &rt = world.shipRuntime;
+                    openck::Quat wr;
+                    if (rt.interiorView && !rt.thirdPerson) {
+                        openck::Vec3 eye{}, forwardPt{};
+                        world.physics.LocalToWorld(rt.body, rt.eyeLocal, openck::Quat{}, eye, wr);
+                        world.physics.LocalToWorld(
+                            rt.body, {rt.eyeLocal.x, rt.eyeLocal.y, rt.eyeLocal.z - 10.0f}, openck::Quat{},
+                            forwardPt, wr);
+                        const openck::Vec3 d{forwardPt.x - eye.x, forwardPt.y - eye.y, forwardPt.z - eye.z};
+                        camera.eye = eye;
+                        camera.yaw = std::atan2(d.x, -d.z);
+                        camera.pitch = std::atan2(d.y, std::sqrt(d.x * d.x + d.z * d.z));
+                    } else {
+                        const openck::Vec3 chaseLocal = rt.interiorView ? openck::Vec3{4.5f, 3.0f, 9.5f}
+                                                                        : openck::Vec3{9.0f, 5.5f, 26.0f};
+                        const openck::Vec3 targetLocal = rt.interiorView ? openck::Vec3{0.0f, 0.0f, -8.0f}
+                                                                         : openck::Vec3{0.0f, 0.0f, -14.0f};
+                        openck::Vec3 targetEye{}, lookAt{};
+                        world.physics.LocalToWorld(rt.body, chaseLocal, openck::Quat{}, targetEye, wr);
+                        world.physics.LocalToWorld(rt.body, targetLocal, openck::Quat{}, lookAt, wr);
+                        if (!chaseInit) {
+                            chaseEye = targetEye;
+                            chaseInit = true;
+                        }
+                        const float blend = std::min(1.0f, float(dt) * 7.0f);
+                        chaseEye = {chaseEye.x + (targetEye.x - chaseEye.x) * blend,
+                                    chaseEye.y + (targetEye.y - chaseEye.y) * blend,
+                                    chaseEye.z + (targetEye.z - chaseEye.z) * blend};
+                        const openck::Vec3 d{lookAt.x - chaseEye.x, lookAt.y - chaseEye.y, lookAt.z - chaseEye.z};
+                        camera.eye = chaseEye;
+                        camera.yaw = std::atan2(d.x, -d.z);
+                        camera.pitch = std::atan2(d.y, std::sqrt(d.x * d.x + d.z * d.z));
+                    }
+                } else {
+                    chaseInit = false;
+                }
                 camera.aspect = dh > 0 ? float(dw) / float(dh) : 1.0f;
                 viewYaw = camera.yaw;
                 viewPitch = camera.pitch;
@@ -2279,6 +2657,16 @@ namespace {
                                                  {0.0f, 1.0f, 0.0f});
                 }
                 openck::RenderEnvironment environment = session.CurrentEnvironment();
+                if (world.spaceshipActive) {
+                    environment.spaceMode = true;
+                    environment.ambient = {0.32f, 0.34f, 0.38f};
+                    environment.sunDirection = {-0.55f, 0.12f, -0.82f};
+                    environment.sunColor = {1.35f, 1.25f, 1.05f};
+                    environment.planetDir = {0.62f, 0.32f, -0.72f};
+                    environment.planetRadius = 0.085f;
+                    environment.fogStart = 5000.0f;
+                    environment.fogEnd = 20000.0f;
+                }
                 openck::ApplyViewDistanceFog(environment.fogStart, environment.fogEnd, fogEndScale, viewDistanceMeters,
                                              environment.fogStart, environment.fogEnd);
                 const bool talkingNow = session.Dialogue().active;
@@ -2367,6 +2755,8 @@ namespace {
                         }
                     }
                 }
+                if (world.spaceshipActive)
+                    CollectShipVfxParticles(world.shipRuntime, vfxParticles);
                 renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &environment, float(elapsedTime),
                                      vfxParticles);
 
@@ -2412,6 +2802,8 @@ namespace {
                     const ImVec4 accentCol = (genre != openck::GenreMode::Rpg)
                                                  ? ImVec4(0.24f, 0.86f, 1.00f, 1.00f)
                                                  : ImVec4(0.92f, 0.76f, 0.36f, 1.00f);
+                    if (uiState == UiState::Playing && world.spaceshipActive && world.shipRuntime.piloting)
+                        DrawShipHud(world);
 
                     // Top-center compass & location strip
                     ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, 14.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
@@ -3857,6 +4249,8 @@ namespace {
                      "  --game <path/to/game.json|plugin.esm>  run the cell in an OpenGL window\n"
                      "  --headless-load <game.json|plugin.esm> load ESM + NIFs + Jolt collision and verify\n"
                      "  --ship-test [--ship-formid <hex>]  assemble a Starfield GBFM ship and print modules/stats\n"
+            "  --ship-interior                   render/enter the ship's hab + cockpit interior cells\n"
+            "  --ship-fire --screenshot <ppm>    scripted in-flight firing shot at target asteroids + HUD\n"
                      "  --cell <editorId>                override start cell\n"
                      "  --play-in-editor                 skip title and enter gameplay immediately\n"
                      "  --spawn <x,y,z>                  PIE spawn position in engine metres\n"
@@ -3920,6 +4314,10 @@ int main(int argc, char **argv) {
         } else if (arg == "--ship-interior") {
             cli.shipTest = true;
             cli.shipView = 1;
+        } else if (arg == "--ship-fire") {
+            cli.shipTest = true;
+            cli.shipFire = true;
+            cli.shipView = 0;
         } else if (arg == "--ship-formid" && i + 1 < argc) {
             cli.shipFormId = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
             cli.shipTest = true;

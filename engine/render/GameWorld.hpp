@@ -285,6 +285,8 @@ struct GameWorld {
     std::unique_ptr<AsyncCellStreamer> asyncStreamer; // background exterior cell preparation
     AssembledSpaceship spaceship;  // Phase 2 assembled Starfield ship (when spaceshipActive)
     bool spaceshipActive = false;
+    ShipRuntime shipRuntime;       // Phase 2b kinematic flight/weapons/targets runtime
+    std::vector<std::string> shipFilteredHelpers; // REFR/base/model lines skipped by IsSpaceshipHelperRef
 };
 
 // Options for LoadGameWorld: overlay masters, data directory override and PIE spawn.

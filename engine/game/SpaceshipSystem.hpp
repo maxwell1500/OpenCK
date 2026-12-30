@@ -11,6 +11,8 @@
 
 namespace openck {
 
+struct GameWorld;
+
 struct SpaceshipBlueprintEntry {
     uint32_t formId = 0;
     uint32_t u1 = 0;
@@ -86,5 +88,138 @@ inline Vec3 GameToEnginePoint(float x, float y, float z) { return Vec3{x, z, -y}
 // linked storage cells, aggregated stats and SHWB weapon groups.
 bool AssembleSpaceship(const EsmPlugin &esm, uint32_t templateFormId, AssembledSpaceship &out,
                        std::string &error);
+
+// True for helper REFRs inside ship storage cells that must not be spawned: initially
+// disabled FX (landing plumes), EditorMarker/Markers\ gizmos (arrows), marker/trigger boxes.
+bool IsSpaceshipHelperRef(const EsmPlugin &esm, const EsmRef &ref);
+
+// 6-DOF ship flight model driven by aggregated PRPS stats.
+struct ShipFlightInput {
+    float forward = 0.0f;  // W/S
+    float strafe = 0.0f;   // A/D
+    float vertical = 0.0f; // Space/Ctrl
+    float pitch = 0.0f;    // mouse Y
+    float yaw = 0.0f;      // mouse X
+    float roll = 0.0f;     // Q/E
+    bool boost = false;
+    bool dampeners = true;
+};
+
+struct ShipFlightState {
+    Vec3 position{};
+    Vec3 velocity{};
+    Quat rotation{}; // engine orientation
+    Vec3 angularVelocity{}; // rad/s (pitch x, yaw y, roll z)
+    float boostFuel = 1.0f; // 0..1
+};
+
+// Advances ship linear/angular velocity using mass & thrust stats, dampeners, boost fuel
+// and maxSpeed clamping. Deterministic fixed-step friendly.
+void StepShipFlight(ShipFlightState &state, const ShipFlightInput &input, const SpaceshipStats &stats, float dt);
+
+// SHWB weapon group cooldowns/ammo and firing helpers.
+struct ShipWeaponState {
+    float cooldown[3] = {0.0f, 0.0f, 0.0f};
+    int ammo[3] = {999999, 300, 12}; // laser effectively infinite, ballistic, missile
+};
+
+void TickShipWeapons(ShipWeaponState &state, float dt);
+// Fires group 0..2 if ready; outputs engine-space mount position/direction and weapon type.
+bool FireShipWeapon(ShipWeaponState &state, int group, const AssembledSpaceship &ship, Vec3 &muzzle,
+                    Vec3 &direction);
+// Returns index of first target sphere hit along a ray (or -1); tHit is distance.
+int TestShipProjectileHit(Vec3 origin, Vec3 direction, float range, const std::vector<Vec3> &targets,
+                          const std::vector<float> &radii, float &tHit);
+
+// Transforms a ship-local mount/direction into world space for a ship pose.
+void TransformShipMount(Vec3 mountLocal, Vec3 dirLocal, Vec3 shipPosition, Quat shipRotation, Vec3 &outMuzzle,
+                        Vec3 &outDirection);
+// Weapon group damage/range/speed/colour tuning (laser, ballistic, missile).
+float ShipWeaponDamage(int group);
+float ShipWeaponRange(int group);
+float ShipWeaponSpeed(int group);
+
+// Destructible target sphere (asteroid) used by the --ship-test firing range.
+struct ShipTarget {
+    int instanceIndex = -1; // into GameWorld::cell.instances, -1 if not rendered
+    Vec3 position{};
+    float radius = 2.0f;
+    float health = 100.0f;
+    float maxHealth = 100.0f;
+    bool alive = true;
+};
+
+// Applies damage to a struck target; returns true when the target died this hit.
+bool ApplyShipTargetDamage(std::vector<ShipTarget> &targets, int hitIndex, float damage, float &damageDealt);
+
+struct ShipBolt {
+    Vec3 position{};
+    Vec3 direction{0.0f, 0.0f, -1.0f};
+    float speed = 200.0f;
+    float life = 0.5f;
+    float maxLife = 0.5f;
+    float size = 0.3f;
+    float r = 0.3f, g = 0.8f, b = 1.0f;
+    int group = 0;
+    bool hasImpact = false;
+    Vec3 impactPosition{};
+};
+
+struct ShipImpact {
+    Vec3 position{};
+    float r = 1.0f, g = 0.8f, b = 0.4f;
+    float life = 0.0f;
+    float maxLife = 0.25f;
+    float size = 1.0f;
+};
+
+// Runtime state for the Phase 2b ship vertical slice: kinematic parent frame, 6-DOF
+// flight, weapon bolts, destructible targets and camera/seat anchors.
+struct ShipRuntime {
+    bool active = false;
+    bool interiorView = false;
+    bool piloting = false;
+    bool thirdPerson = true;
+    bool dampeners = true;
+    BodyId body;          // kinematic parent body (ship origin frame)
+    ShipFlightState flight;
+    ShipWeaponState weapons;
+    float hull = 0.0f;
+    float shield = 0.0f;
+    Vec3 seatLocal{}; // seated character feet anchor (ship space)
+    Vec3 eyeLocal{};  // cockpit first-person eye (ship space)
+    Vec3 standLocal{}; // free-walk standing spot beside the seat
+    Vec3 spawnLocal{}; // hab floor spawn (ship space)
+    std::vector<size_t> shipInstances; // indices into GameWorld::cell.instances
+    std::vector<Vec3> shipLocalPos;
+    std::vector<Quat> shipLocalRot;
+    std::vector<ShipTarget> targets;
+    std::vector<ShipBolt> bolts;
+    std::vector<ShipImpact> impacts;
+    float muzzleLife[3] = {0.0f, 0.0f, 0.0f};
+    Vec3 muzzlePos[3]{};
+    int hits = 0;
+    float damageDealt = 0.0f;
+    int targetModelIndex = -1;
+    Vec3 originShift{}; // accumulated floating-origin rebase offset
+};
+
+// Builds the ship kinematic parent body, attaches ship instances, derives the cockpit
+// seat/hab spawn anchors from the interior PKIN cells and spawns target asteroids.
+bool InitializeShipRuntime(GameWorld &world, bool interiorView);
+
+// Advances one fixed step for a ship-enabled world: flight integration, kinematic move,
+// weapon fire for bitmask groups (bit 0 laser, bit 1 ballistic, bit 2 missile), bolt/impact
+// updates, physics StepFixed and SyncShipRuntime.
+void TickShip(GameWorld &world, const ShipFlightInput &input, int fireMask, float dt);
+
+// Copies the kinematic parent pose back to the flight state and all ship visuals, rebases
+// the world beyond 5000 m, and keeps the character anchored in the ship's local frame.
+void SyncShipRuntime(GameWorld &world);
+
+// Seat toggle helper: re-anchors the character as seated (seatLocal) or keeps/updates its
+// free-walk local position after a physics step.
+void MaintainShipCharacterAnchor(PhysicsWorld &physics, CharacterId character, BodyId parent, bool seated,
+                                 Vec3 seatLocal);
 
 } // namespace openck

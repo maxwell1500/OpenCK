@@ -3122,7 +3122,8 @@ void EnginePositionToCellGrid(const EsmPlugin &esm, Vec3 enginePosition, int32_t
     gridY = static_cast<int32_t>(std::floor(gameY / units));
 }
 
-EsmCell BuildSpaceshipSyntheticCell(const EsmPlugin &esm, const AssembledSpaceship &ship, bool interior)
+EsmCell BuildSpaceshipSyntheticCell(const EsmPlugin &esm, const AssembledSpaceship &ship, bool interior,
+                                    std::vector<std::string> *filteredOut)
 {
     EsmCell cell;
     cell.formId = 0xFEEB0001u;
@@ -3142,6 +3143,18 @@ EsmCell BuildSpaceshipSyntheticCell(const EsmPlugin &esm, const AssembledSpacesh
         const Quat modRot = EngineQuatFromGameEuler(
             Vec3{m.placement.rotation[0], m.placement.rotation[1], m.placement.rotation[2]});
         for (const EsmRef &r : src->refs) {
+            if (IsSpaceshipHelperRef(esm, r)) {
+                if (filteredOut != nullptr) {
+                    const EsmObject *base = esm.FindObject(r.baseFormId);
+                    char line[512];
+                    std::snprintf(line, sizeof(line), "REFR=0x%08x cell=0x%08x base=0x%08x type=%s edid=%s model=%s%s",
+                                  r.formId, cid, r.baseFormId, base ? base->type.c_str() : "?",
+                                  base ? base->editorId.c_str() : "", base ? base->modelPath.c_str() : "",
+                                  r.initiallyDisabled ? " [initially-disabled]" : "");
+                    filteredOut->push_back(line);
+                }
+                continue;
+            }
             EsmRef nr = r;
             const Vec3 localE = GameToEnginePoint(r.position, 1.0f);
             const Vec3 shift = Rotate(modRot, localE);
@@ -3269,7 +3282,8 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         world.spaceship = ship;
         world.spaceshipActive = true;
         const bool interiorView = loadOptions != nullptr && loadOptions->spaceshipView != 0;
-        EsmCell shipCell = BuildSpaceshipSyntheticCell(world.esm, ship, interiorView);
+        world.shipFilteredHelpers.clear();
+        EsmCell shipCell = BuildSpaceshipSyntheticCell(world.esm, ship, interiorView, &world.shipFilteredHelpers);
         world.esm.cells.push_back(std::move(shipCell));
         shipCellOverride = world.esm.cells.back().editorId;
         world.gravity = 0.0f;
@@ -3554,6 +3568,11 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         // inside the first-person camera at spawnPosition (prevents head/floor clipping).
         std::fprintf(stderr, "openck_engine: player_avatar: spawned=1 skeleton=%s bones=%zu idle=%d walk=%d\n",
                      cm.skeletonKind.c_str(), boneCount, hasIdle, hasWalk);
+    }
+    if (world.spaceshipActive) {
+        const bool interiorView = loadOptions != nullptr && loadOptions->spaceshipView != 0;
+        if (!InitializeShipRuntime(world, interiorView))
+            return Fail(error, "spaceship runtime init failed: " + world.physics.GetLastError());
     }
     const auto tWorldEnd = std::chrono::steady_clock::now();
     const double spawnMs = std::chrono::duration<double, std::milli>(tWorldEnd - tSpawnStart).count();

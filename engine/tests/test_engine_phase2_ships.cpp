@@ -3,6 +3,8 @@
 #include "game/SpaceshipSystem.hpp"
 #include "io/EsmReader.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -174,6 +176,7 @@ Bytes BuildSyntheticEsm() {
 } // namespace
 
 int main() {
+    PhysicsWorld::InitializeJolt();
     const Bytes esm = BuildSyntheticEsm();
     EsmPlugin plugin;
     std::string err;
@@ -219,6 +222,214 @@ int main() {
     CHECK(!AssembleSpaceship(plugin, 0x9999, missing, err));
     CHECK(!err.empty());
 
+    // Helper-REFR filtering: marker gizmos and initially-disabled FX must be skipped.
+    {
+        EsmPlugin filterPlugin;
+        EsmObject marker;
+        marker.formId = 1;
+        marker.type = "STAT";
+        marker.editorId = "XMarker";
+        marker.modelPath = "markers\\markerx.nif";
+        filterPlugin.objects.push_back(marker);
+        EsmObject normal;
+        normal.formId = 2;
+        normal.type = "STAT";
+        normal.editorId = "ShipHull";
+        normal.modelPath = "ships/hull.nif";
+        filterPlugin.objects.push_back(normal);
+        EsmRef markerRef;
+        markerRef.baseFormId = 1;
+        CHECK(IsSpaceshipHelperRef(filterPlugin, markerRef));
+        EsmRef normalRef;
+        normalRef.baseFormId = 2;
+        CHECK(!IsSpaceshipHelperRef(filterPlugin, normalRef));
+        EsmRef disabledRef;
+        disabledRef.baseFormId = 2;
+        disabledRef.initiallyDisabled = true;
+        CHECK(IsSpaceshipHelperRef(filterPlugin, disabledRef));
+        // Frontier exterior PKIN helpers verified against retail Starfield.esm.
+        struct HelperModel {
+            uint32_t formId;
+            const char *type;
+            const char *editorId;
+            const char *modelPath;
+        };
+        const HelperModel helpers[] = {
+            {3, "STAT", "ShipExt_PushOutCollider", "Ships\\Modules\\ShipExt_PushOutCollider.nif"},
+            {4, "MSTT", "CameraLeveler", "Ships\\Discovery\\CameraLeveler.nif"},
+            {5, "MSTT", "SMOD_FX_EngineMainLG", "Ships\\Modules\\ModuleEffects\\SMOD_FX_EngineMainLG.nif"},
+            {6, "MSTT", "SMOD_LandEng_Nova_RE-J01_PORT_FORE",
+             "Ships\\rigged\\landengnova\\PortFore\\CharacterAssets\\smod_landeng_nova_re-j01_port_fore.nif"},
+        };
+        for (const HelperModel &h : helpers) {
+            EsmObject obj;
+            obj.formId = h.formId;
+            obj.type = h.type;
+            obj.editorId = h.editorId;
+            obj.modelPath = h.modelPath;
+            filterPlugin.objects.push_back(obj);
+            EsmRef ref;
+            ref.baseFormId = h.formId;
+            CHECK(IsSpaceshipHelperRef(filterPlugin, ref));
+        }
+    }
+
+    // 6-DOF flight model: acceleration from mass/thrust, speed clamp, dampeners, boost.
+    {
+        ship.stats.maxForwardSpeed = 150.0f;
+        ship.stats.boostSpeed = 2.0f;
+        const SpaceshipStats fs = ship.stats; // mass=16, thrust=7000
+        ShipFlightState st;
+        ShipFlightInput in;
+        in.forward = 1.0f;
+        in.dampeners = false;
+        const float dt = 1.0f / 60.0f;
+        for (int i = 0; i < 60; ++i) StepShipFlight(st, in, fs, dt);
+        const float accelExpected = fs.engineThrust / fs.mass;
+        const float expectedAfter1s = std::min(accelExpected, fs.maxForwardSpeed);
+        CHECK(st.velocity.z < -expectedAfter1s * 0.9f); // forward is -Z, clamped by maxSpeed
+        // Long boost run must clamp to maxSpeed * boost multiplier.
+        in.boost = true;
+        st.boostFuel = 1.0f;
+        for (int i = 0; i < 600; ++i) StepShipFlight(st, in, fs, dt);
+        const float speed = std::sqrt(st.velocity.x * st.velocity.x + st.velocity.y * st.velocity.y +
+                                      st.velocity.z * st.velocity.z);
+        CHECK(speed <= fs.maxForwardSpeed * (1.0f + 0.5f * fs.boostSpeed) * 1.01f + 0.01f);
+        // Dampeners bleed velocity toward zero.
+        ShipFlightInput stop;
+        stop.dampeners = true;
+        const float before = speed;
+        for (int i = 0; i < 120; ++i) StepShipFlight(st, stop, fs, dt);
+        const float after = std::sqrt(st.velocity.x * st.velocity.x + st.velocity.y * st.velocity.y +
+                                      st.velocity.z * st.velocity.z);
+        CHECK(after < before * 0.5f);
+        // Angular input changes orientation.
+        ShipFlightInput turn;
+        turn.yaw = 1.0f;
+        const Quat q0 = st.rotation;
+        for (int i = 0; i < 60; ++i) StepShipFlight(st, turn, fs, dt);
+        CHECK(std::fabs(st.rotation.y - q0.y) > 0.01f || std::fabs(st.rotation.w - q0.w) > 0.01f);
+    }
+
+    // SHWB weapon cooldown/ammo/mount and target hit detection.
+    {
+        ShipWeaponState ws;
+        Vec3 muzzle{}, dir{};
+        CHECK(FireShipWeapon(ws, 0, ship, muzzle, dir)); // laser
+        CHECK(std::fabs(muzzle.x) + std::fabs(muzzle.y) + std::fabs(muzzle.z) > 0.01f);
+        CHECK(!FireShipWeapon(ws, 0, ship, muzzle, dir)); // cooldown blocks immediate refire
+        TickShipWeapons(ws, 0.2f);
+        CHECK(FireShipWeapon(ws, 0, ship, muzzle, dir));
+        ws.ammo[2] = 1;
+        CHECK(FireShipWeapon(ws, 2, ship, muzzle, dir));
+        CHECK(ws.ammo[2] == 0);
+        CHECK(!FireShipWeapon(ws, 2, ship, muzzle, dir));
+        const std::vector<Vec3> targets = {{0.0f, 0.0f, -20.0f}, {10.0f, 0.0f, -5.0f}};
+        const std::vector<float> radii = {1.5f, 1.5f};
+        float tHit = 0.0f;
+        const int hit = TestShipProjectileHit({0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, 200.0f, targets, radii, tHit);
+        CHECK(hit == 0);
+        CHECK(tHit > 18.0f && tHit < 22.0f);
+        CHECK(TestShipProjectileHit({0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, 200.0f, targets, radii, tHit) == -1);
+
+        // Rotated ship pose transforms the mount/direction into world space.
+        Vec3 mw{}, dw{};
+        const Quat yaw90 = Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, 1.5707963f);
+        TransformShipMount({0.0f, 0.0f, -10.0f}, {0.0f, 0.0f, -1.0f}, {100.0f, 0.0f, 0.0f}, yaw90, mw, dw);
+        CHECK(std::fabs(mw.x - 90.0f) < 0.05f && std::fabs(mw.z) < 0.05f);
+        CHECK(dw.x < -0.99f);
+
+        // Target damage + death handling.
+        std::vector<ShipTarget> tg(2);
+        tg[0].position = {0.0f, 0.0f, -20.0f};
+        tg[0].radius = 2.0f;
+        tg[0].health = tg[0].maxHealth = 50.0f;
+        tg[1].position = {10.0f, 0.0f, -20.0f};
+        tg[1].radius = 2.0f;
+        tg[1].health = tg[1].maxHealth = 30.0f;
+        float dealt = 0.0f;
+        CHECK(!ApplyShipTargetDamage(tg, 0, 20.0f, dealt));
+        CHECK(std::fabs(tg[0].health - 30.0f) < 0.01f && std::fabs(dealt - 20.0f) < 0.01f);
+        CHECK(ApplyShipTargetDamage(tg, 0, 40.0f, dealt));
+        CHECK(!tg[0].alive && tg[0].health == 0.0f && std::fabs(dealt - 50.0f) < 0.01f);
+        CHECK(!ApplyShipTargetDamage(tg, 0, 10.0f, dealt)); // dead targets ignore further hits
+
+        // Full shot pipeline: mount pose -> ray/sphere hit -> damage using SHWB group stats.
+        ShipWeaponState ws2;
+        Vec3 mountLocal{}, dirLocal{};
+        CHECK(FireShipWeapon(ws2, 2, ship, mountLocal, dirLocal)); // missile group
+        Vec3 muzzleW{}, dirW{};
+        TransformShipMount(mountLocal, dirLocal, {0.0f, 5.0f, 0.0f}, Quat{}, muzzleW, dirW);
+        CHECK(std::fabs(muzzleW.y - 5.0f) < 0.01f);
+        std::vector<Vec3> tpos = {{muzzleW.x, muzzleW.y, muzzleW.z - 30.0f}};
+        std::vector<float> tradii = {3.0f};
+        float tMissile = 0.0f;
+        const int missileHit = TestShipProjectileHit(muzzleW, dirW, ShipWeaponRange(2), tpos, tradii, tMissile);
+        CHECK(missileHit == 0 && tMissile > 29.0f && tMissile < 31.0f);
+        float missileDealt = 0.0f;
+        CHECK(ApplyShipTargetDamage(tg, 1, ShipWeaponDamage(2), missileDealt));
+        CHECK(!tg[1].alive && std::fabs(tg[1].health) < 0.01f);
+    }
+
+    // Free-walk on a moving, yaw-rotating ship stays in the ship's local frame, and the
+    // seated anchor stays rigidly fixed to the seat.
+    {
+        PhysicsWorld pw;
+        pw.SetGravity(0.0f);
+        BodySettings frame;
+        frame.kinematic = true;
+        frame.position = {0.0f, 0.0f, 0.0f};
+        frame.rotation = Quat{};
+        const BodyId shipBody = pw.AddBox({0.06f, 0.06f, 0.06f}, frame);
+        CHECK(shipBody.IsValid());
+        BodySettings floorSettings;
+        floorSettings.position = {0.0f, -1.25f, 0.0f};
+        const BodyId floor = pw.AddBox({4.0f, 0.1f, 12.0f}, floorSettings);
+        CHECK(floor.IsValid());
+        CHECK(pw.AttachToParent(floor, shipBody, {0.0f, -1.25f, 0.0f}, Quat{}));
+        CharacterSettings cs;
+        cs.position = {0.0f, 0.0f, 0.0f};
+        const CharacterId ch = pw.AddCharacter(cs);
+        CHECK(ch.IsValid());
+        CHECK(pw.AttachCharacterToParent(ch, shipBody, {0.0f, 0.0f, 0.0f}, Quat{}));
+        CharacterInput idleChar;
+        pw.SetCharacterInput(ch, idleChar);
+        CHECK(pw.MoveKinematic(shipBody, {0.0f, 0.0f, -6.0f}, {0.0f, 0.4f, 0.0f}));
+        for (int i = 0; i < 30; ++i) {
+            pw.StepFixed();
+            MaintainShipCharacterAnchor(pw, ch, shipBody, false, {});
+        }
+        Vec3 lp{}, lp2{}, lp3{};
+        Quat lr{};
+        CHECK(pw.WorldToLocal(shipBody, pw.GetCharacterState(ch).position, Quat{}, lp, lr));
+        CHECK(std::fabs(lp.x) < 0.05f && std::fabs(lp.z) < 0.05f);
+        // Walk forward: local position advances while the ship keeps moving and rotating.
+        CharacterInput walk;
+        walk.velocity = {0.0f, 0.0f, -2.5f};
+        pw.SetCharacterInput(ch, walk);
+        for (int i = 0; i < 30; ++i) {
+            pw.StepFixed();
+            MaintainShipCharacterAnchor(pw, ch, shipBody, false, {});
+        }
+        CHECK(pw.WorldToLocal(shipBody, pw.GetCharacterState(ch).position, Quat{}, lp2, lr));
+        CHECK(lp2.z < lp.z - 0.5f);
+        // Stop walking: local position stays put on the rotating/moving ship.
+        pw.SetCharacterInput(ch, idleChar);
+        for (int i = 0; i < 30; ++i) {
+            pw.StepFixed();
+            MaintainShipCharacterAnchor(pw, ch, shipBody, false, {});
+        }
+        CHECK(pw.WorldToLocal(shipBody, pw.GetCharacterState(ch).position, Quat{}, lp3, lr));
+        CHECK(std::fabs(lp3.x - lp2.x) < 0.1f && std::fabs(lp3.z - lp2.z) < 0.1f);
+        // Seated: anchored rigidly to the seat local position.
+        for (int i = 0; i < 30; ++i) {
+            pw.StepFixed();
+            MaintainShipCharacterAnchor(pw, ch, shipBody, true, {0.5f, 0.0f, 1.0f});
+        }
+        CHECK(pw.WorldToLocal(shipBody, pw.GetCharacterState(ch).position, Quat{}, lp3, lr));
+        CHECK(std::fabs(lp3.x - 0.5f) < 0.05f && std::fabs(lp3.z - 1.0f) < 0.05f);
+    }
+
     // Optional retail Starfield.esm assertion.
     const std::filesystem::path retail = "F:/XboxGames/Starfield/Content/Data/Starfield.esm";
     if (std::filesystem::exists(retail)) {
@@ -252,6 +463,7 @@ int main() {
         }
     }
 
+    PhysicsWorld::ShutdownJolt();
     if (g_failures != 0) {
         std::printf("FAIL: %d of %d checks failed\n", g_failures, g_checks);
         return 1;

@@ -851,21 +851,38 @@ float cloudFbm(vec2 p) {
     }
     return sum;
 }
+// Anti-aliased circular sub-pixel stars: hashed points with smooth radial falloff.
+float starField(vec3 dir, float scale, float density, out vec3 tint) {
+    vec3 p = dir * scale;
+    vec3 cell = floor(p);
+    vec3 f = fract(p) - 0.5;
+    float h = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+    tint = vec3(0.85, 0.90, 1.0);
+    if (h < 1.0 - density) return 0.0;
+    vec3 offs = (vec3(fract(h * 13.1), fract(h * 71.7), fract(h * 37.3)) - 0.5) * 0.5;
+    vec3 d = f - offs;
+    float r = 0.030 + 0.065 * fract(h * 53.0);
+    float dist = length(d) / r;
+    float core = exp(-dist * dist * 4.0) + 0.28 * exp(-dist * dist * 0.9);
+    float temp = fract(h * 29.0);
+    tint = mix(vec3(0.72, 0.82, 1.0), vec3(1.0, 0.88, 0.72), temp);
+    return core * (0.45 + 1.4 * fract(h * 17.0));
+}
 void main() {
     vec3 dir = normalize(uCamForward + uCamRight * (vNdc.x * uAspect * uTanHalfFov) +
                          uCamUp * (vNdc.y * uTanHalfFov));
     if (uSpaceMode != 0) {
-        vec3 space = vec3(0.006, 0.009, 0.018);
-        // Starfield: deterministic hashed cells with varied brightness.
-        vec3 sc = floor(dir * 150.0);
-        float sh = fract(sin(dot(sc, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
-        float bright = step(0.9935, sh);
-        space += vec3(0.85, 0.90, 1.0) * bright * (0.7 + 1.6 * fract(sh * 97.0));
-        // Subtle nebula bands along two tilted planes.
+        vec3 space = vec3(0.003, 0.005, 0.011);
+        // Crisp anti-aliased circular stars in the colour-temperature range.
+        vec3 tint1, tint2, tint3;
+        space += starField(dir, 90.0, 0.022, tint1) * tint1;
+        space += starField(dir, 170.0, 0.017, tint2) * tint2 * 0.7;
+        space += starField(dir, 300.0, 0.020, tint3) * tint3 * 0.45;
+        // Subtle nebula bands along two tilted planes against deeper space black.
         float band1 = exp(-pow(dot(dir, normalize(vec3(0.25, 0.85, -0.45))) * 3.2, 2.0));
-        space += vec3(0.14, 0.08, 0.26) * band1 * 0.7;
+        space += vec3(0.14, 0.08, 0.26) * band1 * 0.34;
         float band2 = exp(-pow(dot(dir, normalize(vec3(-0.6, -0.3, 0.7))) * 2.6, 2.0));
-        space += vec3(0.06, 0.13, 0.22) * band2 * 0.55;
+        space += vec3(0.06, 0.13, 0.22) * band2 * 0.26;
         // Solar disc + halo.
         vec3 sunDirS = length(uSunDir) > 1e-5 ? normalize(uSunDir) : vec3(0.35, 0.5, 0.7);
         float sdot = max(dot(dir, sunDirS), 0.0);
