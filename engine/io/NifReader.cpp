@@ -253,9 +253,26 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
     h.version = c.U32();
     const uint8_t endian = (h.version >= kNifVersion20004) ? c.U8() : 1u;
     if (isNi1001) {
+        // Most 10.0.1.x NIFs omit userVersion/bsVersion/exportInfo, but a subset of
+        // 10.0.1.2 files (e.g. kvatch castle int entrance.nif) include bsVersion(u32) + 3 exportInfo strings.
+        const bool has10012Export =
+            (h.version == 0x0A000102u && c.Has(6u) &&
+             (uint32_t(c.data[c.pos + 4]) | (uint32_t(c.data[c.pos + 5]) << 8) |
+              (uint32_t(c.data[c.pos + 6]) << 16) | (uint32_t(c.data[c.pos + 7]) << 24)) <= 11u &&
+             c.Has(10u) && c.data[c.pos + 8] > 0u && c.data[c.pos + 8] < 64u &&
+             c.data[c.pos + 9] >= 32u && c.data[c.pos + 9] < 127u);
         h.userVersion = 10u;
         h.blockCount = c.U32();
-        h.bsVersion = 1u;
+        if (has10012Export) {
+            h.bsVersion = c.U32();
+            for (int i = 0; i < 3; ++i) {
+                const uint8_t len = c.U8();
+                if (!c.ok || len == 0 || !c.Skip(len))
+                    return Fail(error, "malformed 10.0.1.2 NIF export info");
+            }
+        } else {
+            h.bsVersion = 1u;
+        }
     } else {
         h.userVersion = c.U32();
         h.blockCount = c.U32();
@@ -2354,8 +2371,6 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "NiBinaryExtraData") {
-        if (h.version <= 0x0A000102u && !c.Skip(4u))
-            return Fail(error, "truncated 10.0.1.x NiBinaryExtraData prefix");
         std::string name;
         if (!ReadNifString(c, h, name, error))
             return false;
@@ -2385,8 +2400,6 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return ReadNifString(c, h, name, error);
     }
     if (type == "BSXFlags") {
-        if (h.version <= 0x0A000102u && !c.Skip(4u))
-            return Fail(error, "truncated 10.0.1.x BSXFlags prefix");
         std::string name;
         if (!ReadNifString(c, h, name, error))
             return false;
@@ -2466,8 +2479,9 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "bhkSimpleShapePhantom") {
-        // Oblivion 20.0.0.5: 36B bhkWorldObject header + 64B 4x4 hkTransform = 100B.
-        if (!c.Skip(100u))
+        // Oblivion 10.2.0.0 (arswingblade01.nif): 96B; 20.0.0.4/5 (killbox01.nif): 100B.
+        const size_t sz = (h.version <= kNifVersion10200) ? 96u : 100u;
+        if (!c.Skip(sz))
             return Fail(error, "truncated bhkSimpleShapePhantom");
         return true;
     }
@@ -2524,9 +2538,9 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "bhkBoxShape") {
-        // material(4) + radius(4) + unused(8) + dimensions(12) + minSize(4) = 32B (+4B unknown prefix in 10.0.1.x)
-        const size_t sz = (h.version <= 0x0A000102u) ? 36u : 32u;
-        if (!c.Skip(sz))
+        // material(4) + radius(4) + unused(8) + dimensions(12) + minSize(4) = 32B
+        // (the 4B zero prefix before the block in pre-10.2 is already stripped by the header loop).
+        if (!c.Skip(32u))
             return Fail(error, "truncated bhkBoxShape");
         return true;
     }
@@ -2609,7 +2623,7 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         const uint32_t nb = c.U32();
         if (!c.ok || nb > 100000u)
             return Fail(error, "invalid NiSkinData bone count");
-        if (h.version <= kNifVersion10200 && !c.Skip(4u))
+        if (h.version < kNifVersion10200 && !c.Skip(4u))
             return Fail(error, "truncated NiSkinData partition ref");
         const uint8_t hasWeights = c.U8();
         if (!c.ok)
@@ -2703,8 +2717,28 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         if (!ReadNifString(c, h, name, error))
             return false;
         const uint32_t nb = c.U32();
+        if (!c.ok || nb > 100000u || !c.Skip(4u)) // arrayGrowBy
+            return Fail(error, "truncated NiControllerSequence");
+        if (h.version < kNifVersion10200) {
+            // Pre-10.2 (10.1.0.x): inline strings in ControlledBlock (verified on a_b_c_d_seq.nif).
+            for (uint32_t b = 0; b < nb; ++b) {
+                if (!c.Skip(15u)) // interpolator(4) + controller(4) + blendInterp(4) + blendIndex(2) + priority(1)
+                    return Fail(error, "truncated pre-10.2 NiControllerSequence block");
+                std::string s1, s2, s3, s4, s5;
+                if (!ReadNifString(c, h, s1, error) || !ReadNifString(c, h, s2, error) ||
+                    !ReadNifString(c, h, s3, error) || !ReadNifString(c, h, s4, error) ||
+                    !ReadNifString(c, h, s5, error))
+                    return Fail(error, "truncated pre-10.2 NiControllerSequence strings");
+            }
+            if (!c.Skip(33u))
+                return Fail(error, "truncated pre-10.2 NiControllerSequence tail");
+            std::string accumRoot;
+            if (!ReadNifString(c, h, accumRoot, error))
+                return Fail(error, "truncated pre-10.2 NiControllerSequence accumRoot");
+            return true;
+        }
         const size_t seqTail = (h.version <= kNifVersion10200) ? 32u : 28u;
-        if (!c.ok || nb > 100000u || !c.Skip(4u) || !c.Skip(size_t(nb) * 33u) || !c.Skip(seqTail))
+        if (!c.Skip(size_t(nb) * 33u) || !c.Skip(seqTail))
             return Fail(error, "truncated NiControllerSequence");
         std::string accumRoot;
         if (!ReadNifString(c, h, accumRoot, error) || !c.Skip(4u))
@@ -2712,7 +2746,9 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "NiTransformInterpolator") {
-        if (!c.Skip(36u))
+        // Pre-10.2 (10.1.0.x, a_b_c_d_seq.nif): extra 3 validity bytes before dataRef -> 39B.
+        const size_t sz = (h.version < kNifVersion10200) ? 39u : 36u;
+        if (!c.Skip(sz))
             return Fail(error, "truncated NiTransformInterpolator");
         return true;
     }
@@ -2753,8 +2789,9 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "NiGeomMorpherController") {
-        // NiTimeController(26) + extraFlags(2) + dataRef(4) + alwaysUpdate(1) + numInterpolators(4) + refs[]
-        if (!c.Skip(33u))
+        // NiTimeController(26) + extraFlags(2) [+ 10.1.0.x unk(1)] + dataRef(4) + alwaysUpdate(1) + numInterpolators(4) + refs[]
+        const size_t hdrBytes = (h.version < kNifVersion10200) ? 34u : 33u;
+        if (!c.Skip(hdrBytes))
             return Fail(error, "truncated NiGeomMorpherController header");
         const uint32_t numInterp = c.U32();
         if (!c.ok || numInterp > 4096u || !c.Skip(size_t(numInterp) * 4u))
@@ -2857,7 +2894,7 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         const uint32_t numUvSets = dataFlags & 0x3Fu;
         if (numUvSets > 0u && !c.Skip(size_t(numUvSets) * size_t(nv) * 8u))
             return Fail(error, "truncated " + type + " UVs");
-        if (!c.Skip(6u)) // consistencyFlags(2) + additionalDataRef(4)
+        if (!c.Skip(h.version >= 0x14000004u ? 6u : 2u)) // consistencyFlags(2) [+ additionalDataRef(4) in 20.0.0.4+]
             return Fail(error, "truncated " + type + " tail");
         // NiParticlesData / NiRotatingParticlesData
         const uint8_t hasRadii = c.U8();
@@ -2870,28 +2907,35 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         const uint8_t hasRotations = c.U8();
         if (hasRotations != 0u && !c.Skip(size_t(nv) * 16u))
             return Fail(error, "truncated " + type + " rotations");
-        const uint8_t hasRotAngles = c.U8();
-        if (hasRotAngles != 0u && !c.Skip(size_t(nv) * 4u))
-            return Fail(error, "truncated " + type + " rotAngles");
-        const uint8_t hasRotAxes = c.U8();
-        if (hasRotAxes != 0u && !c.Skip(size_t(nv) * 12u))
-            return Fail(error, "truncated " + type + " rotAxes");
-        // NiPSysData (Oblivion 10.2.0.0 & 20.0.0.4, uv=10 or 11): unconditional particleDesc (nv * 28B = NiParticleInfo)
-        // followed by hasRotationSpeeds(1) [+ nv * 4B], numAddedParticles(2), addedParticlesBase(2).
-        if (h.version >= 0x0A020000u && h.version <= 0x14000004u) {
-            if (!c.Skip(size_t(nv) * 28u))
-                return Fail(error, "truncated " + type + " particle desc");
-            const uint8_t hasRotSpeeds = c.U8();
-            if (hasRotSpeeds != 0u && !c.Skip(size_t(nv) * 4u))
-                return Fail(error, "truncated " + type + " rotation speeds");
-            if (!c.Skip(4u)) // numAddedParticles(2) + addedParticlesBase(2)
-                return Fail(error, "truncated " + type + " added base");
+        if (h.version == kNifVersion10200) {
+            // Gamebryo 10.2.0.0 (verified byte-exact on argreatwelkydstoneitem01.nif):
+            // no additionalDataRef(4), no hasRotAngles/hasRotAxes/hasRotationSpeeds, 40B NiParticleInfo.
+            if (!c.Skip(size_t(nv) * 40u + 4u)) // particleDesc[nv*40] + numAddedParticles(2) + addedParticlesBase(2)
+                return Fail(error, "truncated " + type + " 10.2 particle desc");
         } else {
-            const uint8_t hasDesc = c.U8();
-            if (hasDesc != 0u && !c.Skip(size_t(nv) * 60u))
-                return Fail(error, "truncated " + type + " particle desc");
-            if (!c.Skip(4u)) // numAddedParticles(2) + addedParticlesBase(2)
-                return Fail(error, "truncated " + type + " added base");
+            const uint8_t hasRotAngles = c.U8();
+            if (hasRotAngles != 0u && !c.Skip(size_t(nv) * 4u))
+                return Fail(error, "truncated " + type + " rotAngles");
+            const uint8_t hasRotAxes = c.U8();
+            if (hasRotAxes != 0u && !c.Skip(size_t(nv) * 12u))
+                return Fail(error, "truncated " + type + " rotAxes");
+            // NiPSysData (Oblivion 20.0.0.4, uv=10 or 11): unconditional particleDesc (nv * 28B = NiParticleInfo)
+            // followed by hasRotationSpeeds(1) [+ nv * 4B], numAddedParticles(2), addedParticlesBase(2).
+            if (h.version >= 0x0A020000u && h.version <= 0x14000004u) {
+                if (!c.Skip(size_t(nv) * 28u))
+                    return Fail(error, "truncated " + type + " particle desc");
+                const uint8_t hasRotSpeeds = c.U8();
+                if (hasRotSpeeds != 0u && !c.Skip(size_t(nv) * 4u))
+                    return Fail(error, "truncated " + type + " rotation speeds");
+                if (!c.Skip(4u)) // numAddedParticles(2) + addedParticlesBase(2)
+                    return Fail(error, "truncated " + type + " added base");
+            } else {
+                const uint8_t hasDesc = c.U8();
+                if (hasDesc != 0u && !c.Skip(size_t(nv) * 60u))
+                    return Fail(error, "truncated " + type + " particle desc");
+                if (!c.Skip(4u)) // numAddedParticles(2) + addedParticlesBase(2)
+                    return Fail(error, "truncated " + type + " added base");
+            }
         }
         if (type == "NiMeshPSysData") {
             if (!c.Skip(5u)) // defaultPoolSize(4) + fillPoolsOnLoad(1)
@@ -2984,7 +3028,8 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         const size_t extra = (type == "NiPSysBoxEmitter") ? 12u
                            : (type == "NiPSysCylinderEmitter") ? 8u
                            : (type == "NiPSysSphereEmitter") ? 4u : 0u;
-        if (!skipPsysMod() || !c.Skip(60u + extra)) // NiPSysEmitter(56) + emitterObject(4) + volume
+        const size_t baseEmit = (h.version <= kNifVersion10200) ? 56u : 60u;
+        if (!skipPsysMod() || !c.Skip(baseEmit + extra)) // NiPSysEmitter + emitterObject + volume
             return Fail(error, "truncated " + type);
         return true;
     }
@@ -3135,16 +3180,22 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "bhkMalleableConstraint") {
-        // type(4B) + entityA(4B) + entityB(4B) + priority(4B) + innerHdr(16B) + desc + tau(4B) + damping(4B)
+        // type(4B) + entityA(4B) + entityB(4B) + priority(4B) + subType(4B) + innerHdr(12B) + desc + tau(4B) + damping(4B)
         const uint32_t ctype = c.U32();
-        if (!c.ok || !c.Skip(32u))
+        if (!c.Skip(12u)) // entityA, entityB, priority
             return Fail(error, "truncated bhkMalleableConstraint header");
-        if (ctype == 2u) {
+        const uint32_t subType = c.U32();
+        if (!c.ok || !c.Skip(16u))
+            return Fail(error, "truncated bhkMalleableConstraint inner header");
+        const uint32_t effType = (subType == 2u || subType == 7u) ? subType : ctype;
+        if (effType == 2u) {
+            // Verified on lich/skeleton.nif blk[22]: 4 + 32 + 124 + 8 = 168B.
             if (!c.Skip(124u + 8u))
                 return Fail(error, "truncated bhkMalleableConstraint limited hinge");
             return true;
         }
-        if (ctype == 7u) {
+        if (effType == 7u) {
+            // Verified on lich/skeleton.nif blk[79]: 4 + 32 + 120 + 8 = 164B.
             if (!c.Skip(120u + 8u))
                 return Fail(error, "truncated bhkMalleableConstraint ragdoll");
             return true;
@@ -3155,6 +3206,12 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         NodeHeader lightNode;
         if (!ReadObjectPrefix(c, h, lightNode, error))
             return false;
+        if (h.version <= 0x0A000102u) {
+            // NetImmerse 10.0.1.x (earshuman.nif): NiLight(40B) only (no switchState / affectedNodes).
+            if (!c.Skip(40u))
+                return Fail(error, "truncated " + type + " light fields");
+            return true;
+        }
         // NiDynamicEffect: switchState(u8) + numAffectedNodes(u32) + refs + NiLight(40B)
         (void)c.U8();
         const uint32_t numAffected = c.U32();
@@ -3218,6 +3275,10 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         } else if (type == "NiBlendBoolInterpolator") {
             if (!c.Skip(1u))
                 return Fail(error, "truncated NiBlendBoolInterpolator value");
+        } else if (type == "NiBlendTransformInterpolator" && h.version < kNifVersion10200) {
+            // Pre-10.2 stores inline NiQuatTransform value (32B) + 3B tail (verified on a_b_c_d_seq.nif).
+            if (!c.Skip(35u))
+                return Fail(error, "truncated NiBlendTransformInterpolator value");
         }
         return true;
     }
