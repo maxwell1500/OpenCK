@@ -2440,10 +2440,11 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
     }
     if (type == "bhkMoppBvTreeShape") {
         // Oblivion 20.0.0.5: shapeRef(4) + material(4) + unused(8) + scale(4) + moppDataSize(4) + origin(12) + moppScale(4) + bytes
+        // NetImmerse 10.0.1.x (ungrdltraphingedoor.nif): moppDataSize(4) already spans origin(12)+scale(4)+bytecode.
         if (!c.Skip(4u + 4u + 8u + 4u))
             return Fail(error, "truncated bhkMoppBvTreeShape header");
         const uint32_t moppDataSize = c.U32();
-        if (!c.Skip(12u + 4u))
+        if (h.version > 0x0A000102u && !c.Skip(12u + 4u))
             return Fail(error, "truncated bhkMoppBvTreeShape origin/scale");
         if (!c.ok || moppDataSize > 16u * 1024u * 1024u || !c.Skip(moppDataSize))
             return Fail(error, "truncated bhkMoppBvTreeShape mopp data");
