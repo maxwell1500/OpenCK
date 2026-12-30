@@ -80,40 +80,51 @@ bool AssembleSpaceship(const EsmPlugin &esm, uint32_t templateFormId, AssembledS
         info.modelPath = mod->modelPath;
         info.placement = e;
         info.enginePosition = GameToEnginePoint(e.position[0], e.position[1], e.position[2]);
-        // Resolve BGSFormLinkData_Component FLKW/FLFM pairs to linked PKIN storage cells.
-        const size_t pairs = std::min(mod->spaceship.flkw.size(), mod->spaceship.flfm.size());
-        for (size_t k = 0; k < pairs; ++k) {
-            const uint32_t kw = mod->spaceship.flkw[k];
-            const uint32_t form = mod->spaceship.flfm[k];
+        // Resolve BGSFormLinkData_Component FLKW/FLFM links in record order so an omitted
+        // tag cannot shift later links onto the wrong keyword; fall back to array zipping
+        // for programmatically built objects without a recorded sequence.
+        auto applyLink = [&](uint32_t kw, uint32_t form) {
             const EsmObject *pkin = esm.FindObject(form);
             if (pkin == nullptr || pkin->type != "PKIN" || !pkin->packIn.present)
-                continue;
-            if (kw == 0x0000662fu) {
-                info.exteriorPackIn = form;
+                return;
+            if (kw == 0x0000662fu)
                 info.exteriorCell = pkin->packIn.cellFormId;
-            } else if (kw == 0x000055e9u) {
-                info.interiorPackIn = form;
+            else if (kw == 0x000055e9u)
                 info.interiorCell = pkin->packIn.cellFormId;
+        };
+        if (!mod->spaceship.flSequence.empty()) {
+            bool havePendingKw = false;
+            uint32_t pendingKw = 0;
+            for (const auto &ev : mod->spaceship.flSequence) {
+                if (ev.first == 0u) {
+                    pendingKw = ev.second;
+                    havePendingKw = true;
+                } else if (havePendingKw) {
+                    applyLink(pendingKw, ev.second);
+                    havePendingKw = false;
+                }
             }
+        } else {
+            const size_t pairs = std::min(mod->spaceship.flkw.size(), mod->spaceship.flfm.size());
+            for (size_t k = 0; k < pairs; ++k)
+                applyLink(mod->spaceship.flkw[k], mod->spaceship.flfm[k]);
         }
-        // Aggregate PRPS (AVIF lookup by editorId).
+        // Aggregate PRPS (case-insensitive AVIF editorId lookup).
         for (const EsmShipPrps &p : mod->spaceship.prps) {
             const EsmObject *avif = esm.FindObject(p.avif);
-            const std::string name = avif != nullptr ? avif->editorId : std::string();
+            const std::string name = avif != nullptr ? LowerAscii(avif->editorId) : std::string();
             const float v = p.value;
-            if (name == "Health") info.health += v;
-            else if (name == "SpaceshipPartMass") info.mass += v;
-            else if (name == "SpaceshipEnginePartForce") info.engineThrust += v;
-            else if (name == "SpaceshipThrusterPartForce") info.engineThrust += v;
-            else if (name == "SpaceshipEnginePartMaxForwardSpeed") info.maxForwardSpeed = std::max(info.maxForwardSpeed, v);
-            else if (name == "SpaceshipBoostSpeed") info.boostSpeed = std::max(info.boostSpeed, v);
-            else if (name == "ShieldMaxHealth" || name == "ShieldHealth") info.shield += v;
-            else if (name == "SpaceshipMaxAvailablePower") info.reactorPower += v;
-            else if (name == "SpaceshipGravJumpThrust") info.gravJumpThrust += v;
-            else if (name == "SpaceshipGravJumpFuel") info.fuel += v;
-            else if (name == "CarryWeight") info.cargo += v;
-            else if (name == "SpaceshipCrew" || name == "SpaceshipCrewSlots") info.crew += v;
-            else if (name == "SpaceshipWeaponPower") info.weaponPower += v;
+            if (name == "health") info.health += v;
+            else if (name == "spaceshippartmass") info.mass += v;
+            else if (name == "spaceshipenginepartforce") info.engineThrust += v;
+            else if (name == "spaceshipthrusterpartforce") info.engineThrust += v;
+            else if (name == "spaceshipenginepartmaxforwardspeed") info.maxForwardSpeed = std::max(info.maxForwardSpeed, v);
+            else if (name == "spaceshipboostspeed") info.boostSpeed = std::max(info.boostSpeed, v);
+            else if (name == "shieldmaxhealth" || name == "shieldhealth") info.shield += v;
+            else if (name == "spaceshipmaxavailablepower") info.reactorPower += v;
+            else if (name == "spaceshipgravjumpfuel") info.fuel += v;
+            else if (name == "carryweight") info.cargo += v;
+            else if (name == "spaceshipcrew" || name == "spaceshipcrewslots") info.crew += v;
         }
         out.modules.push_back(info);
     }
@@ -128,7 +139,6 @@ bool AssembleSpaceship(const EsmPlugin &esm, uint32_t templateFormId, AssembledS
         out.stats.shieldCapacity += m.shield;
         out.stats.engineThrust += m.engineThrust;
         out.stats.reactorPower += m.reactorPower;
-        out.stats.gravJumpThrust += m.gravJumpThrust;
         out.stats.fuel += m.fuel;
         out.stats.crewSlots += m.crew;
         out.stats.cargoCapacity += m.cargo;
@@ -139,11 +149,9 @@ bool AssembleSpaceship(const EsmPlugin &esm, uint32_t templateFormId, AssembledS
     for (int w = 0; w < 3; ++w) {
         const uint32_t slot = out.shwb[w];
         SpaceshipWeaponGroup &wg = out.weapons[w];
-        wg.slot = slot;
         wg.weaponType = w;
         if (slot < out.modules.size()) {
             wg.moduleFormId = out.modules[slot].formId;
-            wg.moduleEditorId = out.modules[slot].editorId;
             wg.mountPosition = out.modules[slot].enginePosition;
         }
     }
@@ -154,37 +162,34 @@ bool IsSpaceshipHelperRef(const EsmPlugin &esm, const EsmRef &ref) {
     if (ref.initiallyDisabled)
         return true;
     const EsmObject *base = esm.FindObject(ref.baseFormId);
-    if (base == nullptr) {
-        for (const EsmObject &o : esm.objects) {
-            if (o.formId == ref.baseFormId) {
-                base = &o;
-                break;
-            }
-        }
-    }
     if (base == nullptr)
         return false;
-    std::string mp = LowerAscii(base->modelPath);
-    std::string ed = LowerAscii(base->editorId);
-    // Verified in Frontier exterior PKIN cells: ShipExt_PushOutCollider (wireframe
-    // collision volume), CameraLeveler (arrow gizmo), ModuleEffects\* (engine/nav
-    // thruster plume meshes) are non-gameplay helper geometry.
+    const std::string mp = LowerAscii(base->modelPath);
+    const std::string ed = LowerAscii(base->editorId);
+    const bool fxHint = ed.find("_fx_") != std::string::npos || mp.find("fx") != std::string::npos ||
+                        mp.find("plume") != std::string::npos;
+    const bool markerHint = mp.find("marker") != std::string::npos || ed.find("marker") != std::string::npos ||
+                            ed.find("helper") != std::string::npos || mp.find("helper") != std::string::npos;
+    // Verified Frontier exterior PKIN helpers: ShipExt_PushOutCollider (wireframe volume),
+    // CameraLeveler (arrow gizmo), ModuleEffects\* plumes, ships\rigged\landengnova\*
+    // landing-thruster plumes. Generic landeng/snap names only count alongside FX/marker/
+    // helper hints so real landing engines and gears are never dropped.
     const bool helperModel = mp.find("marker") != std::string::npos ||
                              mp.find("editor") != std::string::npos ||
                              mp.find("helper") != std::string::npos ||
                              mp.find("gizmo") != std::string::npos ||
                              mp.find("debug") != std::string::npos ||
-                             mp.find("collider") != std::string::npos ||
+                             mp.find("pushoutcollider") != std::string::npos ||
                              mp.find("cameraleveler") != std::string::npos ||
                              mp.find("moduleeffects") != std::string::npos ||
                              mp.find("landengnova") != std::string::npos;
     const bool helperName = ed.find("marker") != std::string::npos ||
                             ed.find("editor") != std::string::npos ||
-                            ed.find("snap") != std::string::npos ||
                             ed.find("trigger") != std::string::npos ||
-                            ed.find("collider") != std::string::npos ||
+                            ed.find("pushoutcollider") != std::string::npos ||
                             ed.find("_fx_") != std::string::npos ||
-                            ed.find("landeng") != std::string::npos;
+                            (ed.find("snap") != std::string::npos && (fxHint || markerHint)) ||
+                            (ed.find("landeng") != std::string::npos && fxHint);
     return helperModel || helperName;
 }
 
@@ -212,6 +217,12 @@ Quat AxisAngle(Vec3 axis, float radians) {
     const float h = radians * 0.5f;
     const float s = std::sin(h) / len;
     return {axis.x * s, axis.y * s, axis.z * s, std::cos(h)};
+}
+Quat QuatNormalizeQ(Quat q) {
+    const float lenSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if (!std::isfinite(lenSq) || lenSq <= 1e-12f) return {};
+    const float inv = 1.0f / std::sqrt(lenSq);
+    return {q.x * inv, q.y * inv, q.z * inv, q.w * inv};
 }
 float VLen(Vec3 v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); }
 } // namespace
@@ -251,26 +262,31 @@ void StepShipFlight(ShipFlightState &state, const ShipFlightInput &input, const 
     state.angularVelocity.x += input.pitch * angAccel * dt;
     state.angularVelocity.y += input.yaw * angAccel * dt;
     state.angularVelocity.z += input.roll * angAccel * dt;
+    if (input.dampeners) {
+        const float angDecay = std::exp(-2.4f * dt);
+        state.angularVelocity.x *= angDecay;
+        state.angularVelocity.y *= angDecay;
+        state.angularVelocity.z *= angDecay;
+    }
     state.angularVelocity.x = std::clamp(state.angularVelocity.x, -1.4f, 1.4f);
     state.angularVelocity.y = std::clamp(state.angularVelocity.y, -1.4f, 1.4f);
     state.angularVelocity.z = std::clamp(state.angularVelocity.z, -2.4f, 2.4f);
-    const Quat dq = QuatMulQ(AxisAngle({0.0f, 1.0f, 0.0f}, state.angularVelocity.y * dt),
-                             QuatMulQ(AxisAngle({1.0f, 0.0f, 0.0f}, state.angularVelocity.x * dt),
-                                      AxisAngle({0.0f, 0.0f, 1.0f}, state.angularVelocity.z * dt)));
-    state.rotation = QuatMulQ(state.rotation, dq);
-    state.position.x += state.velocity.x * dt;
-    state.position.y += state.velocity.y * dt;
-    state.position.z += state.velocity.z * dt;
     // Boost fuel drain / regen.
     if (input.boost && state.boostFuel > 0.0f)
         state.boostFuel = std::max(0.0f, state.boostFuel - 0.35f * dt);
     else
         state.boostFuel = std::min(1.0f, state.boostFuel + 0.15f * dt);
-    // Floating-origin recentering: if the ship travels beyond 5000 m, rebase to origin and
-    // record the shift in the caller-visible position (position is local to the rebased frame).
-    if (VLen(state.position) > 5000.0f) {
-        state.position = Vec3{};
-    }
+}
+
+void IntegrateShipKinematics(ShipFlightState &state, float dt) {
+    if (dt <= 0.0f) return;
+    const Quat dq = QuatMulQ(AxisAngle({0.0f, 1.0f, 0.0f}, state.angularVelocity.y * dt),
+                             QuatMulQ(AxisAngle({1.0f, 0.0f, 0.0f}, state.angularVelocity.x * dt),
+                                      AxisAngle({0.0f, 0.0f, 1.0f}, state.angularVelocity.z * dt)));
+    state.rotation = QuatNormalizeQ(QuatMulQ(state.rotation, dq));
+    state.position.x += state.velocity.x * dt;
+    state.position.y += state.velocity.y * dt;
+    state.position.z += state.velocity.z * dt;
 }
 
 void TickShipWeapons(ShipWeaponState &state, float dt) {
@@ -341,6 +357,7 @@ float ShipWeaponSpeed(int group) {
     static const float kSpeed[3] = {150.0f, 120.0f, 60.0f};
     return kSpeed[std::clamp(group, 0, 2)];
 }
+bool ShipWeaponIsHitscan(int group) { return group != 2; }
 
 bool ApplyShipTargetDamage(std::vector<ShipTarget> &targets, int hitIndex, float damage, float &damageDealt) {
     if (hitIndex < 0 || hitIndex >= static_cast<int>(targets.size()))
@@ -363,14 +380,19 @@ void MaintainShipCharacterAnchor(PhysicsWorld &physics, CharacterId character, B
     if (!character.IsValid() || !parent.IsValid())
         return;
     if (seated) {
-        physics.AttachCharacterToParent(character, parent, seatLocal, Quat{});
+        // Seated/passenger: rigid full-3D pin to the seat anchor.
+        physics.AttachCharacterToParent(character, parent, seatLocal, Quat{}, true);
         return;
     }
+    // Free-walk: PhysicsWorld carries the character by the parent's yaw+translation delta
+    // and refreshes localPosition post-step; only attach when switching from seated/other.
+    if (physics.IsCharacterFreeWalkAttached(character, parent))
+        return;
     const CharacterState st = physics.GetCharacterState(character);
     Vec3 localPos;
     Quat localRot;
     if (physics.WorldToLocal(parent, st.position, Quat{}, localPos, localRot))
-        physics.AttachCharacterToParent(character, parent, localPos, Quat{});
+        physics.AttachCharacterToParent(character, parent, localPos, Quat{}, false);
 }
 
 namespace {
@@ -540,12 +562,13 @@ bool InitializeShipRuntime(GameWorld &world, bool interiorView) {
     rt.standLocal = {rt.seatLocal.x + 0.85f, rt.seatLocal.y, rt.seatLocal.z + 1.4f};
 
     // Kinematic parent frame for the whole ship. The 12 cm frame box gives the parent a
-    // valid Jolt shape (default convex radius is 5 cm) at the rotation pivot, offset from
-    // the hab walkway centerline so interior walking is not blocked.
+    // valid Jolt shape (default convex radius is 5 cm) at the rotation pivot; the sensor
+    // layer keeps it out of all collisions and queries so interior walking is unobstructed.
     BodySettings frame;
     frame.kinematic = true;
     frame.position = {0.0f, 0.0f, 0.0f};
     frame.rotation = Quat{};
+    frame.objectLayer = PhysicsWorld::kSensorObjectLayer;
     rt.body = world.physics.AddBox({0.06f, 0.06f, 0.06f}, frame);
     if (!rt.body.IsValid())
         return false;
@@ -615,10 +638,9 @@ void SyncShipRuntime(GameWorld &world) {
     if (!rt.active || !rt.body.IsValid())
         return;
     Vec3 pos = world.physics.GetPosition(rt.body);
-    Quat rot = world.physics.GetRotation(rt.body);
+    Quat rot = QuatNormalizeQ(world.physics.GetRotation(rt.body));
     if (VLen(pos) > 5000.0f) {
         const Vec3 shift = pos;
-        rt.originShift = VecAdd(rt.originShift, shift);
         pos = {0.0f, 0.0f, 0.0f};
         world.physics.SetBodyPosition(rt.body, pos);
         for (ShipTarget &t : rt.targets) {
@@ -642,7 +664,7 @@ void SyncShipRuntime(GameWorld &world) {
             continue;
         GameInstance &inst = world.cell.instances[idx];
         inst.position = VecAdd(pos, RotateQ(rot, rt.shipLocalPos[k]));
-        inst.rotation = QuatMulQ(rot, rt.shipLocalRot[k]);
+        inst.rotation = QuatNormalizeQ(QuatMulQ(rot, rt.shipLocalRot[k]));
     }
     MaintainShipCharacterAnchor(world.physics, world.player, rt.body, rt.piloting, rt.seatLocal);
 }
@@ -659,7 +681,25 @@ void TickShip(GameWorld &world, const ShipFlightInput &input, int fireMask, floa
     TickShipWeapons(rt.weapons, dt);
 
     const Vec3 shipPos = world.physics.GetPosition(rt.body);
-    const Quat shipRot = world.physics.GetRotation(rt.body);
+    const Quat shipRot = QuatNormalizeQ(world.physics.GetRotation(rt.body));
+    auto spawnImpact = [&](Vec3 pos, float r, float g, float b, float size, float life) {
+        ShipImpact impact;
+        impact.position = pos;
+        impact.r = r;
+        impact.g = g;
+        impact.b = b;
+        impact.life = impact.maxLife = life;
+        impact.size = size;
+        rt.impacts.push_back(impact);
+    };
+    auto killTargetInstance = [&](int targetIndex) {
+        if (targetIndex < 0 || static_cast<size_t>(targetIndex) >= rt.targets.size())
+            return;
+        ShipTarget &target = rt.targets[static_cast<size_t>(targetIndex)];
+        if (target.instanceIndex >= 0 &&
+            static_cast<size_t>(target.instanceIndex) < world.cell.instances.size())
+            world.cell.instances[static_cast<size_t>(target.instanceIndex)].disabled = true;
+    };
     for (int g = 0; g < 3; ++g) {
         if ((fireMask & (1 << g)) == 0)
             continue;
@@ -683,6 +723,7 @@ void TickShip(GameWorld &world, const ShipFlightInput &input, int fireMask, floa
         float tHit = 0.0f;
         const int hitLocal = TestShipProjectileHit(muzzleWorld, dirWorld, ShipWeaponRange(g), targetPositions,
                                                    targetRadii, tHit);
+        const int targetIndex = hitLocal >= 0 ? targetMap[static_cast<size_t>(hitLocal)] : -1;
         ShipBolt bolt;
         bolt.position = muzzleWorld;
         bolt.direction = dirWorld;
@@ -695,40 +736,64 @@ void TickShip(GameWorld &world, const ShipFlightInput &input, int fireMask, floa
         } else {
             bolt.r = 1.0f; bolt.g = 0.42f; bolt.b = 0.14f; bolt.size = 0.58f;
         }
-        float travel = ShipWeaponRange(g);
-        if (hitLocal >= 0) {
-            const int targetIndex = targetMap[static_cast<size_t>(hitLocal)];
-            float dealt = 0.0f;
-            const bool killed = ApplyShipTargetDamage(rt.targets, targetIndex, ShipWeaponDamage(g), dealt);
-            ++rt.hits;
-            rt.damageDealt += dealt;
-            ShipImpact impact;
-            impact.position = VecAdd(muzzleWorld, VecScale(dirWorld, tHit));
-            impact.r = bolt.r; impact.g = bolt.g; impact.b = bolt.b;
-            impact.life = impact.maxLife = 0.32f;
-            impact.size = g == 2 ? 2.6f : 1.8f;
-            rt.impacts.push_back(impact);
-            bolt.hasImpact = true;
-            bolt.impactPosition = impact.position;
-            travel = tHit;
-            if (killed) {
-                ShipTarget &target = rt.targets[static_cast<size_t>(targetIndex)];
-                if (target.instanceIndex >= 0 &&
-                    static_cast<size_t>(target.instanceIndex) < world.cell.instances.size())
-                    world.cell.instances[static_cast<size_t>(target.instanceIndex)].disabled = true;
-                ShipImpact boom = impact;
-                boom.life = boom.maxLife = 0.5f;
-                boom.size = 4.5f;
-                rt.impacts.push_back(boom);
+        if (ShipWeaponIsHitscan(g)) {
+            // Instant beam: damage and visible beam appear on the same tick.
+            float length = ShipWeaponRange(g);
+            if (targetIndex >= 0) {
+                length = tHit;
+                const Vec3 impactPos = VecAdd(muzzleWorld, VecScale(dirWorld, tHit));
+                float dealt = 0.0f;
+                const bool killed = ApplyShipTargetDamage(rt.targets, targetIndex, ShipWeaponDamage(g), dealt);
+                if (dealt > 0.0f) {
+                    ++rt.hits;
+                    rt.damageDealt += dealt;
+                }
+                bolt.hasImpact = true;
+                bolt.impactPosition = impactPos;
+                spawnImpact(impactPos, bolt.r, bolt.g, bolt.b, 1.8f, 0.32f);
+                if (killed) {
+                    killTargetInstance(targetIndex);
+                    spawnImpact(impactPos, 1.0f, 0.75f, 0.35f, 4.5f, 0.5f);
+                }
             }
+            bolt.beam = true;
+            bolt.beamLength = length;
+            bolt.life = bolt.maxLife = g == 0 ? 0.12f : 0.10f;
+            rt.bolts.push_back(bolt);
+        } else {
+            // Missile: travels to the target and applies damage on arrival.
+            const float travel = targetIndex >= 0 ? tHit : ShipWeaponRange(g);
+            bolt.hasImpact = targetIndex >= 0;
+            bolt.impactPosition = VecAdd(muzzleWorld, VecScale(dirWorld, travel));
+            bolt.targetIndex = targetIndex;
+            bolt.damage = ShipWeaponDamage(g);
+            bolt.life = bolt.maxLife = std::max(0.02f, travel / std::max(1.0f, bolt.speed));
+            rt.bolts.push_back(bolt);
         }
-        bolt.life = bolt.maxLife = std::max(0.02f, travel / std::max(1.0f, bolt.speed));
-        rt.bolts.push_back(bolt);
     }
 
     for (ShipBolt &b : rt.bolts) {
+        if (b.beam) {
+            b.life -= dt;
+            continue;
+        }
         b.position = VecAdd(b.position, VecScale(b.direction, b.speed * dt));
         b.life -= dt;
+        if (b.life <= 0.0f && b.targetIndex >= 0 && static_cast<size_t>(b.targetIndex) < rt.targets.size() &&
+            rt.targets[static_cast<size_t>(b.targetIndex)].alive) {
+            float dealt = 0.0f;
+            const bool killed = ApplyShipTargetDamage(rt.targets, b.targetIndex, b.damage, dealt);
+            if (dealt > 0.0f) {
+                ++rt.hits;
+                rt.damageDealt += dealt;
+            }
+            const Vec3 impactPos = b.hasImpact ? b.impactPosition : b.position;
+            spawnImpact(impactPos, b.r, b.g, b.b, 2.6f, 0.32f);
+            if (killed) {
+                killTargetInstance(b.targetIndex);
+                spawnImpact(impactPos, 1.0f, 0.75f, 0.35f, 4.5f, 0.5f);
+            }
+        }
     }
     rt.bolts.erase(std::remove_if(rt.bolts.begin(), rt.bolts.end(),
                                   [](const ShipBolt &b) { return b.life <= 0.0f; }),

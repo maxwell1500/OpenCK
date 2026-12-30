@@ -488,6 +488,41 @@ void TestLiveRiverwoodRender()
     openck::PhysicsWorld::ShutdownJolt();
 }
 
+void TestLightPolicy()
+{
+    using namespace openck;
+    // Spotlights are LIGH records with 0 < fov < 179.9; those are excluded from the point loop.
+    CHECK(!IsSpotLightFovDeg(0.0f));
+    CHECK(!IsSpotLightFovDeg(179.9f));
+    CHECK(!IsSpotLightFovDeg(180.0f));
+    CHECK(!IsSpotLightFovDeg(-10.0f));
+    CHECK(IsSpotLightFovDeg(0.1f) && IsSpotLightFovDeg(90.0f) && IsSpotLightFovDeg(179.8f));
+
+    // DAT2 shared resolver: 10000 lm white == 1.0 linear; fade is not double-multiplied.
+    const ResolvedLightEmission a = ResolveLightEmission(true, 0x00FFFFFFu, 5.0f, 10000.0f, 4.0f, 0.01f);
+    CHECK(std::fabs(a.radius - 5.0f) < 1e-4f);
+    CHECK(std::fabs(a.color.x - 1.0f) < 1e-3f && std::fabs(a.color.y - 1.0f) < 1e-3f &&
+          std::fabs(a.color.z - 1.0f) < 1e-3f);
+    const ResolvedLightEmission b = ResolveLightEmission(true, 0x00FFFFFFu, 5.0f, 20000.0f, 0.25f, 0.01f);
+    CHECK(std::fabs(b.color.x - 2.0f) < 1e-3f); // old spot path /1000 gave 4+ clamp; now shared 10000 lm scale
+    const ResolvedLightEmission c = ResolveLightEmission(true, 0x00FFFFFFu, 5.0f, 0.0f, 4.0f, 0.01f);
+    CHECK(std::fabs(c.color.x - 2.0f) < 1e-3f); // fade fallback clamped 0.1..2.0, once
+    const ResolvedLightEmission lo = ResolveLightEmission(true, 0x00FFFFFFu, 0.1f, 10000.0f, 1.0f, 0.01f);
+    const ResolvedLightEmission hi = ResolveLightEmission(true, 0x00FFFFFFu, 99.0f, 10000.0f, 1.0f, 0.01f);
+    CHECK(lo.radius == 0.75f && hi.radius == 30.0f);
+
+    // Legacy non-DAT2 path keeps radius*unitScale and fade*0.73 calibration.
+    const ResolvedLightEmission legacy = ResolveLightEmission(false, 0x00FFFFFFu, 128.0f, 0.0f, 1.0f, 0.01f);
+    CHECK(std::fabs(legacy.radius - 1.28f) < 1e-4f);
+    CHECK(std::fabs(legacy.color.x - 0.73f) < 1e-3f);
+
+    // Light cache signature: hash-combine (baseEditorId + revision) is not additive mixing.
+    const uint64_t s1 = HashCombine64(0x1234ULL, HashString64("LightA"));
+    const uint64_t s2 = HashCombine64(0x1234ULL, HashString64("LightB"));
+    const uint64_t s3 = HashCombine64(0x1235ULL, HashString64("LightA"));
+    CHECK(s1 != s2 && s1 != s3 && s2 != s3);
+}
+
 } // namespace
 
 int main()
@@ -495,6 +530,7 @@ int main()
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     TestAcesToneMap();
     TestComputeCascadeSplits();
+    TestLightPolicy();
     TestSyntheticGoldenFrame();
     TestLiveRiverwoodRender();
 

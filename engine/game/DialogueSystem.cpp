@@ -242,26 +242,11 @@ bool EvaluateSkyrimInfoConditions(const EsmDialogueInfo &info, const DialogueAct
     ctx.activeCellEditorId = world.activeCellEditorId;
     ctx.activeLocationFormId = world.activeLocationFormId;
     ctx.timeDead = world.timeDead;
-    bool inOrGroup = false;
-    bool orGroupPassed = false;
-    for (const EsmSkyrimCondition &condition : info.skyrimConditions) {
+    return SkyrimEvaluateConditionChain(info.skyrimConditions, [&](const EsmSkyrimCondition &condition) {
         bool supported = false;
         const bool passed = EvaluateSkyrimCondition(condition, ctx, &supported);
-        const bool isOr = (condition.operatorFlags & 0x01u) != 0u;
-        const bool ok = supported && passed;
-        if (isOr) {
-            inOrGroup = true;
-            orGroupPassed = orGroupPassed || ok;
-        } else if (inOrGroup) {
-            if (!(orGroupPassed || ok))
-                return false;
-            inOrGroup = false;
-            orGroupPassed = false;
-        } else if (!ok) {
-            return false;
-        }
-    }
-    return !inOrGroup || orGroupPassed;
+        return supported && passed;
+    });
 }
 
 } // namespace

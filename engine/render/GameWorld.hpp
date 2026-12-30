@@ -287,6 +287,7 @@ struct GameWorld {
     bool spaceshipActive = false;
     ShipRuntime shipRuntime;       // Phase 2b kinematic flight/weapons/targets runtime
     std::vector<std::string> shipFilteredHelpers; // REFR/base/model lines skipped by IsSpaceshipHelperRef
+    uint64_t revision = 0; // bumped on cell/world reload/streaming changes (render cache invalidation)
 };
 
 // Options for LoadGameWorld: overlay masters, data directory override and PIE spawn.

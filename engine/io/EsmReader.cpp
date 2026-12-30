@@ -132,6 +132,20 @@ bool LooksLikeCompressedPayload(const uint8_t *payload, size_t size)
     return (flg & 0x20u) == 0;
 }
 
+// Single TES4 header-flag reader shared by overlay slot assignment, plugin-kind probes
+// and load-order discovery. Returns 0 for unreadable/non-TES4 files.
+uint32_t ReadTes4HeaderFlags(const std::string &path)
+{
+    std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
+    if (!f) return 0u;
+    char magic[4] = {0, 0, 0, 0};
+    if (!f.read(magic, 4) || std::memcmp(magic, "TES4", 4) != 0) return 0u;
+    uint32_t size = 0, flags = 0;
+    if (!f.read(reinterpret_cast<char *>(&size), 4)) return 0u;
+    if (!f.read(reinterpret_cast<char *>(&flags), 4)) return 0u;
+    return flags;
+}
+
 // Oblivion (TES4 v1.0) sets the 0x40000 record flag for unrelated reasons on
 // many records, so only treat it as zlib compression when a valid zlib header
 // follows the size prefix.
@@ -2100,6 +2114,7 @@ struct ParsedSubrecords {
     std::vector<EsmShipPrps> shipPrps;
     std::vector<uint32_t> shipFlkw;
     std::vector<uint32_t> shipFlfm;
+    std::vector<std::pair<uint32_t, uint32_t>> shipFlSequence;
     std::vector<uint8_t> shipStrd;
     std::vector<uint8_t> shipNvnm;
     uint32_t pkinCnam = 0;
@@ -2296,9 +2311,13 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
                     out.shipPrps.push_back(e);
                 }
             } else if (std::memcmp(type, "FLKW", 4) == 0 && size >= 4) {
-                out.shipFlkw.push_back(LeU32(body));
+                const uint32_t kw = LeU32(body);
+                out.shipFlkw.push_back(kw);
+                out.shipFlSequence.push_back({0u, kw});
             } else if (std::memcmp(type, "FLFM", 4) == 0 && size >= 4) {
-                out.shipFlfm.push_back(LeU32(body));
+                const uint32_t form = LeU32(body);
+                out.shipFlfm.push_back(form);
+                out.shipFlSequence.push_back({1u, form});
             } else if (std::memcmp(type, "STRD", 4) == 0) {
                 out.shipStrd.assign(body, body + size);
             } else if (std::memcmp(type, "NVNM", 4) == 0) {
@@ -3396,6 +3415,7 @@ struct Parser {
             obj.spaceship.prps = sub.shipPrps;
             obj.spaceship.flkw = sub.shipFlkw;
             obj.spaceship.flfm = sub.shipFlfm;
+            obj.spaceship.flSequence = sub.shipFlSequence;
             obj.spaceship.strd = sub.shipStrd;
             obj.spaceship.nvnm = sub.shipNvnm;
         } else if (type == "PKIN") {
@@ -5714,23 +5734,10 @@ struct OverlayLoadSlot {
 
 bool IsLightPluginPath(const std::string &path)
 {
-    // Read the actual TES4 header flags (0x200 = light/ESL master) instead of relying
-    // on the file extension. Falls back to the .esl extension if the header can't be parsed.
-    std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
-    if (f) {
-        char magic[4] = {0, 0, 0, 0};
-        if (f.read(magic, 4) && std::memcmp(magic, "TES4", 4) == 0) {
-            uint32_t size = 0, flags = 0;
-            f.read(reinterpret_cast<char *>(&size), 4);
-            f.read(reinterpret_cast<char *>(&flags), 4);
-            if (f && (flags & 0x200u) != 0u)
-                return true;
-            if (f && (flags & 0x200u) == 0u && (flags & 0x00000001u) == 0u) {
-                // Not a master and no light flag: fall through to extension check.
-            }
-        }
-    }
-    std::string ext = std::filesystem::u8path(path).extension().u8string();
+    // Header light flag (0x200) with .esl extension fallback when no flag is present.
+    if ((ReadTes4HeaderFlags(path) & 0x200u) != 0u)
+        return true;
+    const std::string ext = std::filesystem::u8path(path).extension().u8string();
     return LowerAscii(ext) == ".esl";
 }
 
@@ -5881,35 +5888,14 @@ bool EsmReader::LoadWithOverlays(const std::string &masterPath, const std::vecto
     }
 
     std::unordered_map<std::string, OverlayLoadSlot> loadedSlots;
-    uint32_t nextFullSlot = 0u;
-    uint32_t nextLightSlot = 0u;
-    auto readHeaderFlags = [](const std::string &p) -> uint32_t {
-        std::ifstream f(std::filesystem::u8path(p), std::ios::binary);
-        if (!f) return 0u;
-        char magic[4] = {0, 0, 0, 0};
-        if (!f.read(magic, 4) || std::memcmp(magic, "TES4", 4) != 0) return 0u;
-        uint32_t size = 0, flags = 0;
-        if (!f.read(reinterpret_cast<char *>(&size), 4)) return 0u;
-        if (!f.read(reinterpret_cast<char *>(&flags), 4)) return 0u;
-        return flags;
-    };
+    EsmOverlaySlotState slotState;
     auto registerSlot = [&](const std::string &pluginPath, OverlayLoadSlot &outSlot) -> bool {
-        const uint32_t flags = readHeaderFlags(pluginPath);
-        const bool isLight = (flags & 0x200u) != 0u || IsLightPluginPath(pluginPath);
-        const bool isMedium = (flags & 0x400u) != 0u;
-        if (isLight) {
-            if (nextLightSlot >= 4096u) {
-                localError = "light plugin (.esl) slot limit exceeded";
-                return false;
-            }
-            outSlot = OverlayLoadSlot{true, nextLightSlot++, true, isMedium};
-        } else {
-            if (nextFullSlot >= 255u) {
-                localError = "plugin load-order slot limit (255) exceeded";
-                return false;
-            }
-            outSlot = OverlayLoadSlot{false, nextFullSlot++, true, isMedium};
-        }
+        const uint32_t flags = ReadTes4HeaderFlags(pluginPath);
+        const std::string ext = LowerAscii(std::filesystem::u8path(pluginPath).extension().u8string());
+        EsmOverlaySlotAssignment assigned;
+        if (!AllocateOverlayPluginSlot(slotState, flags, ext == ".esl", assigned, localError))
+            return false;
+        outSlot = OverlayLoadSlot{assigned.isLight, assigned.index, true, assigned.isMedium};
         loadedSlots[LowerAscii(MasterBaseName(pluginPath))] = outSlot;
         return true;
     };
@@ -5971,20 +5957,6 @@ bool EsmReader::LoadWithOverlays(const std::string &masterPath, const std::vecto
     return true;
 }
 
-namespace {
-uint32_t ReadTes4HeaderFlags(const std::string &path)
-{
-    std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
-    if (!f) return 0u;
-    char magic[4] = {0, 0, 0, 0};
-    if (!f.read(magic, 4) || std::memcmp(magic, "TES4", 4) != 0) return 0u;
-    uint32_t size = 0, flags = 0;
-    if (!f.read(reinterpret_cast<char *>(&size), 4)) return 0u;
-    if (!f.read(reinterpret_cast<char *>(&flags), 4)) return 0u;
-    return flags;
-}
-} // namespace
-
 bool EsmReader::IsLightPlugin(const std::string &path)
 {
     const uint32_t flags = ReadTes4HeaderFlags(path);
@@ -6020,6 +5992,20 @@ bool EsmReader::DiscoverLoadOrder(const std::string &dataDir, std::vector<std::s
         }
         return true;
     };
+    const std::filesystem::path dirPath = std::filesystem::u8path(dataDir);
+    std::error_code ec;
+    if (!std::filesystem::exists(dirPath, ec) || ec || !std::filesystem::is_directory(dirPath, ec) || ec) {
+        if (error != nullptr) *error = "data directory does not exist: " + dataDir;
+        return false;
+    }
+    std::vector<std::filesystem::directory_entry> dirEntries;
+    for (std::filesystem::directory_iterator it(dirPath, ec), end; !ec && it != end; it.increment(ec))
+        dirEntries.push_back(*it);
+    if (ec) {
+        if (error != nullptr) *error = "cannot enumerate data directory: " + dataDir;
+        return false;
+    }
+
     std::string pluginTxt = FindFileInDirectory(dataDir, "plugins.txt");
     if (pluginTxt.empty()) pluginTxt = FindFileInDirectory(dataDir, "Plugins.txt");
     std::string loadOrderTxt = FindFileInDirectory(dataDir, "loadorder.txt");
@@ -6027,13 +6013,53 @@ bool EsmReader::DiscoverLoadOrder(const std::string &dataDir, std::vector<std::s
 
     std::vector<std::string> pluginsLines;
     const bool hasPluginsTxt = !pluginTxt.empty() && readLines(pluginTxt, pluginsLines);
+    // Skyrim SE/FO4 plugins.txt prefix enabled entries with '*'; pre-SE plugins.txt lists
+    // enabled plugins without '*' (all non-comment lines enabled).
+    bool anyStar = false;
+    for (const std::string &raw : pluginsLines) {
+        if (!raw.empty() && raw[0] == '*') {
+            anyStar = true;
+            break;
+        }
+    }
     std::vector<std::string> enabled;
     for (const std::string &raw : pluginsLines) {
-        if (!raw.empty() && raw[0] == '*')
-            enabled.push_back(trim(raw.substr(1)));
+        if (raw.empty()) continue;
+        if (anyStar) {
+            if (raw[0] == '*') {
+                const std::string name = trim(raw.substr(1));
+                if (!name.empty()) enabled.push_back(name);
+            }
+        } else {
+            const std::string name = trim(raw);
+            if (!name.empty()) enabled.push_back(name);
+        }
     }
     std::vector<std::string> orderLines;
     const bool hasLoadOrder = !loadOrderTxt.empty() && readLines(loadOrderTxt, orderLines);
+
+    // Implicit masters: .esm files and header-master (0x01) plugins stay enabled even when
+    // a plugins.txt omits them (base game masters are not listed there on SE+).
+    std::vector<std::string> implicitMasters;
+    std::unordered_set<std::string> implicitLower;
+    for (const auto &entry : dirEntries) {
+        if (!entry.is_regular_file()) continue;
+        const std::string ext = LowerAscii(entry.path().extension().u8string());
+        if (ext != ".esm" && ext != ".esp" && ext != ".esl") continue;
+        const bool isMaster = ext == ".esm" || (ReadTes4HeaderFlags(entry.path().u8string()) & 0x1u) != 0u;
+        if (!isMaster) continue;
+        const std::string name = entry.path().filename().u8string();
+        if (implicitLower.insert(LowerAscii(name)).second)
+            implicitMasters.push_back(name);
+    }
+    std::sort(implicitMasters.begin(), implicitMasters.end(),
+              [](const std::string &a, const std::string &b) { return LowerAscii(a) < LowerAscii(b); });
+    auto enabledContains = [&](const std::string &name) {
+        const std::string lower = LowerAscii(name);
+        for (const std::string &e : enabled)
+            if (LowerAscii(e) == lower) return true;
+        return false;
+    };
 
     // Build the ordered candidate list.
     std::vector<std::string> ordered;
@@ -6046,20 +6072,16 @@ bool EsmReader::DiscoverLoadOrder(const std::string &dataDir, std::vector<std::s
     };
     if (hasLoadOrder) {
         for (const std::string &name : orderLines) {
-            if (hasPluginsTxt && !enabled.empty()) {
-                bool isEnabled = false;
-                for (const std::string &e : enabled)
-                    if (LowerAscii(e) == LowerAscii(name)) { isEnabled = true; break; }
-                if (!isEnabled) continue;
-            }
+            if (hasPluginsTxt && !enabledContains(name) &&
+                implicitLower.find(LowerAscii(name)) == implicitLower.end())
+                continue;
             addUnique(name);
         }
     }
+    for (const std::string &name : implicitMasters) addUnique(name);
     for (const std::string &name : enabled) addUnique(name);
     // Creation Club .ccc lists: one plugin filename per line.
-    std::error_code ec;
-    for (const auto &entry : std::filesystem::directory_iterator(std::filesystem::u8path(dataDir), ec)) {
-        if (ec) break;
+    for (const auto &entry : dirEntries) {
         if (!entry.is_regular_file()) continue;
         const std::string ext = LowerAscii(entry.path().extension().u8string());
         if (ext != ".ccc") continue;
@@ -6068,10 +6090,9 @@ bool EsmReader::DiscoverLoadOrder(const std::string &dataDir, std::vector<std::s
             for (const std::string &name : ccc) addUnique(name);
         }
     }
-    // Fallback: scan data dir for plugins when no lists were found.
-    if (ordered.empty()) {
-        for (const auto &entry : std::filesystem::directory_iterator(std::filesystem::u8path(dataDir), ec)) {
-            if (ec) break;
+    // Fallback: scan data dir for plugins only when no lists were found at all.
+    if (ordered.empty() && !hasPluginsTxt && !hasLoadOrder) {
+        for (const auto &entry : dirEntries) {
             if (!entry.is_regular_file()) continue;
             const std::string ext = LowerAscii(entry.path().extension().u8string());
             if (ext == ".esm" || ext == ".esp" || ext == ".esl")
@@ -6090,28 +6111,37 @@ bool EsmReader::DiscoverLoadOrder(const std::string &dataDir, std::vector<std::s
         resolved.push_back(found);
         names.push_back(name);
     }
-    // Explicit masters before dependents (stable insertion).
+    // Explicit masters before dependents (stable insertion), with master-cycle detection.
     std::vector<std::string> sorted;
-    std::vector<bool> placed(resolved.size(), false);
-    std::function<void(size_t)> place = [&](size_t idx) {
-        if (placed[idx]) return;
-        placed[idx] = true;
+    std::vector<int> state(resolved.size(), 0); // 0 = new, 1 = visiting, 2 = placed
+    std::function<bool(size_t)> place = [&](size_t idx) -> bool {
+        if (state[idx] == 2) return true;
+        if (state[idx] == 1) {
+            if (error != nullptr)
+                *error = "master cycle detected involving '" +
+                         std::filesystem::u8path(resolved[idx]).filename().u8string() + "'";
+            return false;
+        }
+        state[idx] = 1;
         std::vector<std::string> masters;
         std::string localErr;
         ReadMasterNames(resolved[idx], masters, localErr);
         for (const std::string &m : masters) {
             const std::string ml = LowerAscii(m);
             for (size_t j = 0; j < resolved.size(); ++j) {
-                if (placed[j]) continue;
                 if (LowerAscii(std::filesystem::u8path(resolved[j]).filename().u8string()) == ml) {
-                    place(j);
+                    if (!place(j)) return false;
                     break;
                 }
             }
         }
+        state[idx] = 2;
         sorted.push_back(resolved[idx]);
+        return true;
     };
-    for (size_t i = 0; i < resolved.size(); ++i) place(i);
+    for (size_t i = 0; i < resolved.size(); ++i) {
+        if (!place(i)) return false;
+    }
     outPluginPaths = std::move(sorted);
     return true;
 }

@@ -8,9 +8,20 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace openck {
+
+// 2D global LOD4 sample index: the LOD4 maps form a (cellCountX*perCell) x (cellCountY*perCell)
+// grid, so cell-local (x,y) samples are not contiguous across the cell boundary.
+inline size_t BtdLod4SampleIndex(uint32_t dx, uint32_t dy, uint32_t x, uint32_t y, uint32_t lod4PerCell,
+                                 uint32_t cellCountX)
+{
+    const size_t row = size_t(dy) * size_t(lod4PerCell) + size_t(y);
+    const size_t col = size_t(dx) * size_t(lod4PerCell) + size_t(x);
+    return row * (size_t(cellCountX) * size_t(lod4PerCell)) + col;
+}
 
 struct BtdHeader {
     uint32_t version = 0;    // 5 or 6
@@ -64,8 +75,10 @@ public:
     }
 
     // Reads and decompresses a raw BTDB LOD1..LOD3 block at (blockX, blockY) in that LOD grid.
+    // Decoded blocks are cached by (lod, blockX, blockY) up to a bounded budget.
     bool LoadLodBlockRaw(uint32_t lodLevel, uint32_t blockX, uint32_t blockY,
                          std::vector<uint8_t> &outRaw, std::string *error = nullptr) const;
+    size_t LodBlockCacheCount() const;
 
     // Reads the LOD4 height and land-texture maps (cellCountY*8 * cellCountX*8 uint16 each).
     bool LoadLod4Maps(std::vector<uint16_t> &outHeights, std::vector<uint16_t> &outTextures,
@@ -94,6 +107,9 @@ private:
         std::ifstream stream;
     };
     mutable std::shared_ptr<FileHandle> mFileHandle;
+    mutable std::mutex mLodCacheMutex;
+    mutable std::unordered_map<uint64_t, std::vector<uint8_t>> mLodBlockCache;
+    mutable size_t mLodBlockCacheBytes = 0;
     bool mLoaded = false;
     bool mFileBacked = false;
 };

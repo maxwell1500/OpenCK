@@ -151,6 +151,11 @@ void BtdReader::Clear()
     mBlockDataOffset = 0;
     mLoaded = false;
     mFileBacked = false;
+    {
+        std::lock_guard<std::mutex> lock(mLodCacheMutex);
+        mLodBlockCache.clear();
+        mLodBlockCacheBytes = 0;
+    }
 }
 
 bool BtdReader::ReadRange(uint64_t offset, size_t count, std::vector<uint8_t> &out,
@@ -422,6 +427,15 @@ bool BtdReader::LoadLodBlockRaw(uint32_t lodLevel, uint32_t blockX, uint32_t blo
     const uint64_t gridY = CeilDiv(mHeader.cellCountY, div);
     if (blockX >= gridX || blockY >= gridY)
         return Fail(error, "BTDB LOD block coordinate out of bounds");
+    const uint64_t cacheKey = (uint64_t(lodLevel) << 56) | (uint64_t(blockX) << 28) | uint64_t(blockY);
+    {
+        std::lock_guard<std::mutex> lock(mLodCacheMutex);
+        const auto cached = mLodBlockCache.find(cacheKey);
+        if (cached != mLodBlockCache.end()) {
+            outRaw = cached->second;
+            return true;
+        }
+    }
     const uint64_t idx = uint64_t(blockY) * gridX + uint64_t(blockX);
     const uint64_t tableOff = mLodBlockTableOffset[lodLevel - 1u];
     std::vector<uint8_t> entry;
@@ -438,15 +452,27 @@ bool BtdReader::LoadLodBlockRaw(uint32_t lodLevel, uint32_t blockX, uint32_t blo
     if (!ReadRange(blockStart, compSize, compressed, error))
         return false;
     // LOD1..3 blocks may differ in raw size from LOD0; grow until zlib fits (bounded).
-    size_t cap = kLod0RawBytes;
-    for (int attempt = 0; attempt < 4; ++attempt) {
+    // resize() (not zero-filled assign) leaves only decompressed bytes valid.
+    size_t cap = std::max<size_t>(kLod0RawBytes, compressed.size() * 4u);
+    for (int attempt = 0; attempt < 5; ++attempt) {
         uLongf destLen = static_cast<uLongf>(cap);
-        outRaw.assign(cap, 0);
+        outRaw.resize(cap);
         const int rc = uncompress(reinterpret_cast<Bytef *>(outRaw.data()), &destLen,
                                   reinterpret_cast<const Bytef *>(compressed.data()),
                                   static_cast<uLong>(compressed.size()));
         if (rc == Z_OK) {
+            if (destLen < 4u) {
+                outRaw.clear();
+                return Fail(error, "BTDB LOD block decompressed to an invalid size");
+            }
             outRaw.resize(static_cast<size_t>(destLen));
+            constexpr size_t kMaxLodCacheBytes = 64ull * 1024ull * 1024ull;
+            std::lock_guard<std::mutex> lock(mLodCacheMutex);
+            if (mLodBlockCache.find(cacheKey) == mLodBlockCache.end() &&
+                mLodBlockCacheBytes + outRaw.size() <= kMaxLodCacheBytes) {
+                mLodBlockCacheBytes += outRaw.size();
+                mLodBlockCache.emplace(cacheKey, outRaw);
+            }
             return true;
         }
         if (rc != Z_BUF_ERROR) {
@@ -457,6 +483,12 @@ bool BtdReader::LoadLodBlockRaw(uint32_t lodLevel, uint32_t blockX, uint32_t blo
     }
     outRaw.clear();
     return Fail(error, "BTDB LOD zlib decompression exceeded buffer cap");
+}
+
+size_t BtdReader::LodBlockCacheCount() const
+{
+    std::lock_guard<std::mutex> lock(mLodCacheMutex);
+    return mLodBlockCache.size();
 }
 
 bool BtdReader::LoadLod4Maps(std::vector<uint16_t> &outHeights, std::vector<uint16_t> &outTextures,

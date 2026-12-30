@@ -721,6 +721,22 @@ void TestStreaming3x3(const std::filesystem::path &tempDir)
         FlushExteriorWindowAsync(cancelWorld, 0, 0, cch, error);
         CHECK(cancelWorld.FindStreamedCell(2, 0) == nullptr);
         CHECK(cancelWorld.FindStreamedCell(3, 0) == nullptr);
+
+        // Reload safety: LoadGameWorld resets the async streamer before replacing the ESM,
+        // and destroying a world with in-flight jobs stops the worker without touching freed data.
+        error.clear();
+        CHECK(LoadGameWorld(esmPath.u8string(), asyncWorld, error, "Cell_0_0"));
+        CHECK(asyncWorld.cell.gridX == 0 && asyncWorld.cell.gridY == 0);
+        CHECK(AsyncStreamPendingCount(asyncWorld) == 0 && AsyncStreamReadyCount(asyncWorld) == 0);
+        {
+            GameWorld tearDown;
+            error.clear();
+            CHECK(LoadGameWorld(esmPath.u8string(), tearDown, error, "Cell_0_0"));
+            bool tch = false;
+            StreamExteriorWindowAsync(tearDown, 2, 0, tch, error);
+            CHECK(AsyncStreamPendingCount(tearDown) + AsyncStreamReadyCount(tearDown) > 0 ||
+                  AsyncStreamCommittedCount(tearDown) > 0);
+        }
     }
     std::printf("3x3 streaming: initial=9 shift(1,0)=8 unloaded=(-1,-1..1) loaded=(2,-1..0) missing(2,1)=skipped "
                 "sessionUpdate=ok\n");

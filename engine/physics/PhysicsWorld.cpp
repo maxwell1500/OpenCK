@@ -35,8 +35,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <functional>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace openck {
 
@@ -45,6 +47,7 @@ namespace {
 constexpr JPH::ObjectLayer kLayerStatic = 0;
 constexpr JPH::ObjectLayer kLayerMoving = 1;
 constexpr JPH::ObjectLayer kFirstIsolatedLayer = 2; // one layer per ragdoll (no self-collision)
+constexpr JPH::ObjectLayer kLayerSensor = 0xfffd;   // kinematic frames/proxies: no collisions, no queries
 constexpr JPH::ObjectLayer kLayerDisabled = 0xfffe; // excluded from collisions and queries (above ragdoll layers)
 // Double-precision step keeps Advance(1.0f) at exactly 60 ticks; float 1/60 rounds up.
 constexpr double kFixedDelta = 1.0 / 60.0;
@@ -60,7 +63,7 @@ class BroadPhaseLayerInterfaceImpl final : public JPH::BroadPhaseLayerInterface 
 public:
     JPH::uint GetNumBroadPhaseLayers() const override { return BroadPhaseLayers::kCount; }
     JPH::BroadPhaseLayer GetBroadPhaseLayer(JPH::ObjectLayer inLayer) const override {
-        if (inLayer == kLayerDisabled)
+        if (inLayer == kLayerDisabled || inLayer == kLayerSensor)
             return BroadPhaseLayers::kDisabled;
         return inLayer == kLayerStatic ? BroadPhaseLayers::kStatic : BroadPhaseLayers::kMoving;
     }
@@ -76,7 +79,7 @@ public:
 class ObjectVsBroadPhaseLayerFilterImpl final : public JPH::ObjectVsBroadPhaseLayerFilter {
 public:
     bool ShouldCollide(JPH::ObjectLayer inLayer1, JPH::BroadPhaseLayer inLayer2) const override {
-        if (inLayer1 == kLayerDisabled || inLayer2 == BroadPhaseLayers::kDisabled)
+        if (inLayer1 == kLayerDisabled || inLayer1 == kLayerSensor || inLayer2 == BroadPhaseLayers::kDisabled)
             return false;
         // Static objects do not need to find other static broadphase objects.
         return inLayer1 != kLayerStatic || inLayer2 == BroadPhaseLayers::kMoving;
@@ -86,7 +89,8 @@ public:
 class ObjectLayerPairFilterImpl final : public JPH::ObjectLayerPairFilter {
 public:
     bool ShouldCollide(JPH::ObjectLayer inLayer1, JPH::ObjectLayer inLayer2) const override {
-        if (inLayer1 == kLayerDisabled || inLayer2 == kLayerDisabled)
+        if (inLayer1 == kLayerDisabled || inLayer2 == kLayerDisabled || inLayer1 == kLayerSensor ||
+            inLayer2 == kLayerSensor)
             return false;
         if (inLayer1 == kLayerStatic && inLayer2 == kLayerStatic)
             return false;
@@ -98,7 +102,9 @@ public:
 
 class NotDisabledLayerFilter final : public JPH::ObjectLayerFilter {
 public:
-    bool ShouldCollide(JPH::ObjectLayer inLayer) const override { return inLayer != kLayerDisabled; }
+    bool ShouldCollide(JPH::ObjectLayer inLayer) const override {
+        return inLayer != kLayerDisabled && inLayer != kLayerSensor;
+    }
 };
 
 JPH::Vec3 ToJolt(Vec3 v) { return JPH::Vec3(v.x, v.y, v.z); }
@@ -122,6 +128,26 @@ Vec3 RotateVec(Quat q, Vec3 v) {
     const Vec3 uuv{u.y * uv.z - u.z * uv.y, u.z * uv.x - u.x * uv.z, u.x * uv.y - u.y * uv.x};
     return {v.x + 2.0f * (w * uv.x + uuv.x), v.y + 2.0f * (w * uv.y + uuv.y),
             v.z + 2.0f * (w * uv.z + uuv.z)};
+}
+
+Quat QuatNormalized(Quat q) {
+    const float lenSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if (!std::isfinite(lenSq) || lenSq <= 1.0e-12f)
+        return Quat{};
+    const float inv = 1.0f / std::sqrt(lenSq);
+    return {q.x * inv, q.y * inv, q.z * inv, q.w * inv};
+}
+
+// Rotation angle about world +Y (consistent with RotateY's sign convention).
+float YawFromQuat(Quat q) {
+    const Vec3 fwd = RotateVec(q, {0.0f, 0.0f, -1.0f});
+    return std::atan2(-fwd.x, -fwd.z);
+}
+
+Vec3 RotateY(Vec3 v, float angle) {
+    const float c = std::cos(angle);
+    const float s = std::sin(angle);
+    return {v.x * c + v.z * s, v.y, -v.x * s + v.z * c};
 }
 
 Quat QuatMul(Quat a, Quat b) {
@@ -589,6 +615,20 @@ void PhysicsWorld::RemoveBody(BodyId body) {
         return;
     }
     mImpl->disabledLayers.erase(body.value);
+    mImpl->kinematicMotions.erase(body.value);
+    mImpl->bodyParents.erase(body.value);
+    for (auto it = mImpl->bodyParents.begin(); it != mImpl->bodyParents.end();) {
+        if (it->second.parent.value == body.value)
+            it = mImpl->bodyParents.erase(it);
+        else
+            ++it;
+    }
+    for (auto it = mImpl->characterParents.begin(); it != mImpl->characterParents.end();) {
+        if (it->second.parent.value == body.value)
+            it = mImpl->characterParents.erase(it);
+        else
+            ++it;
+    }
     RemoveConstraintsForBody(*mImpl, body);
     JPH::BodyInterface &bodies = mImpl->system.GetBodyInterface();
     bodies.RemoveBody(JPH::BodyID(body.value));
@@ -915,8 +955,19 @@ CharacterState PhysicsWorld::GetCharacterState(CharacterId character) const {
 
 void PhysicsWorld::SetGravity(float gravity) {
     if (!mImpl) return;
+    if (!std::isfinite(gravity)) {
+        mImpl->lastError = "gravity must be finite";
+        return;
+    }
+    const bool changed = std::fabs(mImpl->gravity - gravity) > 1.0e-6f;
     mImpl->gravity = gravity;
     mImpl->system.SetGravity(JPH::Vec3(0.0f, gravity, 0.0f));
+    if (changed) {
+        JPH::BodyIDVector ids;
+        mImpl->system.GetBodies(ids);
+        for (const JPH::BodyID &id : ids)
+            mImpl->system.GetBodyInterface().ActivateBody(id);
+    }
 }
 
 float PhysicsWorld::Gravity() const {
@@ -946,18 +997,40 @@ bool PhysicsWorld::DetachFromParent(BodyId child) {
     return mImpl->bodyParents.erase(child.value) != 0;
 }
 
-bool PhysicsWorld::AttachCharacterToParent(CharacterId child, BodyId parent, Vec3 localPosition, Quat localRotation) {
+bool PhysicsWorld::AttachCharacterToParent(CharacterId child, BodyId parent, Vec3 localPosition, Quat localRotation,
+                                           bool rigidPin) {
     if (!mImpl || !child.IsValid() || child.value >= mImpl->characters.size() || !IsAdded(*mImpl, parent)) {
         if (mImpl) mImpl->lastError = "AttachCharacterToParent requires a valid character and parent";
         return false;
     }
-    mImpl->characterParents[child.value] = ParentFrame{parent, localPosition, localRotation, true};
+    ParentFrame frame;
+    frame.parent = parent;
+    frame.localPosition = localPosition;
+    frame.localRotation = localRotation;
+    frame.valid = true;
+    frame.rigidPin = rigidPin;
+    const auto existing = mImpl->characterParents.find(child.value);
+    if (existing != mImpl->characterParents.end() && existing->second.parent.value == parent.value &&
+        existing->second.hasLastParent) {
+        frame.lastParentPos = existing->second.lastParentPos;
+        frame.lastParentRotation = existing->second.lastParentRotation;
+        frame.hasLastParent = true;
+    }
+    mImpl->characterParents[child.value] = frame;
     return true;
 }
 
 bool PhysicsWorld::DetachCharacterFromParent(CharacterId child) {
     if (!mImpl) return false;
     return mImpl->characterParents.erase(child.value) != 0;
+}
+
+bool PhysicsWorld::IsCharacterFreeWalkAttached(CharacterId child, BodyId parent) const {
+    if (!mImpl || !child.IsValid())
+        return false;
+    const auto it = mImpl->characterParents.find(child.value);
+    return it != mImpl->characterParents.end() && it->second.parent.value == parent.value &&
+           !it->second.rigidPin && IsAdded(*mImpl, it->second.parent);
 }
 
 bool PhysicsWorld::LocalToWorld(BodyId parent, Vec3 localPosition, Quat localRotation, Vec3 &worldPosition,
@@ -984,63 +1057,128 @@ bool PhysicsWorld::WorldToLocal(BodyId parent, Vec3 worldPosition, Quat worldRot
 
 void PhysicsWorld::StepFixed() {
     JPH::BodyInterface &bodies = mImpl->system.GetBodyInterface();
-    // 1) Advance kinematic parent bodies by their stored linear/angular velocity.
+    struct Pose {
+        Vec3 p{};
+        Quat r{};
+    };
+    std::unordered_map<uint32_t, Pose> kinematicTargets;
+    std::unordered_map<uint32_t, Pose> poseCache;
+    std::unordered_set<uint32_t> visiting;
+
+    // 1) Advance kinematic parent bodies to their target pose via Jolt MoveKinematic
+    //    (sets the velocity Jolt integrates to the target during PhysicsSystem::Update).
     for (auto &kv : mImpl->kinematicMotions) {
         const BodyId id{kv.first};
         if (!IsAdded(*mImpl, id)) continue;
+        const JPH::BodyID jid(id.value);
+        if (bodies.GetMotionType(jid) != JPH::EMotionType::Kinematic) continue;
         const Vec3 p = GetPosition(id);
         const Quat r = GetRotation(id);
         const Vec3 lin = kv.second.linear;
         const Vec3 ang = kv.second.angular;
         const float angLen = std::sqrt(ang.x * ang.x + ang.y * ang.y + ang.z * ang.z);
-        Vec3 newPos{p.x + lin.x * float(kFixedDelta), p.y + lin.y * float(kFixedDelta),
-                    p.z + lin.z * float(kFixedDelta)};
+        const Vec3 newPos{p.x + lin.x * float(kFixedDelta), p.y + lin.y * float(kFixedDelta),
+                          p.z + lin.z * float(kFixedDelta)};
         Quat newRot = r;
         if (angLen > 1e-8f) {
             const Quat dq = Quat::FromAxisAngle({ang.x / angLen, ang.y / angLen, ang.z / angLen},
                                                 angLen * float(kFixedDelta));
-            newRot = QuatMul(r, dq);
+            newRot = QuatNormalized(QuatMul(r, dq));
         }
-        bodies.SetPositionAndRotation(JPH::BodyID(id.value), ToJoltR(newPos), ToJolt(newRot),
-                                      JPH::EActivation::Activate);
+        bodies.MoveKinematic(jid, ToJoltR(newPos), ToJolt(newRot), float(kFixedDelta));
+        kinematicTargets[id.value] = Pose{newPos, newRot};
     }
-    // 2) Attached dynamic bodies ride their parent frame rigidly.
-    for (const auto &kv : mImpl->bodyParents) {
-        const BodyId child{kv.first};
-        const ParentFrame &pf = kv.second;
-        if (!IsAdded(*mImpl, child) || !IsAdded(*mImpl, pf.parent)) continue;
-        Vec3 wp;
-        Quat wr;
-        if (LocalToWorld(pf.parent, pf.localPosition, pf.localRotation, wp, wr)) {
-            bodies.SetPositionAndRotation(JPH::BodyID(child.value), ToJoltR(wp), ToJolt(wr),
+
+    // 2) Resolve attached body frames in topological order (parent before child). Kinematic
+    //    parents use their target pose because Jolt applies the MoveKinematic velocity in
+    //    PhysicsSystem::Update later this step.
+    std::function<Pose(uint32_t)> computePose = [&](uint32_t idv) -> Pose {
+        const auto cached = poseCache.find(idv);
+        if (cached != poseCache.end())
+            return cached->second;
+        const BodyId child{idv};
+        const auto bitch = mImpl->bodyParents.find(idv);
+        if (bitch != mImpl->bodyParents.end() && IsAdded(*mImpl, child) && IsAdded(*mImpl, bitch->second.parent) &&
+            visiting.insert(idv).second) {
+            const ParentFrame &pf = bitch->second;
+            const Pose pp = computePose(pf.parent.value);
+            const Vec3 rp = RotateVec(pp.r, pf.localPosition);
+            const Pose out{{pp.p.x + rp.x, pp.p.y + rp.y, pp.p.z + rp.z},
+                           QuatNormalized(QuatMul(pp.r, pf.localRotation))};
+            visiting.erase(idv);
+            poseCache[idv] = out;
+            bodies.SetPositionAndRotation(JPH::BodyID(idv), ToJoltR(out.p), ToJolt(out.r),
                                           JPH::EActivation::Activate);
+            return out;
         }
-    }
-    // 3) Attached characters are placed at their parent-local anchor before stepping.
-    for (const auto &kv : mImpl->characterParents) {
+        Pose base{};
+        const auto kit = kinematicTargets.find(idv);
+        if (kit != kinematicTargets.end()) {
+            base = kit->second;
+        } else {
+            base.p = GetPosition(child);
+            base.r = GetRotation(child);
+        }
+        poseCache[idv] = base;
+        return base;
+    };
+    for (const auto &kv : mImpl->bodyParents)
+        computePose(kv.first);
+
+    // 3) Place attached characters: rigid pin (seated, full 3D) or free-walk carry
+    //    (translation + yaw delta about world Y so upright characters ride rotating decks).
+    for (auto &kv : mImpl->characterParents) {
         if (kv.first >= mImpl->characters.size()) continue;
-        const ParentFrame &pf = kv.second;
+        ParentFrame &pf = kv.second;
         if (!IsAdded(*mImpl, pf.parent)) continue;
-        Vec3 wp;
-        Quat wr;
-        if (LocalToWorld(pf.parent, pf.localPosition, pf.localRotation, wp, wr)) {
-            CharacterEntry &entry = *mImpl->characters[kv.first];
-            entry.character->SetPosition(ToJoltR(wp));
-            entry.character->SetRotation(ToJolt(wr));
+        const Pose pp = computePose(pf.parent.value);
+        CharacterEntry &entry = *mImpl->characters[kv.first];
+        if (pf.rigidPin) {
+            const Vec3 rp = RotateVec(pp.r, pf.localPosition);
+            entry.character->SetPosition(ToJoltR(Vec3{pp.p.x + rp.x, pp.p.y + rp.y, pp.p.z + rp.z}));
+            entry.character->SetRotation(ToJolt(QuatNormalized(QuatMul(pp.r, pf.localRotation))));
+        } else {
+            if (!pf.hasLastParent) {
+                pf.lastParentPos = pp.p;
+                pf.lastParentRotation = pp.r;
+                pf.hasLastParent = true;
+            }
+            const float prevYaw = YawFromQuat(pf.lastParentRotation);
+            const float curYaw = YawFromQuat(pp.r);
+            const float dyaw = std::atan2(std::sin(curYaw - prevYaw), std::cos(curYaw - prevYaw));
+            const JPH::RVec3 cp = entry.character->GetPosition();
+            const Vec3 rel{float(cp.GetX()) - pf.lastParentPos.x, float(cp.GetY()) - pf.lastParentPos.y,
+                           float(cp.GetZ()) - pf.lastParentPos.z};
+            const Vec3 carried = RotateY(rel, dyaw);
+            entry.character->SetPosition(ToJoltR(Vec3{pp.p.x + carried.x, pp.p.y + carried.y, pp.p.z + carried.z}));
         }
+        pf.lastParentPos = pp.p;
+        pf.lastParentRotation = pp.r;
+        pf.hasLastParent = true;
     }
     for (const std::unique_ptr<CharacterEntry> &entry : mImpl->characters) {
         StepCharacter(*mImpl, *entry);
+    }
+    // 4) Refresh free-walk localPosition from the post-step world position.
+    for (auto &kv : mImpl->characterParents) {
+        if (kv.first >= mImpl->characters.size()) continue;
+        ParentFrame &pf = kv.second;
+        if (pf.rigidPin || !IsAdded(*mImpl, pf.parent)) continue;
+        const Pose pp = computePose(pf.parent.value);
+        const JPH::RVec3 cp = mImpl->characters[kv.first]->character->GetPosition();
+        const Vec3 rel{float(cp.GetX()) - pp.p.x, float(cp.GetY()) - pp.p.y, float(cp.GetZ()) - pp.p.z};
+        pf.localPosition = RotateVec(QuatConj(pp.r), rel);
+        pf.localRotation = Quat{};
     }
     mImpl->system.Update(float(kFixedDelta), 1, &mImpl->tempAllocator, &mImpl->jobSystem);
 }
 
 void PhysicsWorld::Advance(float deltaSeconds) {
-    if (deltaSeconds <= 0.0f) {
+    if (deltaSeconds <= 0.0f || !std::isfinite(deltaSeconds)) {
         return;
     }
-    constexpr int kMaxSubsteps = 64;
-    const double clampedDelta = std::min(double(deltaSeconds), 1.0);
+    constexpr int kMaxSubsteps = 8;
+    const double clampedDelta = std::min(double(deltaSeconds), 0.25);
     mImpl->accumulator += clampedDelta;
     int steps = 0;
     // 1e-9 absorbs binary rounding of 1/60 so 1.0 s runs 60 ticks, not 59.

@@ -2,6 +2,7 @@
 // and optional retail Starfield.esm Frontier assertion.
 #include "game/SpaceshipSystem.hpp"
 #include "io/EsmReader.hpp"
+#include "physics/Ragdoll.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -222,21 +223,90 @@ int main() {
     CHECK(!AssembleSpaceship(plugin, 0x9999, missing, err));
     CHECK(!err.empty());
 
+    // FLKW/FLFM sequence pairing (omitted tags must not shift keywords) and case-insensitive
+    // AVIF editorId PRPS aggregation.
+    {
+        EsmPlugin p;
+        auto addObj = [&](EsmObject o) {
+            p.objectIndex[o.formId] = p.objects.size();
+            p.objects.push_back(std::move(o));
+        };
+        EsmObject healthStat;
+        healthStat.formId = 0xA1;
+        healthStat.type = "AVIF";
+        healthStat.editorId = "HEALTH";
+        addObj(healthStat);
+        EsmObject massStat;
+        massStat.formId = 0xA2;
+        massStat.type = "AVIF";
+        massStat.editorId = "spaceshipPartMass";
+        addObj(massStat);
+        EsmObject pkin;
+        pkin.formId = 0xB1;
+        pkin.type = "PKIN";
+        pkin.packIn.present = true;
+        pkin.packIn.cellFormId = 0xC1;
+        addObj(pkin);
+        EsmObject module;
+        module.formId = 0xB0;
+        module.type = "GBFM";
+        module.editorId = "SMS_LinkTest";
+        module.spaceship.present = true;
+        module.spaceship.flkw = {0x662fu, 0x55e9u};
+        module.spaceship.flfm = {0xB1u};
+        // Sequence: exterior keyword omitted its FLFM; interior keyword pairs with the PKIN.
+        module.spaceship.flSequence = {{0u, 0x662fu}, {0u, 0x55e9u}, {1u, 0xB1u}};
+        EsmShipPrps hp;
+        hp.avif = 0xA1u;
+        hp.value = 7.0f;
+        EsmShipPrps mp;
+        mp.avif = 0xA2u;
+        mp.value = 9.5f;
+        module.spaceship.prps = {hp, mp};
+        addObj(module);
+        EsmObject tpl;
+        tpl.formId = 0xB2;
+        tpl.type = "GBFM";
+        tpl.editorId = "LinkTest_Template";
+        tpl.spaceship.present = true;
+        Bytes b;
+        b.U32(0xB0u); b.U32(0);
+        b.F32(0.0f); b.F32(0.0f); b.F32(0.0f);
+        b.F32(0.0f); b.F32(0.0f); b.F32(0.0f);
+        b.U32(0);
+        tpl.spaceship.buo4 = b.b;
+        addObj(tpl);
+        AssembledSpaceship linked;
+        std::string lerr;
+        CHECK(AssembleSpaceship(p, 0xB2, linked, lerr));
+        CHECK(linked.modules.size() == 1u);
+        if (!linked.modules.empty()) {
+            CHECK(linked.modules[0].exteriorCell == 0u);
+            CHECK(linked.modules[0].interiorCell == 0xC1u);
+        }
+        CHECK(std::fabs(linked.stats.hullHealth - 7.0f) < 0.01f);
+        CHECK(std::fabs(linked.stats.mass - 9.5f) < 0.01f);
+    }
+
     // Helper-REFR filtering: marker gizmos and initially-disabled FX must be skipped.
     {
         EsmPlugin filterPlugin;
+        auto addFilterObj = [&](EsmObject o) {
+            filterPlugin.objectIndex[o.formId] = filterPlugin.objects.size();
+            filterPlugin.objects.push_back(std::move(o));
+        };
         EsmObject marker;
         marker.formId = 1;
         marker.type = "STAT";
         marker.editorId = "XMarker";
         marker.modelPath = "markers\\markerx.nif";
-        filterPlugin.objects.push_back(marker);
+        addFilterObj(marker);
         EsmObject normal;
         normal.formId = 2;
         normal.type = "STAT";
         normal.editorId = "ShipHull";
         normal.modelPath = "ships/hull.nif";
-        filterPlugin.objects.push_back(normal);
+        addFilterObj(normal);
         EsmRef markerRef;
         markerRef.baseFormId = 1;
         CHECK(IsSpaceshipHelperRef(filterPlugin, markerRef));
@@ -267,11 +337,49 @@ int main() {
             obj.type = h.type;
             obj.editorId = h.editorId;
             obj.modelPath = h.modelPath;
-            filterPlugin.objects.push_back(obj);
+            addFilterObj(obj);
             EsmRef ref;
             ref.baseFormId = h.formId;
             CHECK(IsSpaceshipHelperRef(filterPlugin, ref));
         }
+        // Real landing engines/gears and plain "snap" names must NOT be filtered just for
+        // containing landeng/snap; landeng only counts with FX/plume hints.
+        EsmObject realGear;
+        realGear.formId = 7;
+        realGear.type = "MSTT";
+        realGear.editorId = "SMOD_Lander_Nova_RE_J01_STBD";
+        realGear.modelPath = "Ships\\Modules\\Lander\\SMOD_Lander_Nova_RE_J01_STBD.nif";
+        addFilterObj(realGear);
+        EsmRef gearRef;
+        gearRef.baseFormId = 7;
+        CHECK(!IsSpaceshipHelperRef(filterPlugin, gearRef));
+        EsmObject realLandEngine;
+        realLandEngine.formId = 8;
+        realLandEngine.type = "MSTT";
+        realLandEngine.editorId = "SMOD_LandEngine_Main";
+        realLandEngine.modelPath = "Ships\\Modules\\ENG\\SMOD_LandEngine_Main.nif";
+        addFilterObj(realLandEngine);
+        EsmRef landEngineRef;
+        landEngineRef.baseFormId = 8;
+        CHECK(!IsSpaceshipHelperRef(filterPlugin, landEngineRef));
+        EsmObject snapPart;
+        snapPart.formId = 9;
+        snapPart.type = "STAT";
+        snapPart.editorId = "SnapDragonHullPanel";
+        snapPart.modelPath = "Ships\\Modules\\SnapDragonHullPanel.nif";
+        addFilterObj(snapPart);
+        EsmRef snapRef;
+        snapRef.baseFormId = 9;
+        CHECK(!IsSpaceshipHelperRef(filterPlugin, snapRef));
+        EsmObject snapHelper;
+        snapHelper.formId = 10;
+        snapHelper.type = "STAT";
+        snapHelper.editorId = "ShipSnapBehaviorHelper04";
+        snapHelper.modelPath = "Markers\\ShipMarkers\\ShipSnapBehaviorHelper04.nif";
+        addFilterObj(snapHelper);
+        EsmRef snapHelperRef;
+        snapHelperRef.baseFormId = 10;
+        CHECK(IsSpaceshipHelperRef(filterPlugin, snapHelperRef));
     }
 
     // 6-DOF flight model: acceleration from mass/thrust, speed clamp, dampeners, boost.
@@ -303,12 +411,44 @@ int main() {
         const float after = std::sqrt(st.velocity.x * st.velocity.x + st.velocity.y * st.velocity.y +
                                       st.velocity.z * st.velocity.z);
         CHECK(after < before * 0.5f);
-        // Angular input changes orientation.
+        // Angular input changes orientation; StepShipFlight is velocity-level only and
+        // IntegrateShipKinematics applies pose (normalizing the quaternion).
         ShipFlightInput turn;
         turn.yaw = 1.0f;
         const Quat q0 = st.rotation;
-        for (int i = 0; i < 60; ++i) StepShipFlight(st, turn, fs, dt);
+        const Vec3 pos0 = st.position;
+        for (int i = 0; i < 60; ++i) {
+            StepShipFlight(st, turn, fs, dt);
+            IntegrateShipKinematics(st, dt);
+        }
         CHECK(std::fabs(st.rotation.y - q0.y) > 0.01f || std::fabs(st.rotation.w - q0.w) > 0.01f);
+        const float qLen = std::sqrt(st.rotation.x * st.rotation.x + st.rotation.y * st.rotation.y +
+                                     st.rotation.z * st.rotation.z + st.rotation.w * st.rotation.w);
+        CHECK(std::fabs(qLen - 1.0f) < 1e-4f);
+        // No double integration: velocity-level StepShipFlight must not move pose by itself.
+        ShipFlightState poseState;
+        poseState.velocity = {1.0f, 0.0f, 0.0f};
+        poseState.angularVelocity = {0.0f, 1.0f, 0.0f};
+        ShipFlightInput noInput;
+        noInput.dampeners = false;
+        StepShipFlight(poseState, noInput, fs, dt);
+        CHECK(poseState.position.x == 0.0f && poseState.position.z == 0.0f);
+        CHECK(poseState.rotation.y == 0.0f && poseState.rotation.w == 1.0f);
+        (void)pos0;
+
+        // Angular damping with dampeners on: no input bleeds angular velocity toward zero.
+        ShipFlightState spinState;
+        spinState.angularVelocity = {0.0f, 1.2f, 0.0f};
+        ShipFlightInput damp;
+        damp.dampeners = true;
+        for (int i = 0; i < 60; ++i) StepShipFlight(spinState, damp, fs, dt);
+        CHECK(std::fabs(spinState.angularVelocity.y) < 0.15f);
+        ShipFlightState driftState;
+        driftState.angularVelocity = {0.0f, 1.2f, 0.0f};
+        ShipFlightInput newtonian;
+        newtonian.dampeners = false;
+        for (int i = 0; i < 60; ++i) StepShipFlight(driftState, newtonian, fs, dt);
+        CHECK(std::fabs(driftState.angularVelocity.y) > 1.0f);
     }
 
     // SHWB weapon cooldown/ammo/mount and target hit detection.
@@ -354,6 +494,9 @@ int main() {
         CHECK(!tg[0].alive && tg[0].health == 0.0f && std::fabs(dealt - 50.0f) < 0.01f);
         CHECK(!ApplyShipTargetDamage(tg, 0, 10.0f, dealt)); // dead targets ignore further hits
 
+        // Hitscan groups apply damage with the beam; missiles travel and damage on arrival.
+        CHECK(ShipWeaponIsHitscan(0) && ShipWeaponIsHitscan(1) && !ShipWeaponIsHitscan(2));
+
         // Full shot pipeline: mount pose -> ray/sphere hit -> damage using SHWB group stats.
         ShipWeaponState ws2;
         Vec3 mountLocal{}, dirLocal{};
@@ -380,6 +523,7 @@ int main() {
         frame.kinematic = true;
         frame.position = {0.0f, 0.0f, 0.0f};
         frame.rotation = Quat{};
+        frame.objectLayer = PhysicsWorld::kSensorObjectLayer;
         const BodyId shipBody = pw.AddBox({0.06f, 0.06f, 0.06f}, frame);
         CHECK(shipBody.IsValid());
         BodySettings floorSettings;
@@ -428,6 +572,54 @@ int main() {
         }
         CHECK(pw.WorldToLocal(shipBody, pw.GetCharacterState(ch).position, Quat{}, lp3, lr));
         CHECK(std::fabs(lp3.x - 0.5f) < 0.05f && std::fabs(lp3.z - 1.0f) < 0.05f);
+    }
+
+    // Ragdoll::Destroy() is called from ~Ragdoll() and the top of Create(): re-Create must
+    // not leak Jolt bodies or isolating layers (owned by GameWorld's physics world lifetime).
+    {
+        auto makeSkeleton = []() {
+            static const char *kNames[11] = {"pelvis",      "spine",       "head",       "upper_arm_l",
+                                             "lower_arm_l", "upper_arm_r", "lower_arm_r", "upper_leg_l",
+                                             "lower_leg_l", "upper_leg_r", "lower_leg_r"};
+            anim::Skeleton skeleton;
+            for (int i = 0; i < 11; ++i) {
+                anim::Bone b;
+                b.name = kNames[i];
+                b.parentIndex = -1;
+                skeleton.bones.push_back(b);
+            }
+            return skeleton;
+        };
+        auto makeWorlds = []() {
+            std::vector<anim::Mat4> worlds;
+            for (int i = 0; i < 11; ++i)
+                worlds.push_back(anim::Mat4::FromTRS({0.15f * float(i), 1.0f + 0.05f * float(i), 0.0f}, Quat{}));
+            return worlds;
+        };
+        PhysicsWorld rw;
+        CHECK(rw.LiveBodyCount() == 0u);
+        Ragdoll rd;
+        anim::Skeleton skel = makeSkeleton();
+        std::vector<anim::Mat4> worlds = makeWorlds();
+        std::string rerr;
+        CHECK(rd.Create(rw, skel, worlds, rerr));
+        CHECK(rd.IsValid() && rd.JointCount() == 10u && rd.ObjectLayer() != 0u);
+        const uint16_t layer1 = rd.ObjectLayer();
+        CHECK(rw.LiveBodyCount() == 11u);
+        // Re-Create on the same object: old bodies removed, layer recycled, no growth.
+        worlds = makeWorlds();
+        CHECK(rd.Create(rw, skel, worlds, rerr));
+        CHECK(rw.LiveBodyCount() == 11u);
+        CHECK(rd.ObjectLayer() != 0u && rd.JointCount() == 10u);
+        (void)layer1;
+        rd.Destroy();
+        CHECK(rw.LiveBodyCount() == 0u);
+        CHECK(!rd.IsValid());
+        worlds = makeWorlds();
+        CHECK(rd.Create(rw, skel, worlds, rerr));
+        CHECK(rw.LiveBodyCount() == 11u);
+        rd.Destroy();
+        CHECK(rw.LiveBodyCount() == 0u);
     }
 
     // Optional retail Starfield.esm assertion.

@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -74,7 +75,7 @@ void TestGravityDrop() {
     BodyId body = world.AddSphere(0.5f, fall);
     CHECK(body.IsValid());
 
-    world.Advance(1.0f); // accumulator must run exactly 60 fixed steps
+    for (int i = 0; i < 60; ++i) world.StepFixed(); // multi-step tests drive StepFixed()
     const double dt = double(PhysicsWorld::FixedDeltaSeconds);
     const double expectedV = PhysicsWorld::DefaultGravity * dt * 60.0;
     const double expectedY = 10.0 + PhysicsWorld::DefaultGravity * dt * dt * 60.0 * 61.0 * 0.5;
@@ -93,7 +94,87 @@ void TestGravityDrop() {
     for (int i = 0; i < 120; ++i) advancedWorld.Advance(1.0f / 120.0f);
     CHECK_NEAR(advancedWorld.GetPosition(advancedBody).y, fixedWorld.GetPosition(fixedBody).y, 0.001);
 
+    // Runtime Advance() clamps to 0.25 s / 8 fixed steps per call.
+    PhysicsWorld clampedWorld;
+    BodySettings clampedFall;
+    clampedFall.dynamic = true;
+    clampedFall.position = {0.0f, 10.0f, 0.0f};
+    clampedFall.linearDamping = 0.0f;
+    clampedFall.angularDamping = 0.0f;
+    BodyId clampedBody = clampedWorld.AddSphere(0.5f, clampedFall);
+    clampedWorld.Advance(1.0f);
+    const Vec3 clampedVel = clampedWorld.GetLinearVelocity(clampedBody);
+    CHECK_NEAR(clampedVel.y, PhysicsWorld::DefaultGravity * dt * 8.0, 0.05);
+
     std::printf("gravity drop: y=%.4f (semi-implicit %.4f), vy=%.3f\n", p.y, expectedY, v.y);
+}
+
+void TestKinematicMoveAndCleanup() {
+    PhysicsWorld world;
+    BodySettings kin;
+    kin.kinematic = true;
+    kin.position = {1.0f, 2.0f, 3.0f};
+    BodyId parent = world.AddBox({0.5f, 0.5f, 0.5f}, kin);
+    CHECK(parent.IsValid());
+    CHECK(world.MoveKinematic(parent, {0.6f, 0.0f, 0.0f}, {0.0f, 0.3f, 0.0f}));
+    world.StepFixed();
+    const Vec3 p1 = world.GetPosition(parent);
+    CHECK_NEAR(p1.x, 1.0f + 0.6f * float(PhysicsWorld::FixedDeltaSeconds), 0.002);
+    // Jolt MoveKinematic sets the linear/angular velocity to reach the target in one step.
+    const Vec3 v = world.GetLinearVelocity(parent);
+    CHECK_NEAR(v.x, 0.6f, 0.02);
+    const Vec3 av = world.GetAngularVelocity(parent);
+    CHECK_NEAR(av.y, 0.3f, 0.05);
+    const Quat r1 = world.GetRotation(parent);
+    CHECK(std::fabs(r1.y) > 0.0015f && std::fabs(r1.w - 1.0f) < 0.001f);
+
+    // Body child rides the parent rigidly (full 3D delta).
+    BodySettings childSettings;
+    childSettings.position = {1.0f, 2.0f, 3.0f};
+    BodyId child = world.AddBox({0.2f, 0.2f, 0.2f}, childSettings);
+    CHECK(world.AttachToParent(child, parent, {0.5f, 0.0f, 0.0f}, Quat{}));
+    world.StepFixed();
+    const Vec3 p2 = world.GetPosition(parent);
+    const Vec3 cp = world.GetPosition(child);
+    CHECK(std::fabs(cp.x - (p2.x + 0.5f)) < 0.01f);
+    world.MoveKinematic(parent, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f});
+
+    // Sensor object layer is excluded from collision queries.
+    BodySettings sensor;
+    sensor.kinematic = true;
+    sensor.position = {100.0f, 5.0f, 0.0f};
+    sensor.objectLayer = PhysicsWorld::kSensorObjectLayer;
+    BodyId sensorBody = world.AddBox({1.0f, 1.0f, 1.0f}, sensor);
+    CHECK(sensorBody.IsValid());
+    const auto sensorHit = world.CastRay({100.0f, 6.0f, 10.0f}, {0.0f, 0.0f, -20.0f});
+    CHECK(!sensorHit.hit);
+
+    // RemoveBody cleans kinematic/parent maps (no stale parent reference).
+    world.RemoveBody(parent);
+    world.StepFixed();
+    CHECK(std::isfinite(world.GetPosition(child).x));
+    world.RemoveBody(child);
+    world.RemoveBody(sensorBody);
+
+    // Non-finite gravity is rejected; a valid gravity change wakes a sleeping body.
+    BodySettings floor;
+    floor.position = {200.0f, -0.5f, 0.0f};
+    BodyId floorBody = world.AddBox({10.0f, 0.5f, 10.0f}, floor);
+    CHECK(floorBody.IsValid());
+    BodySettings sleeper;
+    sleeper.dynamic = true;
+    sleeper.position = {203.0f, 0.5f, 0.0f};
+    sleeper.linearDamping = 0.0f;
+    sleeper.angularDamping = 0.0f;
+    BodyId sleeperBody = world.AddBox({0.5f, 0.5f, 0.5f}, sleeper);
+    for (int i = 0; i < 240; ++i) world.StepFixed();
+    const float sleepY = world.GetPosition(sleeperBody).y;
+    const float g0 = world.Gravity();
+    world.SetGravity(std::numeric_limits<float>::quiet_NaN());
+    CHECK_NEAR(world.Gravity(), g0, 1e-6);
+    world.SetGravity(9.81f);
+    for (int i = 0; i < 20; ++i) world.StepFixed();
+    CHECK(world.GetPosition(sleeperBody).y > sleepY + 0.02f);
 }
 
 void TestBodyShapes() {
@@ -614,6 +695,7 @@ int main() {
     TestCharacterCrouch();
     TestCharacterStairs();
     TestMovingParentFrames();
+    TestKinematicMoveAndCleanup();
     PhysicsWorld::ShutdownJolt();
 
     if (g_failures != 0) {

@@ -254,20 +254,18 @@ inline bool EvaluateSkyrimCondition(const EsmSkyrimCondition &cond, const Skyrim
     return SkyrimCompareValue(actual, expected, cond.operatorFlags);
 }
 
-// Evaluates conditions respecting CTDA OR (0x01) chaining; unknown functions fail conservatively.
-inline bool SkyrimPackageConditionsPass(const EsmSkyrimPackage &pkg, const SkyrimConditionContext &context)
+// Shared CTDA OR (0x01) chain evaluator: each condition reports ok = supported && passed;
+// an OR run passes if any member passed, otherwise the chain fails. An empty list fails.
+template <typename ConditionList, typename EvalOk>
+inline bool SkyrimEvaluateConditionChain(const ConditionList &conditions, EvalOk &&evalOk)
 {
-    if (!pkg.hasConditions)
-        return true;
-    if (pkg.conditions.empty())
+    if (conditions.empty())
         return false;
     bool inOrGroup = false;
     bool orGroupPassed = false;
-    for (const EsmSkyrimCondition &cond : pkg.conditions) {
-        bool supported = false;
-        const bool passed = EvaluateSkyrimCondition(cond, context, &supported);
+    for (const auto &cond : conditions) {
         const bool isOr = (cond.operatorFlags & 0x01u) != 0u;
-        const bool ok = supported && passed;
+        const bool ok = evalOk(cond);
         if (isOr) {
             inOrGroup = true;
             orGroupPassed = orGroupPassed || ok;
@@ -281,6 +279,18 @@ inline bool SkyrimPackageConditionsPass(const EsmSkyrimPackage &pkg, const Skyri
         }
     }
     return !inOrGroup || orGroupPassed;
+}
+
+// Evaluates conditions respecting CTDA OR (0x01) chaining; unknown functions fail conservatively.
+inline bool SkyrimPackageConditionsPass(const EsmSkyrimPackage &pkg, const SkyrimConditionContext &context)
+{
+    if (!pkg.hasConditions)
+        return true;
+    return SkyrimEvaluateConditionChain(pkg.conditions, [&](const EsmSkyrimCondition &cond) {
+        bool supported = false;
+        const bool passed = EvaluateSkyrimCondition(cond, context, &supported);
+        return supported && passed;
+    });
 }
 
 } // namespace openck

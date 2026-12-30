@@ -682,7 +682,39 @@ void TestFo4BsSkinParsing()
     CHECK(!NifReader::Parse(bad.b.data(), bad.b.size(), badModel, error));
     CHECK(!error.empty());
 
-    std::printf("M48 FO4 BSSkin: instance+boneData(2bones)+noData+truncated=ok\n");
+    // Non-finite vertex positions are counted/logged and clamped to the previous valid
+    // vertex instead of silently snapping to a (0,0,0) origin spike.
+    {
+        Bytes nanNif = MakeFo4SkinnedNif(true, false);
+        const uint8_t pat[4] = {0x00, 0x00, 0x48, 0x42}; // 50.0f (second vertex X)
+        const uint8_t nanBytes[4] = {0x00, 0x00, 0xC0, 0x7F};
+        int replaced = 0;
+        for (size_t i = 0; i + 4u <= nanNif.b.size(); ++i) {
+            if (std::memcmp(&nanNif.b[i], pat, 4u) == 0) {
+                std::memcpy(&nanNif.b[i], nanBytes, 4u);
+                ++replaced;
+                i += 3u;
+            }
+        }
+        CHECK(replaced >= 1);
+        NifModel nanModel;
+        error.clear();
+        CHECK(NifReader::Parse(nanNif.b.data(), nanNif.b.size(), nanModel, error));
+        CHECK(nanModel.sanitizedVertexCount >= static_cast<uint32_t>(replaced));
+        bool allFinite = true;
+        for (const NifVertex &v : nanModel.vertices) {
+            if (!std::isfinite(v.px) || !std::isfinite(v.py) || !std::isfinite(v.pz))
+                allFinite = false;
+        }
+        CHECK(allFinite);
+        if (nanModel.vertices.size() >= 2u) {
+            // Vertex 1 was NaN X and must reuse vertex 0's position, not (0,0,0).
+            CHECK_NEAR(nanModel.vertices[1].px, nanModel.vertices[0].px, 1e-3);
+            CHECK_NEAR(nanModel.vertices[1].pz, nanModel.vertices[0].pz, 1e-3);
+        }
+    }
+
+    std::printf("M48 FO4 BSSkin: instance+boneData(2bones)+noData+truncated+nanVertex=ok\n");
 }
 
 Bytes MakeOblivionExpandedNif20005(bool truncateCollision = false)

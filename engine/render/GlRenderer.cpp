@@ -408,6 +408,7 @@ uniform vec4 uLayer1UvScaleOffset;
 uniform sampler2D uLayer1Diffuse;
 uniform sampler2D uLayer1Normal;
 uniform int uHasLayer1Normal;
+uniform int uLayer1NormalSigned;
 uniform sampler2D uLayer1Rough;
 uniform int uHasLayer1Rough;
 uniform sampler2D uBlendMask;
@@ -587,7 +588,8 @@ void main() {
         vec3 l1 = texture(uLayer1Diffuse, uv1).rgb;
         base.rgb = mix(base.rgb, l1, w1);
         if (uHasLayer1Normal != 0) {
-            vec2 lnxy = texture(uLayer1Normal, uv1).rg * 2.0 - 1.0;
+            vec2 lnraw = texture(uLayer1Normal, uv1).rg;
+            vec2 lnxy = (uLayer1NormalSigned != 0) ? vec2(lnraw.x, -lnraw.y) : (lnraw * 2.0 - 1.0);
             float lnz = sqrt(clamp(1.0 - dot(lnxy, lnxy), 0.0, 1.0));
             vec3 l1MapN = vec3(lnxy, lnz);
             vec3 l1WorldN = geomN;
@@ -730,7 +732,7 @@ void main() {
         float x = clamp(ld / radius, 0.0, 1.0);
         float x2 = x * x;
         float window = clamp(1.0 - x2 * x2, 0.0, 1.0);
-        float att = (window * window) / (1.0 + 0.12 * ld * ld);
+        float att = (window * window) / (1.0 + 0.35 * ld * ld);
         vec3 pL = toLight / max(ld, 0.001);
         float pndl = max(dot(N, pL), 0.0);
         vec3 pH = normalize(pL + V);
@@ -739,7 +741,7 @@ void main() {
         float pSpec = distributionGGX(max(dot(N, pH), 0.0), rough) *
                       geometrySmith(NdotV, max(pndl, 0.001), rough) /
                       max(4.0 * NdotV * max(pndl, 0.001), 0.001);
-        vec3 pContrib = pKD * albedoLin * (0.25 + 0.75 * pndl) + pF * pSpec * pndl * 0.45;
+        vec3 pContrib = pKD * albedoLin * pndl + pF * pSpec * pndl * 0.45;
         color += pContrib * uPointLightColor[i].rgb * att;
     }
     for (int i = 0; i < 16; ++i) {
@@ -756,7 +758,7 @@ void main() {
         float innerCos = mix(outerCos, 1.0, 0.25);
         float cone = smoothstep(outerCos, innerCos, spotCos);
         if (cone <= 0.001) continue;
-        float att = cone * (window * window) / (1.0 + 0.12 * ld * ld);
+        float att = cone * (window * window) / (1.0 + 0.35 * ld * ld);
         float sndl = max(dot(N, sL), 0.0);
         vec3 sH = normalize(sL + V);
         vec3 sF = fresnelSchlick(max(dot(sH, V), 0.0), F0);
@@ -1353,6 +1355,11 @@ struct GlRenderer::Impl {
     std::vector<size_t> cachedLightIndices;
     std::vector<float> cachedLightRadii;
     std::vector<Vec3> cachedLightColors;
+    std::vector<float> cachedLightYOffset;
+    std::vector<size_t> cachedSpotIndices;
+    std::vector<float> cachedSpotRadii;
+    std::vector<Vec3> cachedSpotColors;
+    std::vector<float> cachedSpotYOffset;
     const void *lightCacheData = nullptr;
     size_t lightCacheSize = 0;
     uint64_t lightCacheSignature = 0;
@@ -1370,7 +1377,8 @@ struct GlRenderer::Impl {
     int uLitEnvMapScale = -1;
     int uLitBaseTint = -1, uLitBaseTintMode = -1;
     int uLitLayer1BlendMode = -1, uLitLayer1UvScaleOffset = -1, uLitLayer1Diffuse = -1, uLitLayer1Normal = -1,
-        uLitHasLayer1Normal = -1, uLitLayer1Rough = -1, uLitHasLayer1Rough = -1, uLitBlendMask = -1;
+        uLitHasLayer1Normal = -1, uLitLayer1NormalSigned = -1, uLitLayer1Rough = -1, uLitHasLayer1Rough = -1,
+        uLitBlendMask = -1;
     int uLitAlphaTest = -1,
         uLitAlphaCutoff = -1;
     int uLitBones = -1, uLitSkinned = -1;
@@ -2354,6 +2362,7 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitLayer1Diffuse = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLayer1Diffuse");
     mImpl->uLitLayer1Normal = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLayer1Normal");
     mImpl->uLitHasLayer1Normal = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasLayer1Normal");
+    mImpl->uLitLayer1NormalSigned = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLayer1NormalSigned");
     mImpl->uLitLayer1Rough = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLayer1Rough");
     mImpl->uLitHasLayer1Rough = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasLayer1Rough");
     mImpl->uLitBlendMask = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBlendMask");
@@ -2515,6 +2524,10 @@ void GlRenderer::Shutdown()
     if (mImpl->whiteTexture != 0) {
         glDeleteTextures(1, &mImpl->whiteTexture);
         mImpl->whiteTexture = 0;
+    }
+    if (mImpl->defaultNormalTexture != 0) {
+        glDeleteTextures(1, &mImpl->defaultNormalTexture);
+        mImpl->defaultNormalTexture = 0;
     }
     if (mImpl->blackCubeTexture != 0) {
         glDeleteTextures(1, &mImpl->blackCubeTexture);
@@ -2712,8 +2725,11 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
                 ++mImpl->textureRefs[range.layer1Diffuse];
             if (!shape.layer1Normal.empty()) {
                 range.layer1Normal = mImpl->ResolveTexture(shape.layer1Normal, dataDir, bsaArchives, ba2Archives);
-                if (range.layer1Normal != 0)
+                if (range.layer1Normal != 0) {
                     ++mImpl->textureRefs[range.layer1Normal];
+                    const auto l1sit = mImpl->textureIsSigned.find(range.layer1Normal);
+                    range.layer1NormalSigned = (l1sit != mImpl->textureIsSigned.end() && l1sit->second);
+                }
             }
             if (!shape.layer1Roughness.empty()) {
                 range.layer1Rough = mImpl->ResolveTexture(shape.layer1Roughness, dataDir, bsaArchives, ba2Archives);
@@ -3249,7 +3265,9 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     const Vec3 right = RightFromYaw(camera.yaw);
     const Vec3 up = Normalize(Cross(right, forward));
 
-    const bool exteriorCell = world.cell.exterior || env.spaceMode;
+    const bool exteriorCell = world.cell.exterior;
+    const bool skyDomeVisible = exteriorCell || env.spaceMode;
+    const bool exteriorShipShadows = world.spaceshipActive && !world.shipRuntime.interiorView;
     constexpr float kNearPlane = 0.05f;
     const Mat4 mainView = ViewMatrix(camera.eye, forward, right, up);
     const Mat4 mainProj = Perspective(fovY, aspect, kNearPlane, mImpl->viewDistanceMeters);
@@ -3278,7 +3296,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     const bool hdrActive = mImpl->EnsureHdrTargets(width, height);
     mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, hdrActive ? mImpl->hdrFbo : 0);
     glViewport(0, 0, width, height);
-    if (exteriorCell)
+    if (skyDomeVisible)
         glClearColor(env.fogColor.x, env.fogColor.y, env.fogColor.z, 1.0f);
     else
         glClearColor(0.02f, 0.02f, 0.025f, 1.0f);
@@ -3286,7 +3304,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
 
     // Procedural sky dome: exterior only (or orbital space mode); interior cells must never
     // show outdoor sky through gaps. Drawn with depth write disabled so geometry occludes it.
-    if (exteriorCell || env.spaceMode) {
+    if (skyDomeVisible) {
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LEQUAL);
         glDepthMask(GL_FALSE);
@@ -3323,7 +3341,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     bool shadowEnabled = false;
     if (mImpl->shadowFbo[0] != 0 && mImpl->shadowFbo[1] != 0 &&
         mImpl->shadowDepthTex[0] != 0 && mImpl->shadowDepthTex[1] != 0 &&
-        world.cell.exterior && sunDir.y > 0.03f) {
+        (exteriorCell || exteriorShipShadows) && sunDir.y > 0.03f) {
         const Vec3 lightForward{-sunDir.x, -sunDir.y, -sunDir.z};
         Vec3 lightRight = Cross(lightForward, {0.0f, 1.0f, 0.0f});
         const float lightRightLen =
@@ -3531,8 +3549,8 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     mImpl->gl.glUniform3f(mImpl->uLitSunDir, sunDir.x, sunDir.y, sunDir.z);
     mImpl->gl.glUniform3f(mImpl->uLitSunColor, env.sunColor.x, env.sunColor.y, env.sunColor.z);
     mImpl->gl.glUniform3f(mImpl->uLitAmbient, env.ambient.x, env.ambient.y, env.ambient.z);
-    mImpl->gl.glUniform1i(mImpl->uLitHasDalc, (!exteriorCell && env.hasDalc) ? 1 : 0);
-    if (!exteriorCell && env.hasDalc && mImpl->uLitDalcColors >= 0) {
+    mImpl->gl.glUniform1i(mImpl->uLitHasDalc, (!exteriorCell && !env.spaceMode && env.hasDalc) ? 1 : 0);
+    if (!exteriorCell && !env.spaceMode && env.hasDalc && mImpl->uLitDalcColors >= 0) {
         float dalcFlat[24];
         for (int di = 0; di < 6; ++di) {
             dalcFlat[di * 4 + 0] = env.dalcColors[di].x;
@@ -3578,30 +3596,39 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
     mImpl->gl.glActiveTexture(GL_TEXTURE0);
 
-    // Nearest LIGH fixtures as forward-lit point lights (radius/color from LHDT).
-    struct PointLightCandidate {
+    // Forward-lit LIGH fixtures: shared DAT2/legacy resolver, spotlights split from point
+    // lights, nearest-first culling and cache invalidated by instance/baseEditorId/revision hash.
+    struct LightCandidate {
         float distSq = 0.0f;
         Vec3 position{};
         float radius = 4.0f;
         Vec3 color{1.0f, 0.85f, 0.65f};
+        Vec3 direction{0.0f, -1.0f, 0.0f};
+        float outerCos = 0.0f;
     };
     const auto &lightInstances = world.cell.instances;
-    uint64_t lightSig = lightInstances.size();
+    uint64_t lightSig = HashCombine64(0x6c69676874536967ULL, world.revision);
+    lightSig = HashCombine64(lightSig, static_cast<uint64_t>(world.esm.objects.size()));
+    lightSig = HashCombine64(lightSig, static_cast<uint64_t>(lightInstances.size()));
     for (size_t i = 0; i < lightInstances.size(); ++i) {
         const GameInstance &inst = lightInstances[i];
-        if (inst.baseType != "LIGH")
-            continue;
-        uint64_t h = static_cast<uint64_t>(i);
-        h ^= static_cast<uint64_t>(inst.collected) << 1;
-        h ^= static_cast<uint64_t>(inst.disabled) << 2;
-        uint32_t px = 0, py = 0, pz = 0;
-        std::memcpy(&px, &inst.position.x, sizeof(px));
-        std::memcpy(&py, &inst.position.y, sizeof(py));
-        std::memcpy(&pz, &inst.position.z, sizeof(pz));
-        h ^= static_cast<uint64_t>(px) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-        h ^= static_cast<uint64_t>(py) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-        h ^= static_cast<uint64_t>(pz) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-        lightSig += h * 0x9e3779b97f4a7c15ULL;
+        uint64_t h = HashString64(inst.baseEditorId);
+        h = HashCombine64(h, static_cast<uint64_t>(inst.collected ? 1u : 0u) |
+                                 (static_cast<uint64_t>(inst.disabled ? 1u : 0u) << 1));
+        uint32_t bits[3] = {};
+        std::memcpy(&bits[0], &inst.position.x, sizeof(uint32_t));
+        std::memcpy(&bits[1], &inst.position.y, sizeof(uint32_t));
+        std::memcpy(&bits[2], &inst.position.z, sizeof(uint32_t));
+        for (uint32_t b : bits)
+            h = HashCombine64(h, b);
+        uint32_t qbits[4] = {};
+        std::memcpy(&qbits[0], &inst.rotation.x, sizeof(uint32_t));
+        std::memcpy(&qbits[1], &inst.rotation.y, sizeof(uint32_t));
+        std::memcpy(&qbits[2], &inst.rotation.z, sizeof(uint32_t));
+        std::memcpy(&qbits[3], &inst.rotation.w, sizeof(uint32_t));
+        for (uint32_t b : qbits)
+            h = HashCombine64(h, b);
+        lightSig = HashCombine64(lightSig, h);
     }
     bool rebuildLights = mImpl->lightCacheData != lightInstances.data() ||
                          mImpl->lightCacheSize != lightInstances.size() ||
@@ -3613,80 +3640,85 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                 break;
             }
         }
+        for (size_t idx : mImpl->cachedSpotIndices) {
+            if (idx >= lightInstances.size() || lightInstances[idx].baseType != "LIGH") {
+                rebuildLights = true;
+                break;
+            }
+        }
     }
     if (rebuildLights) {
         mImpl->cachedLightIndices.clear();
         mImpl->cachedLightRadii.clear();
         mImpl->cachedLightColors.clear();
+        mImpl->cachedLightYOffset.clear();
+        mImpl->cachedSpotIndices.clear();
+        mImpl->cachedSpotRadii.clear();
+        mImpl->cachedSpotColors.clear();
+        mImpl->cachedSpotYOffset.clear();
+        const float unitScale = GameUnitToMetersForEsm(world.esm);
         for (size_t i = 0; i < lightInstances.size(); ++i) {
             const GameInstance &inst = lightInstances[i];
             if (inst.baseType != "LIGH")
                 continue;
-            float radius = 4.0f;
-            Vec3 color{1.0f, 0.85f, 0.65f};
             const EsmObject *base = world.esm.FindObjectByEditorId(inst.baseEditorId);
+            bool haveLight = false;
+            bool isDat2 = false;
+            bool isSpot = false;
+            ResolvedLightEmission emission;
             if (base != nullptr && base->type == "LIGH" && base->light.present) {
-                auto srgbToLin = [](float v) { return std::pow(std::clamp(v, 0.0f, 1.0f), 2.2f); };
-                const uint32_t packed = base->light.color;
-                const float r = srgbToLin(float(packed & 0xffu) / 255.0f);
-                const float g = srgbToLin(float((packed >> 8) & 0xffu) / 255.0f);
-                const float b = srgbToLin(float((packed >> 16) & 0xffu) / 255.0f);
-                if (base->light.isDat2) {
-                    // Starfield DAT2: radius in meters, physical intensity in lumens (calibrated so 10k lm ~ 1.0).
-                    radius = std::clamp(base->light.radiusMeters, 0.75f, 30.0f);
-                    const float intensity = (base->light.intensityLumens > 0.0f)
-                                                ? std::clamp(base->light.intensityLumens / 10000.0f, 0.05f, 2.5f)
-                                                : ((std::isfinite(base->light.fadeValue) && base->light.fadeValue > 0.0f)
-                                                       ? std::clamp(base->light.fadeValue, 0.1f, 2.0f)
-                                                       : 0.5f);
-                    color = {std::min(2.5f, r * intensity),
-                             std::min(2.5f, g * intensity),
-                             std::min(2.5f, b * intensity)};
-                } else {
-                    const float unitScale = GameUnitToMetersForEsm(world.esm);
-                    radius = std::clamp(static_cast<float>(base->light.radius) * unitScale, 0.75f, 30.0f);
-                    const float fade = (std::isfinite(base->light.fadeValue) && base->light.fadeValue > 0.0f)
-                                           ? std::clamp(base->light.fadeValue, 0.25f, 4.0f)
-                                           : 1.0f;
-                    // Calibrated for true FNAM fade (matches 0.333 flicker period * 2.2 = 0.733 look on Skyrim inn).
-                    color = {std::min(3.5f, r * fade * 0.73f),
-                             std::min(3.5f, g * fade * 0.73f),
-                             std::min(3.5f, b * fade * 0.73f)};
-                }
+                haveLight = true;
+                isDat2 = base->light.isDat2;
+                isSpot = IsSpotLightFovDeg(base->light.fov);
+                const float radiusRaw =
+                    isDat2 ? base->light.radiusMeters : static_cast<float>(base->light.radius);
+                emission = ResolveLightEmission(isDat2, base->light.color, radiusRaw,
+                                                base->light.intensityLumens, base->light.fadeValue, unitScale);
             }
-            mImpl->cachedLightIndices.push_back(i);
-            mImpl->cachedLightRadii.push_back(radius);
-            mImpl->cachedLightColors.push_back(color);
+            const float yOffset = (!haveLight || !isDat2) ? 0.3f : 0.0f;
+            if (isSpot) {
+                mImpl->cachedSpotIndices.push_back(i);
+                mImpl->cachedSpotRadii.push_back(emission.radius);
+                mImpl->cachedSpotColors.push_back(emission.color);
+                mImpl->cachedSpotYOffset.push_back(yOffset);
+            } else {
+                mImpl->cachedLightIndices.push_back(i);
+                mImpl->cachedLightRadii.push_back(emission.radius);
+                mImpl->cachedLightColors.push_back(emission.color);
+                mImpl->cachedLightYOffset.push_back(yOffset);
+            }
         }
         mImpl->lightCacheData = lightInstances.data();
         mImpl->lightCacheSize = lightInstances.size();
         mImpl->lightCacheSignature = lightSig;
     }
-    std::vector<PointLightCandidate> lightCandidates;
+    constexpr float kLightCullMargin = 28.0f;
+    std::vector<LightCandidate> lightCandidates;
     for (size_t lightSlot = 0; lightSlot < mImpl->cachedLightIndices.size(); ++lightSlot) {
         const GameInstance &inst = lightInstances[mImpl->cachedLightIndices[lightSlot]];
         if (inst.collected || inst.disabled)
             continue;
-        PointLightCandidate candidate;
+        LightCandidate candidate;
         candidate.radius = mImpl->cachedLightRadii[lightSlot];
         candidate.color = mImpl->cachedLightColors[lightSlot];
-        candidate.position = {inst.position.x, inst.position.y + 0.3f, inst.position.z};
+        candidate.position = {inst.position.x, inst.position.y + mImpl->cachedLightYOffset[lightSlot],
+                              inst.position.z};
         const float dx = candidate.position.x - camera.eye.x;
         const float dy = candidate.position.y - camera.eye.y;
         const float dz = candidate.position.z - camera.eye.z;
         candidate.distSq = dx * dx + dy * dy + dz * dz;
-        const float range = candidate.radius + 28.0f;
+        const float range = candidate.radius + kLightCullMargin;
         if (candidate.distSq > range * range)
             continue;
         lightCandidates.push_back(candidate);
     }
     std::sort(lightCandidates.begin(), lightCandidates.end(),
-              [](const PointLightCandidate &a, const PointLightCandidate &b) { return a.distSq < b.distSq; });
+              [](const LightCandidate &a, const LightCandidate &b) { return a.distSq < b.distSq; });
     const int pointLightCount = static_cast<int>(std::min<size_t>(64, lightCandidates.size()));
     float pointPosRadius[64 * 4] = {};
     float pointColors[64 * 4] = {};
     for (int i = 0; i < pointLightCount; ++i) {
-        const PointLightCandidate &light = lightCandidates[static_cast<size_t>(i)];
+        const LightCandidate &light = lightCandidates[static_cast<size_t>(i)];
         pointPosRadius[i * 4 + 0] = light.position.x;
         pointPosRadius[i * 4 + 1] = light.position.y;
         pointPosRadius[i * 4 + 2] = light.position.z;
@@ -3702,39 +3734,30 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         mImpl->gl.glUniform4fv(mImpl->uLitPointColor, pointLightCount, pointColors);
     }
 
-    int spotLightCount = 0;
-    float spotPosRadius[16 * 4] = {};
-    float spotDirCos[16 * 4] = {};
-    float spotColors[16 * 4] = {};
-    for (size_t i = 0; i < lightInstances.size() && spotLightCount < 16; ++i) {
-        const GameInstance &inst = lightInstances[i];
-        if (inst.baseType != "LIGH" || inst.collected || inst.disabled)
+    std::vector<LightCandidate> spotCandidates;
+    for (size_t spotSlot = 0; spotSlot < mImpl->cachedSpotIndices.size(); ++spotSlot) {
+        const GameInstance &inst = lightInstances[mImpl->cachedSpotIndices[spotSlot]];
+        if (inst.collected || inst.disabled)
             continue;
         const EsmObject *base = world.esm.FindObjectByEditorId(inst.baseEditorId);
         if (base == nullptr || base->type != "LIGH" || !base->light.present)
             continue;
         const float fovDeg = base->light.fov;
-        if (!(fovDeg > 0.0f && fovDeg < 179.9f))
+        if (!IsSpotLightFovDeg(fovDeg))
             continue;
-        float radius = 4.0f;
-        Vec3 color{1.0f, 0.85f, 0.65f};
-        const float unitScale = GameUnitToMetersForEsm(world.esm);
-        radius = std::clamp(static_cast<float>(base->light.radius) * unitScale, 0.75f, 30.0f);
-        const float fade = (std::isfinite(base->light.fadeValue) && base->light.fadeValue > 0.0f)
-                               ? std::clamp(base->light.fadeValue, 0.25f, 4.0f)
-                               : 1.0f;
-        auto srgbToLin = [](float v) { return std::pow(std::clamp(v, 0.0f, 1.0f), 2.2f); };
-        const uint32_t packed = base->light.color;
-        const float r = srgbToLin(float(packed & 0xffu) / 255.0f);
-        const float g = srgbToLin(float((packed >> 8) & 0xffu) / 255.0f);
-        const float b = srgbToLin(float((packed >> 16) & 0xffu) / 255.0f);
-        const float intensity = (base->light.intensityLumens > 0.0f)
-                                    ? std::clamp(base->light.intensityLumens / 1000.0f, 0.25f, 4.0f)
-                                    : 0.5f;
-        color = {std::min(2.5f, r * intensity * fade * 0.73f),
-                 std::min(2.5f, g * intensity * fade * 0.73f),
-                 std::min(2.5f, b * intensity * fade * 0.73f)};
-        const float outerCos = std::cos(fovDeg * 0.5f * 3.14159265f / 180.0f);
+        LightCandidate candidate;
+        candidate.radius = mImpl->cachedSpotRadii[spotSlot];
+        candidate.color = mImpl->cachedSpotColors[spotSlot];
+        candidate.position = {inst.position.x, inst.position.y + mImpl->cachedSpotYOffset[spotSlot],
+                              inst.position.z};
+        const float dx = candidate.position.x - camera.eye.x;
+        const float dy = candidate.position.y - camera.eye.y;
+        const float dz = candidate.position.z - camera.eye.z;
+        candidate.distSq = dx * dx + dy * dy + dz * dz;
+        const float range = candidate.radius + kLightCullMargin;
+        if (candidate.distSq > range * range)
+            continue;
+        candidate.outerCos = std::cos(fovDeg * 0.5f * 3.14159265f / 180.0f);
         // Creation Engine spotlights emit down local -Z (engine Y-up: 0, -1, 0).
         const Vec3 baseDir{0.0f, -1.0f, 0.0f};
         const Quat &qr = inst.rotation;
@@ -3744,35 +3767,43 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
             const float inv = 1.0f / qlen;
             const Vec3 u{qr.x * inv, qr.y * inv, qr.z * inv};
             const float w = qr.w * inv;
-            const Vec3 uv{u.y * baseDir.z - u.z * baseDir.y,
-                          u.z * baseDir.x - u.x * baseDir.z,
+            const Vec3 uv{u.y * baseDir.z - u.z * baseDir.y, u.z * baseDir.x - u.x * baseDir.z,
                           u.x * baseDir.y - u.y * baseDir.x};
-            const Vec3 uuv{u.y * uv.z - u.z * uv.y,
-                           u.z * uv.x - u.x * uv.z,
-                           u.x * uv.y - u.y * uv.x};
-            dir = {baseDir.x + 2.0f * (w * uv.x + uuv.x),
-                   baseDir.y + 2.0f * (w * uv.y + uuv.y),
+            const Vec3 uuv{u.y * uv.z - u.z * uv.y, u.z * uv.x - u.x * uv.z, u.x * uv.y - u.y * uv.x};
+            dir = {baseDir.x + 2.0f * (w * uv.x + uuv.x), baseDir.y + 2.0f * (w * uv.y + uuv.y),
                    baseDir.z + 2.0f * (w * uv.z + uuv.z)};
         }
         const float dl = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
         if (dl > 1e-6f) {
-            dir.x /= dl; dir.y /= dl; dir.z /= dl;
+            dir.x /= dl;
+            dir.y /= dl;
+            dir.z /= dl;
         } else {
             dir = {0.0f, -1.0f, 0.0f};
         }
-        const int s = spotLightCount++;
-        spotPosRadius[s * 4 + 0] = inst.position.x;
-        spotPosRadius[s * 4 + 1] = inst.position.y + 0.3f;
-        spotPosRadius[s * 4 + 2] = inst.position.z;
-        spotPosRadius[s * 4 + 3] = radius;
-        spotDirCos[s * 4 + 0] = dir.x;
-        spotDirCos[s * 4 + 1] = dir.y;
-        spotDirCos[s * 4 + 2] = dir.z;
-        spotDirCos[s * 4 + 3] = outerCos;
-        spotColors[s * 4 + 0] = color.x;
-        spotColors[s * 4 + 1] = color.y;
-        spotColors[s * 4 + 2] = color.z;
-        spotColors[s * 4 + 3] = 1.0f;
+        candidate.direction = dir;
+        spotCandidates.push_back(candidate);
+    }
+    std::sort(spotCandidates.begin(), spotCandidates.end(),
+              [](const LightCandidate &a, const LightCandidate &b) { return a.distSq < b.distSq; });
+    const int spotLightCount = static_cast<int>(std::min<size_t>(16, spotCandidates.size()));
+    float spotPosRadius[16 * 4] = {};
+    float spotDirCos[16 * 4] = {};
+    float spotColors[16 * 4] = {};
+    for (int i = 0; i < spotLightCount; ++i) {
+        const LightCandidate &light = spotCandidates[static_cast<size_t>(i)];
+        spotPosRadius[i * 4 + 0] = light.position.x;
+        spotPosRadius[i * 4 + 1] = light.position.y;
+        spotPosRadius[i * 4 + 2] = light.position.z;
+        spotPosRadius[i * 4 + 3] = light.radius;
+        spotDirCos[i * 4 + 0] = light.direction.x;
+        spotDirCos[i * 4 + 1] = light.direction.y;
+        spotDirCos[i * 4 + 2] = light.direction.z;
+        spotDirCos[i * 4 + 3] = light.outerCos;
+        spotColors[i * 4 + 0] = light.color.x;
+        spotColors[i * 4 + 1] = light.color.y;
+        spotColors[i * 4 + 2] = light.color.z;
+        spotColors[i * 4 + 3] = 1.0f;
     }
     mImpl->gl.glUniform1i(mImpl->uLitSpotCount, spotLightCount);
     if (spotLightCount > 0) {
@@ -3798,6 +3829,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     float lastAlphaCutoff = 0.33f;
     int lastHas[15] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     int lastNormalSigned = -1;
+    int lastLayer1NormalSigned = -1;
     int lastNormalModelSpace = -1;
     float lastEnvMapScale = -1.0f;
     int lastBaseTintMode = -1;
@@ -3899,6 +3931,11 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
             if (lastHas[12] != wantL1Normal) {
                 mImpl->gl.glUniform1i(mImpl->uLitHasLayer1Normal, wantL1Normal);
                 lastHas[12] = wantL1Normal;
+            }
+            const int wantL1Signed = (range.layer1Normal != 0 && range.layer1NormalSigned) ? 1 : 0;
+            if (lastLayer1NormalSigned != wantL1Signed) {
+                mImpl->gl.glUniform1i(mImpl->uLitLayer1NormalSigned, wantL1Signed);
+                lastLayer1NormalSigned = wantL1Signed;
             }
             const GLuint roughTarget = range.layer1Rough != 0 ? range.layer1Rough : mImpl->whiteTexture;
             if (boundTex[13] != roughTarget) {
@@ -4127,7 +4164,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     }
     mImpl->gl.glActiveTexture(GL_TEXTURE0);
 
-    if (exteriorCell && world.hasWater) {
+    if (skyDomeVisible && exteriorCell && world.hasWater) {
         // Exterior sea level: game z = 0 -> engine y = 0, depth-tested against terrain and refs.
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -4155,7 +4192,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         glDisable(GL_BLEND);
     }
 
-    if (exteriorCell && env.weatherKind != 0 && env.weatherIntensity > 0.0f) {
+    if (skyDomeVisible && exteriorCell && env.weatherKind != 0 && env.weatherIntensity > 0.0f) {
         mImpl->gl.glUseProgram(mImpl->weatherProgram);
         mImpl->gl.glUniformMatrix4fv(mImpl->uWeatherViewProj, 1, GL_FALSE, viewProj.m);
         mImpl->gl.glUniform3f(mImpl->uWeatherCamPos, camera.eye.x, camera.eye.y, camera.eye.z);

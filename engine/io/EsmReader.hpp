@@ -17,6 +17,46 @@
 
 namespace openck {
 
+// Load-order slot allocation for stacked overlays: full plugins use bytes 0x00..0xFC
+// (253 slots), medium masters (header flag 0x400) have a dedicated 0xFD slot space
+// (0..255) so they never consume a full slot, and light plugins use 0xFE (4096 slots).
+struct EsmOverlaySlotState {
+    uint32_t nextFullSlot = 0;
+    uint32_t nextMediumSlot = 0;
+    uint32_t nextLightSlot = 0;
+};
+struct EsmOverlaySlotAssignment {
+    bool isLight = false;
+    bool isMedium = false;
+    uint32_t index = 0;
+};
+inline bool AllocateOverlayPluginSlot(EsmOverlaySlotState &state, uint32_t headerFlags, bool eslExtension,
+                                      EsmOverlaySlotAssignment &out, std::string &error)
+{
+    const bool isLight = (headerFlags & 0x200u) != 0u || eslExtension;
+    const bool isMedium = (headerFlags & 0x400u) != 0u;
+    if (isLight) {
+        if (state.nextLightSlot > 4095u) {
+            error = "light plugin (.esl) slot limit exceeded";
+            return false;
+        }
+        out = EsmOverlaySlotAssignment{true, isMedium, state.nextLightSlot++};
+    } else if (isMedium) {
+        if (state.nextMediumSlot > 255u) {
+            error = "medium-master plugin slot limit (256) exceeded";
+            return false;
+        }
+        out = EsmOverlaySlotAssignment{false, true, state.nextMediumSlot++};
+    } else {
+        if (state.nextFullSlot >= 253u) {
+            error = "plugin load-order slot limit (253) exceeded";
+            return false;
+        }
+        out = EsmOverlaySlotAssignment{false, false, state.nextFullSlot++};
+    }
+    return true;
+}
+
 struct EsmPartRef {
     uint8_t part = 0;           // ARMO/CLOT INDX (PartReferenceType 0..26)
     std::string maleEditorId;   // BNAM
@@ -635,6 +675,7 @@ struct EsmSpaceshipData {
     std::vector<EsmShipPrps> prps;   // BGSPropertySheet_Component
     std::vector<uint32_t> flkw;      // form-link keywords
     std::vector<uint32_t> flfm;      // form-link form ids (PKIN)
+    std::vector<std::pair<uint32_t, uint32_t>> flSequence; // record-order (0=FLKW, 1=FLFM, value)
     std::vector<uint8_t> strd;       // stored traversals
     std::vector<uint8_t> nvnm;       // embedded NVNM v17 navmesh
 };
@@ -757,6 +798,10 @@ struct EsmRef {
     uint32_t enableParentFlags = 0;  // XESP flags (bit 0 = opposite parent state)
     bool initiallyDisabled = false;  // TES4/TES5 record flag 0x800
     EsmVmAd vmad;                    // TES4/TES5 VMAD scripts
+    // Optional precomposed engine-space rotation quaternion (x,y,z,w) used by synthetic
+    // placed references (e.g. assembled ship modules); overrides rotation when set.
+    bool hasEngineRotation = false;
+    float engineRotation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 };
 
 struct EsmCell {

@@ -16,6 +16,59 @@
 
 namespace openck {
 
+// ---- Light policy helpers (pure, shared by point/spot light loops and unit tests) ----
+inline bool IsSpotLightFovDeg(float fovDeg) { return fovDeg > 0.0f && fovDeg < 179.9f; }
+
+struct ResolvedLightEmission {
+    float radius = 4.0f;
+    Vec3 color{1.0f, 0.85f, 0.65f};
+};
+
+// Shared point/spot light colour+radius resolver. DAT2 uses physical lumens calibrated so
+// 10000 lm ~ 1.0 (fade is only a fallback when lumens are absent, never double-multiplied);
+// legacy LIGH DATA keeps radius*unitScale and FNAM fade calibration.
+inline ResolvedLightEmission ResolveLightEmission(bool isDat2, uint32_t packedColor, float radiusRaw,
+                                                  float intensityLumens, float fadeValue, float unitScale)
+{
+    auto srgbToLin = [](float v) { return std::pow(std::clamp(v, 0.0f, 1.0f), 2.2f); };
+    const float r = srgbToLin(float(packedColor & 0xffu) / 255.0f);
+    const float g = srgbToLin(float((packedColor >> 8) & 0xffu) / 255.0f);
+    const float b = srgbToLin(float((packedColor >> 16) & 0xffu) / 255.0f);
+    ResolvedLightEmission out;
+    if (isDat2) {
+        out.radius = std::clamp(radiusRaw, 0.75f, 30.0f);
+        const float intensity =
+            (intensityLumens > 0.0f)
+                ? std::clamp(intensityLumens / 10000.0f, 0.05f, 2.5f)
+                : ((std::isfinite(fadeValue) && fadeValue > 0.0f) ? std::clamp(fadeValue, 0.1f, 2.0f) : 0.5f);
+        out.color = {std::min(2.5f, r * intensity), std::min(2.5f, g * intensity),
+                     std::min(2.5f, b * intensity)};
+    } else {
+        out.radius = std::clamp(radiusRaw * unitScale, 0.75f, 30.0f);
+        const float fade = (std::isfinite(fadeValue) && fadeValue > 0.0f)
+                               ? std::clamp(fadeValue, 0.25f, 4.0f)
+                               : 1.0f;
+        out.color = {std::min(3.5f, r * fade * 0.73f), std::min(3.5f, g * fade * 0.73f),
+                     std::min(3.5f, b * fade * 0.73f)};
+    }
+    return out;
+}
+
+inline uint64_t HashCombine64(uint64_t seed, uint64_t value)
+{
+    return seed ^ (value + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2));
+}
+
+inline uint64_t HashString64(const std::string &text)
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : text) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 // Column-major 4x4 view-projection -> six normalized clip planes (left,right,bottom,top,near,far).
 struct FrustumPlanes {
     float planes[6][4] = {};
@@ -101,6 +154,7 @@ struct RenderMesh {
         uint8_t lodLevel = 0;      // 0 = full detail, 1..3 = Starfield BSGeometry LOD slot
         bool twoSided = false;
         bool normalMapSigned = false;
+        bool layer1NormalSigned = false;
         bool modelSpaceNormals = false;
     };
     std::vector<Range> ranges;

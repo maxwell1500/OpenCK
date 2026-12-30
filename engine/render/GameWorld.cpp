@@ -101,6 +101,16 @@ Quat EngineQuatFromGameEuler(Vec3 r)
     return {qe.x / len, qe.y / len, qe.z / len, qe.w / len};
 }
 
+Quat RefEngineRotation(const EsmRef &ref)
+{
+    if (ref.hasEngineRotation) {
+        const Quat q{ref.engineRotation[0], ref.engineRotation[1], ref.engineRotation[2], ref.engineRotation[3]};
+        const float len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+        return len > 1e-8f ? Quat{q.x / len, q.y / len, q.z / len, q.w / len} : Quat{};
+    }
+    return EngineQuatFromGameEuler(ref.rotation);
+}
+
 bool IsDynamicPickupType(const std::string &type)
 {
     return type == "WEAP" || type == "ARMO" || type == "ALCH" || type == "AMMO" || type == "MISC" ||
@@ -334,20 +344,16 @@ bool TryLoadAssetBytes(const std::string &rawRel, const std::string &extraPrefix
 bool AssetExistsInWorld(const std::string &rawPath, const char *category, const std::string &dataDir,
                         const GameWorld &world);
 
-bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, GameWorld &world,
-                     const std::unordered_map<std::string, size_t> &cache, size_t &outIndex, std::string &error)
+// Parses a model file (NIF / .spt / .mesh) into a standalone GameModel without touching
+// world.models or resolving external texture/material refs. Safe to call on the async
+// worker thread; ResolveModelExternalRefs() must run on the main thread in CommitReady().
+bool BuildModelAsset(const std::string &modelRel, const std::string &dataDir, const GameWorld &world,
+                     GameModel &model, std::string &error)
 {
-    const std::string key = LowerAscii(modelRel);
-    auto it = cache.find(key);
-    if (it != cache.end()) {
-        if (it->second == std::numeric_limits<size_t>::max())
-            return Fail(error, "cached missing/invalid model '" + modelRel + "'");
-        outIndex = it->second;
-        return true;
-    }
-    const std::string rel = NormalizeRelAssetPath(modelRel);
-    GameModel model;
+    model = GameModel{};
     model.relativePath = modelRel;
+    const std::string key = LowerAscii(modelRel);
+    const std::string rel = NormalizeRelAssetPath(modelRel);
 
     if (EndsWithInsensitive(rel, ".spt")) {
         std::vector<uint8_t> bytes;
@@ -426,8 +432,6 @@ bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, Ga
             error = model.path + ": " + error;
             return false;
         }
-        outIndex = world.models.size();
-        world.models.push_back(std::move(model));
         return true;
     }
 
@@ -443,9 +447,6 @@ bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, Ga
             error = model.path + ": " + error;
             return false;
         }
-        ResolveModelExternalRefs(world, dataDir, model.nif);
-        outIndex = world.models.size();
-        world.models.push_back(std::move(model));
         return true;
     }
 
@@ -484,6 +485,23 @@ bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, Ga
             return false;
         }
     }
+    return true;
+}
+
+bool LoadCachedModel(const std::string &modelRel, const std::string &dataDir, GameWorld &world,
+                     const std::unordered_map<std::string, size_t> &cache, size_t &outIndex, std::string &error)
+{
+    const std::string key = LowerAscii(modelRel);
+    auto it = cache.find(key);
+    if (it != cache.end()) {
+        if (it->second == std::numeric_limits<size_t>::max())
+            return Fail(error, "cached missing/invalid model '" + modelRel + "'");
+        outIndex = it->second;
+        return true;
+    }
+    GameModel model;
+    if (!BuildModelAsset(modelRel, dataDir, world, model, error))
+        return false;
     ResolveModelExternalRefs(world, dataDir, model.nif);
     outIndex = world.models.size();
     world.models.push_back(std::move(model));
@@ -1383,13 +1401,21 @@ bool LoadBtdLodTile(GameWorld &world, int32_t gridX, int32_t gridY, EsmLandData 
         std::vector<uint8_t> raw;
         if (!world.starfieldBtd.LoadLodBlockRaw(lod, blockX, blockY, raw, nullptr) || raw.size() < 4u)
             continue;
+        if ((raw.size() % 4u) != 0u)
+            continue;
         const size_t totalSamples = raw.size() / 4u; // u16 height + u16 texture per sample
-        uint32_t samplesPerSide = 0;
-        while (uint32_t(samplesPerSide + 1) * uint32_t(samplesPerSide + 1) <= totalSamples) ++samplesPerSide;
-        if (samplesPerSide == 0 || (samplesPerSide % uint32_t(cellsPerBlock)) != 0)
+        uint32_t samplesPerSide = static_cast<uint32_t>(std::sqrt(static_cast<double>(totalSamples)));
+        while (uint64_t(samplesPerSide) * samplesPerSide < totalSamples) ++samplesPerSide;
+        while (samplesPerSide > 0 && uint64_t(samplesPerSide) * samplesPerSide > totalSamples) --samplesPerSide;
+        // Validate exact square block layout so partially-decoded/corrupt blocks never
+        // sample zero-filled tails as height spikes.
+        if (samplesPerSide < 2 || uint64_t(samplesPerSide) * samplesPerSide != totalSamples ||
+            (samplesPerSide % uint32_t(cellsPerBlock)) != 0)
             continue;
         const uint32_t samplesPerCell = samplesPerSide / uint32_t(cellsPerBlock);
-        const size_t heightSamples = totalSamples; // first half of block is heights (u16)
+        if (samplesPerCell < 2u || samplesPerCell > BtdReader::kCellGridSize)
+            continue;
+        const size_t heightSamples = totalSamples; // first half of raw bytes are u16 heights
         const size_t baseX = size_t(subX) * samplesPerCell;
         const size_t baseY = size_t(subY) * samplesPerCell;
         std::vector<float> cellHeights(size_t(samplesPerCell) * size_t(samplesPerCell));
@@ -1407,16 +1433,22 @@ bool LoadBtdLodTile(GameWorld &world, int32_t gridX, int32_t gridY, EsmLandData 
             return true;
         }
     }
-    // Fallback: global LOD4 maps (8x8 samples per cell).
+    // Fallback: global LOD4 maps are a 2D grid of cellCountX*8 by cellCountY*8 samples
+    // (not a per-cell contiguous 8x8 tile).
     if (!world.starfieldBtdLod4Heights.empty()) {
         const uint32_t lod4PerCell = BtdReader::kLod4GridPerCell;
-        const size_t cellIndex = size_t(dy) * size_t(hdr.cellCountX) + size_t(dx);
-        const size_t base = cellIndex * size_t(lod4PerCell) * size_t(lod4PerCell);
-        if (base + size_t(lod4PerCell) * size_t(lod4PerCell) <= world.starfieldBtdLod4Heights.size()) {
+        const size_t gridW = size_t(hdr.cellCountX) * size_t(lod4PerCell);
+        const size_t gridH = size_t(hdr.cellCountY) * size_t(lod4PerCell);
+        if (gridW > 0 && gridH > 0 && world.starfieldBtdLod4Heights.size() >= gridW * gridH) {
             std::vector<float> cellHeights(size_t(lod4PerCell) * size_t(lod4PerCell));
-            for (size_t i = 0; i < cellHeights.size(); ++i) {
-                const uint16_t v = world.starfieldBtdLod4Heights[base + i];
-                cellHeights[i] = hdr.minHeight + (static_cast<float>(v) / 65535.0f) * hSpan;
+            for (uint32_t y = 0; y < lod4PerCell; ++y) {
+                for (uint32_t x = 0; x < lod4PerCell; ++x) {
+                    const size_t idx = BtdLod4SampleIndex(uint32_t(dx), uint32_t(dy), x, y, lod4PerCell,
+                                                          hdr.cellCountX);
+                    const uint16_t v = world.starfieldBtdLod4Heights[idx];
+                    cellHeights[size_t(y) * lod4PerCell + x] =
+                        hdr.minHeight + (static_cast<float>(v) / 65535.0f) * hSpan;
+                }
             }
             if (BuildBtdLodTileFromGrid(world, cellHeights, lod4PerCell, gridX, gridY, land))
                 return true;
@@ -2192,7 +2224,7 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                 lightInst.cellGridX = gridX;
                 lightInst.cellGridY = gridY;
                 lightInst.position = GameToEnginePoint(ref.position, GameUnitToMetersForEsm(world.esm));
-                lightInst.rotation = EngineQuatFromGameEuler(ref.rotation);
+                lightInst.rotation = RefEngineRotation(ref);
                 lightInst.scale = std::isfinite(ref.scale) && ref.scale > 0.0f ? ref.scale : 1.0f;
                 lightInst.dynamic = false;
                 lightInst.visualOnly = true;
@@ -2252,7 +2284,7 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
         inst.cellGridX = gridX;
         inst.cellGridY = gridY;
         inst.position = GameToEnginePoint(ref.position, GameUnitToMetersForEsm(world.esm));
-        inst.rotation = EngineQuatFromGameEuler(ref.rotation);
+        inst.rotation = RefEngineRotation(ref);
         const float scale = std::isfinite(ref.scale) && ref.scale > 0.0f ? ref.scale : 1.0f;
         inst.scale = scale;
 
@@ -3161,9 +3193,15 @@ EsmCell BuildSpaceshipSyntheticCell(const EsmPlugin &esm, const AssembledSpacesh
             const Vec3 targetE{modPos.x + shift.x, modPos.y + shift.y, modPos.z + shift.z};
             // inverse of GameToEnginePoint(p,1) = (x, z, -y) -> game = (ex, -ez, ey)
             nr.position = Vec3{targetE.x, -targetE.z, targetE.y};
-            nr.rotation = Vec3{m.placement.rotation[0] + r.rotation.x,
-                               m.placement.rotation[1] + r.rotation.y,
-                               m.placement.rotation[2] + r.rotation.z};
+            // Quaternion composition replaces raw Euler angle addition: engine rotation =
+            // module placement rotation * reference rotation.
+            const Quat composed = Multiply(modRot, EngineQuatFromGameEuler(r.rotation));
+            nr.hasEngineRotation = true;
+            nr.engineRotation[0] = composed.x;
+            nr.engineRotation[1] = composed.y;
+            nr.engineRotation[2] = composed.z;
+            nr.engineRotation[3] = composed.w;
+            nr.rotation = Vec3{};
             cell.refs.push_back(nr);
         }
     }
@@ -3175,6 +3213,9 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
                    EsmPlugin *reuseEsm, const GameWorldLoadOptions *loadOptions)
 {
     error.clear();
+    // Stop any background cell worker before the ESM/world it reads is replaced.
+    world.asyncStreamer.reset();
+    ++world.revision;
     bool reusedEsm = false;
     if (reuseEsm != nullptr && !reuseEsm->cells.empty()) {
         world.esm = std::move(*reuseEsm);
@@ -3285,6 +3326,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         world.shipFilteredHelpers.clear();
         EsmCell shipCell = BuildSpaceshipSyntheticCell(world.esm, ship, interiorView, &world.shipFilteredHelpers);
         world.esm.cells.push_back(std::move(shipCell));
+        world.esm.cellIndex[0xFEEB0001u] = world.esm.cells.size() - 1;
         shipCellOverride = world.esm.cells.back().editorId;
         world.gravity = 0.0f;
         world.physics.SetGravity(0.0f);
@@ -3574,6 +3616,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         if (!InitializeShipRuntime(world, interiorView))
             return Fail(error, "spaceship runtime init failed: " + world.physics.GetLastError());
     }
+    ++world.revision;
     const auto tWorldEnd = std::chrono::steady_clock::now();
     const double spawnMs = std::chrono::duration<double, std::milli>(tWorldEnd - tSpawnStart).count();
     const double totalMs = std::chrono::duration<double, std::milli>(tWorldEnd - tWorldStart).count();
@@ -3589,6 +3632,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
 namespace {
 
 struct PreparedModel {
+    std::string relativePath;
     std::string path;
     NifModel nif;
 };
@@ -3635,15 +3679,17 @@ bool PrepareCellModels(const GameWorld &world, int32_t gx, int32_t gy, std::vect
         const std::string key = LowerAscii(base->modelPath);
         if (!seen.insert(key).second)
             continue;
-        std::vector<uint8_t> bytes;
-        std::string source;
-        if (!TryLoadAssetBytes(base->modelPath, "", world.manifest.dataDirPath, world, bytes, source))
-            continue;
-        NifModel nif;
+        // Mirror LoadCachedModel (meshes/ fallback, .spt/.mesh, gm.path) on the worker thread;
+        // external texture/material resolution runs on the main thread in CommitReady().
+        GameModel model;
         std::string perr;
-        if (!NifReader::Parse(bytes.data(), bytes.size(), nif, perr))
+        if (!BuildModelAsset(base->modelPath, world.manifest.dataDirPath, world, model, perr))
             continue;
-        out.push_back({base->modelPath, std::move(nif)});
+        PreparedModel pm;
+        pm.relativePath = model.relativePath;
+        pm.path = model.path;
+        pm.nif = std::move(model.nif);
+        out.push_back(std::move(pm));
     }
     return true;
 }
@@ -3673,8 +3719,12 @@ public:
         std::lock_guard<std::mutex> lk(mMutex);
         const uint64_t key = Key(gx, gy);
         auto it = mJobs.find(key);
-        if (it != mJobs.end() && !it->second.cancelled && !it->second.committed)
-            return;
+        if (it != mJobs.end()) {
+            if (it->second.failed)
+                return; // permanent failure for this cell: never requeue
+            if (!it->second.cancelled && !it->second.committed)
+                return;
+        }
         AsyncCellJob job;
         job.gx = gx;
         job.gy = gy;
@@ -3687,7 +3737,7 @@ public:
     void CancelOutside(int32_t cx, int32_t cy, int radius) {
         std::lock_guard<std::mutex> lk(mMutex);
         for (auto &kv : mJobs) {
-            if (kv.second.cancelled || kv.second.committed)
+            if (kv.second.cancelled || kv.second.committed || kv.second.failed)
                 continue;
             if (std::abs(kv.second.gx - cx) > radius || std::abs(kv.second.gy - cy) > radius) {
                 kv.second.cancelled = true;
@@ -3703,7 +3753,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mMutex);
             for (auto &kv : mJobs) {
-                if (!kv.second.ready || kv.second.cancelled || kv.second.committed)
+                if (!kv.second.ready || kv.second.cancelled || kv.second.committed || kv.second.failed)
                     continue;
                 pending.push_back({kv.first, {kv.second.gx, kv.second.gy}});
             }
@@ -3730,13 +3780,15 @@ public:
                 continue;
             }
             for (auto &pm : models) {
-                const std::string lk2 = LowerAscii(pm.path);
+                const std::string lk2 = LowerAscii(pm.relativePath);
                 if (modelCache.find(lk2) != modelCache.end())
                     continue;
                 const size_t idx = world.models.size();
                 GameModel gm;
-                gm.relativePath = pm.path;
+                gm.relativePath = pm.relativePath;
+                gm.path = pm.path;
                 gm.nif = std::move(pm.nif);
+                ResolveModelExternalRefs(world, world.manifest.dataDirPath, gm.nif);
                 world.models.push_back(std::move(gm));
                 modelCache[lk2] = idx;
             }
@@ -3746,9 +3798,8 @@ public:
             if (!LoadCellIntoWorld(world, cell, gx, gy, true, modelCache, info, cerr)) {
                 error = cerr;
                 std::lock_guard<std::mutex> lk(mMutex);
-                mJobs[key].cancelled = true;
+                mJobs[key].failed = true;
                 mJobs[key].error = cerr;
-                ++mCancelled;
                 continue;
             }
             world.streamedCells.push_back(info);
@@ -3766,7 +3817,7 @@ public:
         std::unique_lock<std::mutex> lk(mMutex);
         mIdleCv.wait(lk, [this] {
             for (const auto &kv : mJobs)
-                if (!kv.second.committed && !kv.second.cancelled && !kv.second.ready)
+                if (!kv.second.committed && !kv.second.cancelled && !kv.second.failed && !kv.second.ready)
                     return false;
             return mQueue.empty() && !mRunning;
         });
@@ -3776,7 +3827,7 @@ public:
         std::lock_guard<std::mutex> lk(mMutex);
         size_t n = 0;
         for (const auto &kv : mJobs)
-            if (!kv.second.cancelled && !kv.second.committed && !kv.second.ready)
+            if (!kv.second.cancelled && !kv.second.committed && !kv.second.failed && !kv.second.ready)
                 ++n;
         return n;
     }
@@ -3784,7 +3835,7 @@ public:
         std::lock_guard<std::mutex> lk(mMutex);
         size_t n = 0;
         for (const auto &kv : mJobs)
-            if (kv.second.ready && !kv.second.cancelled && !kv.second.committed)
+            if (kv.second.ready && !kv.second.cancelled && !kv.second.committed && !kv.second.failed)
                 ++n;
         return n;
     }
@@ -3950,6 +4001,7 @@ bool StreamExteriorWindow(GameWorld &world, int32_t centerGridX, int32_t centerG
     }
     RecomputeCounters(world);
     UpdateLodTerrainRing(world, centerGridX, centerGridY);
+    ++world.revision;
     changed = true;
     return true;
 }
@@ -3972,6 +4024,7 @@ bool StreamExteriorWindowAsync(GameWorld &world, int32_t centerGridX, int32_t ce
         return std::abs(gx - cx) <= 1 && std::abs(gy - cy) <= 1;
     };
     // Unload cells outside the new 3x3 window and remove their Jolt bodies.
+    bool unloaded = false;
     for (auto it = world.streamedCells.begin(); it != world.streamedCells.end();) {
         if (!inWindow(it->gridX, it->gridY, centerGridX, centerGridY)) {
             const int32_t ugx = it->gridX;
@@ -3986,6 +4039,7 @@ bool StreamExteriorWindowAsync(GameWorld &world, int32_t centerGridX, int32_t ce
                 }
             }
             it = world.streamedCells.erase(it);
+            unloaded = true;
         } else {
             ++it;
         }
@@ -4028,10 +4082,12 @@ bool StreamExteriorWindowAsync(GameWorld &world, int32_t centerGridX, int32_t ce
                       return a.gridX < b.gridX;
                   return a.gridY < b.gridY;
               });
-    if (anyCommitted) {
-        world.physics.OptimizeBroadPhase();
+    if (anyCommitted || unloaded) {
+        if (anyCommitted)
+            world.physics.OptimizeBroadPhase();
         RecomputeCounters(world);
         UpdateLodTerrainRing(world, centerGridX, centerGridY);
+        ++world.revision;
         changed = true;
     }
     return true;
@@ -4252,6 +4308,8 @@ GameWorld::GameWorld() = default;
 
 GameWorld::~GameWorld()
 {
+    // Stop the async cell worker before any world data it reads is destroyed.
+    asyncStreamer.reset();
     // Destroy ragdolls before physics (their bodies/constraints live in physics) and
     // release every remaining cell body explicitly so PhysicsWorld teardown sees zero.
     characterInstances.clear();

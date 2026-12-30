@@ -33,6 +33,9 @@ public:
     // Jolt SwingTwistConstraints (cone + twist limits).
     bool Create(PhysicsWorld &world, const anim::Skeleton &skeleton,
                 const std::vector<anim::Mat4> &boneWorldMatrices, std::string &error);
+    // Removes every Jolt body/constraint and returns the isolating layer to the pool.
+    // Called from ~Ragdoll() and at the top of Create() so re-Create never leaks.
+    void Destroy();
 
     // Applies a world-space impulse at the torso (spine) center of mass.
     bool ApplyImpulse(Vec3 impulse);

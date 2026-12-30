@@ -381,6 +381,22 @@ namespace {
             out.push_back(p);
         };
         for (const openck::ShipBolt &b : rt.bolts) {
+            if (b.beam) {
+                const float fade = std::clamp(b.life / std::max(0.01f, b.maxLife), 0.0f, 1.0f);
+                const int samples = b.group == 0 ? 28 : 18;
+                for (int i = 0; i <= samples; ++i) {
+                    const float t = float(i) / float(samples);
+                    const float d = b.beamLength * t;
+                    const openck::Vec3 p{b.position.x + b.direction.x * d, b.position.y + b.direction.y * d,
+                                         b.position.z + b.direction.z * d};
+                    push(p, b.r, b.g, b.b, 0.85f * fade * (0.55f + 0.45f * (1.0f - t)),
+                         b.size * 3.2f * (0.75f + 0.25f * (1.0f - t)));
+                }
+                push(b.position, b.r, b.g, b.b, fade, b.size * 6.5f);
+                if (b.hasImpact)
+                    push(b.impactPosition, 1.0f, 0.85f, 0.6f, fade, b.size * 5.0f);
+                continue;
+            }
             const float age = b.maxLife - b.life;
             const float maxBack = age * b.speed;
             const int trail = b.group == 0 ? 16 : (b.group == 1 ? 10 : 12);
@@ -419,6 +435,31 @@ namespace {
         }
     }
 
+    void ConfigureShipEnvironment(openck::RenderEnvironment &env, bool interiorView) {
+        env.spaceMode = true;
+        env.sunDirection = {-0.55f, 0.12f, -0.82f};
+        env.planetDir = {0.62f, 0.32f, -0.72f};
+        env.planetRadius = 0.085f;
+        env.fogStart = 5000.0f;
+        env.fogEnd = 20000.0f;
+        if (interiorView) {
+            // Interior IBL uses ambient (not the sky dome); keep only a subtle window fill
+            // so the hab/cockpit are lit by ambient + local DAT2 fixtures instead of sun-whiteout.
+            env.ambient = {0.34f, 0.35f, 0.38f};
+            env.sunColor = {0.11f, 0.12f, 0.14f};
+            env.skyZenith = {0.002f, 0.003f, 0.006f};
+            env.skyHorizon = {0.003f, 0.004f, 0.008f};
+            env.groundColor = {0.001f, 0.001f, 0.002f};
+        } else {
+            env.ambient = {0.28f, 0.30f, 0.33f};
+            env.sunColor = {1.20f, 1.12f, 0.96f};
+            env.sunDirection = {0.45f, 0.35f, 0.82f};
+            env.skyZenith = {0.004f, 0.006f, 0.012f};
+            env.skyHorizon = {0.006f, 0.008f, 0.016f};
+            env.groundColor = {0.002f, 0.002f, 0.004f};
+        }
+    }
+
     void DrawShipHud(const openck::GameWorld &world) {
         if (!world.spaceshipActive)
             return;
@@ -444,7 +485,7 @@ namespace {
         ImGui::Text("FRONTIER // PILOTING");
         ImGui::PopStyleColor();
         ImGui::SameLine();
-        ImGui::TextDisabled("%s", (rt.interiorView && !rt.thirdPerson) ? "COCKPIT 1ST-PERSON" : "CHASE CAM 3RD-PERSON");
+        ImGui::TextDisabled("%s", !rt.thirdPerson ? "COCKPIT 1ST-PERSON" : "CHASE CAM 3RD-PERSON");
         ImGui::Separator();
 
         char label[128];
@@ -461,8 +502,8 @@ namespace {
         ImGui::SameLine();
         std::snprintf(label, sizeof(label), "SHIELD  %.0f / %.0f", rt.shield, st.shieldCapacity);
         bar(label, shieldFrac, ImVec4(0.22f, 0.62f, 0.92f, 1.0f), 178.0f, 14.0f);
-        ImGui::Text("MASS %.0f   THRUST %.0f   CREW %.0f   FUEL %.0f   REACTOR %.0f", st.mass, st.engineThrust,
-                    st.crewSlots, st.fuel, st.reactorPower);
+        ImGui::Text("MASS %.0f  THRUST %.0f  CREW %.0f  FUEL %.0f  REACTOR %.0f  CARGO %.0f", st.mass, st.engineThrust,
+                    st.crewSlots, st.fuel, st.reactorPower, st.cargoCapacity);
         std::snprintf(label, sizeof(label), "BOOST  %.0f%%", rt.flight.boostFuel * 100.0f);
         bar(label, rt.flight.boostFuel, ImVec4(0.92f, 0.62f, 0.18f, 1.0f), 178.0f, 12.0f);
         ImGui::SameLine();
@@ -1655,12 +1696,12 @@ namespace {
                     coastIn.dampeners = true;
                     for (int i = 0; i < 60; ++i) {
                         int mask = 0;
-                        if (i == 48)
-                            mask |= 7; // laser + ballistic + missile
-                        if (i == 53)
-                            mask |= 3; // laser + ballistic
-                        if (i == 58)
-                            mask |= 1; // laser
+                        if (i == 49)
+                            mask |= 7; // laser + ballistic beams + missile
+                        if (i == 54)
+                            mask |= 1; // laser beam
+                        if (i == 59)
+                            mask |= 1; // laser beam
                         openck::TickShip(world, coastIn, mask, dt);
                     }
                     std::printf("ship-telemetry: start=(%.2f,%.2f,%.2f) after_thrust=(%.2f,%.2f,%.2f) "
@@ -1760,20 +1801,8 @@ namespace {
                 camera.aspect = dh > 0 ? float(dw) / float(dh) : 1.0f;
                 const std::vector<openck::SkinnedDraw> skinnedDraws = buildSkinnedDraws(0.0f);
                 openck::RenderEnvironment screenshotEnvironment = session.CurrentEnvironment();
-                if (cli.shipTest) {
-                    screenshotEnvironment.spaceMode = true;
-                    screenshotEnvironment.ambient = {0.32f, 0.34f, 0.38f};
-                    screenshotEnvironment.sunDirection = {-0.55f, 0.12f, -0.82f};
-                    screenshotEnvironment.sunColor = {1.35f, 1.25f, 1.05f};
-                    if (cli.shipView != 0) {
-                        screenshotEnvironment.ambient = {0.20f, 0.20f, 0.22f};
-                        screenshotEnvironment.sunColor = {0.55f, 0.50f, 0.42f};
-                    }
-                    screenshotEnvironment.planetDir = {0.62f, 0.32f, -0.72f};
-                    screenshotEnvironment.planetRadius = 0.085f;
-                    screenshotEnvironment.fogStart = 5000.0f;
-                    screenshotEnvironment.fogEnd = 20000.0f;
-                }
+                if (cli.shipTest)
+                    ConfigureShipEnvironment(screenshotEnvironment, cli.shipView != 0);
                 // Static exterior hero shot: hide the firing-range targets for a clean ship view
                 // (they stay live for interactive --ship-test and --ship-fire).
                 if (world.spaceshipActive && cli.shipTest && !cli.shipFire && cli.shipView == 0) {
@@ -1963,7 +1992,8 @@ namespace {
                        session.OpenContainer().active || showJournal || showMap || showCharacter || showInventory ||
                        showBarterWindow || showTravelWindow || showRestWindow || session.MessageBoxOpen() ||
                        session.ActiveChargenMenu() != openck::ChargenMenu::None ||
-                       !session.PlayerLookingEnabled();
+                       !session.PlayerLookingEnabled() ||
+                       (imguiInit && ImGui::GetIO().WantCaptureMouse);
             };
             auto setMouseCapture = [&](bool want) {
                 if (want == mouseCaptureRequested)
@@ -2283,16 +2313,8 @@ namespace {
                                 }
                             }
                         }
-                    } else if (event.type == SDL_MOUSEBUTTONDOWN && uiState == UiState::Playing &&
-                               session.World().spaceshipActive && session.World().shipRuntime.piloting &&
-                               !uiBlocksCapture() && !(imguiInit && ImGui::GetIO().WantCaptureMouse)) {
-                        if (event.button.button == SDL_BUTTON_LEFT)
-                            shipFireMask |= 1;
-                        else if (event.button.button == SDL_BUTTON_RIGHT)
-                            shipFireMask |= 2;
                     } else if (event.type == SDL_MOUSEMOTION && uiState == UiState::Playing && relativeMouse &&
-                               !uiBlocksCapture() && !(imguiInit && ImGui::GetIO().WantCaptureMouse) &&
-                               session.PlayerLookingEnabled()) {
+                               !uiBlocksCapture() && session.PlayerLookingEnabled()) {
                         yaw += float(event.motion.xrel) * 0.0022f * sensitivity;
                         pitch -= float(event.motion.yrel) * 0.0022f * sensitivity;
                         pitch = std::max(-1.5f, std::min(1.5f, pitch));
@@ -2486,6 +2508,14 @@ namespace {
                                 shipIn.pitch =
                                     std::clamp((pitch - shipPitchLast) * invDt * 0.12f, -1.0f, 1.0f);
                                 fire = shipFireMask;
+                                if (!(imguiInit && ImGui::GetIO().WantCaptureMouse)) {
+                                    // Hold-to-fire: LMB laser, RMB ballistic (G missile queues above).
+                                    const Uint32 mouseButtons = SDL_GetMouseState(nullptr, nullptr);
+                                    if (mouseButtons & SDL_BUTTON(1))
+                                        fire |= 1;
+                                    if (mouseButtons & SDL_BUTTON(2))
+                                        fire |= 2;
+                                }
                                 shipYawLast = yaw;
                                 shipPitchLast = pitch;
                                 shipFireMask = 0;
@@ -2571,7 +2601,8 @@ namespace {
                 if (world.spaceshipActive && world.shipRuntime.piloting) {
                     const openck::ShipRuntime &rt = world.shipRuntime;
                     openck::Quat wr;
-                    if (rt.interiorView && !rt.thirdPerson) {
+                    if (!rt.thirdPerson) {
+                        // Cockpit 1st-person camera: works for both interior and exterior ship modes.
                         openck::Vec3 eye{}, forwardPt{};
                         world.physics.LocalToWorld(rt.body, rt.eyeLocal, openck::Quat{}, eye, wr);
                         world.physics.LocalToWorld(
@@ -2657,16 +2688,8 @@ namespace {
                                                  {0.0f, 1.0f, 0.0f});
                 }
                 openck::RenderEnvironment environment = session.CurrentEnvironment();
-                if (world.spaceshipActive) {
-                    environment.spaceMode = true;
-                    environment.ambient = {0.32f, 0.34f, 0.38f};
-                    environment.sunDirection = {-0.55f, 0.12f, -0.82f};
-                    environment.sunColor = {1.35f, 1.25f, 1.05f};
-                    environment.planetDir = {0.62f, 0.32f, -0.72f};
-                    environment.planetRadius = 0.085f;
-                    environment.fogStart = 5000.0f;
-                    environment.fogEnd = 20000.0f;
-                }
+                if (world.spaceshipActive)
+                    ConfigureShipEnvironment(environment, world.shipRuntime.interiorView);
                 openck::ApplyViewDistanceFog(environment.fogStart, environment.fogEnd, fogEndScale, viewDistanceMeters,
                                              environment.fogStart, environment.fogEnd);
                 const bool talkingNow = session.Dialogue().active;

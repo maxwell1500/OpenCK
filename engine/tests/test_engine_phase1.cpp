@@ -128,7 +128,7 @@ int main()
         CHECK(WriteText(dataDir / "loadorder.txt", "# order\nGamma.esl\nAlpha.esp\n"));
         CHECK(WriteText(dataDir / "Skyrim.ccc", "# creation club\nBeta.esp\n"));
         CHECK(WriteFile(dataDir / "Alpha.esp", MakeMinimalTes4(0x1u)));
-        CHECK(WriteFile(dataDir / "Disabled.esp", MakeMinimalTes4(0x1u)));
+        CHECK(WriteFile(dataDir / "Disabled.esp", MakeMinimalTes4(0x0u)));
         CHECK(WriteFile(dataDir / "Gamma.esl", MakeMinimalTes4(0x200u)));
         CHECK(WriteFile(dataDir / "Beta.esp", MakeMinimalTes4(0x1u)));
 
@@ -144,6 +144,99 @@ int main()
             CHECK(baseName(order[1]) == "Alpha.esp");
             CHECK(baseName(order[2]) == "Beta.esp");
         }
+    }
+
+    // --- DiscoverLoadOrder: implicit masters, empty plugins.txt, pre-SE '*'less lists ---
+    {
+        auto hasBase = [](const std::vector<std::string> &order, const char *name) {
+            for (const std::string &p : order)
+                if (std::filesystem::u8path(p).filename().u8string() == name) return true;
+            return false;
+        };
+        // Implicit .esm + header-master (0x01) survive omission from plugins.txt.
+        const auto dir = root / "loadorder_implicit";
+        CHECK(WriteText(dir / "plugins.txt", "# comment\n*Mod.esp\n"));
+        CHECK(WriteFile(dir / "Base.esm", MakeMinimalTes4(0x0u)));
+        CHECK(WriteFile(dir / "HeaderMaster.esp", MakeMinimalTes4(0x1u)));
+        CHECK(WriteFile(dir / "Ignored.esp", MakeMinimalTes4(0x0u)));
+        CHECK(WriteFile(dir / "Mod.esp", MakeMinimalTes4(0x0u)));
+        std::vector<std::string> order;
+        std::string err;
+        CHECK(EsmReader::DiscoverLoadOrder(dir.u8string(), order, &err));
+        CHECK(order.size() == 3);
+        CHECK(hasBase(order, "Base.esm"));
+        CHECK(hasBase(order, "HeaderMaster.esp"));
+        CHECK(hasBase(order, "Mod.esp"));
+        CHECK(!hasBase(order, "Ignored.esp"));
+
+        // plugins.txt present but with zero enabled entries must NOT enable every plugin.
+        const auto emptyDir = root / "loadorder_empty_plugins";
+        CHECK(WriteText(emptyDir / "plugins.txt", "# no entries\n\n"));
+        CHECK(WriteFile(emptyDir / "Base.esm", MakeMinimalTes4(0x0u)));
+        CHECK(WriteFile(emptyDir / "Disabled.esp", MakeMinimalTes4(0x0u)));
+        CHECK(EsmReader::DiscoverLoadOrder(emptyDir.u8string(), order, &err));
+        CHECK(order.size() == 1);
+        CHECK(hasBase(order, "Base.esm"));
+        CHECK(!hasBase(order, "Disabled.esp"));
+
+        // Pre-SE plugins.txt (no '*' prefixes): every listed line is enabled.
+        const auto preSe = root / "loadorder_prese";
+        CHECK(WriteText(preSe / "plugins.txt", "One.esp\nTwo.esp\n"));
+        CHECK(WriteFile(preSe / "One.esp", MakeMinimalTes4(0x0u)));
+        CHECK(WriteFile(preSe / "Two.esp", MakeMinimalTes4(0x0u)));
+        CHECK(EsmReader::DiscoverLoadOrder(preSe.u8string(), order, &err));
+        CHECK(order.size() == 2);
+        CHECK(hasBase(order, "One.esp") && hasBase(order, "Two.esp"));
+
+        // Missing data directory is an error.
+        err.clear();
+        CHECK(!EsmReader::DiscoverLoadOrder((root / "does_not_exist").u8string(), order, &err));
+        CHECK(!err.empty());
+
+        // Master cycle detection (A masters B, B masters A).
+        const auto cycDir = root / "loadorder_cycle";
+        CHECK(WriteText(cycDir / "plugins.txt", "*A.esp\n*B.esp\n"));
+        CHECK(WriteFile(cycDir / "A.esp", MakeMinimalTes4(0x0u, "B.esp")));
+        CHECK(WriteFile(cycDir / "B.esp", MakeMinimalTes4(0x0u, "A.esp")));
+        err.clear();
+        CHECK(!EsmReader::DiscoverLoadOrder(cycDir.u8string(), order, &err));
+        CHECK(err.find("cycle") != std::string::npos);
+    }
+
+    // --- Overlay load-order slots: medium masters use 0xFD space, full cap 0x00..0xFC ---
+    {
+        EsmOverlaySlotState state;
+        EsmOverlaySlotAssignment a;
+        std::string err;
+        CHECK(AllocateOverlayPluginSlot(state, 0x400u, false, a, err));
+        CHECK(a.isMedium && !a.isLight && a.index == 0u);
+        CHECK(state.nextFullSlot == 0u); // medium master did not consume a full slot
+        CHECK(AllocateOverlayPluginSlot(state, 0x0u, false, a, err));
+        CHECK(!a.isMedium && a.index == 0u);
+        for (uint32_t i = 1; i < 253u; ++i) {
+            CHECK(AllocateOverlayPluginSlot(state, 0x0u, false, a, err));
+            CHECK(a.index == i);
+        }
+        err.clear();
+        CHECK(!AllocateOverlayPluginSlot(state, 0x0u, false, a, err));
+        CHECK(err.find("253") != std::string::npos);
+
+        EsmOverlaySlotState mediumState;
+        for (uint32_t i = 0; i < 256u; ++i) {
+            CHECK(AllocateOverlayPluginSlot(mediumState, 0x400u, false, a, err));
+            CHECK(a.isMedium && a.index == i);
+        }
+        CHECK(mediumState.nextFullSlot == 0u);
+        err.clear();
+        CHECK(!AllocateOverlayPluginSlot(mediumState, 0x400u, false, a, err));
+        CHECK(err.find("256") != std::string::npos);
+
+        EsmOverlaySlotState lightState;
+        for (uint32_t i = 0; i < 4096u; ++i) {
+            CHECK(AllocateOverlayPluginSlot(lightState, 0x200u, true, a, err));
+            CHECK(a.isLight && a.index == i);
+        }
+        CHECK(!AllocateOverlayPluginSlot(lightState, 0x200u, true, a, err));
     }
 
     // --- Item 3: missing required master is rejected with a clear error ---
@@ -211,6 +304,17 @@ int main()
         CHECK(reader.LoadLodBlockRaw(1u, 0u, 0u, lod1Out, &err));
         CHECK(lod1Out.size() == 16384u);
         CHECK(lod1Out.size() >= 2u && lod1Out[0] == 0xFFu && lod1Out[1] == 0xFFu);
+        CHECK(reader.LodBlockCacheCount() == 1u);
+        std::vector<uint8_t> lod1Cached;
+        CHECK(reader.LoadLodBlockRaw(1u, 0u, 0u, lod1Cached, &err));
+        CHECK(lod1Cached == lod1Out);
+        CHECK(reader.LodBlockCacheCount() == 1u); // second read served from decoded cache
+
+        // LOD4 maps are a 2D global grid (cellCountX*8 x cellCountY*8), not contiguous 8x8 cells.
+        CHECK(BtdLod4SampleIndex(0u, 0u, 0u, 0u, 8u, 2u) == 0u);
+        CHECK(BtdLod4SampleIndex(1u, 0u, 3u, 2u, 8u, 2u) == (size_t(2) * 16u + 11u));
+        CHECK(BtdLod4SampleIndex(0u, 1u, 0u, 1u, 8u, 2u) == size_t(9) * 16u);
+        CHECK(BtdLod4SampleIndex(1u, 1u, 7u, 7u, 8u, 2u) == size_t(15) * 16u + 15u);
 
         // Boundary/error cases: out-of-range level, out-of-range block, empty LOD0 block.
         std::vector<uint8_t> bad;

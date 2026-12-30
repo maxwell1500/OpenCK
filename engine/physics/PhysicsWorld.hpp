@@ -39,6 +39,10 @@ struct ParentFrame {
     Vec3 localPosition{};
     Quat localRotation{};
     bool valid = false;
+    bool rigidPin = true; // character frames: true = seated/passenger pin, false = free-walk carry
+    Vec3 lastParentPos{};
+    Quat lastParentRotation{};
+    bool hasLastParent = false;
 };
 
 struct BodySettings {
@@ -104,20 +108,31 @@ class PhysicsWorld {
 public:
     static constexpr float FixedDeltaSeconds = 1.0f / 60.0f;
     static constexpr float DefaultGravity = -9.81f;
+    // Non-colliding/non-queryable layer for kinematic frame/proxy bodies (sensors).
+    static constexpr int32_t kSensorObjectLayer = 0xfffd;
 
-    // Per-world gravity (m/s^2). Defaults to DefaultGravity. Forwards to Jolt PhysicsSystem.
+    // Per-world gravity (m/s^2). Defaults to DefaultGravity. Non-finite values are rejected;
+    // changing gravity wakes all sleeping bodies.
     void SetGravity(float gravity);
     float Gravity() const;
 
     // Kinematic parent frames (spaceships, elevators, carts). MoveKinematic sets the body's
-    // linear/angular velocity; it is integrated once per fixed step before characters.
+    // target linear/angular velocity; it is integrated once per fixed step via Jolt
+    // BodyInterface::MoveKinematic. Body children ride the parent with a full 3D delta;
+    // character children support a rigid pin (seated) or yaw-only carry (free walk).
     bool MoveKinematic(BodyId body, Vec3 linearVelocity, Vec3 angularVelocity);
-    // Attaches an entity to a parent body's local frame; the child rides the parent's
-    // translation + yaw rotation delta each fixed step. Returns false on invalid ids.
+    // Attaches a body to a parent body's local frame (child rides the parent's full 3D
+    // translation + rotation delta each fixed step, topologically ordered).
     bool AttachToParent(BodyId child, BodyId parent, Vec3 localPosition, Quat localRotation);
     bool DetachFromParent(BodyId child);
-    bool AttachCharacterToParent(CharacterId child, BodyId parent, Vec3 localPosition, Quat localRotation);
+    // rigidPin=true (default): character is pinned to the parent-local anchor (seated mode,
+    // full 3D). rigidPin=false: free-walk mode; the character is carried by the parent's
+    // translation + yaw delta about world Y before its step and its localPosition is
+    // refreshed post-step so walking sticks in the parent frame.
+    bool AttachCharacterToParent(CharacterId child, BodyId parent, Vec3 localPosition, Quat localRotation,
+                                 bool rigidPin = true);
     bool DetachCharacterFromParent(CharacterId child);
+    bool IsCharacterFreeWalkAttached(CharacterId child, BodyId parent) const;
     bool LocalToWorld(BodyId parent, Vec3 localPosition, Quat localRotation, Vec3 &worldPosition,
                       Quat &worldRotation) const;
     bool WorldToLocal(BodyId parent, Vec3 worldPosition, Quat worldRotation, Vec3 &localPosition,
@@ -186,7 +201,8 @@ public:
     bool IsCharacterSwimming(CharacterId character) const;
 
     void StepFixed();
-    // Feeds a variable frame delta into the fixed 1/60 s accumulator (clamped to prevent spiral-of-death).
+    // Feeds a variable frame delta into the fixed 1/60 s accumulator (runtime clamp: max
+    // 0.25 s per call and at most 8 fixed steps per call). Multi-step tests use StepFixed().
     void Advance(float deltaSeconds);
 
     // Live rigid bodies (Jolt PhysicsSystem::GetNumBodies) and bodies left in any

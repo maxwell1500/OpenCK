@@ -26,8 +26,6 @@ struct SpaceshipModuleInfo {
     std::string editorId;
     std::string modelPath;
     SpaceshipBlueprintEntry placement;
-    uint32_t exteriorPackIn = 0;
-    uint32_t interiorPackIn = 0;
     uint32_t exteriorCell = 0;
     uint32_t interiorCell = 0;
     float mass = 0.0f;
@@ -37,11 +35,9 @@ struct SpaceshipModuleInfo {
     float boostSpeed = 0.0f;
     float shield = 0.0f;
     float reactorPower = 0.0f;
-    float gravJumpThrust = 0.0f;
     float fuel = 0.0f;
     float cargo = 0.0f;
     float crew = 0.0f;
-    float weaponPower = 0.0f;
     Vec3 enginePosition{}; // game position converted to engine space (Y-up, -Z forward)
 };
 
@@ -51,7 +47,6 @@ struct SpaceshipStats {
     float shieldCapacity = 0.0f;
     float engineThrust = 0.0f;
     float reactorPower = 0.0f;
-    float gravJumpThrust = 0.0f;
     float fuel = 0.0f;
     float crewSlots = 0.0f;
     float cargoCapacity = 0.0f;
@@ -61,9 +56,7 @@ struct SpaceshipStats {
 };
 
 struct SpaceshipWeaponGroup {
-    uint32_t slot = 0; // SHWB index (BUO4 entry index)
     uint32_t moduleFormId = 0;
-    std::string moduleEditorId;
     Vec3 mountPosition{}; // engine space
     int weaponType = 0;   // 0 laser, 1 ballistic, 2 missile
 };
@@ -113,9 +106,12 @@ struct ShipFlightState {
     float boostFuel = 1.0f; // 0..1
 };
 
-// Advances ship linear/angular velocity using mass & thrust stats, dampeners, boost fuel
-// and maxSpeed clamping. Deterministic fixed-step friendly.
+// Advances ship linear/angular velocity (mass & thrust stats, dampeners, boost fuel,
+// maxSpeed/angular clamps) only; pose integration is done by PhysicsWorld::MoveKinematic.
 void StepShipFlight(ShipFlightState &state, const ShipFlightInput &input, const SpaceshipStats &stats, float dt);
+// Integrates rotation (normalized) and position from the flight velocities for standalone
+// prediction/tests; the live ship runtime leaves pose integration to the kinematic body.
+void IntegrateShipKinematics(ShipFlightState &state, float dt);
 
 // SHWB weapon group cooldowns/ammo and firing helpers.
 struct ShipWeaponState {
@@ -138,6 +134,9 @@ void TransformShipMount(Vec3 mountLocal, Vec3 dirLocal, Vec3 shipPosition, Quat 
 float ShipWeaponDamage(int group);
 float ShipWeaponRange(int group);
 float ShipWeaponSpeed(int group);
+// Lasers and ballistic guns are instant hitscan beams (damage applied with the beam);
+// missiles are travelling projectiles that apply damage on arrival.
+bool ShipWeaponIsHitscan(int group);
 
 // Destructible target sphere (asteroid) used by the --ship-test firing range.
 struct ShipTarget {
@@ -163,6 +162,10 @@ struct ShipBolt {
     int group = 0;
     bool hasImpact = false;
     Vec3 impactPosition{};
+    bool beam = false;      // hitscan beam: muzzle -> position + direction * beamLength
+    float beamLength = 0.0f;
+    int targetIndex = -1;   // projectile: target damaged on arrival (-1 = miss)
+    float damage = 0.0f;
 };
 
 struct ShipImpact {
@@ -201,7 +204,6 @@ struct ShipRuntime {
     int hits = 0;
     float damageDealt = 0.0f;
     int targetModelIndex = -1;
-    Vec3 originShift{}; // accumulated floating-origin rebase offset
 };
 
 // Builds the ship kinematic parent body, attaches ship instances, derives the cockpit

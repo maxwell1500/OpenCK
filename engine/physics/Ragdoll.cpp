@@ -153,16 +153,19 @@ std::vector<uint32_t> gRagdollFreeLayers;
 std::atomic<uint32_t> gRagdollNextLayer{2};
 } // namespace
 
-Ragdoll::~Ragdoll()
+void Ragdoll::Destroy()
 {
-    if (mWorld == nullptr)
-        return;
-    for (RagdollPart &part : mParts) {
-        if (part.body.IsValid())
-            mWorld->RemoveBody(part.body);
-        part.body = BodyId{};
+    if (mWorld != nullptr) {
+        for (RagdollPart &part : mParts) {
+            if (part.body.IsValid())
+                mWorld->RemoveBody(part.body);
+            part.body = BodyId{};
+        }
     }
     mParts.clear();
+    mInitialBoneWorlds.clear();
+    mInverseBindPose.clear();
+    mJointCount = 0;
     if (mLayer != 0) {
         std::lock_guard<std::mutex> lock(gRagdollLayerMutex);
         gRagdollFreeLayers.push_back(mLayer);
@@ -171,15 +174,14 @@ Ragdoll::~Ragdoll()
     mWorld = nullptr;
 }
 
+Ragdoll::~Ragdoll() { Destroy(); }
+
 bool Ragdoll::Create(PhysicsWorld &world, const anim::Skeleton &skeleton,
                      const std::vector<anim::Mat4> &boneWorldMatrices, std::string &error)
 {
     error.clear();
-    mParts.clear();
-    mInitialBoneWorlds.clear();
-    mInverseBindPose.clear();
-    mJointCount = 0;
-    mWorld = &world; // so the destructor removes partially created parts on failure
+    Destroy(); // release any bodies/layer from a previous Create() before rebuilding
+    mWorld = &world; // so Destroy()/destructor removes partially created parts on failure
     mLayer = 0;
 
     if (skeleton.bones.empty() || boneWorldMatrices.size() != skeleton.bones.size())

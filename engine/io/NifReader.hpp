@@ -191,6 +191,7 @@ struct NifModel {
     bool hasCollision = false;
     // Bhk collision from the node collision_object graph, converted to engine space.
     BhkBodyDesc collision;
+    uint32_t sanitizedVertexCount = 0; // non-finite vertex positions clamped during parse (logged)
 };
 
 // NetImmerse 4.0.0.2 keyframe (.kf / NiKeyframeController) data in engine space.

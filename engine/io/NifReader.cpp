@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -597,18 +598,27 @@ bool ReadObjectPrefix(Cursor &c, const Header &h, NodeHeader &out, std::string &
     for (float &v : out.translation)
         if (!Finite(v))
             v = 0.0f;
-    for (float &v : out.rotation)
-        if (!Finite(v))
-            v = 0.0f;
-    if (!Finite(out.scale) || out.scale == 0.0f)
+    // Preserve authored scale == 0 (valid collapsed node); only clamp non-finite values.
+    if (!Finite(out.scale))
         out.scale = 1.0f;
-    // If rotation collapsed to non-orthonormal, reset to identity.
-    {
-        float sum = 0.0f;
-        for (int i = 0; i < 9; ++i) sum += out.rotation[i] * out.rotation[i];
-        if (!Finite(sum) || sum < 0.5f || sum > 18.0f) {
-            for (int i = 0; i < 9; ++i) out.rotation[i] = (i % 4 == 0) ? 1.0f : 0.0f;
+    // Rotation matrix: reset the entire matrix to identity if any element is non-finite
+    // or the determinant deviates from +/-1 (non-orthonormal/corrupt transform).
+    bool resetRotation = false;
+    for (int i = 0; i < 9; ++i) {
+        if (!Finite(out.rotation[i])) {
+            resetRotation = true;
+            break;
         }
+    }
+    if (!resetRotation) {
+        const float *r = out.rotation;
+        const float det = r[0] * (r[4] * r[8] - r[5] * r[7]) - r[1] * (r[3] * r[8] - r[5] * r[6]) +
+                          r[2] * (r[3] * r[7] - r[4] * r[6]);
+        if (!Finite(det) || std::fabs(std::fabs(det) - 1.0f) > 1.0e-2f)
+            resetRotation = true;
+    }
+    if (resetRotation) {
+        for (int i = 0; i < 9; ++i) out.rotation[i] = (i % 4 == 0) ? 1.0f : 0.0f;
     }
     return true;
 }
@@ -641,6 +651,7 @@ struct ParsedShapeData {
     std::vector<std::array<float, 4>> skinWeights;
     bool hasSkinInfo = false; // Fallout 4 (bsVersion 130) BSSkin::Instance
     NifSkinInfo skinInfo;
+    uint32_t invalidVertices = 0; // non-finite positions clamped to the previous vertex
 };
 
 bool ParseGeometryChannels(Cursor &c, const Header &h, ParsedShapeData &out, uint32_t &numVerticesOut,
@@ -1400,6 +1411,8 @@ bool AppendParsedShape(BuildContext &ctx, const NodeHeader &shape, const ParsedS
         outShape.skinInfoIndex = static_cast<int32_t>(ctx.model.skinInfos.size());
         ctx.model.skinInfos.push_back(data.skinInfo);
     }
+    // Count non-finite vertices clamped to the previous valid position (surfaced on NifModel).
+    ctx.model.sanitizedVertexCount += data.invalidVertices;
     ctx.model.shapes.push_back(std::move(outShape));
     ctx.model.shapeCount += 1;
     ctx.model.vertexCount += data.vertexCount;
@@ -1460,9 +1473,20 @@ bool ParseSseVertexData(const uint8_t *buffer, size_t bufferSize, uint64_t desc,
             std::memcpy(&py, v + 4, 4);
             std::memcpy(&pz, v + 8, 4);
         }
-        if (!Finite(px)) px = 0.0f;
-        if (!Finite(py)) py = 0.0f;
-        if (!Finite(pz)) pz = 0.0f;
+        if (!Finite(px) || !Finite(py) || !Finite(pz)) {
+            // Count/log instead of silently snapping to (0,0,0) origin spikes; reuse the
+            // previous valid vertex position so no degenerate spike is introduced.
+            ++data.invalidVertices;
+            if (i > 0u) {
+                px = data.positions[size_t(i - 1u) * 3u];
+                py = data.positions[size_t(i - 1u) * 3u + 1u];
+                pz = data.positions[size_t(i - 1u) * 3u + 2u];
+            } else {
+                px = 0.0f;
+                py = 0.0f;
+                pz = 0.0f;
+            }
+        }
         data.positions[size_t(i) * 3u] = px;
         data.positions[size_t(i) * 3u + 1u] = py;
         data.positions[size_t(i) * 3u + 2u] = pz;
