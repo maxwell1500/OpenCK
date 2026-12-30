@@ -148,6 +148,8 @@ struct Reader {
     }
 };
 
+uint16_t LeU16(const uint8_t *p) { return uint16_t(p[0]) | (uint16_t(p[1]) << 8u); }
+
 uint32_t LeU32(const uint8_t *p) {
     return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
 }
@@ -1383,6 +1385,9 @@ bool TranslateHknpPhysicsSystem(const uint8_t *data, size_t size, BhkShapeDesc &
             };
             std::string rootClass;
             uint32_t cmsdOff = UINT32_MAX;
+            uint32_t convexOff = UINT32_MAX;
+            uint32_t capsuleOff = UINT32_MAX;
+            uint32_t sphereOff = UINT32_MAX;
             for (uint32_t vf = dVir; vf + 12u <= dEnd; vf += 12u) {
                 const uint32_t src = LeU32(secData + vf);
                 if (src == 0xFFFFFFFFu)
@@ -1392,11 +1397,78 @@ bool TranslateHknpPhysicsSystem(const uint8_t *data, size_t size, BhkShapeDesc &
                     rootClass = cls;
                 if (cmsdOff == UINT32_MAX && cls == "hknpCompressedMeshShapeData")
                     cmsdOff = src;
+                else if (convexOff == UINT32_MAX && cls == "hknpConvexPolytopeShape")
+                    convexOff = src;
+                else if (capsuleOff == UINT32_MAX && cls == "hknpCapsuleShape")
+                    capsuleOff = src;
+                else if (sphereOff == UINT32_MAX && cls == "hknpSphereShape")
+                    sphereOff = src;
             }
             if (cmsdOff == UINT32_MAX || cmsdOff > dLoc || dLoc - cmsdOff < 144u) {
+                // Fallback to hknpConvexPolytopeShape / hknpCapsuleShape / hknpSphereShape
+                // (together with compressed mesh these cover ~95% of FO4 hk_2014 packfiles).
+                if (convexOff != UINT32_MAX && convexOff <= dLoc && dLoc - convexOff >= 64u) {
+                    const float radius = LeF32(secData + convexOff + 20u);
+                    const uint16_t vertCount = LeU16(secData + convexOff + 48u);
+                    const uint16_t vertRelOff = LeU16(secData + convexOff + 50u);
+                    const uint64_t vertStart = uint64_t(convexOff) + 48u + uint64_t(vertRelOff);
+                    if (vertCount >= 4u && vertCount <= 255u &&
+                        vertStart + uint64_t(vertCount) * 16u <= dLoc &&
+                        std::isfinite(radius) && radius >= 0.0f) {
+                        BhkShapeDesc shape;
+                        shape.kind = BhkShapeKind::ConvexHull;
+                        shape.radius = radius;
+                        shape.points.reserve(vertCount);
+                        bool finiteOk = true;
+                        for (uint32_t vi = 0; vi < vertCount; ++vi) {
+                            const float x = LeF32(secData + vertStart + size_t(vi) * 16u);
+                            const float y = LeF32(secData + vertStart + size_t(vi) * 16u + 4u);
+                            const float z = LeF32(secData + vertStart + size_t(vi) * 16u + 8u);
+                            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+                                finiteOk = false;
+                                break;
+                            }
+                            shape.points.push_back({x, y, z});
+                        }
+                        if (finiteOk) {
+                            out = std::move(shape);
+                            return true;
+                        }
+                    }
+                }
+                if (capsuleOff != UINT32_MAX && capsuleOff <= dLoc && dLoc - capsuleOff >= 112u) {
+                    const float radius = LeF32(secData + capsuleOff + 20u);
+                    const Vec3 a{LeF32(secData + capsuleOff + 80u),
+                                 LeF32(secData + capsuleOff + 84u),
+                                 LeF32(secData + capsuleOff + 88u)};
+                    const Vec3 b{LeF32(secData + capsuleOff + 96u),
+                                 LeF32(secData + capsuleOff + 100u),
+                                 LeF32(secData + capsuleOff + 104u)};
+                    if (std::isfinite(radius) && radius > 0.0f &&
+                        std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z) &&
+                        std::isfinite(b.x) && std::isfinite(b.y) && std::isfinite(b.z)) {
+                        BhkShapeDesc shape;
+                        shape.kind = BhkShapeKind::Capsule;
+                        shape.radius = radius;
+                        shape.pointA = a;
+                        shape.pointB = b;
+                        out = std::move(shape);
+                        return true;
+                    }
+                }
+                if (sphereOff != UINT32_MAX && sphereOff <= dLoc && dLoc - sphereOff >= 64u) {
+                    const float radius = LeF32(secData + sphereOff + 20u);
+                    if (std::isfinite(radius) && radius > 0.0f) {
+                        BhkShapeDesc shape;
+                        shape.kind = BhkShapeKind::Sphere;
+                        shape.radius = radius;
+                        out = std::move(shape);
+                        return true;
+                    }
+                }
                 return Fail(error, "hk_2014 packfile validated (root=" +
                                        (rootClass.empty() ? std::string("unknown") : rootClass) +
-                                       "); no hknpCompressedMeshShapeData found");
+                                       "); no supported hknp shape found");
             }
             auto findLocalFixup = [&](uint32_t srcOff, uint32_t &dstOut) -> bool {
                 for (uint32_t lf = dLoc; lf + 8u <= dGlob; lf += 8u) {
@@ -1411,9 +1483,28 @@ bool TranslateHknpPhysicsSystem(const uint8_t *data, size_t size, BhkShapeDesc &
                 return false;
             };
             uint32_t sectionsOff = 0, primsOff = 0, vertsOff = 0;
+            uint32_t sharedIdxOff = 0, sharedVertsOff = 0;
             const uint32_t sectionCount = LeU32(secData + cmsdOff + 88u);
             const uint32_t primCount = LeU32(secData + cmsdOff + 104u);
+            const uint32_t sharedIdxCount = LeU32(secData + cmsdOff + 120u);
             const uint32_t vertCount = LeU32(secData + cmsdOff + 136u);
+            const uint32_t sharedVertCount = (dLoc - cmsdOff >= 156u) ? LeU32(secData + cmsdOff + 152u) : 0u;
+            const bool haveSharedArrays =
+                sharedIdxCount > 0u && sharedVertCount > 0u &&
+                findLocalFixup(cmsdOff + 112u, sharedIdxOff) &&
+                findLocalFixup(cmsdOff + 144u, sharedVertsOff) &&
+                uint64_t(sharedIdxOff) + uint64_t(sharedIdxCount) * 2u <= dLoc &&
+                uint64_t(sharedVertsOff) + uint64_t(sharedVertCount) * 8u <= dLoc;
+            const float domMinX = LeF32(secData + cmsdOff + 32u);
+            const float domMinY = LeF32(secData + cmsdOff + 36u);
+            const float domMinZ = LeF32(secData + cmsdOff + 40u);
+            const float domMaxX = LeF32(secData + cmsdOff + 48u);
+            const float domMaxY = LeF32(secData + cmsdOff + 52u);
+            const float domMaxZ = LeF32(secData + cmsdOff + 56u);
+            const bool haveValidDomain =
+                std::isfinite(domMinX) && std::isfinite(domMinY) && std::isfinite(domMinZ) &&
+                std::isfinite(domMaxX) && std::isfinite(domMaxY) && std::isfinite(domMaxZ) &&
+                domMaxX >= domMinX && domMaxY >= domMinY && domMaxZ >= domMinZ;
             if (!findLocalFixup(cmsdOff + 80u, sectionsOff) ||
                 !findLocalFixup(cmsdOff + 96u, primsOff) ||
                 !findLocalFixup(cmsdOff + 128u, vertsOff) ||
@@ -1428,9 +1519,15 @@ bool TranslateHknpPhysicsSystem(const uint8_t *data, size_t size, BhkShapeDesc &
 
             BhkShapeDesc shape;
             shape.kind = BhkShapeKind::Mesh;
-            shape.points.reserve(vertCount);
+            shape.points.reserve(vertCount + (haveSharedArrays ? sharedIdxCount : 0u));
             shape.indices.reserve(primCount * 6u);
+            constexpr float kInv21 = 1.0f / static_cast<float>((1u << 21u) - 1u);
+            constexpr float kInv22 = 1.0f / static_cast<float>((1u << 22u) - 1u);
+            const float domSpanX = domMaxX - domMinX;
+            const float domSpanY = domMaxY - domMinY;
+            const float domSpanZ = domMaxZ - domMinZ;
             uint32_t primCursor = 0u;
+            uint32_t sharedCursor = 0u;
             for (uint32_t si = 0; si < sectionCount; ++si) {
                 const uint8_t *sec = secData + sectionsOff + size_t(si) * 96u;
                 const float ox = LeF32(sec + 48u);
@@ -1446,6 +1543,7 @@ bool TranslateHknpPhysicsSystem(const uint8_t *data, size_t size, BhkShapeDesc &
                 const uint32_t firstVert = LeU32(sec + 72u);
                 const uint32_t numPackedVerts = sec[76u];
                 const uint32_t numPrims = sec[80u];
+                const uint32_t numSharedVerts = sec[89u];
                 if (uint64_t(firstVert) + numPackedVerts > vertCount ||
                     uint64_t(primCursor) + numPrims > primCount) {
                     return Fail(error, "hk_2014 compressed mesh section counts out of range");
@@ -1460,12 +1558,31 @@ bool TranslateHknpPhysicsSystem(const uint8_t *data, size_t size, BhkShapeDesc &
                                             oy + static_cast<float>(qy) * sy,
                                             oz + static_cast<float>(qz) * sz});
                 }
+                uint32_t sectionTotalVerts = numPackedVerts;
+                if (haveSharedArrays && haveValidDomain &&
+                    uint64_t(sharedCursor) + numSharedVerts <= sharedIdxCount) {
+                    for (uint32_t svi = 0; svi < numSharedVerts; ++svi) {
+                        const uint16_t sIdx = LeU16(secData + sharedIdxOff + size_t(sharedCursor + svi) * 2u);
+                        if (sIdx >= sharedVertCount)
+                            break;
+                        const uint64_t lo = LeU32(secData + sharedVertsOff + size_t(sIdx) * 8u);
+                        const uint64_t hi = LeU32(secData + sharedVertsOff + size_t(sIdx) * 8u + 4u);
+                        const uint64_t pv = lo | (hi << 32u);
+                        const uint32_t qx = static_cast<uint32_t>(pv & 0x1FFFFFu);
+                        const uint32_t qy = static_cast<uint32_t>((pv >> 21u) & 0x1FFFFFu);
+                        const uint32_t qz = static_cast<uint32_t>((pv >> 42u) & 0x3FFFFFu);
+                        shape.points.push_back({domMinX + static_cast<float>(qx) * kInv21 * domSpanX,
+                                                domMinY + static_cast<float>(qy) * kInv21 * domSpanY,
+                                                domMinZ + static_cast<float>(qz) * kInv22 * domSpanZ});
+                        ++sectionTotalVerts;
+                    }
+                }
                 for (uint32_t pi = 0; pi < numPrims; ++pi) {
                     const uint8_t *pr = secData + primsOff + size_t(primCursor + pi) * 4u;
                     const uint32_t i0 = pr[0], i1 = pr[1], i2 = pr[2], i3 = pr[3];
-                    if (i0 >= numPackedVerts || i1 >= numPackedVerts ||
-                        i2 >= numPackedVerts || i3 >= numPackedVerts) {
-                        continue; // Skip shared-vertex refs outside local section range.
+                    if (i0 >= sectionTotalVerts || i1 >= sectionTotalVerts ||
+                        i2 >= sectionTotalVerts || i3 >= sectionTotalVerts) {
+                        continue;
                     }
                     shape.indices.push_back(baseOutVert + i0);
                     shape.indices.push_back(baseOutVert + i1);
@@ -1477,6 +1594,7 @@ bool TranslateHknpPhysicsSystem(const uint8_t *data, size_t size, BhkShapeDesc &
                     }
                 }
                 primCursor += numPrims;
+                sharedCursor += numSharedVerts;
             }
             if (shape.points.size() < 3u || shape.indices.size() < 3u) {
                 return Fail(error, "hk_2014 compressed mesh decoded zero valid triangles");
