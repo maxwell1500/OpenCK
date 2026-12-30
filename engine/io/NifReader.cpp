@@ -2747,6 +2747,210 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
             return Fail(error, "truncated NiFloatInterpolator");
         return true;
     }
+    if (type == "NiCamera") {
+        // NiAVObject base + unknownShort(2) + frustum(24) + useOrtho(1) + viewport(16) + lodAdjust(4) + scene(4) + numScreenPolygons(4) + numScreenTextures(4) = 59B
+        NodeHeader node;
+        if (!ReadObjectPrefix(c, h, node, error) || !c.Skip(59u))
+            return Fail(error, "truncated NiCamera");
+        return true;
+    }
+    if (type == "NiParticleSystem" || type == "NiMeshParticleSystem") {
+        NodeHeader node;
+        if (!ReadObjectPrefix(c, h, node, error))
+            return false;
+        // dataRef(4) + skinInstance(4) + hasShader(1)
+        if (!c.Skip(8u))
+            return Fail(error, "truncated " + type + " refs");
+        const uint8_t hasShader = c.U8();
+        if (!c.ok)
+            return Fail(error, "truncated " + type + " hasShader");
+        if (hasShader != 0u) {
+            std::string shaderName;
+            if (!ReadNifString(c, h, shaderName, error) || !c.Skip(4u))
+                return Fail(error, "truncated " + type + " shader");
+        }
+        // worldSpace(1) + numModifiers(4) + modifiers[]
+        (void)c.U8();
+        const uint32_t numMods = c.U32();
+        if (!c.ok || numMods > 4096u || !c.Skip(size_t(numMods) * 4u))
+            return Fail(error, "truncated " + type + " modifiers");
+        if (type == "NiMeshParticleSystem") {
+            if (!c.Skip(9u)) // maxMeshes(4) + poolSize(4) + fillPoolsOnLoad(1)
+                return Fail(error, "truncated NiMeshParticleSystem pool");
+            const uint32_t numGen = c.U32();
+            if (!c.ok || numGen > 4096u || !c.Skip(size_t(numGen) * 4u))
+                return Fail(error, "truncated NiMeshParticleSystem generations");
+        }
+        return true;
+    }
+    if (type == "NiPSysData" || type == "NiMeshPSysData") {
+        // NiGeometryData base (Oblivion 20.0.0.4)
+        (void)c.U32(); // groupId
+        const uint16_t nv = c.U16();
+        if (!c.ok)
+            return Fail(error, "truncated " + type + " header");
+        (void)c.U8(); // keepFlags
+        (void)c.U8(); // compressFlags
+        const uint8_t hasVerts = c.U8();
+        if (hasVerts != 0u && !c.Skip(size_t(nv) * 12u))
+            return Fail(error, "truncated " + type + " vertices");
+        const uint16_t dataFlags = c.U16();
+        const uint8_t hasNormals = c.U8();
+        if (hasNormals != 0u && !c.Skip(size_t(nv) * 12u))
+            return Fail(error, "truncated " + type + " normals");
+        if (!c.Skip(16u)) // center(12) + radius(4)
+            return Fail(error, "truncated " + type + " bounds");
+        const uint8_t hasColors = c.U8();
+        if (hasColors != 0u && !c.Skip(size_t(nv) * 16u))
+            return Fail(error, "truncated " + type + " colors");
+        const uint32_t numUvSets = dataFlags & 0x3Fu;
+        if (numUvSets > 0u && !c.Skip(size_t(numUvSets) * size_t(nv) * 8u))
+            return Fail(error, "truncated " + type + " UVs");
+        if (!c.Skip(6u)) // consistencyFlags(2) + additionalDataRef(4)
+            return Fail(error, "truncated " + type + " tail");
+        // NiParticlesData / NiRotatingParticlesData
+        const uint8_t hasRadii = c.U8();
+        if (hasRadii != 0u && !c.Skip(size_t(nv) * 4u))
+            return Fail(error, "truncated " + type + " radii");
+        (void)c.U16(); // numActive
+        const uint8_t hasSizes = c.U8();
+        if (hasSizes != 0u && !c.Skip(size_t(nv) * 4u))
+            return Fail(error, "truncated " + type + " sizes");
+        const uint8_t hasRotations = c.U8();
+        if (hasRotations != 0u && !c.Skip(size_t(nv) * 16u))
+            return Fail(error, "truncated " + type + " rotations");
+        const uint8_t hasRotAngles = c.U8();
+        if (hasRotAngles != 0u && !c.Skip(size_t(nv) * 4u))
+            return Fail(error, "truncated " + type + " rotAngles");
+        const uint8_t hasRotAxes = c.U8();
+        if (hasRotAxes != 0u && !c.Skip(size_t(nv) * 12u))
+            return Fail(error, "truncated " + type + " rotAxes");
+        // NiPSysData (Oblivion 20.0.0.4): unconditional particleDesc (nv * 28B = NiParticleInfo)
+        // followed by hasRotationSpeeds(1) [+ nv * 4B], numAddedParticles(2), addedParticlesBase(2).
+        if (h.userVersion == 11u && h.version == 0x14000004u) {
+            if (!c.Skip(size_t(nv) * 28u))
+                return Fail(error, "truncated " + type + " particle desc");
+            const uint8_t hasRotSpeeds = c.U8();
+            if (hasRotSpeeds != 0u && !c.Skip(size_t(nv) * 4u))
+                return Fail(error, "truncated " + type + " rotation speeds");
+            if (!c.Skip(4u)) // numAddedParticles(2) + addedParticlesBase(2)
+                return Fail(error, "truncated " + type + " added base");
+        } else {
+            const uint8_t hasDesc = c.U8();
+            if (hasDesc != 0u && !c.Skip(size_t(nv) * 60u))
+                return Fail(error, "truncated " + type + " particle desc");
+            if (!c.Skip(4u)) // numAddedParticles(2) + addedParticlesBase(2)
+                return Fail(error, "truncated " + type + " added base");
+        }
+        if (type == "NiMeshPSysData") {
+            if (!c.Skip(5u)) // defaultPoolSize(4) + fillPoolsOnLoad(1)
+                return Fail(error, "truncated NiMeshPSysData pool");
+            const uint32_t ng = c.U32();
+            if (!c.ok || ng > 4096u || !c.Skip(size_t(ng) * 4u))
+                return Fail(error, "truncated NiMeshPSysData gens");
+            if (!c.Skip(4u)) // nodeGroupsRef
+                return Fail(error, "truncated NiMeshPSysData nodeGroups");
+        }
+        return true;
+    }
+    if (type == "NiPSysUpdateCtlr") {
+        if (!c.Skip(26u))
+            return Fail(error, "truncated NiPSysUpdateCtlr");
+        return true;
+    }
+    if (type == "NiPSysEmitterCtlr") {
+        std::string modName;
+        if (!c.Skip(30u) || !ReadNifString(c, h, modName, error) || !c.Skip(4u))
+            return Fail(error, "truncated NiPSysEmitterCtlr");
+        return true;
+    }
+    if (type == "NiPSysModifierActiveCtlr" || type == "NiPSysEmitterSpeedCtlr" ||
+        type == "NiPSysGravityStrengthCtlr" || type == "NiPSysEmitterInitialRadiusCtlr" ||
+        type == "NiPSysEmitterLifeSpanCtlr" || type == "NiPSysEmitterDeclinationCtlr" ||
+        type == "NiPSysResetOnLoopCtlr") {
+        std::string modName;
+        if (!c.Skip(30u) || !ReadNifString(c, h, modName, error))
+            return Fail(error, "truncated " + type);
+        return true;
+    }
+    auto skipPsysMod = [&]() -> bool {
+        std::string name;
+        return ReadNifString(c, h, name, error) && c.Skip(9u); // order(4) + target(4) + active(1)
+    };
+    if (type == "NiPSysAgeDeathModifier") {
+        if (!skipPsysMod() || !c.Skip(5u))
+            return Fail(error, "truncated NiPSysAgeDeathModifier");
+        return true;
+    }
+    if (type == "NiPSysSpawnModifier") {
+        if (!skipPsysMod() || !c.Skip(26u))
+            return Fail(error, "truncated NiPSysSpawnModifier");
+        return true;
+    }
+    if (type == "NiPSysPositionModifier" || type == "NiPSysMeshUpdateModifier") {
+        if (!skipPsysMod())
+            return Fail(error, "truncated " + type);
+        return true;
+    }
+    if (type == "NiPSysBoundUpdateModifier") {
+        if (!skipPsysMod() || !c.Skip(2u))
+            return Fail(error, "truncated NiPSysBoundUpdateModifier");
+        return true;
+    }
+    if (type == "NiPSysColorModifier" || type == "NiPSysColliderManager" ||
+        type == "BSParentVelocityModifier") {
+        if (!skipPsysMod() || !c.Skip(4u))
+            return Fail(error, "truncated " + type);
+        return true;
+    }
+    if (type == "NiPSysGrowFadeModifier") {
+        if (!skipPsysMod() || !c.Skip(12u))
+            return Fail(error, "truncated NiPSysGrowFadeModifier");
+        return true;
+    }
+    if (type == "NiPSysRotationModifier") {
+        if (!skipPsysMod() || !c.Skip(30u))
+            return Fail(error, "truncated NiPSysRotationModifier");
+        return true;
+    }
+    if (type == "NiPSysGravityModifier") {
+        if (!skipPsysMod() || !c.Skip(36u))
+            return Fail(error, "truncated NiPSysGravityModifier");
+        return true;
+    }
+    if (type == "NiPSysDragModifier") {
+        if (!skipPsysMod() || !c.Skip(28u))
+            return Fail(error, "truncated NiPSysDragModifier");
+        return true;
+    }
+    if (type == "NiPSysBombModifier") {
+        if (!skipPsysMod() || !c.Skip(32u))
+            return Fail(error, "truncated NiPSysBombModifier");
+        return true;
+    }
+    if (type == "NiPSysBoxEmitter" || type == "NiPSysSphereEmitter" ||
+        type == "NiPSysCylinderEmitter" || type == "BSPSysArrayEmitter") {
+        const size_t extra = (type == "NiPSysBoxEmitter") ? 12u
+                           : (type == "NiPSysCylinderEmitter") ? 8u
+                           : (type == "NiPSysSphereEmitter") ? 4u : 0u;
+        if (!skipPsysMod() || !c.Skip(60u + extra)) // NiPSysEmitter(56) + emitterObject(4) + volume
+            return Fail(error, "truncated " + type);
+        return true;
+    }
+    if (type == "NiPSysMeshEmitter") {
+        if (!skipPsysMod() || !c.Skip(56u))
+            return Fail(error, "truncated NiPSysMeshEmitter header");
+        const uint32_t nm = c.U32();
+        if (!c.ok || nm > 4096u || !c.Skip(size_t(nm) * 4u + 20u))
+            return Fail(error, "truncated NiPSysMeshEmitter meshes");
+        return true;
+    }
+    if (type == "NiPSysPlanarCollider") {
+        // bounce(4) + spawn(1) + die(1) + spawnMod(4) + parent(4) + next(4) + colliderObj(4) + w(4) + h(4) + xAxis(12) + yAxis(12) = 54B
+        if (!c.Skip(54u))
+            return Fail(error, "truncated NiPSysPlanarCollider");
+        return true;
+    }
     if (type == "NiBoolTimelineInterpolator") {
         // Same 5B layout as NiBoolInterpolator: value(1B) + dataRef(4B).
         if (!c.Skip(5u))
@@ -2818,6 +3022,20 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return skipLegacyKeyGroupF32("NiFloatData");
     if (type == "NiPosData")
         return skipLegacyKeyGroupVec3("NiPosData");
+    if (type == "NiColorData") {
+        const uint32_t nk = c.U32();
+        if (!c.ok || nk > 100000u)
+            return Fail(error, "invalid NiColorData key count");
+        if (nk == 0u)
+            return true;
+        const uint32_t interp = c.U32();
+        if (!c.ok || interp < 1u || interp > 5u)
+            return Fail(error, "unsupported NiColorData interpolation " + std::to_string(interp));
+        const size_t keySize = (interp == 2u) ? 52u : (interp == 3u) ? 32u : 20u;
+        if (!c.Skip(size_t(nk) * keySize))
+            return Fail(error, "truncated NiColorData keys");
+        return true;
+    }
     if (type == "NiBoolData") {
         const uint32_t nk = c.U32();
         if (!c.ok || nk > 100000u)
