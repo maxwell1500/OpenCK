@@ -407,7 +407,9 @@ uniform int uLayer1BlendMode;
 uniform vec4 uLayer1UvScaleOffset;
 uniform sampler2D uLayer1Diffuse;
 uniform sampler2D uLayer1Normal;
+uniform int uHasLayer1Normal;
 uniform sampler2D uLayer1Rough;
+uniform int uHasLayer1Rough;
 uniform sampler2D uBlendMask;
 uniform int uAlphaTest;
 uniform float uAlphaCutoff;
@@ -529,6 +531,7 @@ void main() {
     if (!gl_FrontFacing) {
         N = -N;
     }
+    vec3 geomN = N;
     if (uHasNormalMap != 0) {
         if (uNormalMapModelSpace != 0) {
             vec3 nraw3 = texture(uNormalMap, vUV).rgb * 2.0 - 1.0;
@@ -583,10 +586,35 @@ void main() {
         float w1 = (uLayer1BlendMode == 5) ? texture(uBlendMask, vUV).r : clamp(vColor.a, 0.0, 1.0);
         vec3 l1 = texture(uLayer1Diffuse, uv1).rgb;
         base.rgb = mix(base.rgb, l1, w1);
-        vec2 lnxy = texture(uLayer1Normal, uv1).rg * 2.0 - 1.0;
-        float lnz = sqrt(clamp(1.0 - dot(lnxy, lnxy), 0.0, 1.0));
-        vec3 l1n = vec3(lnxy, lnz);
-        N = normalize(mix(N, l1n, w1));
+        if (uHasLayer1Normal != 0) {
+            vec2 lnxy = texture(uLayer1Normal, uv1).rg * 2.0 - 1.0;
+            float lnz = sqrt(clamp(1.0 - dot(lnxy, lnxy), 0.0, 1.0));
+            vec3 l1MapN = vec3(lnxy, lnz);
+            vec3 l1WorldN = geomN;
+            if (abs(vTangent.w) > 0.5 && dot(vTangent.xyz, vTangent.xyz) > 1e-6) {
+                vec3 T = normalize(vTangent.xyz - geomN * dot(vTangent.xyz, geomN));
+                vec3 B = cross(geomN, T) * vTangent.w;
+                l1WorldN = normalize(mat3(T, B, geomN) * l1MapN);
+            } else {
+                vec3 dp1 = dFdx(vWorldPos);
+                vec3 dp2 = dFdy(vWorldPos);
+                vec2 duv1 = dFdx(uv1);
+                vec2 duv2 = dFdy(uv1);
+                vec3 dp2perp = cross(dp2, geomN);
+                vec3 dp1perp = cross(geomN, dp1);
+                vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+                vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+                float maxLen = max(dot(T, T), dot(B, B));
+                if (maxLen > 1e-8) {
+                    float invmax = inversesqrt(maxLen);
+                    l1WorldN = normalize(mat3(T * invmax, B * invmax, geomN) * l1MapN);
+                }
+            }
+            vec3 blendedN = mix(N, l1WorldN, w1);
+            float blendedLen = length(blendedN);
+            if (blendedLen > 1e-5)
+                N = blendedN / blendedLen;
+        }
     }
     float sunLen = length(uSunDir);
     vec3 L = sunLen > 1e-5 ? (uSunDir / sunLen) : vec3(0.35, 0.80, 0.45);
@@ -622,7 +650,7 @@ void main() {
     float ao = uHasAoMap != 0 ? clamp(texture(uAoMap, vUV).r, 0.15, 1.0) : 1.0;
     float metal = uHasMetalnessMap != 0 ? clamp(texture(uMetalnessMap, vUV).r, 0.0, 1.0) : 0.0;
     float rough = uHasRoughnessMap != 0 ? clamp(texture(uRoughnessMap, vUV).r, 0.06, 1.0) : 0.68;
-    if (uLayer1BlendMode != 0) {
+    if (uLayer1BlendMode != 0 && uHasLayer1Rough != 0) {
         vec2 uv1r = vUV * uLayer1UvScaleOffset.xy + uLayer1UvScaleOffset.zw;
         float w1r = (uLayer1BlendMode == 5) ? texture(uBlendMask, vUV).r : clamp(vColor.a, 0.0, 1.0);
         float lr = texture(uLayer1Rough, uv1r).r;
@@ -1286,7 +1314,8 @@ struct GlRenderer::Impl {
     int uLitEnvMaskMap = -1, uLitHasEnvMaskMap = -1;
     int uLitEnvMapScale = -1;
     int uLitBaseTint = -1, uLitBaseTintMode = -1;
-    int uLitLayer1BlendMode = -1, uLitLayer1UvScaleOffset = -1, uLitLayer1Diffuse = -1, uLitLayer1Normal = -1, uLitLayer1Rough = -1, uLitBlendMask = -1;
+    int uLitLayer1BlendMode = -1, uLitLayer1UvScaleOffset = -1, uLitLayer1Diffuse = -1, uLitLayer1Normal = -1,
+        uLitHasLayer1Normal = -1, uLitLayer1Rough = -1, uLitHasLayer1Rough = -1, uLitBlendMask = -1;
     int uLitAlphaTest = -1,
         uLitAlphaCutoff = -1;
     int uLitBones = -1, uLitSkinned = -1;
@@ -2268,7 +2297,9 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitLayer1UvScaleOffset = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLayer1UvScaleOffset");
     mImpl->uLitLayer1Diffuse = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLayer1Diffuse");
     mImpl->uLitLayer1Normal = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLayer1Normal");
+    mImpl->uLitHasLayer1Normal = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasLayer1Normal");
     mImpl->uLitLayer1Rough = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLayer1Rough");
+    mImpl->uLitHasLayer1Rough = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uHasLayer1Rough");
     mImpl->uLitBlendMask = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBlendMask");
     mImpl->uLitAlphaTest = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaTest");
     mImpl->uLitAlphaCutoff = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaCutoff");
@@ -3639,18 +3670,25 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         color = {std::min(2.5f, r * intensity * fade * 0.73f),
                  std::min(2.5f, g * intensity * fade * 0.73f),
                  std::min(2.5f, b * intensity * fade * 0.73f)};
-        const float outerCos = std::cos(fovDeg * 3.14159265f / 180.0f);
+        const float outerCos = std::cos(fovDeg * 0.5f * 3.14159265f / 180.0f);
+        // Creation Engine spotlights emit down local -Z (engine Y-up: 0, -1, 0).
+        const Vec3 baseDir{0.0f, -1.0f, 0.0f};
         const Quat &qr = inst.rotation;
         const float qlen = std::sqrt(qr.x * qr.x + qr.y * qr.y + qr.z * qr.z + qr.w * qr.w);
-        Vec3 dir{0.0f, 0.0f, -1.0f};
+        Vec3 dir = baseDir;
         if (qlen > 1e-8f) {
             const float inv = 1.0f / qlen;
             const Vec3 u{qr.x * inv, qr.y * inv, qr.z * inv};
             const float w = qr.w * inv;
-            const Vec3 uv{u.y * (-1.0f) - u.z * 0.0f, u.z * 0.0f - u.x * (-1.0f), u.x * 0.0f - u.y * 0.0f};
-            const Vec3 uuv{u.y * uv.z - u.z * uv.y, u.z * uv.x - u.x * uv.z, u.x * uv.y - u.y * uv.x};
-            dir = {-1.0f + 2.0f * (w * uv.x + uuv.x), 0.0f + 2.0f * (w * uv.y + uuv.y),
-                   0.0f + 2.0f * (w * uv.z + uuv.z)};
+            const Vec3 uv{u.y * baseDir.z - u.z * baseDir.y,
+                          u.z * baseDir.x - u.x * baseDir.z,
+                          u.x * baseDir.y - u.y * baseDir.x};
+            const Vec3 uuv{u.y * uv.z - u.z * uv.y,
+                           u.z * uv.x - u.x * uv.z,
+                           u.x * uv.y - u.y * uv.x};
+            dir = {baseDir.x + 2.0f * (w * uv.x + uuv.x),
+                   baseDir.y + 2.0f * (w * uv.y + uuv.y),
+                   baseDir.z + 2.0f * (w * uv.z + uuv.z)};
         }
         const float dl = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
         if (dl > 1e-6f) {
@@ -3793,11 +3831,21 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                 glBindTexture(GL_TEXTURE_2D, normalTarget);
                 boundTex[12] = normalTarget;
             }
+            const int wantL1Normal = range.layer1Normal != 0 ? 1 : 0;
+            if (lastHas[12] != wantL1Normal) {
+                mImpl->gl.glUniform1i(mImpl->uLitHasLayer1Normal, wantL1Normal);
+                lastHas[12] = wantL1Normal;
+            }
             const GLuint roughTarget = range.layer1Rough != 0 ? range.layer1Rough : mImpl->whiteTexture;
             if (boundTex[13] != roughTarget) {
                 mImpl->gl.glActiveTexture(GL_TEXTURE0 + 13);
                 glBindTexture(GL_TEXTURE_2D, roughTarget);
                 boundTex[13] = roughTarget;
+            }
+            const int wantL1Rough = range.layer1Rough != 0 ? 1 : 0;
+            if (lastHas[13] != wantL1Rough) {
+                mImpl->gl.glUniform1i(mImpl->uLitHasLayer1Rough, wantL1Rough);
+                lastHas[13] = wantL1Rough;
             }
             const GLuint maskTarget = range.blendMask != 0 ? range.blendMask : mImpl->whiteTexture;
             if (boundTex[14] != maskTarget) {
