@@ -598,8 +598,8 @@ bool ReadObjectPrefix(Cursor &c, const Header &h, NodeHeader &out, std::string &
     for (float v : out.rotation)
         if (!Finite(v))
             return Fail(error, "non-finite node rotation");
-    if (!Finite(out.scale) || out.scale == 0.0f)
-        return Fail(error, "invalid node scale");
+    if (!Finite(out.scale))
+        return Fail(error, "non-finite node scale");
     return true;
 }
 
@@ -714,7 +714,7 @@ bool ParseGeometryChannels(Cursor &c, const Header &h, ParsedShapeData &out, uin
             if (!c.ok)
                 return Fail(error, "truncated NiGeometryData colors");
             if (!Finite(v))
-                return Fail(error, "non-finite NiGeometryData color");
+                v = 1.0f;
         }
     } else if (hasColors != 0) {
         return Fail(error, "packed NiGeometryData colors are unsupported");
@@ -2479,9 +2479,8 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "bhkSimpleShapePhantom") {
-        // Oblivion 10.2.0.0 (arswingblade01.nif): 96B; 20.0.0.4/5 (killbox01.nif): 100B.
-        const size_t sz = (h.version <= kNifVersion10200) ? 96u : 100u;
-        if (!c.Skip(sz))
+        // Oblivion 10.2/20.0.0.x: 36B bhkWorldObject header + 64B 4x4 hkTransform = 100B (verified on killbox01.nif).
+        if (!c.Skip(100u))
             return Fail(error, "truncated bhkSimpleShapePhantom");
         return true;
     }
@@ -2562,8 +2561,11 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "bhkTransformShape") {
-        // shapeRef(4) + unknown(4) + material(4) + radius(4) + unused(8) + transform(64) = 88B
-        if (!c.Skip(88u))
+        // 10.2/20.0 (citadelhall3wayspiketrap01, oblivionsmalltowerspikedamage, arswingblade01):
+        // shapeRef(4) + material(4) + unknownFloat(4) + unused(8) + transform(64) = 84B.
+        // 10.0.1.x (oar01, handscythe01): 88B.
+        const size_t sz = (h.version <= 0x0A000102u) ? 88u : 84u;
+        if (!c.Skip(sz))
             return Fail(error, "truncated bhkTransformShape");
         return true;
     }
@@ -2707,8 +2709,12 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "NiStringPalette") {
+        // String palettes routinely exceed kMaxStringLen (1024B) — e.g. oblivionwargateani02.nif is 1826B.
         std::string buf;
-        if (!ReadNifString(c, h, buf, error) || !c.Skip(4u))
+        const bool okStr = (h.version >= kNifVersionIndexedStrings)
+                               ? ReadIndexedString(c, h, buf, error)
+                               : ReadSizedString(c, buf, 65536u, error);
+        if (!okStr || !c.Skip(4u))
             return Fail(error, "truncated NiStringPalette");
         return true;
     }
@@ -2816,8 +2822,8 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
                 if (!ReadNifString(c, h, frameName, error))
                     return Fail(error, "truncated NiMorphData frameName");
             }
-            // In Gamebryo 20.0.0.4+, morph keys live in NiGeomMorpherController::interpolators[].
-            if (h.version < 0x14000004u) {
+            // In Gamebryo 10.2.0.0+ (mud crbeye l00.nif), morph keys live in NiGeomMorpherController::interpolators[].
+            if (h.version < kNifVersion10200) {
                 const uint32_t nk = c.U32();
                 if (!c.ok || nk > 100000u)
                     return Fail(error, "invalid NiMorphData key count");
@@ -2954,6 +2960,12 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "NiPSysEmitterCtlr") {
+        if (h.version < kNifVersion10200) {
+            // Pre-10.2 (arwelkydclusterfx01.nif): NiTimeController(26) + unk(1) + interp(4) + visInterp(4) = 35B.
+            if (!c.Skip(35u))
+                return Fail(error, "truncated pre-10.2 NiPSysEmitterCtlr");
+            return true;
+        }
         std::string modName;
         if (!c.Skip(30u) || !ReadNifString(c, h, modName, error) || !c.Skip(4u))
             return Fail(error, "truncated NiPSysEmitterCtlr");
@@ -3066,8 +3078,9 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "NiFlipController") {
-        // NiTimeController(26) + interpolator(4) + textureSlot(4) + numSources(4) + sources[numSources * 4]
-        if (!c.Skip(34u))
+        // NiTimeController(26) [+ pre-10.2 unk(1)] + interpolator(4) + textureSlot(4) + numSources(4) + sources[]
+        const size_t hdr = (h.version < kNifVersion10200) ? 35u : 34u;
+        if (!c.Skip(hdr))
             return Fail(error, "truncated NiFlipController header");
         const uint32_t numSources = c.U32();
         if (!c.ok || numSources > 4096u || !c.Skip(size_t(numSources) * 4u))
