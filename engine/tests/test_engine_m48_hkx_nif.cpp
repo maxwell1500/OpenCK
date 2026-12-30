@@ -914,12 +914,138 @@ void TestOblivion20005ExpandedWalker()
     std::printf("M48 Oblivion 20.0.0.5: 13 blocks (NiLODNode/NiBillboardNode/Stencil/Specular/VertexColor/bhkCollisionObject)=ok\n");
 }
 
+void TestBigEndianHkxPackfile()
+{
+    auto pushBeU16 = [](std::vector<uint8_t> &b, uint16_t v) {
+        b.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        b.push_back(static_cast<uint8_t>(v & 0xFFu));
+    };
+    auto pushBeU32 = [](std::vector<uint8_t> &b, uint32_t v) {
+        b.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+        b.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        b.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        b.push_back(static_cast<uint8_t>(v & 0xFFu));
+    };
+    auto pushBeF32 = [&](std::vector<uint8_t> &b, float f) {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4);
+        pushBeU32(b, u);
+    };
+    auto putBeU32 = [](std::vector<uint8_t> &b, size_t off, uint32_t v) {
+        b[off + 0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        b[off + 1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        b[off + 2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        b[off + 3] = static_cast<uint8_t>(v & 0xFFu);
+    };
+
+    // Build minimal big-endian 32-bit HKX packfile with 1 hkaSkeleton (2 bones).
+    std::vector<uint8_t> hkx(0x40u + 3u * 0x30u, 0u);
+    putBeU32(hkx, 0x00u, 0x57E0E057u);
+    putBeU32(hkx, 0x04u, 0x10C0C010u);
+    hkx[0x10u] = 4u; // 32-bit ptrs
+    hkx[0x11u] = 0u; // big-endian!
+    putBeU32(hkx, 0x14u, 3u); // 3 sections
+
+    // Section 0: __classnames__
+    const uint32_t cnStart = static_cast<uint32_t>(hkx.size());
+    const std::string clsName = "hkaSkeleton";
+    hkx.insert(hkx.end(), clsName.begin(), clsName.end());
+    hkx.push_back(0u);
+    while (hkx.size() % 16u != 0u) hkx.push_back(0u);
+    const uint32_t cnEnd = static_cast<uint32_t>(hkx.size());
+
+    // Section 1: __types__ (empty)
+    const uint32_t tyStart = cnEnd;
+    const uint32_t tyEnd = tyStart;
+
+    // Section 2: __data__
+    const uint32_t dStart = tyEnd;
+    // hkaSkeleton @0 (P=4, arr=12, base=8):
+    //   nameField=8, parentsField=12, bonesField=24, poseField=36 (total 48B)
+    std::vector<uint8_t> data(48u, 0u);
+    // parents[2] @48: -1, 0
+    const uint32_t parentsOff = 48u;
+    pushBeU16(data, 0xFFFFu);
+    pushBeU16(data, 0u);
+    // bones[2] @52 (stride 8 for P=4)
+    const uint32_t bonesOff = 52u;
+    data.resize(data.size() + 16u, 0u);
+    // pose[2] @68 (stride 48)
+    const uint32_t poseOff = 68u;
+    for (int i = 0; i < 2; ++i) {
+        pushBeF32(data, float(i)); pushBeF32(data, 0.0f); pushBeF32(data, 0.0f); pushBeF32(data, 0.0f);
+        pushBeF32(data, 0.0f); pushBeF32(data, 0.0f); pushBeF32(data, 0.0f); pushBeF32(data, 1.0f);
+        pushBeF32(data, 1.0f); pushBeF32(data, 1.0f); pushBeF32(data, 1.0f); pushBeF32(data, 0.0f);
+    }
+    const uint32_t skelNameOff = static_cast<uint32_t>(data.size());
+    for (char c : std::string("BESkel")) data.push_back(static_cast<uint8_t>(c));
+    data.push_back(0u);
+    const uint32_t b0Off = static_cast<uint32_t>(data.size());
+    for (char c : std::string("Root")) data.push_back(static_cast<uint8_t>(c));
+    data.push_back(0u);
+    const uint32_t b1Off = static_cast<uint32_t>(data.size());
+    for (char c : std::string("Spine")) data.push_back(static_cast<uint8_t>(c));
+    data.push_back(0u);
+    while (data.size() % 4u != 0u) data.push_back(0u);
+
+    // Array counts
+    putBeU32(data, 12u + 4u, 2u); // parents count
+    putBeU32(data, 24u + 4u, 2u); // bones count
+    putBeU32(data, 36u + 4u, 2u); // pose count
+
+    const uint32_t localOff = static_cast<uint32_t>(data.size());
+    auto addLocal = [&](uint32_t src, uint32_t dst) { pushBeU32(data, src); pushBeU32(data, dst); };
+    addLocal(8u, skelNameOff);
+    addLocal(12u, parentsOff);
+    addLocal(24u, bonesOff);
+    addLocal(bonesOff, b0Off);
+    addLocal(bonesOff + 8u, b1Off);
+    addLocal(36u, poseOff);
+    const uint32_t globalOff = static_cast<uint32_t>(data.size());
+    const uint32_t virtualOff = globalOff;
+    pushBeU32(data, 0u); // src=0
+    pushBeU32(data, 0u); // sec=0
+    pushBeU32(data, 0u); // nameOff=0 ("hkaSkeleton")
+    const uint32_t exportsOff = static_cast<uint32_t>(data.size());
+    const uint32_t endOff = exportsOff;
+
+    hkx.insert(hkx.end(), data.begin(), data.end());
+
+    auto writeSec = [&](size_t idx, const char *name, uint32_t absStart, uint32_t l, uint32_t g, uint32_t v, uint32_t e, uint32_t end) {
+        size_t base = 0x40u + idx * 0x30u;
+        std::memcpy(hkx.data() + base, name, std::strlen(name));
+        putBeU32(hkx, base + 0x14u, absStart);
+        putBeU32(hkx, base + 0x18u, l);
+        putBeU32(hkx, base + 0x1Cu, g);
+        putBeU32(hkx, base + 0x20u, v);
+        putBeU32(hkx, base + 0x24u, e);
+        putBeU32(hkx, base + 0x2Cu, end);
+    };
+    writeSec(0, "__classnames__", cnStart, cnEnd - cnStart, cnEnd - cnStart, cnEnd - cnStart, cnEnd - cnStart, cnEnd - cnStart);
+    writeSec(1, "__types__", tyStart, 0, 0, 0, 0, 0);
+    writeSec(2, "__data__", dStart, localOff, globalOff, virtualOff, exportsOff, endOff);
+
+    CHECK(HkxReader::DetectFormat(hkx.data(), hkx.size()) == HkxContainerFormat::Packfile2010);
+    HkxSkeleton skel;
+    std::string error;
+    CHECK(HkxReader::ParseSkeleton(hkx.data(), hkx.size(), skel, &error));
+    CHECK(error.empty());
+    CHECK(skel.name == "BESkel");
+    CHECK(skel.bones.size() == 2u && skel.bones[0] == "Root" && skel.bones[1] == "Spine");
+    CHECK(skel.parents.size() == 2u && skel.parents[0] == -1 && skel.parents[1] == 0);
+    CHECK(skel.referencePose.size() == 2u);
+    if (skel.referencePose.size() == 2u)
+        CHECK_NEAR(skel.referencePose[1].translation.x, 1.0, 1e-5);
+    std::printf("M48 Big-Endian HKX packfile: ok\n");
+}
+
 } // namespace
 
 int main()
 {
     TestHkxDetectFormat();
     TestHkxTag0ParsingAndErrors();
+    TestBigEndianHkxPackfile();
     TestFo4BsSkinParsing();
     TestOblivion20005ExpandedWalker();
 

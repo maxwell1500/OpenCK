@@ -142,6 +142,77 @@ int main()
     std::printf("M54 PexVm live debug: bp_hit=11 step=12 locals=(x=%s,y=%s) stop=ok\n",
                 xAtLine11.c_str(), yAtLine12.c_str());
 
+    // 5. Execute remaining opcodes: IS (0x24), STRUCT_CREATE (0x25), STRUCT_GET (0x26),
+    //    STRUCT_SET (0x27), ARRAY_FINDSTRUCT (0x28), ARRAY_RFINDSTRUCT (0x29),
+    //    LOCKGUARDS (0x2F), UNLOCKGUARDS (0x30), TRYLOCKGUARDS (0x31).
+    {
+        auto makeStr = [](const std::string &s) {
+            openck::PexValue v;
+            v.type = openck::PexValue::Type::String;
+            v.stringValue = s;
+            return v;
+        };
+        auto makeIns = [](uint8_t op, std::initializer_list<openck::PexValue> args) {
+            openck::PexInstruction ins;
+            ins.opcode = op;
+            ins.args.assign(args.begin(), args.end());
+            return ins;
+        };
+        openck::PexScript s;
+        s.magic = 0xFA57C0DEu;
+        s.majorVersion = 3;
+        s.minorVersion = 9;
+        openck::PexObject obj;
+        obj.name = "OpTest";
+        openck::PexStructInfo itemStruct;
+        itemStruct.name = "ItemData";
+        openck::PexStructMember mId;
+        mId.name = "id";
+        mId.typeName = "Int";
+        mId.initialValue = MakeInt(0);
+        itemStruct.members.push_back(mId);
+        obj.structs.push_back(itemStruct);
+
+        openck::PexState st;
+        openck::PexFunction fn;
+        fn.name = "RunAll";
+        fn.returnType = "Int";
+        fn.locals = {{"s0", "ItemData"}, {"s1", "ItemData"}, {"arr", "ItemData[]"},
+                     {"got", "Int"}, {"isOk", "Bool"}, {"idxF", "Int"}, {"idxR", "Int"},
+                     {"try1", "Bool"}, {"try2", "Bool"}, {"try3", "Bool"}};
+        fn.instructions = {
+            makeIns(0x25, {MakeIdent("s0")}),
+            makeIns(0x27, {MakeIdent("s0"), MakeIdent("id"), MakeInt(42)}),
+            makeIns(0x26, {MakeIdent("got"), MakeIdent("s0"), MakeIdent("id")}),
+            makeIns(0x24, {MakeIdent("isOk"), MakeIdent("s0"), MakeIdent("ItemData")}),
+            makeIns(0x25, {MakeIdent("s1")}),
+            makeIns(0x27, {MakeIdent("s1"), MakeIdent("id"), MakeInt(42)}),
+            makeIns(0x1E, {MakeIdent("arr"), MakeInt(2)}),
+            makeIns(0x21, {MakeIdent("arr"), MakeInt(0), MakeIdent("s0")}),
+            makeIns(0x21, {MakeIdent("arr"), MakeInt(1), MakeIdent("s1")}),
+            makeIns(0x28, {MakeIdent("arr"), MakeIdent("idxF"), MakeIdent("id"), MakeInt(42), MakeInt(0)}),
+            makeIns(0x29, {MakeIdent("arr"), MakeIdent("idxR"), MakeIdent("id"), MakeInt(42), MakeInt(-1)}),
+            makeIns(0x2F, {MakeInt(1), makeStr("gA")}),
+            makeIns(0x31, {MakeIdent("try1"), MakeInt(1), makeStr("gA")}), // already locked -> false
+            makeIns(0x30, {MakeInt(1), makeStr("gA")}),
+            makeIns(0x31, {MakeIdent("try2"), MakeInt(1), makeStr("gA")}), // unlocked -> true
+            makeIns(0x31, {MakeIdent("try3"), MakeInt(1), makeStr("gB")}), // distinct -> true
+            makeIns(0x1A, {MakeIdent("got")}),
+        };
+        st.functions.push_back(std::move(fn));
+        obj.states.push_back(std::move(st));
+        s.objects.push_back(std::move(obj));
+
+        openck::PexVm opVm;
+        std::string loadErr;
+        CHECK(opVm.LoadScript(std::move(s), &loadErr));
+        const openck::PexExecutionResult opRes = opVm.Execute("RunAll");
+        CHECK(opRes.ok);
+        CHECK(opRes.unsupportedOpcodes == 0u);
+        CHECK(opRes.returnValue.type == openck::PexValue::Type::Int && opRes.returnValue.intValue == 42);
+        std::printf("M54 PexVm struct/is/guard opcodes: ok\n");
+    }
+
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d / %d checks failed\n", gFailures, gChecks);
         return 1;

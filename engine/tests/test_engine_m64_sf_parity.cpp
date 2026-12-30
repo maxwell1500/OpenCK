@@ -3191,8 +3191,53 @@ void TestWave1OblivionLegacyBlocks()
             std::fprintf(stderr, "  Wave 1 ERR: %s -> %s\n", rel, err.c_str());
         }
     }
-    Check(passed >= 1, "Wave 1 Oblivion legacy NIF blocks probe ran");
+    Check(passed >= 6, "Wave 1 Oblivion legacy NIF blocks parse 6/7 (including wraith + ungrdltraphingedoor)");
     std::printf("Wave 1 Oblivion legacy NIF blocks: %d/%zu parsed\n", passed, sizeof(nifs) / sizeof(nifs[0]));
+}
+
+void TestStarfieldAfVariantsLive()
+{
+    const std::string ba2Path = "F:\\XboxGames\\Starfield\\Content\\Data\\Starfield - Animations.ba2";
+    if (!std::filesystem::exists(ba2Path)) {
+        std::printf("Starfield .af live variants: skipped (no retail BA2)\n");
+        return;
+    }
+    openck::Ba2Reader ba2;
+    std::string err;
+    if (!ba2.LoadFile(ba2Path, &err)) {
+        std::fprintf(stderr, "FAIL: Ba2Reader::LoadFile failed: %s\n", err.c_str());
+        ++gFailures;
+        return;
+    }
+    const char *clips[] = {
+        "meshes/actors/anemonea/animations/scale_test.af",
+        "meshes/actors/ballisticturret/animations/equip.af",
+        "meshes/actors/ballisticturret/animations/relaxed_idle.af",
+        "meshes/actors/bipeda/animations/furniture/wallow/idle.af",
+    };
+    int okCount = 0;
+    for (const char *rel : clips) {
+        std::vector<uint8_t> raw;
+        if (!ba2.Extract(rel, raw, &err)) {
+            std::fprintf(stderr, "  .af extract failed %s: %s\n", rel, err.c_str());
+            continue;
+        }
+        openck::StarfieldAfInfo info;
+        if (!openck::ParseStarfieldAf(raw.data(), raw.size(), info, &err) || !info.validTrackLayout) {
+            std::fprintf(stderr, "  .af layout failed %s: %s (flags=%u sec=%u pre=%u)\n",
+                         rel, err.c_str(), info.flags, info.sectionCount, info.preBlockSize);
+            continue;
+        }
+        std::vector<openck::StarfieldAfDecodedTrack> tracks;
+        if (!openck::DecodeStarfieldAfTracks(raw.data(), raw.size(), info, tracks, &err)) {
+            std::fprintf(stderr, "  .af decode failed %s: %s\n", rel, err.c_str());
+            continue;
+        }
+        std::printf("  .af OK: %s (flags=%u sec=%u tracks=%zu)\n", rel, info.flags, info.sectionCount, tracks.size());
+        ++okCount;
+    }
+    Check(okCount == 4, "Starfield .af live variants (scale flags=8, sec=4, u16 frames flags=4, u16 counts flags=6) parse & decode");
+    std::printf("Starfield .af live variants: %d/4 parsed & decoded\n", okCount);
 }
 
 int main()
@@ -3220,6 +3265,7 @@ int main()
     TestStage5LegacyNavmAndHk2014();
     TestStage6SptReader();
     TestWave1OblivionLegacyBlocks();
+    TestStarfieldAfVariantsLive();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

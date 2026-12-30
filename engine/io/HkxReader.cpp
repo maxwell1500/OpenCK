@@ -29,27 +29,32 @@ bool ReadU8(const uint8_t *data, size_t size, size_t off, uint8_t &out)
     return true;
 }
 
-bool ReadU16(const uint8_t *data, size_t size, size_t off, uint16_t &out)
+bool ReadU16(const uint8_t *data, size_t size, size_t off, uint16_t &out, bool bigEndian = false)
 {
     if (off + 2 > size)
         return false;
-    out = static_cast<uint16_t>(data[off]) | (static_cast<uint16_t>(data[off + 1]) << 8);
+    out = bigEndian
+              ? static_cast<uint16_t>((static_cast<uint16_t>(data[off]) << 8) | static_cast<uint16_t>(data[off + 1]))
+              : static_cast<uint16_t>(data[off]) | (static_cast<uint16_t>(data[off + 1]) << 8);
     return true;
 }
 
-bool ReadU32(const uint8_t *data, size_t size, size_t off, uint32_t &out)
+bool ReadU32(const uint8_t *data, size_t size, size_t off, uint32_t &out, bool bigEndian = false)
 {
     if (off + 4 > size)
         return false;
-    out = static_cast<uint32_t>(data[off]) | (static_cast<uint32_t>(data[off + 1]) << 8) |
-          (static_cast<uint32_t>(data[off + 2]) << 16) | (static_cast<uint32_t>(data[off + 3]) << 24);
+    out = bigEndian
+              ? ((static_cast<uint32_t>(data[off]) << 24) | (static_cast<uint32_t>(data[off + 1]) << 16) |
+                 (static_cast<uint32_t>(data[off + 2]) << 8) | static_cast<uint32_t>(data[off + 3]))
+              : (static_cast<uint32_t>(data[off]) | (static_cast<uint32_t>(data[off + 1]) << 8) |
+                 (static_cast<uint32_t>(data[off + 2]) << 16) | (static_cast<uint32_t>(data[off + 3]) << 24));
     return true;
 }
 
-bool ReadF32(const uint8_t *data, size_t size, size_t off, float &out)
+bool ReadF32(const uint8_t *data, size_t size, size_t off, float &out, bool bigEndian = false)
 {
     uint32_t bits = 0;
-    if (!ReadU32(data, size, off, bits))
+    if (!ReadU32(data, size, off, bits, bigEndian))
         return false;
     std::memcpy(&out, &bits, sizeof(out));
     return std::isfinite(out);
@@ -75,6 +80,7 @@ struct Packfile {
     const uint8_t *data = nullptr;
     size_t size = 0;
     uint32_t ptrSize = 0;
+    bool bigEndian = false;
     uint32_t classNamesStart = 0;
     uint32_t dataStart = 0;
     uint32_t dataEnd = 0;
@@ -98,7 +104,8 @@ struct Packfile {
     {
         const uint64_t countOff = uint64_t(objectRel) + fieldOff + ptrSize;
         uint32_t c = 0;
-        if (countOff + 4 > dataSize || !ReadU32(data, dataEnd, dataStart + static_cast<size_t>(countOff), c)) {
+        if (countOff + 4 > dataSize ||
+            !ReadU32(data, dataEnd, dataStart + static_cast<size_t>(countOff), c, bigEndian)) {
             return Fail(error, "HKX array count is out of bounds");
         }
         if (c > 10000000u)
@@ -121,17 +128,24 @@ bool ParsePackfile(const uint8_t *data, size_t size, Packfile &pf, std::string *
 {
     if (data == nullptr || size < 0x40)
         return Fail(error, "HKX file is truncated");
+    if (data[0x11] != 0 && data[0x11] != 1)
+        return Fail(error, "invalid HKX endianness flag");
+    const bool bigEndian = (data[0x11] == 0);
     uint32_t magic0 = 0, magic1 = 0, numSections = 0;
-    ReadU32(data, size, 0, magic0);
-    ReadU32(data, size, 4, magic1);
-    if (magic0 != kHkxMagic0 || magic1 != kHkxMagic1)
-        return Fail(error, "not a Havok packfile (bad HKX magic)");
-    if (data[0x11] != 1)
-        return Fail(error, "big-endian HKX files are not supported");
+    ReadU32(data, size, 0, magic0, bigEndian);
+    ReadU32(data, size, 4, magic1, bigEndian);
+    if (magic0 != kHkxMagic0 || magic1 != kHkxMagic1) {
+        // Fallback: header magic is always stored in little-endian order on some Havok tools.
+        uint32_t m0Le = 0, m1Le = 0;
+        ReadU32(data, size, 0, m0Le, false);
+        ReadU32(data, size, 4, m1Le, false);
+        if (m0Le != kHkxMagic0 || m1Le != kHkxMagic1)
+            return Fail(error, "not a Havok packfile (bad HKX magic)");
+    }
     const uint32_t ptrSize = data[0x10];
     if (ptrSize != 4 && ptrSize != 8)
         return Fail(error, "unsupported HKX pointer size");
-    if (!ReadU32(data, size, 0x14, numSections) || numSections < 3 || numSections > 16)
+    if (!ReadU32(data, size, 0x14, numSections, bigEndian) || numSections < 3 || numSections > 16)
         return Fail(error, "invalid HKX section count");
     if (0x40u + size_t(numSections) * 0x30u > size)
         return Fail(error, "HKX section headers are truncated");
@@ -143,9 +157,12 @@ bool ParsePackfile(const uint8_t *data, size_t size, Packfile &pf, std::string *
         const size_t base = 0x40u + size_t(i) * 0x30u;
         const std::string name = ReadCString(data, base + 16, base, 16);
         uint32_t absStart = 0, localOff = 0, globalOff = 0, virtualOff = 0, exportsOff = 0, endOff = 0;
-        if (!ReadU32(data, size, base + 0x14, absStart) || !ReadU32(data, size, base + 0x18, localOff) ||
-            !ReadU32(data, size, base + 0x1C, globalOff) || !ReadU32(data, size, base + 0x20, virtualOff) ||
-            !ReadU32(data, size, base + 0x24, exportsOff) || !ReadU32(data, size, base + 0x2C, endOff)) {
+        if (!ReadU32(data, size, base + 0x14, absStart, bigEndian) ||
+            !ReadU32(data, size, base + 0x18, localOff, bigEndian) ||
+            !ReadU32(data, size, base + 0x1C, globalOff, bigEndian) ||
+            !ReadU32(data, size, base + 0x20, virtualOff, bigEndian) ||
+            !ReadU32(data, size, base + 0x24, exportsOff, bigEndian) ||
+            !ReadU32(data, size, base + 0x2C, endOff, bigEndian)) {
             return Fail(error, "HKX section header is truncated");
         }
         if (name == "__classnames__") {
@@ -170,6 +187,7 @@ bool ParsePackfile(const uint8_t *data, size_t size, Packfile &pf, std::string *
     pf.data = data;
     pf.size = size;
     pf.ptrSize = ptrSize;
+    pf.bigEndian = bigEndian;
     pf.classNamesStart = cnStart;
     pf.dataStart = dataStart;
     pf.dataEnd = dataEnd;
@@ -177,7 +195,7 @@ bool ParsePackfile(const uint8_t *data, size_t size, Packfile &pf, std::string *
 
     for (size_t pos = localAbs; pos + 8 <= globalAbs; pos += 8) {
         uint32_t src = 0, dst = 0;
-        if (!ReadU32(data, size, pos, src) || !ReadU32(data, size, pos + 4, dst))
+        if (!ReadU32(data, size, pos, src, bigEndian) || !ReadU32(data, size, pos + 4, dst, bigEndian))
             return Fail(error, "HKX local fixup table is truncated");
         if (src == 0xFFFFFFFFu)
             break;
@@ -185,8 +203,9 @@ bool ParsePackfile(const uint8_t *data, size_t size, Packfile &pf, std::string *
     }
     for (size_t pos = virtualAbs; pos + 12 <= exportsAbs; pos += 12) {
         uint32_t src = 0, sectionIndex = 0, nameOff = 0;
-        if (!ReadU32(data, size, pos, src) || !ReadU32(data, size, pos + 4, sectionIndex) ||
-            !ReadU32(data, size, pos + 8, nameOff)) {
+        if (!ReadU32(data, size, pos, src, bigEndian) ||
+            !ReadU32(data, size, pos + 4, sectionIndex, bigEndian) ||
+            !ReadU32(data, size, pos + 8, nameOff, bigEndian)) {
             return Fail(error, "HKX virtual fixup table is truncated");
         }
         if (src == 0xFFFFFFFFu)
@@ -218,6 +237,7 @@ struct BlobCursor {
     size_t size = 0;
     size_t pos = 0;
     bool ok = true;
+    bool bigEndian = false;
 
     bool Need(size_t n)
     {
@@ -237,7 +257,10 @@ struct BlobCursor {
     {
         if (!Need(2))
             return 0;
-        const uint16_t v = static_cast<uint16_t>(data[pos]) | (static_cast<uint16_t>(data[pos + 1]) << 8);
+        const uint16_t v = bigEndian
+                               ? static_cast<uint16_t>((static_cast<uint16_t>(data[pos]) << 8) |
+                                                       static_cast<uint16_t>(data[pos + 1]))
+                               : static_cast<uint16_t>(data[pos]) | (static_cast<uint16_t>(data[pos + 1]) << 8);
         pos += 2;
         return v;
     }
@@ -245,8 +268,12 @@ struct BlobCursor {
     {
         if (!Need(4))
             return 0;
-        const uint32_t v = static_cast<uint32_t>(data[pos]) | (static_cast<uint32_t>(data[pos + 1]) << 8) |
-                           (static_cast<uint32_t>(data[pos + 2]) << 16) | (static_cast<uint32_t>(data[pos + 3]) << 24);
+        const uint32_t v =
+            bigEndian
+                ? ((static_cast<uint32_t>(data[pos]) << 24) | (static_cast<uint32_t>(data[pos + 1]) << 16) |
+                   (static_cast<uint32_t>(data[pos + 2]) << 8) | static_cast<uint32_t>(data[pos + 3]))
+                : (static_cast<uint32_t>(data[pos]) | (static_cast<uint32_t>(data[pos + 1]) << 8) |
+                   (static_cast<uint32_t>(data[pos + 2]) << 16) | (static_cast<uint32_t>(data[pos + 3]) << 24));
         pos += 4;
         return v;
     }
@@ -454,7 +481,7 @@ int QuatAlignment(int fmt)
 bool DecompressSpline(const uint8_t *blob, size_t blobSize, int32_t numTracks, int32_t numFrames,
                       int32_t numBlocks, int32_t maxFramesPerBlock, int32_t maskAndQuantSize,
                       const std::vector<uint32_t> &blockOffsets, std::vector<HkxAnimationTrack> &tracks,
-                      std::string *error)
+                      std::string *error, bool bigEndian = false)
 {
     if (numTracks <= 0 || numFrames <= 0 || numBlocks <= 0 || maxFramesPerBlock <= 1)
         return Fail(error, "HKX spline animation has invalid dimensions");
@@ -485,7 +512,7 @@ bool DecompressSpline(const uint8_t *blob, size_t blobSize, int32_t numTracks, i
             const size_t off = size_t(blockStart) + size_t(t) * 4u;
             masks[static_cast<size_t>(t)] = {blob[off], blob[off + 1], blob[off + 2], blob[off + 3]};
         }
-        BlobCursor cur{blob, blobSize, size_t(blockStart) + size_t(maskAndQuantSize), true};
+        BlobCursor cur{blob, blobSize, size_t(blockStart) + size_t(maskAndQuantSize), true, bigEndian};
 
         for (int32_t trackIdx = 0; trackIdx < numTracks && cur.ok; ++trackIdx) {
             HkxAnimationTrack &track = tracks[static_cast<size_t>(trackIdx)];
@@ -1195,8 +1222,12 @@ HkxContainerFormat HkxReader::DetectFormat(const uint8_t *data, size_t size)
     if (data == nullptr || size < 8u)
         return HkxContainerFormat::Unknown;
     uint32_t magic0 = 0, magic1 = 0;
-    ReadU32(data, size, 0, magic0);
-    ReadU32(data, size, 4, magic1);
+    ReadU32(data, size, 0, magic0, false);
+    ReadU32(data, size, 4, magic1, false);
+    if (magic0 == kHkxMagic0 && magic1 == kHkxMagic1)
+        return HkxContainerFormat::Packfile2010;
+    ReadU32(data, size, 0, magic0, true);
+    ReadU32(data, size, 4, magic1, true);
     if (magic0 == kHkxMagic0 && magic1 == kHkxMagic1)
         return HkxContainerFormat::Packfile2010;
     if (std::memcmp(data + 4, "TAG0", 4) == 0)
@@ -1233,7 +1264,9 @@ bool HkxReader::ParseSkeleton(const uint8_t *data, size_t size, HkxSkeleton &out
         out.name = ReadCString(data, pf.dataEnd, pf.dataStart + it->second);
 
     uint32_t contentRel = 0, count = 0;
+    uint32_t outCount = 0;
     if (pf.ReadArray(rel, parentsField, contentRel, count, error) && count > 0) {
+        (void)outCount;
         if (count > 4096u)
             return Fail(error, "HKX skeleton has too many parent indices");
         if (size_t(pf.dataStart) + size_t(contentRel) + size_t(count) * 2u > pf.dataEnd)
@@ -1241,7 +1274,7 @@ bool HkxReader::ParseSkeleton(const uint8_t *data, size_t size, HkxSkeleton &out
         out.parents.reserve(count);
         for (uint32_t i = 0; i < count; ++i) {
             uint16_t v = 0;
-            ReadU16(data, size, pf.dataStart + contentRel + size_t(i) * 2u, v);
+            ReadU16(data, size, pf.dataStart + contentRel + size_t(i) * 2u, v, pf.bigEndian);
             out.parents.push_back(static_cast<int16_t>(v));
         }
     }
@@ -1274,16 +1307,16 @@ bool HkxReader::ParseSkeleton(const uint8_t *data, size_t size, HkxSkeleton &out
         for (uint32_t i = 0; i < count; ++i) {
             const size_t p = size_t(pf.dataStart) + contentRel + size_t(i) * stride;
             HkxSkeletonPose pose;
-            ReadF32(data, size, p + 0, pose.translation.x);
-            ReadF32(data, size, p + 4, pose.translation.y);
-            ReadF32(data, size, p + 8, pose.translation.z);
-            ReadF32(data, size, p + 16, pose.rotation.x);
-            ReadF32(data, size, p + 20, pose.rotation.y);
-            ReadF32(data, size, p + 24, pose.rotation.z);
-            ReadF32(data, size, p + 28, pose.rotation.w);
-            ReadF32(data, size, p + 32, pose.scale.x);
-            ReadF32(data, size, p + 36, pose.scale.y);
-            ReadF32(data, size, p + 40, pose.scale.z);
+            ReadF32(data, size, p + 0, pose.translation.x, pf.bigEndian);
+            ReadF32(data, size, p + 4, pose.translation.y, pf.bigEndian);
+            ReadF32(data, size, p + 8, pose.translation.z, pf.bigEndian);
+            ReadF32(data, size, p + 16, pose.rotation.x, pf.bigEndian);
+            ReadF32(data, size, p + 20, pose.rotation.y, pf.bigEndian);
+            ReadF32(data, size, p + 24, pose.rotation.z, pf.bigEndian);
+            ReadF32(data, size, p + 28, pose.rotation.w, pf.bigEndian);
+            ReadF32(data, size, p + 32, pose.scale.x, pf.bigEndian);
+            ReadF32(data, size, p + 36, pose.scale.y, pf.bigEndian);
+            ReadF32(data, size, p + 40, pose.scale.z, pf.bigEndian);
             out.referencePose.push_back(pose);
         }
     }
@@ -1308,10 +1341,10 @@ bool HkxReader::ParseAnimation(const uint8_t *data, size_t size, HkxAnimation &o
     const uint32_t base = 2 * P;
     const size_t animAbs = size_t(pf.dataStart) + rel;
     auto u32At = [&](uint32_t off, uint32_t &v) {
-        return ReadU32(data, size, animAbs + off, v);
+        return ReadU32(data, size, animAbs + off, v, pf.bigEndian);
     };
     auto f32At = [&](uint32_t off, float &v) {
-        return ReadF32(data, size, animAbs + off, v);
+        return ReadF32(data, size, animAbs + off, v, pf.bigEndian);
     };
 
     uint32_t durationBits = 0, numTracks = 0, numFloatTracks = 0, numFrames = 0, numBlocks = 0;
@@ -1353,7 +1386,7 @@ bool HkxReader::ParseAnimation(const uint8_t *data, size_t size, HkxAnimation &o
     if (size_t(pf.dataStart) + size_t(contentRel) + size_t(count) * 4u > pf.dataEnd)
         return Fail(error, "HKX block offset array is out of bounds");
     for (uint32_t i = 0; i < count; ++i)
-        ReadU32(data, size, size_t(pf.dataStart) + contentRel + size_t(i) * 4u, blockOffsets[i]);
+        ReadU32(data, size, size_t(pf.dataStart) + contentRel + size_t(i) * 4u, blockOffsets[i], pf.bigEndian);
     blockOffsets.resize(static_cast<size_t>(numBlocks));
 
     if (!pf.ReadArray(rel, dataField, contentRel, count, error))
@@ -1364,7 +1397,7 @@ bool HkxReader::ParseAnimation(const uint8_t *data, size_t size, HkxAnimation &o
     const size_t blobSize = count;
 
     if (!DecompressSpline(blob, blobSize, out.numTracks, out.numFrames, out.numBlocks, out.maxFramesPerBlock,
-                          static_cast<int32_t>(maskAndQuantSize), blockOffsets, out.tracks, error))
+                          static_cast<int32_t>(maskAndQuantSize), blockOffsets, out.tracks, error, pf.bigEndian))
         return false;
 
     uint32_t bindRel = 0;
@@ -1379,12 +1412,12 @@ bool HkxReader::ParseAnimation(const uint8_t *data, size_t size, HkxAnimation &o
             out.trackToBone.resize(idxCount);
             for (uint32_t i = 0; i < idxCount; ++i) {
                 uint16_t v = 0;
-                ReadU16(data, size, pf.dataStart + idxContent + size_t(i) * 2u, v);
+                ReadU16(data, size, pf.dataStart + idxContent + size_t(i) * 2u, v, pf.bigEndian);
                 out.trackToBone[i] = static_cast<int16_t>(v);
             }
         }
         uint32_t blend = 0;
-        if (ReadU32(data, size, pf.dataStart + bindRel + blendField, blend))
+        if (ReadU32(data, size, pf.dataStart + bindRel + blendField, blend, pf.bigEndian))
             out.blendHint = static_cast<int32_t>(blend);
     }
     return true;

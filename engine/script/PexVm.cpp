@@ -13,6 +13,7 @@
 #include <limits>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace openck {
 namespace {
@@ -403,7 +404,7 @@ bool ParseDebugInfo(ByteReader &reader, const std::vector<std::string> &strings,
 }
 
 bool ParseObject(ByteReader &reader, const std::vector<std::string> &strings, PexObject &object, PexScript &script,
-                 std::string &error, bool fo4)
+                 std::string &error, bool fo4, bool starfield)
 {
     std::string name;
     if (!ReadStringIndex(reader, strings, name, error, "object name"))
@@ -499,6 +500,26 @@ bool ParseObject(ByteReader &reader, const std::vector<std::string> &strings, Pe
     }
     if (overrun())
         return false;
+
+    if (starfield) {
+        // Starfield (PEX 3.12) stores guard declarations between variables and properties.
+        uint16_t numGuards = 0;
+        if (!reader.U16(numGuards))
+            return false;
+        if (overrun())
+            return false;
+        if (numGuards > (end - reader.Pos()) / 2u)
+            return Fail(error, "truncated PEX guard table");
+        object.guards.reserve(numGuards);
+        for (uint16_t g = 0; g < numGuards; ++g) {
+            std::string guardName;
+            if (!ReadStringIndex(reader, strings, guardName, error, "guard name"))
+                return false;
+            object.guards.push_back(std::move(guardName));
+        }
+        if (overrun())
+            return false;
+    }
 
     uint16_t numProperties = 0;
     if (!reader.U16(numProperties))
@@ -631,6 +652,7 @@ bool Truthy(const PexValue &value)
     case PexValue::Type::Ident:
     case PexValue::Type::Object: return !value.stringValue.empty();
     case PexValue::Type::Array: return value.arrayValue != nullptr;
+    case PexValue::Type::Struct: return value.structValue != nullptr;
     }
     return false;
 }
@@ -673,6 +695,7 @@ std::string ToString(const PexValue &value)
     }
     case PexValue::Type::Bool: return value.boolValue ? "True" : "False";
     case PexValue::Type::Array: return "[array]";
+    case PexValue::Type::Struct: return value.structTypeName.empty() ? "[struct]" : ("[struct " + value.structTypeName + "]");
     case PexValue::Type::Null: return "";
     }
     return "";
@@ -697,6 +720,8 @@ bool ValuesEqual(const PexValue &a, const PexValue &b)
         return a.stringValue == b.stringValue;
     if (a.type == PexValue::Type::Null && b.type == PexValue::Type::Null)
         return true;
+    if (a.type == PexValue::Type::Struct && b.type == PexValue::Type::Struct)
+        return a.structValue == b.structValue;
     return false;
 }
 
@@ -715,6 +740,7 @@ std::string FormatValue(const PexValue &value)
     case PexValue::Type::String: return "\"" + value.stringValue + "\"";
     case PexValue::Type::Object: return "object(" + value.stringValue + ")";
     case PexValue::Type::Array: return "[array]";
+    case PexValue::Type::Struct: return value.structTypeName.empty() ? "struct" : ("struct(" + value.structTypeName + ")");
     }
     return "null";
 }
@@ -803,12 +829,14 @@ bool PexVm::Parse(const uint8_t *data, size_t size, PexScript &out, std::string 
         return Fail(error, "invalid PEX magic");
     if (!reader.U8(out.majorVersion) || !reader.U8(out.minorVersion))
         return Fail(error, "truncated PEX version");
-    if (out.majorVersion != kPexMajor || (out.minorVersion != 2 && out.minorVersion != 9))
+    if (out.majorVersion != kPexMajor ||
+        (out.minorVersion != 1 && out.minorVersion != 2 && out.minorVersion != 9 && out.minorVersion != 12))
         return Fail(error, "unsupported PEX version " + std::to_string(out.majorVersion) + "." +
                               std::to_string(out.minorVersion));
-    if (out.minorVersion == 9 && !littleEndian)
-        return Fail(error, "PEX 3.9 must be little-endian");
+    if ((out.minorVersion == 9 || out.minorVersion == 12) && !littleEndian)
+        return Fail(error, "PEX 3." + std::to_string(out.minorVersion) + " must be little-endian");
     const bool fo4 = littleEndian;
+    const bool starfield = littleEndian && out.minorVersion >= 12;
     if (!reader.U16(out.gameId) || !reader.U64(out.compilationTime))
         return Fail(error, "truncated PEX header fields");
     if (!reader.String(out.sourceFileName) || !reader.String(out.userName) || !reader.String(out.machineName))
@@ -841,7 +869,7 @@ bool PexVm::Parse(const uint8_t *data, size_t size, PexScript &out, std::string 
     out.objects.reserve(objectCount);
     for (uint16_t i = 0; i < objectCount; ++i) {
         PexObject object;
-        if (!ParseObject(reader, out.strings, object, out, error, fo4))
+        if (!ParseObject(reader, out.strings, object, out, error, fo4, starfield))
             return false;
         out.objects.push_back(std::move(object));
     }
@@ -1216,6 +1244,7 @@ PexExecutionResult PexVm::Execute(const std::string &functionName, const std::st
     };
 
     const std::vector<PexInstruction> &instructions = function->instructions;
+    std::unordered_set<std::string> lockedGuards;
     size_t pc = 0;
     bool finished = false;
     while (pc < instructions.size()) {
@@ -1574,6 +1603,162 @@ PexExecutionResult PexVm::Execute(const std::string &functionName, const std::st
             auto array = arrayOf(a[0], true);
             if (array)
                 array->clear();
+            break;
+        }
+        case 0x24: { // IS [dest, value, typeName]
+            const PexValue val = eval(a[1]);
+            const std::string targetType = LowerAscii(rawIdent(a[2]));
+            bool match = false;
+            if (targetType == "int")
+                match = (val.type == PexValue::Type::Int);
+            else if (targetType == "float")
+                match = (val.type == PexValue::Type::Float);
+            else if (targetType == "bool")
+                match = (val.type == PexValue::Type::Bool);
+            else if (targetType == "string")
+                match = (val.type == PexValue::Type::String || val.type == PexValue::Type::Ident);
+            else if (targetType == "none" || targetType == "null")
+                match = (val.type == PexValue::Type::Null);
+            else if (val.type == PexValue::Type::Struct)
+                match = (LowerAscii(val.structTypeName) == targetType);
+            else if (val.type == PexValue::Type::Object) {
+                const std::string objLower = LowerAscii(val.stringValue);
+                match = (objLower == targetType) ||
+                        (LowerAscii(object.name) == objLower && LowerAscii(object.parentClassName) == targetType);
+                if (!match && LowerAscii(object.name) == targetType)
+                    match = true;
+            }
+            assign(a[0], MakeBool(match));
+            break;
+        }
+        case 0x25: { // STRUCT_CREATE [dest]
+            PexValue st;
+            st.type = PexValue::Type::Struct;
+            st.structValue = std::make_shared<std::map<std::string, PexValue>>();
+            const std::string destName = rawIdent(a[0]);
+            if (const auto typeIt = varTypes.find(LowerAscii(destName)); typeIt != varTypes.end()) {
+                st.structTypeName = typeIt->second;
+                const std::string wanted = LowerAscii(typeIt->second);
+                for (const PexStructInfo &info : object.structs) {
+                    if (LowerAscii(info.name) == wanted) {
+                        for (const PexStructMember &member : info.members)
+                            (*st.structValue)[LowerAscii(member.name)] = member.initialValue;
+                        break;
+                    }
+                }
+            }
+            assign(a[0], st);
+            break;
+        }
+        case 0x26: { // STRUCT_GET [dest, struct, memberName]
+            const PexValue st = eval(a[1]);
+            const std::string memberKey = LowerAscii(rawIdent(a[2]));
+            PexValue value;
+            if (st.type == PexValue::Type::Struct && st.structValue) {
+                const auto it = st.structValue->find(memberKey);
+                if (it != st.structValue->end())
+                    value = it->second;
+            }
+            assign(a[0], value);
+            break;
+        }
+        case 0x27: { // STRUCT_SET [struct, memberName, value]
+            const std::string memberKey = LowerAscii(rawIdent(a[1]));
+            const PexValue value = eval(a[2]);
+            if (a[0].type == PexValue::Type::Ident) {
+                const std::string key = LowerAscii(a[0].stringValue);
+                auto it = vars.find(key);
+                if (it == vars.end() || it->second.type != PexValue::Type::Struct || !it->second.structValue) {
+                    PexValue st;
+                    st.type = PexValue::Type::Struct;
+                    st.structValue = std::make_shared<std::map<std::string, PexValue>>();
+                    vars[key] = st;
+                    it = vars.find(key);
+                }
+                (*it->second.structValue)[memberKey] = value;
+            }
+            break;
+        }
+        case 0x28:
+        case 0x29: { // ARRAY_[R]FINDSRUCT [array, dest, fieldName, value, startIdx]
+            const PexValue array = eval(a[0]);
+            const std::string fieldKey = LowerAscii(rawIdent(a[2]));
+            const PexValue needle = eval(a[3]);
+            int start = ToInt(eval(a[4]));
+            int found = -1;
+            if (array.type == PexValue::Type::Array && array.arrayValue) {
+                const int size = static_cast<int>(array.arrayValue->size());
+                auto matchAt = [&](int idx) -> bool {
+                    const PexValue &elem = (*array.arrayValue)[static_cast<size_t>(idx)];
+                    if (elem.type != PexValue::Type::Struct || !elem.structValue)
+                        return false;
+                    const auto it = elem.structValue->find(fieldKey);
+                    return it != elem.structValue->end() && ValuesEqual(it->second, needle);
+                };
+                if (op == 0x28) {
+                    if (start < 0)
+                        start = 0;
+                    for (int i = start; i < size; ++i) {
+                        if (matchAt(i)) {
+                            found = i;
+                            break;
+                        }
+                    }
+                } else {
+                    if (start < 0 || start >= size)
+                        start = size - 1;
+                    for (int i = start; i >= 0; --i) {
+                        if (matchAt(i)) {
+                            found = i;
+                            break;
+                        }
+                    }
+                }
+            }
+            assign(a[1], MakeInt(found));
+            break;
+        }
+        case 0x2F: { // LOCKGUARDS [count, guards...]
+            const int count = std::max(0, a[0].intValue);
+            const size_t available = a.size() > 1 ? a.size() - 1 : 0;
+            const int n = std::min(count, static_cast<int>(available));
+            for (int i = 0; i < n; ++i) {
+                const std::string name = LowerAscii(rawIdent(a[1 + static_cast<size_t>(i)]));
+                if (!name.empty())
+                    lockedGuards.insert(name);
+            }
+            break;
+        }
+        case 0x30: { // UNLOCKGUARDS [count, guards...]
+            const int count = std::max(0, a[0].intValue);
+            const size_t available = a.size() > 1 ? a.size() - 1 : 0;
+            const int n = std::min(count, static_cast<int>(available));
+            for (int i = 0; i < n; ++i) {
+                const std::string name = LowerAscii(rawIdent(a[1 + static_cast<size_t>(i)]));
+                lockedGuards.erase(name);
+            }
+            break;
+        }
+        case 0x31: { // TRYLOCKGUARDS [dest, count, guards...]
+            const int count = std::max(0, a[1].intValue);
+            const size_t available = a.size() > 2 ? a.size() - 2 : 0;
+            const int n = std::min(count, static_cast<int>(available));
+            bool canLock = true;
+            for (int i = 0; i < n; ++i) {
+                const std::string name = LowerAscii(rawIdent(a[2 + static_cast<size_t>(i)]));
+                if (!name.empty() && lockedGuards.count(name) != 0u) {
+                    canLock = false;
+                    break;
+                }
+            }
+            if (canLock) {
+                for (int i = 0; i < n; ++i) {
+                    const std::string name = LowerAscii(rawIdent(a[2 + static_cast<size_t>(i)]));
+                    if (!name.empty())
+                        lockedGuards.insert(name);
+                }
+            }
+            assign(a[0], MakeBool(canLock));
             break;
         }
         default:

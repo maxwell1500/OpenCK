@@ -53,27 +53,31 @@ struct StarfieldRigInfo {
 };
 
 struct StarfieldAfTrackInfo {
-    uint8_t nRotA = 0;
-    uint8_t nRotB = 0;
-    uint8_t nPosA = 0;
-    uint8_t nPosB = 0;
-    uint8_t nScaleA = 0;
-    uint8_t nScaleB = 0;
-    size_t dataOffset = 0;      // offset of 6-byte track header within buffer
+    uint16_t boneSlot = 0;      // accumulated bone slot from (skip, count) run table
+    uint16_t nRotA = 0;
+    uint16_t nRotB = 0;
+    uint16_t nPosA = 0;
+    uint16_t nPosB = 0;
+    uint16_t nScaleA = 0;
+    uint16_t nScaleB = 0;
+    size_t dataOffset = 0;      // offset of track header (6B or 12B) within buffer
+    size_t payloadOffset = 0;   // offset of rotAData after frame indices (+ alignment pad)
+    size_t posBOffset = 0;      // offset of posBData (2B-aligned when flags & 4)
+    size_t scaleAOffset = 0;    // offset of scaleAData (2B-aligned when nScaleA > 0)
     size_t totalBytes = 0;      // exact byte length of this track record
-    std::vector<uint8_t> rotAFrames;
-    std::vector<uint8_t> posAFrames;
-    std::vector<uint8_t> scaleAFrames;
+    std::vector<uint16_t> rotAFrames;
+    std::vector<uint16_t> posAFrames;
+    std::vector<uint16_t> scaleAFrames;
 };
 
 struct StarfieldAfInfo {
     uint32_t version = 0;
-    uint32_t flags = 0;         // @0x24: 0=u8 idx, 4=u16 idx (>255 frames), 8=scale channel present
+    uint32_t flags = 0;         // @0x24: 2=u16 counts, 4=u16 frame idx (>255 frames), 8=scale channel present
     uint16_t numBones = 0;
     uint16_t numFrames = 0;
-    uint16_t sectionCount = 0;  // @0x2E: even count (2 = single bone-track block)
+    uint16_t sectionCount = 0;  // @0x2E: even count (2*nRuns of (u8 skip, u8 count) bone runs)
     uint16_t preBlockSize = 0;  // @0x32: byte size of pre-bone section at 0x40
-    uint8_t skippedBones = 0;   // @0x40+preBlockSize when single-block tracks parsed
+    uint8_t skippedBones = 0;   // first run's skipped count when tracks parsed
     float duration = 0.0f;
     Vec3 rootDelta{}; // engine Y-up metres extracted from header
     std::vector<StarfieldAfTrackInfo> tracks;
@@ -82,7 +86,7 @@ struct StarfieldAfInfo {
 };
 
 struct StarfieldAfRotKey {
-    uint8_t frame = 0;
+    uint16_t frame = 0;
     float qx = 0.0f;
     float qy = 0.0f;
     float qz = 0.0f;
@@ -90,7 +94,7 @@ struct StarfieldAfRotKey {
 };
 
 struct StarfieldAfPosKey {
-    uint8_t frame = 0;
+    uint16_t frame = 0;
     float x = 0.0f;
     float y = 0.0f;
     float z = 0.0f;

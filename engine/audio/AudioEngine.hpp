@@ -27,6 +27,8 @@ struct PcmClip {
 bool DecodeWav(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool DecodeOgg(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool DecodeMp3(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
+bool DecodeFlac(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
+bool DecodeWem(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool DecodeAudioMemory(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool LoadAudioFile(const std::string &path, PcmClip &out, std::string &error);
 // RMS loudness (0..1) of a PCM clip window around timeSeconds; used to drive speech lip morphs.

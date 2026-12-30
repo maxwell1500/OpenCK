@@ -101,7 +101,7 @@ std::string NormalizeSfxToken(const std::string &raw)
     if (slash != std::string::npos)
         s = s.substr(slash + 1);
 
-    const char *exts[] = {".wav", ".ogg", ".mp3", ".xwm", ".fuz"};
+    const char *exts[] = {".wav", ".ogg", ".mp3", ".flac", ".wem", ".xwm", ".fuz"};
     for (const char *ext : exts) {
         const size_t extLen = std::strlen(ext);
         if (s.size() > extLen && s.compare(s.size() - extLen, extLen, ext) == 0) {
@@ -720,6 +720,665 @@ bool DecodeMp3(const uint8_t *data, size_t size, PcmClip &out, std::string &erro
     return true;
 }
 
+namespace {
+
+class FlacBitReader {
+public:
+    FlacBitReader(const uint8_t *data, size_t size) : mData(data), mSize(size) {}
+
+    size_t BytePos() const { return mBytePos; }
+    bool Ok() const { return mOk; }
+    void AlignToByte()
+    {
+        if (mBitCount > 0) {
+            const uint32_t rem = mBitCount & 7u;
+            if (rem > 0) {
+                mBitCount -= rem;
+                mBitBuf &= (mBitCount == 0) ? 0ull : ((1ull << mBitCount) - 1ull);
+            }
+        }
+        while (mBitCount >= 8u && mBytePos > 0) {
+            --mBytePos;
+            mBitCount -= 8u;
+        }
+        mBitBuf = 0;
+        mBitCount = 0;
+    }
+
+    uint64_t ReadBits(uint32_t count)
+    {
+        if (count == 0)
+            return 0;
+        if (count > 56u) {
+            mOk = false;
+            return 0;
+        }
+        while (mBitCount < count) {
+            if (mBytePos >= mSize) {
+                mOk = false;
+                return 0;
+            }
+            mBitBuf = (mBitBuf << 8) | uint64_t(mData[mBytePos++]);
+            mBitCount += 8u;
+        }
+        mBitCount -= count;
+        const uint64_t out = (mBitBuf >> mBitCount) & ((1ull << count) - 1ull);
+        mBitBuf &= (mBitCount == 0) ? 0ull : ((1ull << mBitCount) - 1ull);
+        return out;
+    }
+
+    int64_t ReadSignedBits(uint32_t count)
+    {
+        if (count == 0)
+            return 0;
+        const uint64_t raw = ReadBits(count);
+        const uint64_t signBit = 1ull << (count - 1u);
+        if ((raw & signBit) != 0)
+            return static_cast<int64_t>(raw | (~0ull << count));
+        return static_cast<int64_t>(raw);
+    }
+
+    uint32_t ReadUnaryZeros()
+    {
+        uint32_t zeros = 0;
+        for (;;) {
+            if (ReadBits(1) != 0)
+                return zeros;
+            if (!mOk || ++zeros > 1u << 20) {
+                mOk = false;
+                return 0;
+            }
+        }
+    }
+
+    bool ReadUtf8U64(uint64_t &out)
+    {
+        const uint8_t b0 = static_cast<uint8_t>(ReadBits(8));
+        if (!mOk)
+            return false;
+        if ((b0 & 0x80u) == 0) {
+            out = b0;
+            return true;
+        }
+        uint32_t extra = 0;
+        uint64_t mask = 0;
+        if ((b0 & 0xE0u) == 0xC0u) {
+            extra = 1;
+            mask = 0x1Fu;
+        } else if ((b0 & 0xF0u) == 0xE0u) {
+            extra = 2;
+            mask = 0x0Fu;
+        } else if ((b0 & 0xF8u) == 0xF0u) {
+            extra = 3;
+            mask = 0x07u;
+        } else if ((b0 & 0xFCu) == 0xF8u) {
+            extra = 4;
+            mask = 0x03u;
+        } else if ((b0 & 0xFEu) == 0xFCu) {
+            extra = 5;
+            mask = 0x01u;
+        } else if (b0 == 0xFEu) {
+            extra = 6;
+            mask = 0x00u;
+        } else {
+            mOk = false;
+            return false;
+        }
+        out = b0 & mask;
+        for (uint32_t i = 0; i < extra; ++i) {
+            const uint8_t bn = static_cast<uint8_t>(ReadBits(8));
+            if (!mOk || (bn & 0xC0u) != 0x80u) {
+                mOk = false;
+                return false;
+            }
+            out = (out << 6) | uint64_t(bn & 0x3Fu);
+        }
+        return true;
+    }
+
+private:
+    const uint8_t *mData = nullptr;
+    size_t mSize = 0;
+    size_t mBytePos = 0;
+    uint64_t mBitBuf = 0;
+    uint32_t mBitCount = 0;
+    bool mOk = true;
+};
+
+int16_t ClampSampleToI16(int64_t sample, uint32_t bitsPerSample)
+{
+    if (bitsPerSample == 16u)
+        return static_cast<int16_t>(std::clamp<int64_t>(sample, -32768, 32767));
+    if (bitsPerSample < 16u)
+        return static_cast<int16_t>(std::clamp<int64_t>(sample << (16u - bitsPerSample), -32768, 32767));
+    return static_cast<int16_t>(std::clamp<int64_t>(sample >> (bitsPerSample - 16u), -32768, 32767));
+}
+
+bool DecodeFlacResidual(FlacBitReader &br, uint32_t blockSize, uint32_t predictorOrder, std::vector<int64_t> &out)
+{
+    const uint32_t method = static_cast<uint32_t>(br.ReadBits(2));
+    if (!br.Ok() || method > 1u)
+        return false;
+    const uint32_t paramBits = (method == 0u) ? 4u : 5u;
+    const uint32_t escapeParam = (method == 0u) ? 15u : 31u;
+    const uint32_t partitionOrder = static_cast<uint32_t>(br.ReadBits(4));
+    if (!br.Ok())
+        return false;
+    const uint32_t numPartitions = 1u << partitionOrder;
+    if ((blockSize % numPartitions) != 0u)
+        return false;
+    const uint32_t partSamples = blockSize / numPartitions;
+    if (partSamples <= predictorOrder)
+        return false;
+
+    const uint32_t totalResidual = blockSize - predictorOrder;
+    out.assign(totalResidual, 0);
+    uint32_t written = 0;
+    for (uint32_t p = 0; p < numPartitions; ++p) {
+        const uint32_t count = (p == 0u) ? (partSamples - predictorOrder) : partSamples;
+        const uint32_t riceParam = static_cast<uint32_t>(br.ReadBits(paramBits));
+        if (!br.Ok())
+            return false;
+        if (riceParam == escapeParam) {
+            const uint32_t rawBits = static_cast<uint32_t>(br.ReadBits(5));
+            for (uint32_t i = 0; i < count; ++i)
+                out[written++] = (rawBits == 0u) ? 0 : br.ReadSignedBits(rawBits);
+        } else {
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t msb = br.ReadUnaryZeros();
+                const uint64_t lsb = br.ReadBits(riceParam);
+                const uint64_t folded = (uint64_t(msb) << riceParam) | lsb;
+                out[written++] = (folded & 1ull) ? -static_cast<int64_t>((folded >> 1) + 1ull)
+                                                 : static_cast<int64_t>(folded >> 1);
+            }
+        }
+        if (!br.Ok())
+            return false;
+    }
+    return written == totalResidual;
+}
+
+bool DecodeFlacSubframe(FlacBitReader &br, uint32_t blockSize, uint32_t bps, std::vector<int64_t> &out)
+{
+    if (br.ReadBits(1) != 0u)
+        return false; // mandatory zero pad bit
+    const uint32_t type = static_cast<uint32_t>(br.ReadBits(6));
+    uint32_t wasted = 0;
+    if (br.ReadBits(1) != 0u)
+        wasted = br.ReadUnaryZeros() + 1u;
+    if (!br.Ok() || wasted >= bps || bps > 32u)
+        return false;
+    const uint32_t effBps = bps - wasted;
+
+    out.assign(blockSize, 0);
+    if (type == 0u) {
+        // CONSTANT
+        const int64_t val = br.ReadSignedBits(effBps);
+        if (!br.Ok())
+            return false;
+        std::fill(out.begin(), out.end(), val);
+    } else if (type == 1u) {
+        // VERBATIM
+        for (uint32_t i = 0; i < blockSize; ++i)
+            out[i] = br.ReadSignedBits(effBps);
+        if (!br.Ok())
+            return false;
+    } else if (type >= 8u && type <= 12u) {
+        // FIXED prediction order 0..4
+        const uint32_t order = type - 8u;
+        if (order > blockSize)
+            return false;
+        for (uint32_t i = 0; i < order; ++i)
+            out[i] = br.ReadSignedBits(effBps);
+        std::vector<int64_t> res;
+        if (!DecodeFlacResidual(br, blockSize, order, res))
+            return false;
+        for (uint32_t i = order; i < blockSize; ++i) {
+            int64_t pred = 0;
+            switch (order) {
+            case 0: pred = 0; break;
+            case 1: pred = out[i - 1]; break;
+            case 2: pred = 2 * out[i - 1] - out[i - 2]; break;
+            case 3: pred = 3 * out[i - 1] - 3 * out[i - 2] + out[i - 3]; break;
+            case 4: pred = 4 * out[i - 1] - 6 * out[i - 2] + 4 * out[i - 3] - out[i - 4]; break;
+            default: break;
+            }
+            out[i] = pred + res[i - order];
+        }
+    } else if (type >= 32u && type <= 63u) {
+        // LPC prediction order 1..32
+        const uint32_t order = type - 31u;
+        if (order > blockSize)
+            return false;
+        for (uint32_t i = 0; i < order; ++i)
+            out[i] = br.ReadSignedBits(effBps);
+        const uint32_t precision = static_cast<uint32_t>(br.ReadBits(4)) + 1u;
+        if (precision > 15u)
+            return false;
+        const int32_t shift = static_cast<int32_t>(br.ReadSignedBits(5));
+        if (shift < 0 || !br.Ok())
+            return false;
+        int64_t coeffs[32] = {};
+        for (uint32_t j = 0; j < order; ++j)
+            coeffs[j] = br.ReadSignedBits(precision);
+        std::vector<int64_t> res;
+        if (!DecodeFlacResidual(br, blockSize, order, res))
+            return false;
+        for (uint32_t i = order; i < blockSize; ++i) {
+            int64_t sum = 0;
+            for (uint32_t j = 0; j < order; ++j)
+                sum += coeffs[j] * out[i - 1u - j];
+            out[i] = (sum >> shift) + res[i - order];
+        }
+    } else {
+        return false;
+    }
+
+    if (wasted > 0u) {
+        for (uint32_t i = 0; i < blockSize; ++i)
+            out[i] <<= wasted;
+    }
+    return true;
+}
+
+int DecodeImaNibble(uint8_t nibble, int &predictor, int &stepIndex)
+{
+    static constexpr int kStepTable[89] = {
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97,
+        107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+        876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871,
+        5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623,
+        27086, 29794, 32767};
+    static constexpr int kIndexTable[16] = {-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8};
+
+    const int step = kStepTable[stepIndex];
+    int diff = step >> 3;
+    if ((nibble & 4u) != 0u) diff += step;
+    if ((nibble & 2u) != 0u) diff += step >> 1;
+    if ((nibble & 1u) != 0u) diff += step >> 2;
+    predictor += ((nibble & 8u) != 0u) ? -diff : diff;
+    predictor = std::clamp(predictor, -32768, 32767);
+    stepIndex = std::clamp(stepIndex + kIndexTable[nibble & 0xFu], 0, 88);
+    return predictor;
+}
+
+bool DecodeImaAdpcmData(const uint8_t *src, size_t srcSize, int channels, uint16_t blockAlign,
+                        std::vector<int16_t> &outSamples)
+{
+    if (blockAlign < size_t(channels) * 4u)
+        return false;
+    outSamples.clear();
+    size_t pos = 0;
+    while (pos + size_t(channels) * 4u <= srcSize) {
+        const size_t blockEnd = std::min(srcSize, pos + size_t(blockAlign));
+        int pred[2] = {};
+        int idx[2] = {};
+        for (int ch = 0; ch < channels; ++ch) {
+            pred[ch] = static_cast<int>(static_cast<int16_t>(LeU16(src + pos)));
+            idx[ch] = std::clamp<int>(src[pos + 2u], 0, 88);
+            pos += 4u;
+            outSamples.push_back(static_cast<int16_t>(pred[ch]));
+        }
+        if (channels == 1) {
+            while (pos < blockEnd) {
+                const uint8_t b = src[pos++];
+                outSamples.push_back(static_cast<int16_t>(DecodeImaNibble(b & 0xFu, pred[0], idx[0])));
+                outSamples.push_back(static_cast<int16_t>(DecodeImaNibble((b >> 4) & 0xFu, pred[0], idx[0])));
+            }
+        } else {
+            // Stereo IMA-ADPCM interleaves 4 bytes (8 samples) per channel.
+            while (pos + 8u <= blockEnd) {
+                int chBuf[2][8];
+                for (int ch = 0; ch < 2; ++ch) {
+                    for (int k = 0; k < 4; ++k) {
+                        const uint8_t b = src[pos + size_t(k)];
+                        chBuf[ch][k * 2] = DecodeImaNibble(b & 0xFu, pred[ch], idx[ch]);
+                        chBuf[ch][k * 2 + 1] = DecodeImaNibble((b >> 4) & 0xFu, pred[ch], idx[ch]);
+                    }
+                    pos += 4u;
+                }
+                for (int s = 0; s < 8; ++s) {
+                    outSamples.push_back(static_cast<int16_t>(chBuf[0][s]));
+                    outSamples.push_back(static_cast<int16_t>(chBuf[1][s]));
+                }
+            }
+        }
+        pos = blockEnd;
+    }
+    return !outSamples.empty();
+}
+
+bool DecodeMsAdpcmData(const uint8_t *src, size_t srcSize, int channels, uint16_t blockAlign,
+                       std::vector<int16_t> &outSamples)
+{
+    static constexpr int kAdaptTable[16] = {230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230};
+    static constexpr int kCoeff1[7] = {256, 512, 0, 192, 240, 460, 392};
+    static constexpr int kCoeff2[7] = {0, -256, 0, 64, 0, -208, -232};
+    const size_t minHeader = size_t(channels) * 7u;
+    if (blockAlign < minHeader)
+        return false;
+    outSamples.clear();
+    size_t pos = 0;
+    while (pos + minHeader <= srcSize) {
+        const size_t blockEnd = std::min(srcSize, pos + size_t(blockAlign));
+        int predIdx[2] = {};
+        int delta[2] = {};
+        int s1[2] = {};
+        int s2[2] = {};
+        for (int ch = 0; ch < channels; ++ch)
+            predIdx[ch] = std::clamp<int>(src[pos++], 0, 6);
+        for (int ch = 0; ch < channels; ++ch) {
+            delta[ch] = static_cast<int>(static_cast<int16_t>(LeU16(src + pos)));
+            pos += 2u;
+        }
+        for (int ch = 0; ch < channels; ++ch) {
+            s1[ch] = static_cast<int>(static_cast<int16_t>(LeU16(src + pos)));
+            pos += 2u;
+        }
+        for (int ch = 0; ch < channels; ++ch) {
+            s2[ch] = static_cast<int>(static_cast<int16_t>(LeU16(src + pos)));
+            pos += 2u;
+        }
+        for (int ch = 0; ch < channels; ++ch)
+            outSamples.push_back(static_cast<int16_t>(s2[ch]));
+        for (int ch = 0; ch < channels; ++ch)
+            outSamples.push_back(static_cast<int16_t>(s1[ch]));
+        auto decodeNib = [&](int ch, uint8_t nib) -> int16_t {
+            const int signedNib = (nib & 8u) ? (int(nib) - 16) : int(nib);
+            int pred = ((s1[ch] * kCoeff1[predIdx[ch]]) + (s2[ch] * kCoeff2[predIdx[ch]])) / 256;
+            pred += signedNib * delta[ch];
+            pred = std::clamp(pred, -32768, 32767);
+            s2[ch] = s1[ch];
+            s1[ch] = pred;
+            delta[ch] = std::max(16, (delta[ch] * kAdaptTable[nib & 0xFu]) / 256);
+            return static_cast<int16_t>(pred);
+        };
+        int ch = 0;
+        while (pos < blockEnd) {
+            const uint8_t b = src[pos++];
+            outSamples.push_back(decodeNib(ch, (b >> 4) & 0xFu));
+            if (channels == 2)
+                ch ^= 1;
+            outSamples.push_back(decodeNib(ch, b & 0xFu));
+            if (channels == 2)
+                ch ^= 1;
+        }
+        pos = blockEnd;
+    }
+    return !outSamples.empty();
+}
+
+} // namespace
+
+bool DecodeFlac(const uint8_t *data, size_t size, PcmClip &out, std::string &error)
+{
+    out = PcmClip{};
+    error.clear();
+    if (data == nullptr || size < 42u || std::memcmp(data, "fLaC", 4) != 0)
+        return SetError(&error, "not a FLAC stream (missing fLaC magic)");
+
+    size_t pos = 4u;
+    bool haveStreamInfo = false;
+    uint32_t streamSampleRate = 0;
+    uint32_t streamChannels = 0;
+    uint32_t streamBps = 0;
+    for (;;) {
+        if (pos + 4u > size)
+            return SetError(&error, "truncated FLAC metadata block header");
+        const uint8_t hdr = data[pos];
+        const bool isLast = (hdr & 0x80u) != 0u;
+        const uint8_t blockType = hdr & 0x7Fu;
+        const uint32_t blockLen =
+            (uint32_t(data[pos + 1u]) << 16) | (uint32_t(data[pos + 2u]) << 8) | uint32_t(data[pos + 3u]);
+        pos += 4u;
+        if (blockLen > size - pos)
+            return SetError(&error, "truncated FLAC metadata block payload");
+        if (blockType == 0u) {
+            if (blockLen < 34u)
+                return SetError(&error, "invalid FLAC STREAMINFO size");
+            const uint8_t *si = data + pos;
+            streamSampleRate =
+                (uint32_t(si[10]) << 12) | (uint32_t(si[11]) << 4) | (uint32_t(si[12] >> 4) & 0xFu);
+            streamChannels = ((uint32_t(si[12]) >> 1) & 0x7u) + 1u;
+            streamBps = (((uint32_t(si[12]) & 0x1u) << 4) | ((uint32_t(si[13]) >> 4) & 0xFu)) + 1u;
+            haveStreamInfo = true;
+        }
+        pos += blockLen;
+        if (isLast)
+            break;
+    }
+    if (!haveStreamInfo || streamSampleRate == 0u)
+        return SetError(&error, "FLAC stream is missing valid STREAMINFO");
+    if (streamChannels < 1u || streamChannels > 2u)
+        return SetError(&error, "only mono or stereo FLAC is supported");
+
+    std::vector<int16_t> samples;
+    FlacBitReader br(data + pos, size - pos);
+    while (br.BytePos() + 6u <= size - pos) {
+        const uint32_t sync = static_cast<uint32_t>(br.ReadBits(14));
+        if (!br.Ok() || sync != 0x3FFEu)
+            break;
+        if (br.ReadBits(1) != 0u)
+            return SetError(&error, "invalid FLAC frame reserved bit");
+        (void)br.ReadBits(1); // blocking strategy
+        const uint32_t bsCode = static_cast<uint32_t>(br.ReadBits(4));
+        const uint32_t srCode = static_cast<uint32_t>(br.ReadBits(4));
+        const uint32_t chAssign = static_cast<uint32_t>(br.ReadBits(4));
+        const uint32_t bpsCode = static_cast<uint32_t>(br.ReadBits(3));
+        if (br.ReadBits(1) != 0u || !br.Ok())
+            return SetError(&error, "invalid FLAC frame header");
+
+        uint64_t codedNum = 0;
+        if (!br.ReadUtf8U64(codedNum))
+            return SetError(&error, "invalid FLAC frame/sample number");
+
+        uint32_t blockSize = 0;
+        switch (bsCode) {
+        case 1: blockSize = 192; break;
+        case 2: case 3: case 4: case 5: blockSize = 576u << (bsCode - 2u); break;
+        case 6: blockSize = static_cast<uint32_t>(br.ReadBits(8)) + 1u; break;
+        case 7: blockSize = static_cast<uint32_t>(br.ReadBits(16)) + 1u; break;
+        default:
+            if (bsCode >= 8u && bsCode <= 15u)
+                blockSize = 256u << (bsCode - 8u);
+            else
+                return SetError(&error, "invalid FLAC block size code");
+            break;
+        }
+        uint32_t sampleRate = streamSampleRate;
+        switch (srCode) {
+        case 0: sampleRate = streamSampleRate; break;
+        case 1: sampleRate = 88200; break;
+        case 2: sampleRate = 176400; break;
+        case 3: sampleRate = 192000; break;
+        case 4: sampleRate = 8000; break;
+        case 5: sampleRate = 16000; break;
+        case 6: sampleRate = 22050; break;
+        case 7: sampleRate = 24000; break;
+        case 8: sampleRate = 32000; break;
+        case 9: sampleRate = 44100; break;
+        case 10: sampleRate = 48000; break;
+        case 11: sampleRate = 96000; break;
+        case 12: sampleRate = static_cast<uint32_t>(br.ReadBits(8)) * 1000u; break;
+        case 13: sampleRate = static_cast<uint32_t>(br.ReadBits(16)); break;
+        case 14: sampleRate = static_cast<uint32_t>(br.ReadBits(16)) * 10u; break;
+        default: return SetError(&error, "invalid FLAC sample rate code");
+        }
+        (void)sampleRate;
+        uint32_t bps = streamBps;
+        switch (bpsCode) {
+        case 0: bps = streamBps; break;
+        case 1: bps = 8; break;
+        case 2: bps = 12; break;
+        case 4: bps = 16; break;
+        case 5: bps = 20; break;
+        case 6: bps = 24; break;
+        default: return SetError(&error, "invalid FLAC sample size code");
+        }
+        (void)br.ReadBits(8); // frame header CRC-8
+        if (!br.Ok() || blockSize == 0u || blockSize > 65536u)
+            return SetError(&error, "truncated FLAC frame header");
+
+        const uint32_t frameChannels = (chAssign <= 7u) ? (chAssign + 1u) : 2u;
+        if (frameChannels != streamChannels)
+            return SetError(&error, "FLAC frame channel count mismatch");
+
+        std::vector<int64_t> ch[2];
+        for (uint32_t c = 0; c < frameChannels; ++c) {
+            uint32_t subBps = bps;
+            if ((chAssign == 8u && c == 1u) || (chAssign == 9u && c == 0u) || (chAssign == 10u && c == 1u))
+                subBps = bps + 1u;
+            if (!DecodeFlacSubframe(br, blockSize, subBps, ch[c]))
+                return SetError(&error, "failed to decode FLAC subframe");
+        }
+
+        if (chAssign == 8u) { // left-side
+            for (uint32_t i = 0; i < blockSize; ++i)
+                ch[1][i] = ch[0][i] - ch[1][i];
+        } else if (chAssign == 9u) { // right-side
+            for (uint32_t i = 0; i < blockSize; ++i)
+                ch[0][i] = ch[0][i] + ch[1][i];
+        } else if (chAssign == 10u) { // mid-side
+            for (uint32_t i = 0; i < blockSize; ++i) {
+                int64_t mid = (ch[0][i] << 1) | (ch[1][i] & 1);
+                const int64_t side = ch[1][i];
+                ch[0][i] = (mid + side) >> 1;
+                ch[1][i] = (mid - side) >> 1;
+            }
+        }
+
+        const size_t oldSize = samples.size();
+        samples.resize(oldSize + size_t(blockSize) * size_t(frameChannels));
+        for (uint32_t i = 0; i < blockSize; ++i) {
+            for (uint32_t c = 0; c < frameChannels; ++c)
+                samples[oldSize + size_t(i) * size_t(frameChannels) + c] = ClampSampleToI16(ch[c][i], bps);
+        }
+
+        br.AlignToByte();
+        (void)br.ReadBits(16); // footer CRC-16
+    }
+
+    if (samples.empty())
+        return SetError(&error, "FLAC stream decoded no PCM samples");
+    out.sampleRate = static_cast<int>(streamSampleRate);
+    out.channels = static_cast<int>(streamChannels);
+    out.samples = std::move(samples);
+    return true;
+}
+
+bool DecodeWem(const uint8_t *data, size_t size, PcmClip &out, std::string &error)
+{
+    out = PcmClip{};
+    error.clear();
+    if (data == nullptr || size < 12u || std::memcmp(data, "RIFF", 4) != 0 || std::memcmp(data + 8, "WAVE", 4) != 0)
+        return SetError(&error, "not a RIFF/WAVE WEM stream");
+
+    const uint8_t *fmt = nullptr;
+    size_t fmtSize = 0;
+    const uint8_t *audio = nullptr;
+    size_t audioSize = 0;
+    size_t pos = 12u;
+    while (pos + 8u <= size) {
+        const uint32_t chunkSize = LeU32(data + pos + 4u);
+        const size_t chunkData = pos + 8u;
+        if (chunkSize > size - chunkData)
+            return SetError(&error, "truncated WEM chunk");
+        if (std::memcmp(data + pos, "fmt ", 4) == 0) {
+            fmt = data + chunkData;
+            fmtSize = chunkSize;
+        } else if (std::memcmp(data + pos, "data", 4) == 0) {
+            audio = data + chunkData;
+            audioSize = chunkSize;
+        }
+        const size_t padded = size_t(chunkSize) + (chunkSize & 1u);
+        if (padded > size - chunkData)
+            break;
+        pos = chunkData + padded;
+    }
+    if (fmt == nullptr || fmtSize < 16u || audio == nullptr || audioSize == 0u)
+        return SetError(&error, "WEM is missing fmt or data chunk");
+
+    const uint16_t formatTag = LeU16(fmt);
+    const uint16_t channels = LeU16(fmt + 2u);
+    const uint32_t sampleRate = LeU32(fmt + 4u);
+    const uint32_t avgBytesPerSec = LeU32(fmt + 8u);
+    const uint16_t blockAlign = LeU16(fmt + 12u);
+    const uint16_t bitsPerSample = LeU16(fmt + 14u);
+
+    if (channels < 1u || channels > 2u)
+        return SetError(&error, "only mono or stereo WEM is supported");
+    if (sampleRate < 8000u || sampleRate > 384000u)
+        return SetError(&error, "WEM sample rate out of range");
+
+    // 0xFFFF = Wwise Vorbis (requires external aoTuV_603 packed codebooks to reconstruct Ogg headers).
+    if (formatTag == 0xFFFFu) {
+        return SetError(&error, "Wwise Vorbis WEM (0xFFFF, " + std::to_string(sampleRate) + "Hz " +
+                                    std::to_string(channels) + "ch, fmt=" + std::to_string(fmtSize) +
+                                    "B) requires external aoTuV codebooks");
+    }
+
+    // 0x0001 = PCM, 0xFFFE = Wwise WAVEFORMATEXTENSIBLE (raw PCM16/24/32/float in Starfield), 0x0003 = IEEE float.
+    if (formatTag == 0x0001u || formatTag == 0xFFFEu || formatTag == 0x0003u) {
+        const bool isFloat = (formatTag == 0x0003u) ||
+                             (formatTag == 0xFFFEu && fmtSize >= 40u && LeU16(fmt + 24u) == 0x0003u);
+        const size_t bytesPerSample = bitsPerSample / 8u;
+        if (bytesPerSample == 0u || blockAlign != size_t(channels) * bytesPerSample)
+            return SetError(&error, "WEM PCM/extensible header has non-PCM blockAlign (tag=0x" +
+                                        std::to_string(formatTag) + ")");
+        if (avgBytesPerSec != 0u && avgBytesPerSec != sampleRate * blockAlign)
+            return SetError(&error, "WEM extensible avgBytesPerSec mismatch (compressed subformat)");
+        const size_t sampleCount = audioSize / bytesPerSample;
+        if (sampleCount == 0u)
+            return SetError(&error, "WEM PCM data is empty");
+        out.sampleRate = static_cast<int>(sampleRate);
+        out.channels = static_cast<int>(channels);
+        out.samples.resize(sampleCount);
+        for (size_t i = 0; i < sampleCount; ++i) {
+            const uint8_t *s = audio + i * bytesPerSample;
+            if (isFloat && bitsPerSample == 32u) {
+                float fv = 0.0f;
+                std::memcpy(&fv, s, 4u);
+                out.samples[i] = static_cast<int16_t>(std::clamp(fv, -1.0f, 1.0f) * 32767.0f);
+            } else if (bitsPerSample == 8u) {
+                out.samples[i] = static_cast<int16_t>((int(s[0]) - 128) * 256);
+            } else if (bitsPerSample == 16u) {
+                const uint16_t raw = LeU16(s);
+                int16_t val = 0;
+                std::memcpy(&val, &raw, 2u);
+                out.samples[i] = val;
+            } else if (bitsPerSample == 24u) {
+                int32_t v = int32_t(s[0]) | (int32_t(s[1]) << 8) | (int32_t(s[2]) << 16);
+                if (v & 0x800000)
+                    v |= ~0xFFFFFF;
+                out.samples[i] = static_cast<int16_t>(v >> 8);
+            } else if (bitsPerSample == 32u) {
+                const int32_t v = static_cast<int32_t>(LeU32(s));
+                out.samples[i] = static_cast<int16_t>(v >> 16);
+            } else {
+                return SetError(&error, "unsupported WEM PCM bit depth " + std::to_string(bitsPerSample));
+            }
+        }
+        return true;
+    }
+
+    if (formatTag == 0x0011u) {
+        if (!DecodeImaAdpcmData(audio, audioSize, channels, blockAlign, out.samples))
+            return SetError(&error, "failed to decode IMA-ADPCM WEM stream");
+        out.sampleRate = static_cast<int>(sampleRate);
+        out.channels = static_cast<int>(channels);
+        return true;
+    }
+    if (formatTag == 0x0002u) {
+        if (!DecodeMsAdpcmData(audio, audioSize, channels, blockAlign, out.samples))
+            return SetError(&error, "failed to decode MS-ADPCM WEM stream");
+        out.sampleRate = static_cast<int>(sampleRate);
+        out.channels = static_cast<int>(channels);
+        return true;
+    }
+
+    return SetError(&error, "unsupported WEM format tag " + std::to_string(formatTag));
+}
+
 bool DecodeAudioMemory(const uint8_t *data, size_t size, PcmClip &out, std::string &error)
 {
     out = PcmClip{};
@@ -738,14 +1397,19 @@ bool DecodeAudioMemory(const uint8_t *data, size_t size, PcmClip &out, std::stri
     }
     if (IsXwmData(data, size))
         return DecodeXwm(data, size, out, error);
-    if (size >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WAVE", 4) == 0)
-        return DecodeWav(data, size, out, error);
+    if (size >= 4 && std::memcmp(data, "fLaC", 4) == 0)
+        return DecodeFlac(data, size, out, error);
+    if (size >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WAVE", 4) == 0) {
+        if (DecodeWav(data, size, out, error))
+            return true;
+        return DecodeWem(data, size, out, error);
+    }
     if (std::memcmp(data, "OggS", 4) == 0)
         return DecodeOgg(data, size, out, error);
     if ((size >= 3 && std::memcmp(data, "ID3", 3) == 0) ||
         (data[0] == 0xff && (data[1] & 0xe0) == 0xe0))
         return DecodeMp3(data, size, out, error);
-    return SetError(&error, "unsupported audio format (expected WAV RIFF/WAVE, XWMA, FUZE, OggS or MP3)");
+    return SetError(&error, "unsupported audio format (expected WAV/WEM, XWMA, FUZE, FLAC, OggS or MP3)");
 }
 
 bool LoadAudioFile(const std::string &path, PcmClip &out, std::string &error)

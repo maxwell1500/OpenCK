@@ -396,6 +396,21 @@ bool TryCallHostFunction(MwScriptHost &host, const std::string &name, const std:
         out = Value::Num(host.getSecondsPassed ? host.getSecondsPassed() : 0.0);
         return host.getSecondsPassed != nullptr;
     }
+    if (lower == "getsquareroot") {
+        const double v = !args.empty() ? args[0].asNumber() : 0.0;
+        out = Value::Num(v > 0.0 ? std::sqrt(v) : 0.0);
+        return true;
+    }
+    if (lower == "random") {
+        const int bound = !args.empty() ? static_cast<int>(std::llround(args[0].asNumber())) : 100;
+        if (bound <= 0) {
+            out = Value::Num(0.0);
+            return true;
+        }
+        const int r = host.getRandom100 ? host.getRandom100() : 50;
+        out = Value::Num(static_cast<double>(std::abs(r) % bound));
+        return true;
+    }
     if (host.evaluateFunction || host.evaluateStringFunction) {
         const std::vector<std::string> stringArgs = StringifyHostArgs(args);
         double number = 0.0;

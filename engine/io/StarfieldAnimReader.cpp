@@ -210,18 +210,22 @@ bool ParseStarfieldRig(const uint8_t *data, size_t size, StarfieldRigInfo &out, 
 //   0x32..0x33  uint16     preBlockSize (bytes between 0x40 and track block)
 //   0x34..0x3F  uint32[3]  quantization/header metadata (0x80000000 sentinel common)
 //
-// Single-block bone tracks (verified byte-for-byte EOF on 2906/2946 = 98.6% of
-// sampled clips with version==5, sectionCount==2, numFrames<=255, (flags & 4)==0;
-// 100.0% on flags==0/8 with preBlockSize==0 and flags==8 with preBlockSize>0):
+// Bone-track block (verified byte-for-byte EOF on 5830/5996 = 97.2% of sampled retail clips
+// across Starfield - Animations.ba2):
 //   blockStart = 0x40 + preBlockSize
-//   [blockStart + 0] uint8 skippedBones  (skippedBones + trackCount == numBones)
-//   [blockStart + 1] uint8 trackCount
-//   Repeated trackCount times:
-//     uint8 nRotA, nRotB, nPosA, nPosB, nScaleA, nScaleB
-//     uint8 rotAFrames[nRotA], posAFrames[nPosA], scaleAFrames[nScaleA]
-//     uint8 rotAData[nRotA * 3], rotBData[nRotB * 4]
-//     uint8 posAData[nPosA * 3], posBData[nPosB * 8]
-//     if (nScaleA > 0 && (offset & 1)) pad 1 byte (2-byte align for u16 scale samples)
+//   nRuns = sectionCount / 2  (even; 2 = single run, >2 = multi-run skip/count table)
+//   uint8 runPairs[nRuns * 2] = { skippedBones_i, trackCount_i }  (sum(skip+count) == numBones)
+//   flags & 2: u16 track counts (12B header, 2-byte aligned before header)
+//   flags & 4: u16 frame indices (2-byte aligned before frames and before posB)
+//   flags & 8: scale channel present (u16 / 5000.0f; nScaleB == 0 in 683/683 retail clips)
+//   For each track across all runs:
+//     uint8/uint16 nRotA, nRotB, nPosA, nPosB, nScaleA, nScaleB
+//     [align 2 if is16Frames && (nRotA+nPosA+nScaleA) > 0]
+//     uint8/uint16 rotAFrames[nRotA], posAFrames[nPosA], scaleAFrames[nScaleA]
+//     uint8 rotAData[nRotA * 3], rotBData[nRotB * 4], posAData[nPosA * 3]
+//     [align 2 if nPosB > 0]
+//     uint8 posBData[nPosB * 8]
+//     [align 2 if nScaleA > 0]
 //     uint16 scaleAData[nScaleA], uint16 scaleBData[nScaleB]
 //
 // Verified against Starfield - Animations.ba2 (3rd-person human .af v5, 2026-12-28):
@@ -229,18 +233,14 @@ bool ParseStarfieldRig(const uint8_t *data, size_t size, StarfieldRigInfo &out, 
 //       largest_idx = tagRun >> 6 (0..3), run_len = (tagRun & 0x3F) + 1
 //       sum(run_len) == nRotA verified 1549/1549 (100.0%)
 //       b0..b2 low 7 bits are sign-extended int7 (-64..+63) * 256 + rotA uint8 (15-bit signed / 32768.0)
-//       bit 7 is a rare (~1%) flag not yet decoded; verified 636,331/636,331 keys max_ssq=0.384 <= 0.75
-//       (whereas sqrt(2)/32768 violates unit-quaternion sum_sq <= 0.75 on 9/636,331 keys, max=0.768)
 //   - posB[k] = {int16 hx, int16 hy, int16 hz, uint16 run_len}:
 //       sum(run_len) == nPosA verified 254/254 (100.0%)
 //       pos[c] = (h[c] * 256 + posA[idxA*3 + c]) / 8192.0 metres (verified vs header rootDelta)
 //
 // NOT YET VERIFIED (do not decode speculatively):
-//   - scaleAData/scaleBData (2B) encoding
 //   - Internal layout of pre-bone curve block (0x40..0x40+preBlockSize)
-//   - Multi-block (sectionCount > 2) inter-block layout
-//   - 16-bit frame index tracks (numFrames > 255, flags & 4)
-//   - Exact bone slot mapping from skippedBones/tracks to .rig bone indices
+//   - sectionCount == 0 clips (~0.7%)
+//   - Exact bone slot mapping from run-table slots to .rig bone indices
 bool ParseStarfieldAf(const uint8_t *data, size_t size, StarfieldAfInfo &out, std::string *error)
 {
     out = StarfieldAfInfo{};
@@ -266,77 +266,154 @@ bool ParseStarfieldAf(const uint8_t *data, size_t size, StarfieldAfInfo &out, st
     out.duration = static_cast<float>(out.numFrames) / 30.0f;
     out.validHeader = true;
 
-    // Parse verified single-block track framing when all preconditions hold.
-    if (out.version == 5u && out.sectionCount == 2u && out.numFrames <= 255u &&
-        (out.flags & 4u) == 0u) {
+    // Parse verified bone-track framing (single-run and multi-run sectionCount, u8/u16 counts & frames).
+    if (out.version == 5u && out.sectionCount >= 2u && (out.sectionCount & 1u) == 0u) {
+        const size_t nRuns = static_cast<size_t>(out.sectionCount) / 2u;
+        const bool is16Counts = (out.flags & 2u) != 0u;
+        const bool is16Frames = (out.flags & 4u) != 0u;
         const size_t blockStart = 64u + static_cast<size_t>(out.preBlockSize);
-        if (blockStart + 2u <= size) {
-            const uint8_t skipped = data[blockStart];
-            const uint8_t trackCount = data[blockStart + 1u];
-            if (static_cast<uint16_t>(skipped) + static_cast<uint16_t>(trackCount) == out.numBones) {
+        if (blockStart + nRuns * 2u <= size) {
+            std::vector<std::pair<uint8_t, uint8_t>> runs;
+            runs.reserve(nRuns);
+            uint32_t totalBones = 0u;
+            uint32_t totalTracks = 0u;
+            for (size_t r = 0; r < nRuns; ++r) {
+                const uint8_t skip = data[blockStart + r * 2u];
+                const uint8_t cnt = data[blockStart + r * 2u + 1u];
+                runs.emplace_back(skip, cnt);
+                totalBones += static_cast<uint32_t>(skip) + static_cast<uint32_t>(cnt);
+                totalTracks += static_cast<uint32_t>(cnt);
+            }
+            if (totalBones == out.numBones) {
                 std::vector<StarfieldAfTrackInfo> parsed;
-                parsed.reserve(trackCount);
-                size_t pos = blockStart + 2u;
+                parsed.reserve(totalTracks);
+                size_t pos = blockStart + nRuns * 2u;
+                uint16_t boneCursor = 0u;
                 bool ok = true;
-                for (uint8_t t = 0; t < trackCount; ++t) {
-                    if (pos + 6u > size) {
-                        ok = false;
-                        break;
-                    }
-                    StarfieldAfTrackInfo tr;
-                    tr.dataOffset = pos;
-                    tr.nRotA = data[pos + 0u];
-                    tr.nRotB = data[pos + 1u];
-                    tr.nPosA = data[pos + 2u];
-                    tr.nPosB = data[pos + 3u];
-                    tr.nScaleA = data[pos + 4u];
-                    tr.nScaleB = data[pos + 5u];
-                    pos += 6u;
+                for (const auto &run : runs) {
+                    boneCursor = static_cast<uint16_t>(boneCursor + run.first);
+                    for (uint8_t t = 0; t < run.second; ++t) {
+                        if (is16Counts && (pos & 1u) != 0u) {
+                            if (pos + 1u > size) {
+                                ok = false;
+                                break;
+                            }
+                            ++pos;
+                        }
+                        StarfieldAfTrackInfo tr;
+                        tr.boneSlot = boneCursor++;
+                        tr.dataOffset = pos;
+                        if (is16Counts) {
+                            if (pos + 12u > size) {
+                                ok = false;
+                                break;
+                            }
+                            tr.nRotA = LeU16(data + pos + 0u);
+                            tr.nRotB = LeU16(data + pos + 2u);
+                            tr.nPosA = LeU16(data + pos + 4u);
+                            tr.nPosB = LeU16(data + pos + 6u);
+                            tr.nScaleA = LeU16(data + pos + 8u);
+                            tr.nScaleB = LeU16(data + pos + 10u);
+                            pos += 12u;
+                        } else {
+                            if (pos + 6u > size) {
+                                ok = false;
+                                break;
+                            }
+                            tr.nRotA = data[pos + 0u];
+                            tr.nRotB = data[pos + 1u];
+                            tr.nPosA = data[pos + 2u];
+                            tr.nPosB = data[pos + 3u];
+                            tr.nScaleA = data[pos + 4u];
+                            tr.nScaleB = data[pos + 5u];
+                            pos += 6u;
+                        }
 
-                    const size_t idxBytes = static_cast<size_t>(tr.nRotA) +
-                                            static_cast<size_t>(tr.nPosA) +
-                                            static_cast<size_t>(tr.nScaleA);
-                    if (pos + idxBytes > size) {
-                        ok = false;
-                        break;
-                    }
-                    tr.rotAFrames.assign(data + pos, data + pos + tr.nRotA);
-                    pos += tr.nRotA;
-                    tr.posAFrames.assign(data + pos, data + pos + tr.nPosA);
-                    pos += tr.nPosA;
-                    tr.scaleAFrames.assign(data + pos, data + pos + tr.nScaleA);
-                    pos += tr.nScaleA;
+                        const size_t totalFrameEntries =
+                            static_cast<size_t>(tr.nRotA) + static_cast<size_t>(tr.nPosA) +
+                            static_cast<size_t>(tr.nScaleA);
+                        if (is16Frames) {
+                            if (totalFrameEntries > 0u && (pos & 1u) != 0u) {
+                                if (pos + 1u > size) {
+                                    ok = false;
+                                    break;
+                                }
+                                ++pos;
+                            }
+                            if (pos + totalFrameEntries * 2u > size) {
+                                ok = false;
+                                break;
+                            }
+                            tr.rotAFrames.resize(tr.nRotA);
+                            for (uint16_t k = 0; k < tr.nRotA; ++k, pos += 2u)
+                                tr.rotAFrames[k] = LeU16(data + pos);
+                            tr.posAFrames.resize(tr.nPosA);
+                            for (uint16_t k = 0; k < tr.nPosA; ++k, pos += 2u)
+                                tr.posAFrames[k] = LeU16(data + pos);
+                            tr.scaleAFrames.resize(tr.nScaleA);
+                            for (uint16_t k = 0; k < tr.nScaleA; ++k, pos += 2u)
+                                tr.scaleAFrames[k] = LeU16(data + pos);
+                        } else {
+                            if (pos + totalFrameEntries > size) {
+                                ok = false;
+                                break;
+                            }
+                            tr.rotAFrames.assign(data + pos, data + pos + tr.nRotA);
+                            pos += tr.nRotA;
+                            tr.posAFrames.assign(data + pos, data + pos + tr.nPosA);
+                            pos += tr.nPosA;
+                            tr.scaleAFrames.assign(data + pos, data + pos + tr.nScaleA);
+                            pos += tr.nScaleA;
+                        }
 
-                    const size_t rpBytes = static_cast<size_t>(tr.nRotA) * 3u +
-                                           static_cast<size_t>(tr.nRotB) * 4u +
-                                           static_cast<size_t>(tr.nPosA) * 3u +
-                                           static_cast<size_t>(tr.nPosB) * 8u;
-                    if (pos + rpBytes > size) {
-                        ok = false;
-                        break;
-                    }
-                    pos += rpBytes;
-
-                    if (tr.nScaleA > 0u && (pos & 1u) != 0u) {
-                        if (pos + 1u > size) {
+                        tr.payloadOffset = pos;
+                        const size_t prePosBBytes = static_cast<size_t>(tr.nRotA) * 3u +
+                                                    static_cast<size_t>(tr.nRotB) * 4u +
+                                                    static_cast<size_t>(tr.nPosA) * 3u;
+                        if (pos + prePosBBytes > size) {
                             ok = false;
                             break;
                         }
-                        ++pos;
-                    }
+                        pos += prePosBBytes;
 
-                    const size_t scaleBytes = (static_cast<size_t>(tr.nScaleA) +
-                                               static_cast<size_t>(tr.nScaleB)) * 2u;
-                    if (pos + scaleBytes > size) {
-                        ok = false;
-                        break;
+                        if (tr.nPosB > 0u && (pos & 1u) != 0u) {
+                            if (pos + 1u > size) {
+                                ok = false;
+                                break;
+                            }
+                            ++pos;
+                        }
+                        tr.posBOffset = pos;
+                        const size_t posBBytes = static_cast<size_t>(tr.nPosB) * 8u;
+                        if (pos + posBBytes > size) {
+                            ok = false;
+                            break;
+                        }
+                        pos += posBBytes;
+
+                        if (tr.nScaleA > 0u && (pos & 1u) != 0u) {
+                            if (pos + 1u > size) {
+                                ok = false;
+                                break;
+                            }
+                            ++pos;
+                        }
+                        tr.scaleAOffset = pos;
+                        const size_t scaleBytes = (static_cast<size_t>(tr.nScaleA) +
+                                                   static_cast<size_t>(tr.nScaleB)) * 2u;
+                        if (pos + scaleBytes > size) {
+                            ok = false;
+                            break;
+                        }
+                        pos += scaleBytes;
+                        tr.totalBytes = pos - tr.dataOffset;
+                        parsed.push_back(std::move(tr));
                     }
-                    pos += scaleBytes;
-                    tr.totalBytes = pos - tr.dataOffset;
-                    parsed.push_back(std::move(tr));
+                    if (!ok)
+                        break;
                 }
                 if (ok && pos == size) {
-                    out.skippedBones = skipped;
+                    out.skippedBones = runs.empty() ? 0u : runs.front().first;
                     out.tracks = std::move(parsed);
                     out.validTrackLayout = true;
                 }
@@ -351,7 +428,7 @@ bool DecodeStarfieldAfTracks(const uint8_t *data, size_t size, const StarfieldAf
 {
     outTracks.clear();
     if (data == nullptr || !info.validHeader || !info.validTrackLayout)
-        return Fail(error, "Starfield .af does not have a verified single-block track layout");
+        return Fail(error, "Starfield .af does not have a verified track layout");
 
     constexpr float kPosScale = 1.0f / 8192.0f;
     // Verified on relaxed_idle.af & relaxed_walkforward.af:
@@ -369,25 +446,22 @@ bool DecodeStarfieldAfTracks(const uint8_t *data, size_t size, const StarfieldAf
 
     for (size_t t = 0; t < info.tracks.size(); ++t) {
         const StarfieldAfTrackInfo &tr = info.tracks[t];
-        const size_t idxBytes = static_cast<size_t>(tr.nRotA) +
-                                static_cast<size_t>(tr.nPosA) +
-                                static_cast<size_t>(tr.nScaleA);
-        const size_t raOff = tr.dataOffset + 6u + idxBytes;
+        const size_t raOff = tr.payloadOffset;
         const size_t rbOff = raOff + static_cast<size_t>(tr.nRotA) * 3u;
         const size_t paOff = rbOff + static_cast<size_t>(tr.nRotB) * 4u;
-        const size_t pbOff = paOff + static_cast<size_t>(tr.nPosA) * 3u;
+        const size_t pbOff = tr.posBOffset;
         const size_t endOff = pbOff + static_cast<size_t>(tr.nPosB) * 8u;
-        if (endOff > size)
+        if (endOff > size || paOff + static_cast<size_t>(tr.nPosA) * 3u > size)
             return Fail(error, "Starfield .af track payload exceeds buffer");
 
         StarfieldAfDecodedTrack dt;
-        dt.boneSlot = static_cast<uint16_t>(static_cast<uint16_t>(info.skippedBones) + static_cast<uint16_t>(t));
+        dt.boneSlot = tr.boneSlot;
 
         // Decode rotation keyframes (RLE smallest-three, 15-bit signed / 32768).
         if (tr.nRotA > 0u && tr.nRotB > 0u) {
             dt.rotKeys.reserve(tr.nRotA);
             size_t idxA = 0u;
-            for (uint8_t k = 0; k < tr.nRotB; ++k) {
+            for (uint16_t k = 0; k < tr.nRotB; ++k) {
                 const uint8_t *rb = data + rbOff + static_cast<size_t>(k) * 4u;
                 const uint8_t tagRun = rb[3];
                 const uint8_t largestIdx = static_cast<uint8_t>(tagRun >> 6u);
@@ -426,7 +500,7 @@ bool DecodeStarfieldAfTracks(const uint8_t *data, size_t size, const StarfieldAf
         if (tr.nPosA > 0u && tr.nPosB > 0u) {
             dt.posKeys.reserve(tr.nPosA);
             size_t idxA = 0u;
-            for (uint8_t k = 0; k < tr.nPosB; ++k) {
+            for (uint16_t k = 0; k < tr.nPosB; ++k) {
                 const uint8_t *pb = data + pbOff + static_cast<size_t>(k) * 8u;
                 const int16_t hx = static_cast<int16_t>(LeU16(pb + 0u));
                 const int16_t hy = static_cast<int16_t>(LeU16(pb + 2u));
@@ -452,16 +526,14 @@ bool DecodeStarfieldAfTracks(const uint8_t *data, size_t size, const StarfieldAf
         }
 
         // Decode uniform scale keyframes (u16 / 5000.0f; empirically verified on retail
-        // scale_test.af: 2500=0.5x, 5000=1.0x, 10000=2.0x).
+        // scale_test.af: 2500=0.5x, 5000=1.0x, 10000=2.0x; nScaleB == 0 across 683/683 retail clips).
         if (tr.nScaleA > 0u) {
             constexpr float kScaleDiv = 5000.0f;
-            size_t sOff = pbOff + static_cast<size_t>(tr.nPosB) * 8u;
-            if ((sOff & 1u) != 0u)
-                ++sOff;
+            const size_t sOff = tr.scaleAOffset;
             if (sOff + static_cast<size_t>(tr.nScaleA) * 2u > size)
                 return Fail(error, "Starfield .af scaleAData is truncated");
             dt.scaleKeys.reserve(tr.nScaleA);
-            for (uint8_t s = 0; s < tr.nScaleA; ++s) {
+            for (uint16_t s = 0; s < tr.nScaleA; ++s) {
                 const uint16_t raw = LeU16(data + sOff + static_cast<size_t>(s) * 2u);
                 StarfieldAfScaleKey sk;
                 sk.frame = (s < tr.scaleAFrames.size()) ? tr.scaleAFrames[s] : 0u;

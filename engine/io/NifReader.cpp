@@ -3047,9 +3047,17 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "bhkMeshShape") {
-        // Legacy 10.0.1.x bhkMeshShape: material(4) + radius(4) + unknown(8) + numStripsData(4) + refs[]
-        if (!c.Skip(16u))
+        // Legacy 10.0.1.x bhkMeshShape (binary-verified on ungrdltraphingedoor.nif, 5913..6117 = 204B):
+        //   material(4) + unused(4) + radius(4) + unused(8) + scale(16) = 36B
+        //   numUnknowns(4) + numUnknowns * 12B
+        //   unknowns(12) + numStripsData(4) + refs[numStripsData]
+        if (!c.Skip(36u))
             return Fail(error, "truncated bhkMeshShape header");
+        const uint32_t numUnknowns = c.U32();
+        if (!c.ok || numUnknowns > 4096u || !c.Skip(size_t(numUnknowns) * 12u))
+            return Fail(error, "truncated bhkMeshShape unknowns");
+        if (!c.Skip(12u))
+            return Fail(error, "truncated bhkMeshShape tail");
         const uint32_t nsd = c.U32();
         if (!c.ok || nsd > 4096u || !c.Skip(size_t(nsd) * 4u))
             return Fail(error, "truncated bhkMeshShape refs");

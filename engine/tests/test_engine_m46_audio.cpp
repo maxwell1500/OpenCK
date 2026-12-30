@@ -348,6 +348,180 @@ void TestLiveSkyrimFuzOrXwm()
     }
 }
 
+void TestFlacAndWemDecoders()
+{
+    // 1. Minimal valid FLAC stream: STREAMINFO + 1 CONSTANT frame (4 samples = 1234).
+    auto pushFlacBits = [](std::vector<uint8_t> &buf, uint64_t &acc, int &bits, uint64_t val, int n) {
+        acc = (acc << n) | (val & ((n == 64) ? ~0ull : ((1ull << n) - 1ull)));
+        bits += n;
+        while (bits >= 8) {
+            bits -= 8;
+            buf.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+        }
+    };
+    auto makeFlacHeader = [&](uint32_t sampleRate, uint32_t channels, uint32_t bps, uint64_t totalSamples) {
+        std::vector<uint8_t> flac;
+        AppendTag(flac, "fLaC");
+        // Metadata block header: last=1, type=0 (STREAMINFO), len=34
+        flac.push_back(0x80u);
+        flac.push_back(0x00u);
+        flac.push_back(0x00u);
+        flac.push_back(34u);
+        // min/max block size (16)
+        flac.push_back(0x00u); flac.push_back(16u);
+        flac.push_back(0x00u); flac.push_back(16u);
+        // min/max frame size (0)
+        flac.resize(flac.size() + 6u, 0u);
+        // sampleRate (20b) | (channels-1) (3b) | (bps-1) (5b) | totalSamples (36b) = 8B
+        uint64_t packed = (uint64_t(sampleRate) << 44) |
+                          (uint64_t(channels - 1u) << 41) |
+                          (uint64_t(bps - 1u) << 36) |
+                          (totalSamples & 0xFFFFFFFFFull);
+        for (int i = 7; i >= 0; --i)
+            flac.push_back(static_cast<uint8_t>((packed >> (i * 8)) & 0xFFu));
+        // MD5 (16B)
+        flac.resize(flac.size() + 16u, 0u);
+        return flac;
+    };
+
+    // Frame with CONSTANT subframe (16 samples of 1234, mono 16-bit 44100Hz)
+    std::vector<uint8_t> flacConst = makeFlacHeader(44100u, 1u, 16u, 16u);
+    {
+        uint64_t acc = 0; int bits = 0;
+        pushFlacBits(flacConst, acc, bits, 0x3FFEu, 14); // sync
+        pushFlacBits(flacConst, acc, bits, 0u, 1);       // reserved
+        pushFlacBits(flacConst, acc, bits, 0u, 1);       // fixed block
+        pushFlacBits(flacConst, acc, bits, 6u, 4);       // blocksize = 8-bit + 1
+        pushFlacBits(flacConst, acc, bits, 9u, 4);       // 44100Hz
+        pushFlacBits(flacConst, acc, bits, 0u, 4);       // 1ch
+        pushFlacBits(flacConst, acc, bits, 4u, 3);       // 16-bit
+        pushFlacBits(flacConst, acc, bits, 0u, 1);       // reserved
+        pushFlacBits(flacConst, acc, bits, 0u, 8);       // UTF-8 frame 0
+        pushFlacBits(flacConst, acc, bits, 15u, 8);      // blocksize - 1 = 15 (16 samples)
+        pushFlacBits(flacConst, acc, bits, 0u, 8);       // CRC-8 placeholder
+        // CONSTANT subframe: pad(0) + type(000000) + wasted(0) + 16-bit sample(1234)
+        pushFlacBits(flacConst, acc, bits, 0u, 8);
+        pushFlacBits(flacConst, acc, bits, 1234u, 16);
+        // CRC-16 placeholder
+        pushFlacBits(flacConst, acc, bits, 0u, 16);
+        if (bits > 0) flacConst.push_back(static_cast<uint8_t>((acc << (8 - bits)) & 0xFFu));
+    }
+    openck::PcmClip clip;
+    std::string err;
+    CHECK(openck::DecodeFlac(flacConst.data(), flacConst.size(), clip, err));
+    CHECK(clip.sampleRate == 44100 && clip.channels == 1 && clip.samples.size() == 16u);
+    if (clip.samples.size() == 16u)
+        CHECK(clip.samples[0] == 1234 && clip.samples[15] == 1234);
+
+    // Also test via DecodeAudioMemory dispatch.
+    CHECK(openck::DecodeAudioMemory(flacConst.data(), flacConst.size(), clip, err));
+    CHECK(clip.samples.size() == 16u);
+
+    // VERBATIM stereo frame with 4 frames.
+    std::vector<uint8_t> flacVerb = makeFlacHeader(48000u, 2u, 16u, 4u);
+    {
+        uint64_t acc = 0; int bits = 0;
+        pushFlacBits(flacVerb, acc, bits, 0x3FFEu, 14);
+        pushFlacBits(flacVerb, acc, bits, 0u, 1);
+        pushFlacBits(flacVerb, acc, bits, 0u, 1);
+        pushFlacBits(flacVerb, acc, bits, 6u, 4);  // 8-bit bs - 1
+        pushFlacBits(flacVerb, acc, bits, 10u, 4); // 48000Hz
+        pushFlacBits(flacVerb, acc, bits, 1u, 4);  // 2ch independent
+        pushFlacBits(flacVerb, acc, bits, 4u, 3);  // 16-bit
+        pushFlacBits(flacVerb, acc, bits, 0u, 1);
+        pushFlacBits(flacVerb, acc, bits, 0u, 8);  // frame 0
+        pushFlacBits(flacVerb, acc, bits, 3u, 8);  // bs = 4
+        pushFlacBits(flacVerb, acc, bits, 0u, 8);  // CRC-8
+        // ch 0 VERBATIM: pad(0) + type(000001) + wasted(0) = 0x02
+        pushFlacBits(flacVerb, acc, bits, 0x02u, 8);
+        for (int16_t s : {int16_t(100), int16_t(-200), int16_t(300), int16_t(-400)})
+            pushFlacBits(flacVerb, acc, bits, static_cast<uint16_t>(s), 16);
+        // ch 1 VERBATIM
+        pushFlacBits(flacVerb, acc, bits, 0x02u, 8);
+        for (int16_t s : {int16_t(10), int16_t(20), int16_t(-30), int16_t(-40)})
+            pushFlacBits(flacVerb, acc, bits, static_cast<uint16_t>(s), 16);
+        pushFlacBits(flacVerb, acc, bits, 0u, 16); // CRC-16
+        if (bits > 0) flacVerb.push_back(static_cast<uint8_t>((acc << (8 - bits)) & 0xFFu));
+    }
+    CHECK(openck::DecodeFlac(flacVerb.data(), flacVerb.size(), clip, err));
+    CHECK(clip.sampleRate == 48000 && clip.channels == 2 && clip.samples.size() == 8u);
+    if (clip.samples.size() == 8u) {
+        CHECK(clip.samples[0] == 100 && clip.samples[1] == 10 &&
+              clip.samples[2] == -200 && clip.samples[3] == 20 &&
+              clip.samples[6] == -400 && clip.samples[7] == -40);
+    }
+
+    // 2. WEM 0xFFFE PCM16 (Starfield format) via DecodeWem and DecodeAudioMemory.
+    std::vector<uint8_t> wemPcm;
+    AppendTag(wemPcm, "RIFF");
+    AppendU32(wemPcm, 4u + 8u + 24u + 8u + 8u);
+    AppendTag(wemPcm, "WAVE");
+    AppendTag(wemPcm, "fmt ");
+    AppendU32(wemPcm, 24u);
+    AppendU16(wemPcm, 0xFFFEu);
+    AppendU16(wemPcm, 1u);
+    AppendU32(wemPcm, 48000u);
+    AppendU32(wemPcm, 96000u);
+    AppendU16(wemPcm, 2u);
+    AppendU16(wemPcm, 16u);
+    AppendU16(wemPcm, 6u);
+    AppendU16(wemPcm, 0u);
+    AppendU32(wemPcm, 0x4101u);
+    AppendTag(wemPcm, "data");
+    AppendU32(wemPcm, 8u);
+    for (int16_t s : {int16_t(0), int16_t(1000), int16_t(-2000), int16_t(3000)})
+        AppendU16(wemPcm, static_cast<uint16_t>(s));
+    CHECK(openck::DecodeAudioMemory(wemPcm.data(), wemPcm.size(), clip, err));
+    CHECK(clip.sampleRate == 48000 && clip.channels == 1 && clip.samples.size() == 4u);
+    if (clip.samples.size() == 4u)
+        CHECK(clip.samples[1] == 1000 && clip.samples[2] == -2000 && clip.samples[3] == 3000);
+
+    // 3. WEM 0x0011 IMA-ADPCM mono block.
+    std::vector<uint8_t> wemIma;
+    AppendTag(wemIma, "RIFF");
+    AppendU32(wemIma, 4u + 8u + 16u + 8u + 8u);
+    AppendTag(wemIma, "WAVE");
+    AppendTag(wemIma, "fmt ");
+    AppendU32(wemIma, 16u);
+    AppendU16(wemIma, 0x0011u);
+    AppendU16(wemIma, 1u);
+    AppendU32(wemIma, 22050u);
+    AppendU32(wemIma, 11025u);
+    AppendU16(wemIma, 8u);
+    AppendU16(wemIma, 4u);
+    AppendTag(wemIma, "data");
+    AppendU32(wemIma, 8u);
+    AppendU16(wemIma, 100u); // initial predictor
+    wemIma.push_back(0u);    // stepIndex
+    wemIma.push_back(0u);    // reserved
+    wemIma.push_back(0x12u); wemIma.push_back(0x34u); wemIma.push_back(0x56u); wemIma.push_back(0x78u);
+    CHECK(openck::DecodeWem(wemIma.data(), wemIma.size(), clip, err));
+    CHECK(clip.sampleRate == 22050 && clip.channels == 1 && clip.samples.size() == 9u);
+    if (!clip.samples.empty())
+        CHECK(clip.samples[0] == 100);
+
+    // 4. WEM 0xFFFF Wwise Vorbis returns explicit diagnostic error.
+    std::vector<uint8_t> wemVorb;
+    AppendTag(wemVorb, "RIFF");
+    AppendU32(wemVorb, 4u + 8u + 16u + 8u + 4u);
+    AppendTag(wemVorb, "WAVE");
+    AppendTag(wemVorb, "fmt ");
+    AppendU32(wemVorb, 16u);
+    AppendU16(wemVorb, 0xFFFFu);
+    AppendU16(wemVorb, 2u);
+    AppendU32(wemVorb, 48000u);
+    AppendU32(wemVorb, 12000u);
+    AppendU16(wemVorb, 0u);
+    AppendU16(wemVorb, 0u);
+    AppendTag(wemVorb, "data");
+    AppendU32(wemVorb, 4u);
+    AppendU32(wemVorb, 0u);
+    CHECK(!openck::DecodeWem(wemVorb.data(), wemVorb.size(), clip, err));
+    CHECK(err.find("aoTuV") != std::string::npos);
+
+    std::printf("M46 FLAC + WEM decoders: ok\n");
+}
+
 } // namespace
 
 int main()
@@ -356,6 +530,7 @@ int main()
     TestCorruptFuzAndInvalidXwm();
     TestProceduralBuiltinSfx();
     TestLiveSkyrimFuzOrXwm();
+    TestFlacAndWemDecoders();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

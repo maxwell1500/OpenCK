@@ -1,4 +1,4 @@
-// OpenCK v3.0: zero-Qt Papyrus PEX 3.2 (Skyrim) / 3.9 (Fallout 4) reader, disassembler and bytecode VM.
+// OpenCK v3.0: zero-Qt Papyrus PEX 3.1/3.2 (Skyrim) / 3.9 (Fallout 4) / 3.12 (Starfield) reader, disassembler and bytecode VM.
 #pragma once
 
 #include <cstddef>
@@ -16,14 +16,16 @@ class GameSession;
 // Runtime/decode value. Ident and String both resolve their string-table entry
 // into stringValue; Ident keeps the identifier tag for operands.
 struct PexValue {
-    enum class Type : uint8_t { Null = 0, Ident = 1, String = 2, Int = 3, Float = 4, Bool = 5, Object = 6, Array = 7 };
+    enum class Type : uint8_t { Null = 0, Ident = 1, String = 2, Int = 3, Float = 4, Bool = 5, Object = 6, Array = 7, Struct = 8 };
 
     Type type = Type::Null;
     int32_t intValue = 0;
     float floatValue = 0.0f;
     bool boolValue = false;
     std::string stringValue;
+    std::string structTypeName;
     std::shared_ptr<std::vector<PexValue>> arrayValue;
+    std::shared_ptr<std::map<std::string, PexValue>> structValue;
 };
 
 struct PexInstruction {
@@ -91,7 +93,8 @@ struct PexObject {
     std::string autoStateName;
     uint32_t userFlags = 0;
     bool constFlag = false; // FO4 (PEX 3.9)
-    std::vector<PexStructInfo> structs; // FO4 (PEX 3.9) per-object struct definitions
+    std::vector<PexStructInfo> structs; // FO4 (PEX 3.9) / Starfield (PEX 3.12) per-object struct definitions
+    std::vector<std::string> guards;    // Starfield (PEX 3.12) guard declarations
     std::vector<PexVariable> variables;
     std::vector<PexProperty> properties;
     std::vector<PexState> states;
