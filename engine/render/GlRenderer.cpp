@@ -664,7 +664,9 @@ void main() {
     if (uHasEnvCubeMap != 0 && uEnvMapScale > 0.0) {
         vec3 rGame = vec3(R.x, -R.z, R.y);
         float envMask = uHasEnvMaskMap != 0 ? texture(uEnvMaskMap, vUV).r : 1.0;
-        color += toLinear(texture(uEnvCubeMap, rGame).rgb) * envMask * uEnvMapScale;
+        // Roughness-aware IBL mip selection (OpenGL clamps safely to the cubemap's max mip).
+        vec3 envColor = toLinear(textureLod(uEnvCubeMap, rGame, clamp(rough, 0.0, 1.0) * 5.0).rgb);
+        color += envColor * envMask * uEnvMapScale;
     }
 
     if (uHasEmissiveMap != 0) {
@@ -1126,8 +1128,33 @@ vec3 acesToneMap(vec3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
+vec3 sampleSceneFxaa(vec2 uv) {
+    vec3 rgbM = max(texture(uScene, uv).rgb, vec3(0.0));
+    vec3 rgbN = max(texture(uScene, uv + vec2(0.0, uTexelSize.y)).rgb, vec3(0.0));
+    vec3 rgbS = max(texture(uScene, uv - vec2(0.0, uTexelSize.y)).rgb, vec3(0.0));
+    vec3 rgbE = max(texture(uScene, uv + vec2(uTexelSize.x, 0.0)).rgb, vec3(0.0));
+    vec3 rgbW = max(texture(uScene, uv - vec2(uTexelSize.x, 0.0)).rgb, vec3(0.0));
+    const vec3 lumaW = vec3(0.2126, 0.7152, 0.0722);
+    float lM = dot(rgbM, lumaW);
+    float lN = dot(rgbN, lumaW);
+    float lS = dot(rgbS, lumaW);
+    float lE = dot(rgbE, lumaW);
+    float lW = dot(rgbW, lumaW);
+    float lMin = min(lM, min(min(lN, lS), min(lE, lW)));
+    float lMax = max(lM, max(max(lN, lS), max(lE, lW)));
+    float range = lMax - lMin;
+    if (range < max(0.0312, lMax * 0.125))
+        return rgbM;
+    float edgeH = abs(lN + lS - 2.0 * lM);
+    float edgeV = abs(lE + lW - 2.0 * lM);
+    vec2 dir = (edgeH >= edgeV) ? vec2(uTexelSize.x, 0.0) : vec2(0.0, uTexelSize.y);
+    vec3 rgbA = 0.5 * (max(texture(uScene, uv - dir * 0.35).rgb, vec3(0.0)) +
+                       max(texture(uScene, uv + dir * 0.35).rgb, vec3(0.0)));
+    return mix(rgbM, rgbA, clamp(range * 2.5, 0.0, 0.65));
+}
+
 void main() {
-    vec3 hdr = max(texture(uScene, vUV).rgb, vec3(0.0));
+    vec3 hdr = sampleSceneFxaa(vUV);
     vec3 bloom = max(texture(uBloom, vUV).rgb, vec3(0.0));
     float ao = (uSsaoEnabled != 0) ? computeSsao(vUV) : 1.0;
     // Fade SSAO out in bright directly-lit/emissive regions so it grounds shadows without darkening sun/glow.
@@ -3861,18 +3888,21 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         mImpl->gl.glUniform1i(mImpl->uBloomExtractScene, 0);
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
-        // Pass 2: separable Gaussian blur (H: 0->1, V: 1->0).
+        // Pass 2: 2-iteration separable Gaussian blur (tight 1.0x + wide 2.25x spread).
         mImpl->gl.glUseProgram(mImpl->bloomBlurProgram);
         mImpl->gl.glUniform1i(mImpl->uBloomBlurTex, 0);
-        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->bloomFbo[1]);
-        glBindTexture(GL_TEXTURE_2D, mImpl->bloomTex[0]);
-        mImpl->gl.glUniform2f(mImpl->uBloomBlurDir, 1.0f / float(bw), 0.0f);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+        const float blurScales[2] = {1.0f, 2.25f};
+        for (float bScale : blurScales) {
+            mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->bloomFbo[1]);
+            glBindTexture(GL_TEXTURE_2D, mImpl->bloomTex[0]);
+            mImpl->gl.glUniform2f(mImpl->uBloomBlurDir, bScale / float(bw), 0.0f);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
 
-        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->bloomFbo[0]);
-        glBindTexture(GL_TEXTURE_2D, mImpl->bloomTex[1]);
-        mImpl->gl.glUniform2f(mImpl->uBloomBlurDir, 0.0f, 1.0f / float(bh));
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+            mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->bloomFbo[0]);
+            glBindTexture(GL_TEXTURE_2D, mImpl->bloomTex[1]);
+            mImpl->gl.glUniform2f(mImpl->uBloomBlurDir, 0.0f, bScale / float(bh));
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
 
         // Pass 3: composite HDR + Bloom + depth-based SSAO + ACES tone map -> backbuffer.
         mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
