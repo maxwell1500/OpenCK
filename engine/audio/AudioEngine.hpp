@@ -38,12 +38,19 @@ struct WemVorbisInfo {
     uint8_t blockSize1Pow = 0;
 };
 
+// Optional external ww2ogg packed_codebooks_aoTuV_603.bin path for decoding Wwise Vorbis (0xFFFF) WEMs.
+// Falls back to the OPENCK_WW2OGG_CODEBOOKS environment variable if empty. No codebook blob is bundled.
+void SetWwiseCodebooksPath(const std::string &path);
+std::string WwiseCodebooksPath();
+
 // Pure decoder helpers (usable without an audio device).
 bool DecodeWav(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool DecodeOgg(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool DecodeMp3(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool DecodeFlac(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool ParseWemVorbisInfo(const uint8_t *data, size_t size, WemVorbisInfo &out, std::string &error);
+bool ReconstructWwiseVorbisToOgg(const uint8_t *data, size_t size, const uint8_t *codebooksData, size_t codebooksSize,
+                                  std::vector<uint8_t> &outOgg, std::string &error);
 bool DecodeWem(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool DecodeAudioMemory(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool LoadAudioFile(const std::string &path, PcmClip &out, std::string &error);

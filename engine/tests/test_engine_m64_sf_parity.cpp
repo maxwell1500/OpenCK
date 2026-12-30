@@ -3216,6 +3216,7 @@ void TestStarfieldAfVariantsLive()
         "meshes/actors/bipeda/animations/furniture/wallow/idle.af",
         "meshes/actors/human/animations/furniture/barstool/lookdirections.af",
         "meshes/actors/bipeda/animations/bleedout_start.af",
+        "meshes/actors/human/animations/common/bleedout_boostdown_zerog.af",
     };
     int okCount = 0;
     for (const char *rel : clips) {
@@ -3245,8 +3246,8 @@ void TestStarfieldAfVariantsLive()
         }
         ++okCount;
     }
-    Check(okCount == 6, "Starfield .af live variants (scale, sec=4, u16 frames, u16 counts, sec=0 curve-only, preBlock) parse & decode");
-    std::printf("Starfield .af live variants: %d/6 parsed & decoded\n", okCount);
+    Check(okCount == 7, "Starfield .af live variants (scale, sec=4, u16 frames, u16 counts, sec=0, preBlock, nk=0) parse & decode");
+    std::printf("Starfield .af live variants: %d/7 parsed & decoded\n", okCount);
 }
 
 int main()

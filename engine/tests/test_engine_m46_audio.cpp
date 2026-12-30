@@ -539,6 +539,13 @@ void TestFlacAndWemDecoders()
     CHECK(!openck::DecodeWem(wemVorb.data(), wemVorb.size(), clip, err));
     CHECK(err.find("aoTuV") != std::string::npos && err.find("1632000") != std::string::npos);
 
+    // 5. Optional ww2ogg codebook hook + ReconstructWwiseVorbisToOgg bounds rejection.
+    openck::SetWwiseCodebooksPath("nonexistent_codebooks.bin");
+    CHECK(openck::WwiseCodebooksPath() == "nonexistent_codebooks.bin");
+    std::vector<uint8_t> oggOut;
+    CHECK(!openck::ReconstructWwiseVorbisToOgg(wemVorb.data(), wemVorb.size(), nullptr, 0u, oggOut, err));
+    openck::SetWwiseCodebooksPath("");
+
     std::printf("M46 FLAC + WEM decoders: ok\n");
 }
 

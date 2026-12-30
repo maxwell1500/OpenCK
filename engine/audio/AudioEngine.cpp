@@ -1311,6 +1311,492 @@ bool ParseWemVorbisInfo(const uint8_t *data, size_t size, WemVorbisInfo &out, st
     return true;
 }
 
+namespace {
+
+std::string gWwiseCodebooksPath;
+
+std::string ResolveWwiseCodebooksPath()
+{
+    if (!gWwiseCodebooksPath.empty())
+        return gWwiseCodebooksPath;
+#if defined(_WIN32)
+    char *val = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&val, &len, "OPENCK_WW2OGG_CODEBOOKS") == 0 && val != nullptr) {
+        std::string out(val);
+        std::free(val);
+        return out;
+    }
+    return {};
+#else
+    const char *val = std::getenv("OPENCK_WW2OGG_CODEBOOKS");
+    return val != nullptr ? std::string(val) : std::string();
+#endif
+}
+
+class LsbBitReader {
+public:
+    LsbBitReader(const uint8_t *data, size_t size) : mData(data), mSize(size) {}
+    bool Ok() const { return mOk; }
+    uint32_t Read(uint32_t bits)
+    {
+        uint32_t out = 0;
+        for (uint32_t i = 0; i < bits; ++i) {
+            if (mByte >= mSize) {
+                mOk = false;
+                return out;
+            }
+            const uint32_t b = (mData[mByte] >> mBit) & 1u;
+            out |= (b << i);
+            if (++mBit == 8u) {
+                mBit = 0;
+                ++mByte;
+            }
+        }
+        return out;
+    }
+    void SeekBit(size_t totalBits)
+    {
+        mByte = totalBits / 8u;
+        mBit = static_cast<uint32_t>(totalBits % 8u);
+        if (mByte > mSize)
+            mOk = false;
+    }
+
+private:
+    const uint8_t *mData = nullptr;
+    size_t mSize = 0;
+    size_t mByte = 0;
+    uint32_t mBit = 0;
+    bool mOk = true;
+};
+
+class LsbBitWriter {
+public:
+    void Write(uint32_t val, uint32_t bits)
+    {
+        for (uint32_t i = 0; i < bits; ++i) {
+            if (mBit == 0u)
+                mBytes.push_back(0u);
+            if (((val >> i) & 1u) != 0u)
+                mBytes.back() |= static_cast<uint8_t>(1u << mBit);
+            if (++mBit == 8u)
+                mBit = 0;
+        }
+    }
+    void WriteBytes(const void *src, size_t count)
+    {
+        const uint8_t *p = static_cast<const uint8_t *>(src);
+        for (size_t i = 0; i < count; ++i)
+            Write(p[i], 8u);
+    }
+    const std::vector<uint8_t> &Bytes() const { return mBytes; }
+
+private:
+    std::vector<uint8_t> mBytes;
+    uint32_t mBit = 0;
+};
+
+uint32_t ILog(uint32_t v)
+{
+    uint32_t ret = 0;
+    while (v != 0u) {
+        ++ret;
+        v >>= 1;
+    }
+    return ret;
+}
+
+uint32_t BookMapType1QuantVals(uint32_t entries, uint32_t dims)
+{
+    if (dims == 0u)
+        return 0u;
+    uint32_t bits = ILog(entries);
+    uint32_t vals = entries >> ((bits - 1u) * (dims - 1u) / dims);
+    while (true) {
+        uint64_t acc = 1;
+        uint64_t acc1 = 1;
+        for (uint32_t i = 0; i < dims; ++i) {
+            acc *= vals;
+            acc1 *= (vals + 1u);
+        }
+        if (acc <= entries && acc1 > entries)
+            return vals;
+        if (acc > entries)
+            --vals;
+        else
+            ++vals;
+    }
+}
+
+uint32_t OggCrc32(const uint8_t *data, size_t size)
+{
+    uint32_t crc = 0;
+    for (size_t i = 0; i < size; ++i) {
+        crc ^= uint32_t(data[i]) << 24;
+        for (int b = 0; b < 8; ++b)
+            crc = (crc & 0x80000000u) ? ((crc << 1) ^ 0x04C11DB7u) : (crc << 1);
+    }
+    return crc;
+}
+
+void AppendOggPage(std::vector<uint8_t> &ogg, uint8_t headerType, uint64_t granulePos,
+                   uint32_t serial, uint32_t seq, const std::vector<uint8_t> &packet)
+{
+    std::vector<uint8_t> segs;
+    size_t rem = packet.size();
+    while (rem >= 255u) {
+        segs.push_back(255u);
+        rem -= 255u;
+    }
+    segs.push_back(static_cast<uint8_t>(rem));
+
+    const size_t start = ogg.size();
+    ogg.insert(ogg.end(), {'O', 'g', 'g', 'S', 0u, headerType});
+    for (int i = 0; i < 8; ++i)
+        ogg.push_back(static_cast<uint8_t>((granulePos >> (i * 8)) & 0xFFu));
+    for (int i = 0; i < 4; ++i)
+        ogg.push_back(static_cast<uint8_t>((serial >> (i * 8)) & 0xFFu));
+    for (int i = 0; i < 4; ++i)
+        ogg.push_back(static_cast<uint8_t>((seq >> (i * 8)) & 0xFFu));
+    ogg.resize(ogg.size() + 4u, 0u); // CRC placeholder
+    ogg.push_back(static_cast<uint8_t>(segs.size()));
+    ogg.insert(ogg.end(), segs.begin(), segs.end());
+    ogg.insert(ogg.end(), packet.begin(), packet.end());
+
+    const uint32_t crc = OggCrc32(ogg.data() + start, ogg.size() - start);
+    for (int i = 0; i < 4; ++i)
+        ogg[start + 22u + size_t(i)] = static_cast<uint8_t>((crc >> (i * 8)) & 0xFFu);
+}
+
+bool RebuildPackedCodebook(const uint8_t *cbData, size_t cbSize, uint32_t bookId, LsbBitWriter &bw, std::string &error)
+{
+    if (cbData == nullptr || cbSize < 4u)
+        return SetError(&error, "Wwise codebook library is empty or truncated");
+    const uint32_t tableOffset = LeU32(cbData + cbSize - 4u);
+    if (tableOffset >= cbSize - 4u || ((cbSize - 4u - tableOffset) % 4u) != 0u)
+        return SetError(&error, "invalid Wwise codebook offset table");
+    const uint32_t bookCount = static_cast<uint32_t>((cbSize - 4u - tableOffset) / 4u);
+    if (bookId >= bookCount)
+        return SetError(&error, "Wwise codebook id " + std::to_string(bookId) + " out of range");
+    const uint32_t start = LeU32(cbData + tableOffset + size_t(bookId) * 4u);
+    const uint32_t end = (bookId + 1u < bookCount) ? LeU32(cbData + tableOffset + size_t(bookId + 1u) * 4u) : tableOffset;
+    if (start >= end || end > tableOffset)
+        return SetError(&error, "corrupt Wwise codebook entry bounds");
+
+    LsbBitReader br(cbData + start, end - start);
+    const uint32_t dims = br.Read(4u);
+    const uint32_t entries = br.Read(14u);
+    bw.Write(0x564342u, 24u); // "BCV" sync
+    bw.Write(dims, 16u);
+    bw.Write(entries, 24u);
+
+    const uint32_t ordered = br.Read(1u);
+    bw.Write(ordered, 1u);
+    if (ordered != 0u) {
+        const uint32_t initialLen = br.Read(5u);
+        bw.Write(initialLen, 5u);
+        uint32_t cur = 0;
+        while (cur < entries && br.Ok()) {
+            const uint32_t n = br.Read(ILog(entries - cur));
+            bw.Write(n, ILog(entries - cur));
+            cur += n;
+        }
+    } else {
+        const uint32_t codewordLengthBits = br.Read(3u);
+        const uint32_t sparse = br.Read(1u);
+        bw.Write(sparse, 1u);
+        for (uint32_t i = 0; i < entries && br.Ok(); ++i) {
+            bool present = true;
+            if (sparse != 0u) {
+                present = (br.Read(1u) != 0u);
+                bw.Write(present ? 1u : 0u, 1u);
+            }
+            if (present) {
+                const uint32_t len = br.Read(codewordLengthBits);
+                bw.Write(len, 5u);
+            }
+        }
+    }
+
+    const uint32_t lookupType = br.Read(1u);
+    bw.Write(lookupType, 4u);
+    if (lookupType == 1u) {
+        bw.Write(br.Read(32u), 32u); // min
+        bw.Write(br.Read(32u), 32u); // delta
+        const uint32_t valueBits = br.Read(4u);
+        bw.Write(valueBits, 4u);
+        bw.Write(br.Read(1u), 1u);   // sequence_p
+        const uint32_t quantVals = BookMapType1QuantVals(entries, dims);
+        for (uint32_t i = 0; i < quantVals && br.Ok(); ++i)
+            bw.Write(br.Read(valueBits + 1u), valueBits + 1u);
+    }
+    if (!br.Ok())
+        return SetError(&error, "truncated Wwise packed codebook " + std::to_string(bookId));
+    return true;
+}
+
+} // namespace
+
+void SetWwiseCodebooksPath(const std::string &path) { gWwiseCodebooksPath = path; }
+
+std::string WwiseCodebooksPath() { return ResolveWwiseCodebooksPath(); }
+
+bool ReconstructWwiseVorbisToOgg(const uint8_t *data, size_t size, const uint8_t *codebooksData, size_t codebooksSize,
+                                  std::vector<uint8_t> &outOgg, std::string &error)
+{
+    outOgg.clear();
+    error.clear();
+    WemVorbisInfo vi;
+    if (!ParseWemVorbisInfo(data, size, vi, error))
+        return false;
+    if (codebooksData == nullptr || codebooksSize < 4u)
+        return SetError(&error, "no Wwise codebook library data supplied");
+
+    const uint8_t *audio = nullptr;
+    size_t audioSize = 0;
+    size_t pos = 12u;
+    while (pos + 8u <= size) {
+        const uint32_t chunkSize = LeU32(data + pos + 4u);
+        const size_t chunkData = pos + 8u;
+        if (chunkSize > size - chunkData)
+            return SetError(&error, "truncated WEM chunk");
+        if (std::memcmp(data + pos, "data", 4) == 0) {
+            audio = data + chunkData;
+            audioSize = chunkSize;
+            break;
+        }
+        pos = chunkData + size_t(chunkSize) + (chunkSize & 1u);
+    }
+    if (audio == nullptr || audioSize == 0u)
+        return SetError(&error, "WEM is missing data chunk");
+    if (vi.setupPacketOffset + 2u > audioSize || vi.firstAudioPacketOffset > audioSize ||
+        vi.setupPacketOffset + 2u > vi.firstAudioPacketOffset) {
+        return SetError(&error, "WEM Vorbis setup/audio packet offsets out of bounds");
+    }
+
+    const uint16_t setupSize = LeU16(audio + vi.setupPacketOffset);
+    if (size_t(vi.setupPacketOffset) + 2u + setupSize > audioSize)
+        return SetError(&error, "WEM Vorbis setup packet exceeds data chunk");
+
+    // 1. Identification header packet (0x01 + "vorbis")
+    LsbBitWriter idBw;
+    idBw.Write(0x01u, 8u);
+    idBw.WriteBytes("vorbis", 6u);
+    idBw.Write(0u, 32u); // version
+    idBw.Write(vi.channels, 8u);
+    idBw.Write(vi.sampleRate, 32u);
+    idBw.Write(0u, 32u); // bitrate max
+    idBw.Write(vi.avgBytesPerSec * 8u, 32u);
+    idBw.Write(0u, 32u); // bitrate min
+    idBw.Write(vi.blockSize0Pow & 0xFu, 4u);
+    idBw.Write(vi.blockSize1Pow & 0xFu, 4u);
+    idBw.Write(1u, 1u);  // framing bit
+
+    // 2. Comment header packet (0x03 + "vorbis")
+    LsbBitWriter cmtBw;
+    cmtBw.Write(0x03u, 8u);
+    cmtBw.WriteBytes("vorbis", 6u);
+    const std::string vendor = "OpenCK Wwise Vorbis";
+    cmtBw.Write(static_cast<uint32_t>(vendor.size()), 32u);
+    cmtBw.WriteBytes(vendor.data(), vendor.size());
+    cmtBw.Write(0u, 32u); // user comment count
+    cmtBw.Write(1u, 1u);  // framing bit
+
+    // 3. Setup header packet (0x05 + "vorbis") reconstructed from Wwise stripped setup packet.
+    LsbBitReader sr(audio + vi.setupPacketOffset + 2u, setupSize);
+    LsbBitWriter setBw;
+    setBw.Write(0x05u, 8u);
+    setBw.WriteBytes("vorbis", 6u);
+
+    const uint32_t cbCountMinus1 = sr.Read(8u);
+    const uint32_t cbCount = cbCountMinus1 + 1u;
+    setBw.Write(cbCountMinus1, 8u);
+    for (uint32_t i = 0; i < cbCount; ++i) {
+        const uint32_t bookId = sr.Read(10u);
+        if (!sr.Ok())
+            return SetError(&error, "truncated WEM Vorbis codebook index table");
+        if (!RebuildPackedCodebook(codebooksData, codebooksSize, bookId, setBw, error))
+            return false;
+    }
+
+    // Time domain transforms (single dummy entry per Vorbis spec)
+    setBw.Write(0u, 6u);
+    setBw.Write(0u, 16u);
+
+    // Floors (Wwise strips floor type=1)
+    const uint32_t floorCountMinus1 = sr.Read(6u);
+    const uint32_t floorCount = floorCountMinus1 + 1u;
+    setBw.Write(floorCountMinus1, 6u);
+    std::vector<uint32_t> floorTypes(floorCount, 1u);
+    for (uint32_t i = 0; i < floorCount; ++i) {
+        setBw.Write(1u, 16u); // floor type 1
+        const uint32_t partitions = sr.Read(5u);
+        setBw.Write(partitions, 5u);
+        std::vector<uint32_t> partClasses(partitions, 0u);
+        int maxClass = -1;
+        for (uint32_t j = 0; j < partitions; ++j) {
+            partClasses[j] = sr.Read(4u);
+            setBw.Write(partClasses[j], 4u);
+            maxClass = std::max(maxClass, static_cast<int>(partClasses[j]));
+        }
+        std::vector<uint32_t> classDims(static_cast<size_t>(maxClass + 1), 0u);
+        for (int c = 0; c <= maxClass; ++c) {
+            classDims[static_cast<size_t>(c)] = sr.Read(3u);
+            setBw.Write(classDims[static_cast<size_t>(c)], 3u);
+            const uint32_t sub = sr.Read(2u);
+            setBw.Write(sub, 2u);
+            if (sub != 0u)
+                setBw.Write(sr.Read(8u), 8u);
+            const uint32_t subCount = 1u << sub;
+            for (uint32_t s = 0; s < subCount; ++s)
+                setBw.Write(static_cast<uint32_t>(static_cast<int32_t>(sr.Read(8u)) - 1), 8u);
+        }
+        setBw.Write(sr.Read(2u), 2u); // multiplier - 1
+        const uint32_t rangeBits = sr.Read(4u);
+        setBw.Write(rangeBits, 4u);
+        for (uint32_t j = 0; j < partitions; ++j) {
+            const uint32_t d = classDims[partClasses[j]] + 1u;
+            for (uint32_t k = 0; k < d; ++k)
+                setBw.Write(sr.Read(rangeBits), rangeBits);
+        }
+    }
+
+    // Residues
+    const uint32_t resCountMinus1 = sr.Read(6u);
+    const uint32_t resCount = resCountMinus1 + 1u;
+    setBw.Write(resCountMinus1, 6u);
+    for (uint32_t i = 0; i < resCount; ++i) {
+        const uint32_t resType = sr.Read(2u);
+        setBw.Write(resType, 16u);
+        setBw.Write(sr.Read(24u), 24u); // begin
+        setBw.Write(sr.Read(24u), 24u); // end
+        setBw.Write(sr.Read(24u), 24u); // partition size - 1
+        const uint32_t clsMinus1 = sr.Read(6u);
+        setBw.Write(clsMinus1, 6u);
+        setBw.Write(sr.Read(8u), 8u);   // classbook
+        const uint32_t clsCount = clsMinus1 + 1u;
+        std::vector<uint32_t> cascades(clsCount, 0u);
+        for (uint32_t c = 0; c < clsCount; ++c) {
+            const uint32_t low = sr.Read(3u);
+            const uint32_t bitFlag = sr.Read(1u);
+            const uint32_t high = bitFlag ? sr.Read(5u) : 0u;
+            setBw.Write(low, 3u);
+            setBw.Write(bitFlag, 1u);
+            if (bitFlag)
+                setBw.Write(high, 5u);
+            cascades[c] = (high << 3) | low;
+        }
+        for (uint32_t c = 0; c < clsCount; ++c) {
+            for (uint32_t b = 0; b < 8u; ++b) {
+                if (((cascades[c] >> b) & 1u) != 0u)
+                    setBw.Write(sr.Read(8u), 8u);
+            }
+        }
+    }
+
+    // Mappings
+    const uint32_t mapCountMinus1 = sr.Read(6u);
+    const uint32_t mapCount = mapCountMinus1 + 1u;
+    setBw.Write(mapCountMinus1, 6u);
+    for (uint32_t i = 0; i < mapCount; ++i) {
+        setBw.Write(0u, 16u); // mapping type 0
+        const uint32_t submapsFlag = sr.Read(1u);
+        uint32_t submaps = 1u;
+        setBw.Write(submapsFlag, 1u);
+        if (submapsFlag != 0u) {
+            const uint32_t smMinus1 = sr.Read(4u);
+            setBw.Write(smMinus1, 4u);
+            submaps = smMinus1 + 1u;
+        }
+        const uint32_t couplingFlag = sr.Read(1u);
+        setBw.Write(couplingFlag, 1u);
+        if (couplingFlag != 0u) {
+            const uint32_t stepsMinus1 = sr.Read(8u);
+            setBw.Write(stepsMinus1, 8u);
+            const uint32_t chBits = ILog(vi.channels > 1u ? vi.channels - 1u : 0u);
+            for (uint32_t s = 0; s <= stepsMinus1; ++s) {
+                setBw.Write(sr.Read(chBits), chBits);
+                setBw.Write(sr.Read(chBits), chBits);
+            }
+        }
+        setBw.Write(sr.Read(2u), 2u); // reserved
+        if (submaps > 1u) {
+            for (uint32_t ch = 0; ch < vi.channels; ++ch)
+                setBw.Write(sr.Read(4u), 4u);
+        }
+        for (uint32_t s = 0; s < submaps; ++s) {
+            setBw.Write(sr.Read(8u), 8u); // time
+            setBw.Write(sr.Read(8u), 8u); // floor
+            setBw.Write(sr.Read(8u), 8u); // residue
+        }
+    }
+
+    // Modes
+    const uint32_t modeCountMinus1 = sr.Read(6u);
+    const uint32_t modeCount = modeCountMinus1 + 1u;
+    setBw.Write(modeCountMinus1, 6u);
+    std::vector<uint8_t> modeBlockFlags(modeCount, 0u);
+    for (uint32_t i = 0; i < modeCount; ++i) {
+        const uint32_t bf = sr.Read(1u);
+        modeBlockFlags[i] = static_cast<uint8_t>(bf);
+        setBw.Write(bf, 1u);
+        setBw.Write(0u, 16u); // windowtype
+        setBw.Write(0u, 16u); // transformtype
+        setBw.Write(sr.Read(8u), 8u); // mapping
+    }
+    setBw.Write(1u, 1u); // framing bit
+    if (!sr.Ok())
+        return SetError(&error, "truncated WEM Vorbis setup packet");
+
+    // Emit Ogg pages: 3 header pages + audio packets.
+    const uint32_t serial = vi.uid != 0u ? vi.uid : 0x57574F47u;
+    uint32_t seq = 0;
+    AppendOggPage(outOgg, 0x02u, 0u, serial, seq++, idBw.Bytes());
+    AppendOggPage(outOgg, 0x00u, 0u, serial, seq++, cmtBw.Bytes());
+    AppendOggPage(outOgg, 0x00u, 0u, serial, seq++, setBw.Bytes());
+
+    const uint32_t modeBits = ILog(modeCount > 1u ? modeCount - 1u : 0u);
+    const uint32_t blockSmall = 1u << (vi.blockSize0Pow & 0xFu);
+    const uint32_t blockLarge = 1u << (vi.blockSize1Pow & 0xFu);
+    size_t ap = vi.firstAudioPacketOffset;
+    uint64_t granule = 0;
+    uint32_t prevBlock = 0;
+    while (ap + 2u <= audioSize) {
+        const uint16_t pktLen = LeU16(audio + ap);
+        ap += 2u;
+        if (pktLen == 0u || ap + pktLen > audioSize)
+            break;
+        const uint8_t *pkt = audio + ap;
+        ap += pktLen;
+        const bool isLast = (ap + 2u > audioSize);
+
+        // Prepend Vorbis audio packet type bit (0) + mode_number + window flags.
+        LsbBitReader ar(pkt, pktLen);
+        const uint32_t modeIdx = modeBits > 0u ? ar.Read(modeBits) : 0u;
+        const bool longWin = (modeIdx < modeBlockFlags.size() && modeBlockFlags[modeIdx] != 0u);
+        const uint32_t curBlock = longWin ? blockLarge : blockSmall;
+        if (prevBlock != 0u)
+            granule += (prevBlock + curBlock) / 4u;
+        prevBlock = curBlock;
+
+        LsbBitWriter pbw;
+        pbw.Write(0u, 1u); // audio packet flag
+        if (modeBits > 0u)
+            pbw.Write(modeIdx, modeBits);
+        if (longWin) {
+            pbw.Write(0u, 1u); // previous window flag
+            pbw.Write(isLast ? 0u : 1u, 1u); // next window flag
+        }
+        // Copy remaining bits verbatim.
+        const size_t totalBits = size_t(pktLen) * 8u;
+        for (size_t b = modeBits; b < totalBits; ++b)
+            pbw.Write(ar.Read(1u), 1u);
+        AppendOggPage(outOgg, isLast ? 0x04u : 0x00u, granule, serial, seq++, pbw.Bytes());
+    }
+    return seq > 3u;
+}
+
 bool DecodeWem(const uint8_t *data, size_t size, PcmClip &out, std::string &error)
 {
     out = PcmClip{};
@@ -1357,6 +1843,25 @@ bool DecodeWem(const uint8_t *data, size_t size, PcmClip &out, std::string &erro
 
     // 0xFFFF = Wwise Vorbis (requires external aoTuV_603 packed codebooks to reconstruct Ogg headers).
     if (formatTag == 0xFFFFu) {
+        const std::string cbPath = ResolveWwiseCodebooksPath();
+        if (!cbPath.empty()) {
+            std::ifstream cbFile(std::filesystem::u8path(cbPath), std::ios::binary);
+            if (cbFile) {
+                cbFile.seekg(0, std::ios::end);
+                const std::streamoff cbLen = cbFile.tellg();
+                if (cbLen > 4 && cbLen <= 64ll * 1024ll * 1024ll) {
+                    cbFile.seekg(0, std::ios::beg);
+                    std::vector<uint8_t> cbBytes(static_cast<size_t>(cbLen));
+                    if (cbFile.read(reinterpret_cast<char *>(cbBytes.data()), cbLen)) {
+                        std::vector<uint8_t> oggBytes;
+                        std::string reconErr;
+                        if (ReconstructWwiseVorbisToOgg(data, size, cbBytes.data(), cbBytes.size(), oggBytes, reconErr))
+                            return DecodeOgg(oggBytes.data(), oggBytes.size(), out, error);
+                        return SetError(&error, "Wwise Vorbis WEM reconstruction failed: " + reconErr);
+                    }
+                }
+            }
+        }
         WemVorbisInfo vi;
         std::string ignored;
         (void)ParseWemVorbisInfo(data, size, vi, ignored);
@@ -1365,7 +1870,7 @@ bool DecodeWem(const uint8_t *data, size_t size, PcmClip &out, std::string &erro
                                     ", setupOff=" + std::to_string(vi.setupPacketOffset) +
                                     ", audioOff=" + std::to_string(vi.firstAudioPacketOffset) +
                                     ", fmt=" + std::to_string(fmtSize) +
-                                    "B) requires external aoTuV codebooks");
+                                    "B) requires external aoTuV codebooks (set OPENCK_WW2OGG_CODEBOOKS)");
     }
 
     // 0x0001 = PCM, 0xFFFE = Wwise WAVEFORMATEXTENSIBLE (raw PCM16/24/32/float in Starfield), 0x0003 = IEEE float.

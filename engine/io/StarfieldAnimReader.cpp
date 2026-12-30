@@ -295,7 +295,7 @@ bool ParseStarfieldAf(const uint8_t *data, size_t size, StarfieldAfInfo &out, st
                     p += 2u;
                     if ((p & 3u) != 0u)
                         p += 4u - (p & 3u);
-                    if (nk == 0u || nk > 4096u) {
+                    if (nk > 4096u) {
                         pbOk = false;
                         break;
                     }
