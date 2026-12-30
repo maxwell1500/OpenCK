@@ -210,7 +210,46 @@ int main()
         CHECK(opRes.ok);
         CHECK(opRes.unsupportedOpcodes == 0u);
         CHECK(opRes.returnValue.type == openck::PexValue::Type::Int && opRes.returnValue.intValue == 42);
-        std::printf("M54 PexVm struct/is/guard opcodes: ok\n");
+
+        // Starfield PEX 3.12: 0x2F ARRAY_GETALLMATCHINGSTRUCTS + 0x30/0x31/0x32 guards.
+        openck::PexScript s12;
+        s12.magic = 0xFA57C0DEu;
+        s12.majorVersion = 3;
+        s12.minorVersion = 12;
+        openck::PexObject o12;
+        o12.name = "SfOpTest";
+        o12.guards = {"gA", "gB"};
+        openck::PexState st12;
+        openck::PexFunction fn12;
+        fn12.name = "Run312";
+        fn12.returnType = "Int";
+        fn12.locals = {{"s0", "Item"}, {"s1", "Item"}, {"arr", "Item[]"}, {"matched", "Item[]"},
+                       {"cnt", "Int"}, {"t1", "Bool"}, {"t2", "Bool"}};
+        fn12.instructions = {
+            makeIns(0x25, {MakeIdent("s0")}),
+            makeIns(0x27, {MakeIdent("s0"), MakeIdent("id"), MakeInt(7)}),
+            makeIns(0x25, {MakeIdent("s1")}),
+            makeIns(0x27, {MakeIdent("s1"), MakeIdent("id"), MakeInt(7)}),
+            makeIns(0x1E, {MakeIdent("arr"), MakeInt(2)}),
+            makeIns(0x21, {MakeIdent("arr"), MakeInt(0), MakeIdent("s0")}),
+            makeIns(0x21, {MakeIdent("arr"), MakeInt(1), MakeIdent("s1")}),
+            makeIns(0x2F, {MakeIdent("matched"), MakeIdent("arr"), MakeIdent("id"), MakeInt(7), MakeInt(0), MakeInt(-1)}),
+            makeIns(0x1F, {MakeIdent("cnt"), MakeIdent("matched")}),
+            makeIns(0x30, {MakeInt(1), makeStr("gA")}),
+            makeIns(0x32, {MakeIdent("t1"), MakeInt(1), makeStr("gA")}),
+            makeIns(0x31, {MakeInt(1), makeStr("gA")}),
+            makeIns(0x32, {MakeIdent("t2"), MakeInt(1), makeStr("gA")}),
+            makeIns(0x1A, {MakeIdent("cnt")}),
+        };
+        st12.functions.push_back(std::move(fn12));
+        o12.states.push_back(std::move(st12));
+        s12.objects.push_back(std::move(o12));
+        openck::PexVm vm12;
+        CHECK(vm12.LoadScript(std::move(s12), &loadErr));
+        const openck::PexExecutionResult r12 = vm12.Execute("Run312");
+        CHECK(r12.ok && r12.unsupportedOpcodes == 0u &&
+              r12.returnValue.type == openck::PexValue::Type::Int && r12.returnValue.intValue == 2);
+        std::printf("M54 PexVm struct/is/guard opcodes (3.9 + 3.12): ok\n");
     }
 
     if (gFailures != 0) {

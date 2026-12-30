@@ -23,11 +23,27 @@ struct PcmClip {
     }
 };
 
+struct WemVorbisInfo {
+    uint16_t channels = 0;
+    uint32_t sampleRate = 0;
+    uint32_t avgBytesPerSec = 0;
+    uint32_t channelMask = 0;
+    uint32_t totalPcmFrames = 0;
+    uint32_t loopCount = 0;
+    uint32_t loopStartPacketOffset = 0;
+    uint32_t setupPacketOffset = 0;
+    uint32_t firstAudioPacketOffset = 0;
+    uint32_t uid = 0;
+    uint8_t blockSize0Pow = 0;
+    uint8_t blockSize1Pow = 0;
+};
+
 // Pure decoder helpers (usable without an audio device).
 bool DecodeWav(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool DecodeOgg(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool DecodeMp3(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool DecodeFlac(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
+bool ParseWemVorbisInfo(const uint8_t *data, size_t size, WemVorbisInfo &out, std::string &error);
 bool DecodeWem(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool DecodeAudioMemory(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
 bool LoadAudioFile(const std::string &path, PcmClip &out, std::string &error);

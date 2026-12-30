@@ -500,24 +500,44 @@ void TestFlacAndWemDecoders()
     if (!clip.samples.empty())
         CHECK(clip.samples[0] == 100);
 
-    // 4. WEM 0xFFFF Wwise Vorbis returns explicit diagnostic error.
+    // 4. WEM 0xFFFF Wwise Vorbis parses typed metadata and returns explicit diagnostic error.
     std::vector<uint8_t> wemVorb;
     AppendTag(wemVorb, "RIFF");
-    AppendU32(wemVorb, 4u + 8u + 16u + 8u + 4u);
+    AppendU32(wemVorb, 4u + 8u + 66u + 8u + 4u);
     AppendTag(wemVorb, "WAVE");
     AppendTag(wemVorb, "fmt ");
-    AppendU32(wemVorb, 16u);
+    AppendU32(wemVorb, 66u);
     AppendU16(wemVorb, 0xFFFFu);
     AppendU16(wemVorb, 2u);
     AppendU32(wemVorb, 48000u);
     AppendU32(wemVorb, 12000u);
     AppendU16(wemVorb, 0u);
     AppendU16(wemVorb, 0u);
+    AppendU16(wemVorb, 48u);       // cbSize (+16)
+    AppendU16(wemVorb, 0u);        // Wwise flags/reserved (+18)
+    AppendU32(wemVorb, 0x3102u);   // channelMask (+20)
+    AppendU32(wemVorb, 1632000u);  // totalPcmFrames
+    AppendU32(wemVorb, 0u);        // loopCount
+    AppendU32(wemVorb, 0u);        // loopStartPacketOffset
+    AppendU32(wemVorb, 0u);
+    AppendU32(wemVorb, 396u);      // setupPacketOffset
+    AppendU32(wemVorb, 613u);      // firstAudioPacketOffset
+    AppendU32(wemVorb, 0u);
+    AppendU32(wemVorb, 0u);
+    AppendU32(wemVorb, 0u);
+    AppendU32(wemVorb, 0x12345678u); // uid
+    wemVorb.push_back(8u);         // blockSize0Pow
+    wemVorb.push_back(11u);        // blockSize1Pow
     AppendTag(wemVorb, "data");
     AppendU32(wemVorb, 4u);
     AppendU32(wemVorb, 0u);
+    openck::WemVorbisInfo vi;
+    CHECK(openck::ParseWemVorbisInfo(wemVorb.data(), wemVorb.size(), vi, err));
+    CHECK(vi.sampleRate == 48000u && vi.channels == 2u && vi.totalPcmFrames == 1632000u &&
+          vi.setupPacketOffset == 396u && vi.firstAudioPacketOffset == 613u &&
+          vi.blockSize0Pow == 8u && vi.blockSize1Pow == 11u);
     CHECK(!openck::DecodeWem(wemVorb.data(), wemVorb.size(), clip, err));
-    CHECK(err.find("aoTuV") != std::string::npos);
+    CHECK(err.find("aoTuV") != std::string::npos && err.find("1632000") != std::string::npos);
 
     std::printf("M46 FLAC + WEM decoders: ok\n");
 }

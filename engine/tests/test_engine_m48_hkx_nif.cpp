@@ -602,6 +602,8 @@ Bytes MakeFo4SkinnedNif(bool withBoneData, bool truncateBoneData)
     ExportString(out, "OpenCK");
     ExportString(out, "");
     ExportString(out, "");
+    out.U8(1u); // bsVersion 130+ fourth short string (maxFilePath / source path)
+    out.U8(0u);
     out.U16(static_cast<uint16_t>(types.size()));
     for (const std::string &t : types)
         NifSizedString(out, t);

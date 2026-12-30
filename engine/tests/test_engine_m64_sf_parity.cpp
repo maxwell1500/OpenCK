@@ -3214,6 +3214,8 @@ void TestStarfieldAfVariantsLive()
         "meshes/actors/ballisticturret/animations/equip.af",
         "meshes/actors/ballisticturret/animations/relaxed_idle.af",
         "meshes/actors/bipeda/animations/furniture/wallow/idle.af",
+        "meshes/actors/human/animations/furniture/barstool/lookdirections.af",
+        "meshes/actors/bipeda/animations/bleedout_start.af",
     };
     int okCount = 0;
     for (const char *rel : clips) {
@@ -3223,21 +3225,28 @@ void TestStarfieldAfVariantsLive()
             continue;
         }
         openck::StarfieldAfInfo info;
-        if (!openck::ParseStarfieldAf(raw.data(), raw.size(), info, &err) || !info.validTrackLayout) {
-            std::fprintf(stderr, "  .af layout failed %s: %s (flags=%u sec=%u pre=%u)\n",
-                         rel, err.c_str(), info.flags, info.sectionCount, info.preBlockSize);
+        if (!openck::ParseStarfieldAf(raw.data(), raw.size(), info, &err) || !info.validTrackLayout || !info.validPreBlock) {
+            std::fprintf(stderr, "  .af layout failed %s: %s (flags=%u sec=%u pre=%u validPre=%d validTrack=%d)\n",
+                         rel, err.c_str(), info.flags, info.sectionCount, info.preBlockSize,
+                         int(info.validPreBlock), int(info.validTrackLayout));
             continue;
         }
-        std::vector<openck::StarfieldAfDecodedTrack> tracks;
-        if (!openck::DecodeStarfieldAfTracks(raw.data(), raw.size(), info, tracks, &err)) {
-            std::fprintf(stderr, "  .af decode failed %s: %s\n", rel, err.c_str());
-            continue;
+        if (info.sectionCount > 0u) {
+            std::vector<openck::StarfieldAfDecodedTrack> tracks;
+            if (!openck::DecodeStarfieldAfTracks(raw.data(), raw.size(), info, tracks, &err)) {
+                std::fprintf(stderr, "  .af decode failed %s: %s\n", rel, err.c_str());
+                continue;
+            }
+            std::printf("  .af OK: %s (flags=%u sec=%u curves=%zu tracks=%zu)\n",
+                        rel, info.flags, info.sectionCount, info.preBlockCurves.size(), tracks.size());
+        } else {
+            std::printf("  .af OK (curve-only sec=0): %s (curves=%zu pre=%u)\n",
+                        rel, info.preBlockCurves.size(), info.preBlockSize);
         }
-        std::printf("  .af OK: %s (flags=%u sec=%u tracks=%zu)\n", rel, info.flags, info.sectionCount, tracks.size());
         ++okCount;
     }
-    Check(okCount == 4, "Starfield .af live variants (scale flags=8, sec=4, u16 frames flags=4, u16 counts flags=6) parse & decode");
-    std::printf("Starfield .af live variants: %d/4 parsed & decoded\n", okCount);
+    Check(okCount == 6, "Starfield .af live variants (scale, sec=4, u16 frames, u16 counts, sec=0 curve-only, preBlock) parse & decode");
+    std::printf("Starfield .af live variants: %d/6 parsed & decoded\n", okCount);
 }
 
 int main()

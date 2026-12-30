@@ -1266,6 +1266,51 @@ bool DecodeFlac(const uint8_t *data, size_t size, PcmClip &out, std::string &err
     return true;
 }
 
+bool ParseWemVorbisInfo(const uint8_t *data, size_t size, WemVorbisInfo &out, std::string &error)
+{
+    out = WemVorbisInfo{};
+    error.clear();
+    if (data == nullptr || size < 12u || std::memcmp(data, "RIFF", 4) != 0 || std::memcmp(data + 8, "WAVE", 4) != 0)
+        return SetError(&error, "not a RIFF/WAVE WEM stream");
+    const uint8_t *fmt = nullptr;
+    size_t fmtSize = 0;
+    size_t pos = 12u;
+    while (pos + 8u <= size) {
+        const uint32_t chunkSize = LeU32(data + pos + 4u);
+        const size_t chunkData = pos + 8u;
+        if (chunkSize > size - chunkData)
+            return SetError(&error, "truncated WEM chunk");
+        if (std::memcmp(data + pos, "fmt ", 4) == 0) {
+            fmt = data + chunkData;
+            fmtSize = chunkSize;
+            break;
+        }
+        const size_t padded = size_t(chunkSize) + (chunkSize & 1u);
+        if (padded > size - chunkData)
+            break;
+        pos = chunkData + padded;
+    }
+    if (fmt == nullptr || fmtSize < 16u)
+        return SetError(&error, "WEM is missing fmt chunk");
+    if (LeU16(fmt) != 0xFFFFu)
+        return SetError(&error, "WEM fmt tag is not Wwise Vorbis (0xFFFF)");
+    out.channels = LeU16(fmt + 2u);
+    out.sampleRate = LeU32(fmt + 4u);
+    out.avgBytesPerSec = LeU32(fmt + 8u);
+    if (fmtSize >= 66u) {
+        out.channelMask = LeU32(fmt + 20u);
+        out.totalPcmFrames = LeU32(fmt + 24u);
+        out.loopCount = LeU32(fmt + 28u);
+        out.loopStartPacketOffset = LeU32(fmt + 32u);
+        out.setupPacketOffset = LeU32(fmt + 40u);
+        out.firstAudioPacketOffset = LeU32(fmt + 44u);
+        out.uid = LeU32(fmt + 60u);
+        out.blockSize0Pow = fmt[64u];
+        out.blockSize1Pow = fmt[65u];
+    }
+    return true;
+}
+
 bool DecodeWem(const uint8_t *data, size_t size, PcmClip &out, std::string &error)
 {
     out = PcmClip{};
@@ -1312,8 +1357,14 @@ bool DecodeWem(const uint8_t *data, size_t size, PcmClip &out, std::string &erro
 
     // 0xFFFF = Wwise Vorbis (requires external aoTuV_603 packed codebooks to reconstruct Ogg headers).
     if (formatTag == 0xFFFFu) {
+        WemVorbisInfo vi;
+        std::string ignored;
+        (void)ParseWemVorbisInfo(data, size, vi, ignored);
         return SetError(&error, "Wwise Vorbis WEM (0xFFFF, " + std::to_string(sampleRate) + "Hz " +
-                                    std::to_string(channels) + "ch, fmt=" + std::to_string(fmtSize) +
+                                    std::to_string(channels) + "ch, pcmFrames=" + std::to_string(vi.totalPcmFrames) +
+                                    ", setupOff=" + std::to_string(vi.setupPacketOffset) +
+                                    ", audioOff=" + std::to_string(vi.firstAudioPacketOffset) +
+                                    ", fmt=" + std::to_string(fmtSize) +
                                     "B) requires external aoTuV codebooks");
     }
 

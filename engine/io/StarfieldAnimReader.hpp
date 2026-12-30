@@ -70,19 +70,28 @@ struct StarfieldAfTrackInfo {
     std::vector<uint16_t> scaleAFrames;
 };
 
+struct StarfieldAfCurve {
+    std::vector<std::pair<float, float>> controlKeys; // nk (x, y) pairs
+    std::vector<float> frameValues;                   // numFrames sampled values
+    std::vector<uint16_t> keyFrames;                  // nk frame indices
+    std::vector<uint8_t> keyFlags;                    // nk flags (0x01 / 0x03)
+};
+
 struct StarfieldAfInfo {
     uint32_t version = 0;
     uint32_t flags = 0;         // @0x24: 2=u16 counts, 4=u16 frame idx (>255 frames), 8=scale channel present
     uint16_t numBones = 0;
     uint16_t numFrames = 0;
-    uint16_t sectionCount = 0;  // @0x2E: even count (2*nRuns of (u8 skip, u8 count) bone runs)
-    uint16_t preBlockSize = 0;  // @0x32: byte size of pre-bone section at 0x40
+    uint16_t sectionCount = 0;  // @0x2E: even count (0 = curve-only/empty, 2*nRuns of (u8 skip, u8 count))
+    uint16_t preBlockSize = 0;  // @0x32: byte size of pre-bone curve section at 0x40
     uint8_t skippedBones = 0;   // first run's skipped count when tracks parsed
     float duration = 0.0f;
     Vec3 rootDelta{}; // engine Y-up metres extracted from header
+    std::vector<StarfieldAfCurve> preBlockCurves;
     std::vector<StarfieldAfTrackInfo> tracks;
     bool validHeader = false;
-    bool validTrackLayout = false; // true iff tracks reached exact EOF
+    bool validPreBlock = false;
+    bool validTrackLayout = false; // true iff tracks (or empty/curve-only sec=0 clip) reached exact EOF
 };
 
 struct StarfieldAfRotKey {

@@ -44,7 +44,7 @@ const char *const kOpcodeNames[] = {
     "ARRAY_CREATE", "ARRAY_LENGTH",   "ARRAY_GETELEMENT", "ARRAY_SETELEMENT", "ARRAY_FINDELEMENT",
     "ARRAY_RFINDELEMENT", "IS",       "STRUCT_CREATE", "STRUCT_GET",    "STRUCT_SET",    "ARRAY_FINDSTRUCT",
     "ARRAY_RFINDSTRUCT", "ARRAY_ADD", "ARRAY_INSERT",  "ARRAY_REMOVELAST", "ARRAY_REMOVE", "ARRAY_CLEAR",
-    "LOCKGUARDS",   "UNLOCKGUARDS",   "TRYLOCKGUARDS",
+    "ARRAY_GETALLMATCHINGSTRUCTS", "LOCKGUARDS", "UNLOCKGUARDS", "TRYLOCKGUARDS",
 };
 
 class ByteReader {
@@ -223,7 +223,7 @@ struct OpcodeShape {
     int countIndex = -1;
 };
 
-OpcodeShape ShapeForOpcode(uint8_t opcode)
+OpcodeShape ShapeForOpcode(uint8_t opcode, bool starfield312 = false)
 {
     switch (opcode) {
     case 0x00: return {0, false, -1};
@@ -249,8 +249,10 @@ OpcodeShape ShapeForOpcode(uint8_t opcode)
     case 0x2C: return {1, false, -1}; // ARRAY_REMOVELAST
     case 0x2D: return {3, false, -1}; // ARRAY_REMOVE
     case 0x2E: return {1, false, -1}; // ARRAY_CLEAR
-    case 0x2F: case 0x30: return {1, true, 0}; // LOCKGUARDS/UNLOCKGUARDS
-    case 0x31: return {2, true, 1}; // TRYLOCKGUARDS
+    case 0x2F: return starfield312 ? OpcodeShape{6, false, -1} : OpcodeShape{1, true, 0};
+    case 0x30: return {1, true, 0}; // LOCKGUARDS (3.12) / UNLOCKGUARDS (3.9)
+    case 0x31: return starfield312 ? OpcodeShape{1, true, 0} : OpcodeShape{2, true, 1};
+    case 0x32: return starfield312 ? OpcodeShape{2, true, 1} : OpcodeShape{-1, false, -1};
     default: return {-1, false, -1};
     }
 }
@@ -300,7 +302,7 @@ bool ParseFunctionBody(ByteReader &reader, const std::vector<std::string> &strin
         uint8_t opcode = 0;
         if (!reader.U8(opcode))
             return false;
-        const OpcodeShape shape = ShapeForOpcode(opcode);
+        const OpcodeShape shape = ShapeForOpcode(opcode, script.minorVersion >= 12);
         if (shape.fixed < 0)
             return Fail(error, "unsupported PEX opcode 0x" + std::to_string(opcode));
         PexInstruction instruction;
@@ -1718,7 +1720,33 @@ PexExecutionResult PexVm::Execute(const std::string &functionName, const std::st
             assign(a[1], MakeInt(found));
             break;
         }
-        case 0x2F: { // LOCKGUARDS [count, guards...]
+        case 0x2F: { // ARRAY_GETALLMATCHINGSTRUCTS (3.12) or LOCKGUARDS (3.9)
+            if (mScript.minorVersion >= 12 && a.size() >= 6) {
+                const PexValue srcArray = eval(a[1]);
+                const std::string fieldKey = LowerAscii(rawIdent(a[2]));
+                const PexValue needle = eval(a[3]);
+                int start = std::max(0, ToInt(eval(a[4])));
+                int maxCount = ToInt(eval(a[5]));
+                PexValue outArr;
+                outArr.type = PexValue::Type::Array;
+                outArr.arrayValue = std::make_shared<std::vector<PexValue>>();
+                if (srcArray.type == PexValue::Type::Array && srcArray.arrayValue) {
+                    const int size = static_cast<int>(srcArray.arrayValue->size());
+                    for (int i = start; i < size; ++i) {
+                        const PexValue &elem = (*srcArray.arrayValue)[static_cast<size_t>(i)];
+                        if (elem.type != PexValue::Type::Struct || !elem.structValue)
+                            continue;
+                        const auto it = elem.structValue->find(fieldKey);
+                        if (it != elem.structValue->end() && ValuesEqual(it->second, needle)) {
+                            outArr.arrayValue->push_back(elem);
+                            if (maxCount >= 0 && static_cast<int>(outArr.arrayValue->size()) >= maxCount)
+                                break;
+                        }
+                    }
+                }
+                assign(a[0], outArr);
+                break;
+            }
             const int count = std::max(0, a[0].intValue);
             const size_t available = a.size() > 1 ? a.size() - 1 : 0;
             const int n = std::min(count, static_cast<int>(available));
@@ -1729,17 +1757,57 @@ PexExecutionResult PexVm::Execute(const std::string &functionName, const std::st
             }
             break;
         }
-        case 0x30: { // UNLOCKGUARDS [count, guards...]
+        case 0x30: { // LOCKGUARDS (3.12) or UNLOCKGUARDS (3.9)
             const int count = std::max(0, a[0].intValue);
             const size_t available = a.size() > 1 ? a.size() - 1 : 0;
             const int n = std::min(count, static_cast<int>(available));
-            for (int i = 0; i < n; ++i) {
-                const std::string name = LowerAscii(rawIdent(a[1 + static_cast<size_t>(i)]));
-                lockedGuards.erase(name);
+            if (mScript.minorVersion >= 12) {
+                for (int i = 0; i < n; ++i) {
+                    const std::string name = LowerAscii(rawIdent(a[1 + static_cast<size_t>(i)]));
+                    if (!name.empty())
+                        lockedGuards.insert(name);
+                }
+            } else {
+                for (int i = 0; i < n; ++i) {
+                    const std::string name = LowerAscii(rawIdent(a[1 + static_cast<size_t>(i)]));
+                    lockedGuards.erase(name);
+                }
             }
             break;
         }
-        case 0x31: { // TRYLOCKGUARDS [dest, count, guards...]
+        case 0x31: { // UNLOCKGUARDS (3.12) or TRYLOCKGUARDS (3.9)
+            if (mScript.minorVersion >= 12) {
+                const int count = std::max(0, a[0].intValue);
+                const size_t available = a.size() > 1 ? a.size() - 1 : 0;
+                const int n = std::min(count, static_cast<int>(available));
+                for (int i = 0; i < n; ++i) {
+                    const std::string name = LowerAscii(rawIdent(a[1 + static_cast<size_t>(i)]));
+                    lockedGuards.erase(name);
+                }
+                break;
+            }
+            const int count = std::max(0, a[1].intValue);
+            const size_t available = a.size() > 2 ? a.size() - 2 : 0;
+            const int n = std::min(count, static_cast<int>(available));
+            bool canLock = true;
+            for (int i = 0; i < n; ++i) {
+                const std::string name = LowerAscii(rawIdent(a[2 + static_cast<size_t>(i)]));
+                if (!name.empty() && lockedGuards.count(name) != 0u) {
+                    canLock = false;
+                    break;
+                }
+            }
+            if (canLock) {
+                for (int i = 0; i < n; ++i) {
+                    const std::string name = LowerAscii(rawIdent(a[2 + static_cast<size_t>(i)]));
+                    if (!name.empty())
+                        lockedGuards.insert(name);
+                }
+            }
+            assign(a[0], MakeBool(canLock));
+            break;
+        }
+        case 0x32: { // TRYLOCKGUARDS (3.12)
             const int count = std::max(0, a[1].intValue);
             const size_t available = a.size() > 2 ? a.size() - 2 : 0;
             const int n = std::min(count, static_cast<int>(available));

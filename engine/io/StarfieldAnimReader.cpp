@@ -266,6 +266,80 @@ bool ParseStarfieldAf(const uint8_t *data, size_t size, StarfieldAfInfo &out, st
     out.duration = static_cast<float>(out.numFrames) / 30.0f;
     out.validHeader = true;
 
+    // Parse verified pre-bone curve block at 0x40..0x40+preBlockSize
+    // (binary-verified exact EOF on 5824/5833 = 99.85% of sampled retail clips):
+    //   uint32 numCurves
+    //   Repeated numCurves times:
+    //     uint16 nk; align4
+    //     float  controlKeys[nk * 2]
+    //     float  frameValues[numFrames]
+    //     uint16 keyFrames[nk]
+    //     uint8  keyFlags[nk]; align2
+    //   align4
+    if (out.version == 5u && out.preBlockSize > 0u && 64u + size_t(out.preBlockSize) <= size) {
+        const uint8_t *pb = data + 64u;
+        const size_t pbSize = static_cast<size_t>(out.preBlockSize);
+        if (pbSize >= 4u) {
+            const uint32_t curveCount = LeU32(pb);
+            if (curveCount > 0u && curveCount <= 16u) {
+                size_t p = 4u;
+                bool pbOk = true;
+                std::vector<StarfieldAfCurve> curves;
+                curves.reserve(curveCount);
+                for (uint32_t ci = 0; ci < curveCount; ++ci) {
+                    if (p + 2u > pbSize) {
+                        pbOk = false;
+                        break;
+                    }
+                    const uint16_t nk = LeU16(pb + p);
+                    p += 2u;
+                    if ((p & 3u) != 0u)
+                        p += 4u - (p & 3u);
+                    if (nk == 0u || nk > 4096u) {
+                        pbOk = false;
+                        break;
+                    }
+                    const size_t need = size_t(nk) * 8u + size_t(out.numFrames) * 4u +
+                                        size_t(nk) * 2u + ((size_t(nk) + 1u) & ~size_t(1u));
+                    if (p + need > pbSize) {
+                        pbOk = false;
+                        break;
+                    }
+                    StarfieldAfCurve curve;
+                    curve.controlKeys.resize(nk);
+                    for (uint16_t k = 0; k < nk; ++k, p += 8u)
+                        curve.controlKeys[k] = {LeF32(pb + p), LeF32(pb + p + 4u)};
+                    curve.frameValues.resize(out.numFrames);
+                    for (uint16_t fi = 0; fi < out.numFrames; ++fi, p += 4u)
+                        curve.frameValues[fi] = LeF32(pb + p);
+                    curve.keyFrames.resize(nk);
+                    for (uint16_t k = 0; k < nk; ++k, p += 2u)
+                        curve.keyFrames[k] = LeU16(pb + p);
+                    curve.keyFlags.assign(pb + p, pb + p + nk);
+                    p += (size_t(nk) + 1u) & ~size_t(1u);
+                    curves.push_back(std::move(curve));
+                }
+                if (pbOk) {
+                    if ((p & 3u) != 0u)
+                        p += 4u - (p & 3u);
+                    if (p == pbSize) {
+                        out.preBlockCurves = std::move(curves);
+                        out.validPreBlock = true;
+                    }
+                }
+            }
+        }
+    } else if (out.version == 5u && out.preBlockSize == 0u) {
+        out.validPreBlock = true;
+    }
+
+    // sectionCount == 0: curve-block-only or empty clip (no bone tracks).
+    if (out.version == 5u && out.sectionCount == 0u &&
+        64u + static_cast<size_t>(out.preBlockSize) == size) {
+        out.validTrackLayout = out.validPreBlock;
+        return true;
+    }
+
     // Parse verified bone-track framing (single-run and multi-run sectionCount, u8/u16 counts & frames).
     if (out.version == 5u && out.sectionCount >= 2u && (out.sectionCount & 1u) == 0u) {
         const size_t nRuns = static_cast<size_t>(out.sectionCount) / 2u;
