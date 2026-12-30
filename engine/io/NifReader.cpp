@@ -236,13 +236,17 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
         expectedVersion = kNifVersion20004;
     else if (versionText == "10.2.0.0")
         expectedVersion = kNifVersion10200;
+    else if (versionText == "10.1.0.106")
+        expectedVersion = 0x0A01006Au;
+    else if (versionText == "10.1.0.101")
+        expectedVersion = 0x0A010065u;
     else if (versionText == "10.0.1.0")
         expectedVersion = 0x0A000100u;
     else if (versionText == "10.0.1.2")
         expectedVersion = 0x0A000102u;
     else
         return Fail(error, "unsupported Gamebryo version line '" + line +
-                               "' (expected 20.2.0.7, 20.0.0.5, 20.0.0.4, 10.2.0.0 or 10.0.1.x)");
+                               "' (expected 20.2.0.7, 20.0.0.5, 20.0.0.4, 10.2.0.0, 10.1.0.10x or 10.0.1.x)");
 
     Cursor c(data, size);
     c.pos = lineEnd + 1;
@@ -278,16 +282,18 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
             return Fail(error, "unsupported NIF user version " + std::to_string(h.userVersion) +
                                    " (expected 10 or 11 for 20.0.0.x/10.2.0.0)");
     } else {
-        const bool supported = (h.bsVersion == kNifBsVersionFallout3 && h.userVersion == 11u) ||
+        const bool isFo3Early = ((h.bsVersion == 14u || h.bsVersion == 21u) && h.userVersion == 11u);
+        const bool supported = ((h.bsVersion == kNifBsVersionFallout3 || isFo3Early) && h.userVersion == 11u) ||
                                ((h.bsVersion == kNifBsVersionSkyrim || h.bsVersion == kNifBsVersionSkyrimSe ||
                                  h.bsVersion == kNifBsVersionFallout4 || IsStarfieldBsVersion(h.bsVersion)) &&
                                 h.userVersion == kNifUserVersionSkyrim);
         if (!supported) {
-            if (h.bsVersion != kNifBsVersionFallout3 && h.bsVersion != kNifBsVersionSkyrim &&
+            if (h.bsVersion != kNifBsVersionFallout3 && h.bsVersion != 14u && h.bsVersion != 21u &&
+                h.bsVersion != kNifBsVersionSkyrim &&
                 h.bsVersion != kNifBsVersionSkyrimSe && h.bsVersion != kNifBsVersionFallout4 &&
                 !IsStarfieldBsVersion(h.bsVersion))
                 return Fail(error, "unsupported NIF bsVersion " + std::to_string(h.bsVersion) +
-                                       " (expected 34, 83, 100, 130 or 173-175)");
+                                       " (expected 14, 21, 34, 83, 100, 130 or 173-175)");
             if (h.userVersion != 11u && h.userVersion != kNifUserVersionSkyrim)
                 return Fail(error, "unsupported NIF user version " + std::to_string(h.userVersion) +
                                        " (expected 11 for bsVersion 34, 12 for 83/100/130/173-175)");
@@ -365,8 +371,8 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
         }
     }
 
-    if (isNi1001 && !c.Skip(4u))
-        return Fail(error, "truncated 10.0.1.x header unknown int");
+    if (h.version < kNifVersion10200 && !c.Skip(4u))
+        return Fail(error, "truncated pre-10.2 header unknown int");
     const uint32_t numGroups = c.U32();
     if (!c.ok)
         return Fail(error, "truncated NIF groups field");
@@ -389,14 +395,11 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
     } else {
         for (uint32_t i = 0; i < h.blockCount; ++i) {
             const std::string &type = blockTypes[typeIndices[i]];
-            if (isNi1001 && i > 0u &&
-                (type == "NiMaterialProperty" || type == "NiTexturingProperty" ||
-                 type == "NiSourceTexture" || type == "NiTriStripsData" ||
-                 type == "NiTriShapeData" || type == "NiAlphaProperty" ||
-                 type == "NiSpecularProperty" || type == "NiVertexColorProperty" ||
-                 type == "NiTriStrips" || type == "NiTriShape")) {
-                if (!c.Skip(4u))
-                    return Fail(error, "truncated 10.0.1.x block prefix for " + type);
+            if (h.version < kNifVersion10200 && i > 0u && c.Has(4u) &&
+                c.data[c.pos] == 0u && c.data[c.pos + 1u] == 0u &&
+                c.data[c.pos + 2u] == 0u && c.data[c.pos + 3u] == 0u) {
+                // Pre-10.2 Gamebryo/NetImmerse inserts a 4-byte zero block prefix before each block.
+                c.pos += 4u;
             }
             const size_t start = c.pos;
             Cursor walk = c;
@@ -2700,7 +2703,8 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         if (!ReadNifString(c, h, name, error))
             return false;
         const uint32_t nb = c.U32();
-        if (!c.ok || nb > 100000u || !c.Skip(4u) || !c.Skip(size_t(nb) * 33u) || !c.Skip(28u))
+        const size_t seqTail = (h.version <= kNifVersion10200) ? 32u : 28u;
+        if (!c.ok || nb > 100000u || !c.Skip(4u) || !c.Skip(size_t(nb) * 33u) || !c.Skip(seqTail))
             return Fail(error, "truncated NiControllerSequence");
         std::string accumRoot;
         if (!ReadNifString(c, h, accumRoot, error) || !c.Skip(4u))
@@ -2872,9 +2876,9 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         const uint8_t hasRotAxes = c.U8();
         if (hasRotAxes != 0u && !c.Skip(size_t(nv) * 12u))
             return Fail(error, "truncated " + type + " rotAxes");
-        // NiPSysData (Oblivion 20.0.0.4): unconditional particleDesc (nv * 28B = NiParticleInfo)
+        // NiPSysData (Oblivion 10.2.0.0 & 20.0.0.4, uv=10 or 11): unconditional particleDesc (nv * 28B = NiParticleInfo)
         // followed by hasRotationSpeeds(1) [+ nv * 4B], numAddedParticles(2), addedParticlesBase(2).
-        if (h.userVersion == 11u && h.version == 0x14000004u) {
+        if (h.version >= 0x0A020000u && h.version <= 0x14000004u) {
             if (!c.Skip(size_t(nv) * 28u))
                 return Fail(error, "truncated " + type + " particle desc");
             const uint8_t hasRotSpeeds = c.U8();
@@ -3551,7 +3555,7 @@ bool IsEditorMarkerName(const std::string &name)
 
 bool ParseNodeBlock(BuildContext &ctx, uint32_t blockIndex, const Xform &parent, int depth, std::string &error)
 {
-    if (depth > 32)
+    if (depth > 64)
         return Fail(error, "NIF node hierarchy exceeds depth limit");
     if (blockIndex >= ctx.h.blocks.size())
         return Fail(error, "NIF node reference out of range");
@@ -4833,7 +4837,7 @@ bool EqualsIgnoreCaseAscii(const std::string &a, const char *b)
 bool BuildImmGeometry(ImmBuildContext &ctx, uint32_t blockIndex, const Xform &parent, const std::string &inheritedTexture,
                       int depth, std::string &error)
 {
-    if (depth > 32)
+    if (depth > 64)
         return Fail(error, "NetImmerse NIF node hierarchy exceeds depth limit");
     if (blockIndex >= ctx.blocks.size())
         return Fail(error, "NetImmerse NIF block reference out of range");
@@ -5722,7 +5726,7 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
                 out.collision = std::move(body);
                 out.hasCollision = true;
             } else if (h.bsVersion < kNifBsVersionSkyrimSe && h.bsVersion != kNifBsVersionOblivion &&
-                       h.version > 0x0A000102u) {
+                       h.version > 0x0A000102u && bhkError.find("bhkAabbPhantom") == std::string::npos) {
                 return Fail(error, "bhk collision translation failed: " + bhkError);
             }
         }
