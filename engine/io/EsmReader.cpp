@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <string>
 #include <unordered_set>
@@ -5882,6 +5883,151 @@ bool EsmReader::LoadWithOverlays(const std::string &masterPath, const std::vecto
     }
 
     out = std::move(merged);
+    return true;
+}
+
+namespace {
+uint32_t ReadTes4HeaderFlags(const std::string &path)
+{
+    std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
+    if (!f) return 0u;
+    char magic[4] = {0, 0, 0, 0};
+    if (!f.read(magic, 4) || std::memcmp(magic, "TES4", 4) != 0) return 0u;
+    uint32_t size = 0, flags = 0;
+    if (!f.read(reinterpret_cast<char *>(&size), 4)) return 0u;
+    if (!f.read(reinterpret_cast<char *>(&flags), 4)) return 0u;
+    return flags;
+}
+} // namespace
+
+bool EsmReader::IsLightPlugin(const std::string &path)
+{
+    const uint32_t flags = ReadTes4HeaderFlags(path);
+    if ((flags & 0x200u) != 0u) return true;
+    std::string ext = std::filesystem::u8path(path).extension().u8string();
+    return LowerAscii(ext) == ".esl";
+}
+
+bool EsmReader::IsMediumMasterPlugin(const std::string &path)
+{
+    return (ReadTes4HeaderFlags(path) & 0x400u) != 0u;
+}
+
+bool EsmReader::DiscoverLoadOrder(const std::string &dataDir, std::vector<std::string> &outPluginPaths,
+                                  std::string *error)
+{
+    outPluginPaths.clear();
+    if (error != nullptr) error->clear();
+    auto trim = [](std::string s) {
+        size_t a = 0, b = s.size();
+        while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+        while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+        return s.substr(a, b - a);
+    };
+    auto readLines = [&](const std::string &file, std::vector<std::string> &out) -> bool {
+        std::ifstream f(std::filesystem::u8path(file));
+        if (!f) return false;
+        std::string line;
+        while (std::getline(f, line)) {
+            line = trim(line);
+            if (line.empty() || line[0] == '#') continue;
+            out.push_back(line);
+        }
+        return true;
+    };
+    std::string pluginTxt = FindFileInDirectory(dataDir, "plugins.txt");
+    if (pluginTxt.empty()) pluginTxt = FindFileInDirectory(dataDir, "Plugins.txt");
+    std::string loadOrderTxt = FindFileInDirectory(dataDir, "loadorder.txt");
+    if (loadOrderTxt.empty()) loadOrderTxt = FindFileInDirectory(dataDir, "LoadOrder.txt");
+
+    std::vector<std::string> pluginsLines;
+    const bool hasPluginsTxt = !pluginTxt.empty() && readLines(pluginTxt, pluginsLines);
+    std::vector<std::string> enabled;
+    for (const std::string &raw : pluginsLines) {
+        if (!raw.empty() && raw[0] == '*')
+            enabled.push_back(trim(raw.substr(1)));
+    }
+    std::vector<std::string> orderLines;
+    const bool hasLoadOrder = !loadOrderTxt.empty() && readLines(loadOrderTxt, orderLines);
+
+    // Build the ordered candidate list.
+    std::vector<std::string> ordered;
+    auto addUnique = [&](const std::string &name) {
+        if (name.empty()) return;
+        const std::string lower = LowerAscii(name);
+        for (const std::string &e : ordered)
+            if (LowerAscii(e) == lower) return;
+        ordered.push_back(name);
+    };
+    if (hasLoadOrder) {
+        for (const std::string &name : orderLines) {
+            if (hasPluginsTxt && !enabled.empty()) {
+                bool isEnabled = false;
+                for (const std::string &e : enabled)
+                    if (LowerAscii(e) == LowerAscii(name)) { isEnabled = true; break; }
+                if (!isEnabled) continue;
+            }
+            addUnique(name);
+        }
+    }
+    for (const std::string &name : enabled) addUnique(name);
+    // Creation Club .ccc lists: one plugin filename per line.
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator(std::filesystem::u8path(dataDir), ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file()) continue;
+        const std::string ext = LowerAscii(entry.path().extension().u8string());
+        if (ext != ".ccc") continue;
+        std::vector<std::string> ccc;
+        if (readLines(entry.path().u8string(), ccc)) {
+            for (const std::string &name : ccc) addUnique(name);
+        }
+    }
+    // Fallback: scan data dir for plugins when no lists were found.
+    if (ordered.empty()) {
+        for (const auto &entry : std::filesystem::directory_iterator(std::filesystem::u8path(dataDir), ec)) {
+            if (ec) break;
+            if (!entry.is_regular_file()) continue;
+            const std::string ext = LowerAscii(entry.path().extension().u8string());
+            if (ext == ".esm" || ext == ".esp" || ext == ".esl")
+                addUnique(entry.path().filename().u8string());
+        }
+        std::sort(ordered.begin(), ordered.end(), [](const std::string &a, const std::string &b) {
+            return LowerAscii(a) < LowerAscii(b);
+        });
+    }
+    // Resolve to paths; skip entries not present in dataDir.
+    std::vector<std::string> resolved;
+    std::vector<std::string> names;
+    for (const std::string &name : ordered) {
+        const std::string found = FindFileInDirectory(dataDir, name);
+        if (found.empty()) continue;
+        resolved.push_back(found);
+        names.push_back(name);
+    }
+    // Explicit masters before dependents (stable insertion).
+    std::vector<std::string> sorted;
+    std::vector<bool> placed(resolved.size(), false);
+    std::function<void(size_t)> place = [&](size_t idx) {
+        if (placed[idx]) return;
+        placed[idx] = true;
+        std::vector<std::string> masters;
+        std::string localErr;
+        ReadMasterNames(resolved[idx], masters, localErr);
+        for (const std::string &m : masters) {
+            const std::string ml = LowerAscii(m);
+            for (size_t j = 0; j < resolved.size(); ++j) {
+                if (placed[j]) continue;
+                if (LowerAscii(std::filesystem::u8path(resolved[j]).filename().u8string()) == ml) {
+                    place(j);
+                    break;
+                }
+            }
+        }
+        sorted.push_back(resolved[idx]);
+    };
+    for (size_t i = 0; i < resolved.size(); ++i) place(i);
+    outPluginPaths = std::move(sorted);
     return true;
 }
 

@@ -637,6 +637,38 @@ void TestTes4Esm(const std::filesystem::path &tempDir)
     CHECK(locStat != nullptr && locStat->editorId == "CompressedStat" && locStat->fullName.empty());
     CHECK(loc.worldspaces.size() == 1 && loc.worldspaces[0].fullName.empty());
 
+    // Configurable .strings language: a non-en language is loaded instead of en, with en fallback.
+    {
+        const std::filesystem::path langPlugin = tempDir / "lang_m17_test.esm";
+        CHECK(WriteBytes(langPlugin, localized.b));
+        const std::filesystem::path stringsDir = tempDir / "Strings";
+        std::error_code ec;
+        std::filesystem::create_directories(stringsDir, ec);
+        auto writeStrings = [&](const std::string &lang, const std::string &text) {
+            std::vector<uint8_t> b;
+            auto u32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(uint8_t((v >> (8 * i)) & 0xffu)); };
+            u32(1u);
+            u32(static_cast<uint32_t>(text.size() + 1));
+            u32(0x11223344u);
+            u32(0u);
+            for (char c : text) b.push_back(static_cast<uint8_t>(c));
+            b.push_back(0u);
+            CHECK(WriteBytes(stringsDir / (std::string("lang_m17_test_") + lang + ".strings"), b));
+        };
+        writeStrings("en", "EnglishName");
+        writeStrings("de", "DeutscherName");
+        EsmPlugin dePlugin;
+        error.clear();
+        CHECK(EsmReader::LoadFile(langPlugin.u8string(), dePlugin, error, "de"));
+        CHECK(dePlugin.stringsTable.strings.count(0x11223344u) == 1);
+        CHECK(dePlugin.stringsTable.strings[0x11223344u] == "DeutscherName");
+        EsmPlugin fallbackPlugin;
+        error.clear();
+        CHECK(EsmReader::LoadFile(langPlugin.u8string(), fallbackPlugin, error, "zz"));
+        CHECK(fallbackPlugin.stringsTable.strings.count(0x11223344u) == 1);
+        CHECK(fallbackPlugin.stringsTable.strings[0x11223344u] == "EnglishName");
+    }
+
     const Bytes validStatPayload = MakeSubStr("EDID", "Stat");
     const Bytes validCompressed = CompressEsmPayload(validStatPayload);
     const size_t firstGroup = 24u + GetU32(main.b, 4);

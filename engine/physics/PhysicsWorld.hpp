@@ -34,8 +34,16 @@ struct CharacterId {
     bool IsValid() const { return value != 0xffffffffu; }
 };
 
+struct ParentFrame {
+    BodyId parent;
+    Vec3 localPosition{};
+    Quat localRotation{};
+    bool valid = false;
+};
+
 struct BodySettings {
     bool dynamic = false;
+    bool kinematic = false; // moved by MoveKinematic / velocity each fixed step
     Vec3 position{};
     Quat rotation{};
     float friction = 0.5f;
@@ -100,6 +108,20 @@ public:
     // Per-world gravity (m/s^2). Defaults to DefaultGravity. Forwards to Jolt PhysicsSystem.
     void SetGravity(float gravity);
     float Gravity() const;
+
+    // Kinematic parent frames (spaceships, elevators, carts). MoveKinematic sets the body's
+    // linear/angular velocity; it is integrated once per fixed step before characters.
+    bool MoveKinematic(BodyId body, Vec3 linearVelocity, Vec3 angularVelocity);
+    // Attaches an entity to a parent body's local frame; the child rides the parent's
+    // translation + yaw rotation delta each fixed step. Returns false on invalid ids.
+    bool AttachToParent(BodyId child, BodyId parent, Vec3 localPosition, Quat localRotation);
+    bool DetachFromParent(BodyId child);
+    bool AttachCharacterToParent(CharacterId child, BodyId parent, Vec3 localPosition, Quat localRotation);
+    bool DetachCharacterFromParent(CharacterId child);
+    bool LocalToWorld(BodyId parent, Vec3 localPosition, Quat localRotation, Vec3 &worldPosition,
+                      Quat &worldRotation) const;
+    bool WorldToLocal(BodyId parent, Vec3 worldPosition, Quat worldRotation, Vec3 &localPosition,
+                      Quat &localRotation) const;
 
     // Process-wide Jolt setup; call once before creating worlds and shutdown after destroying them.
     static void InitializeJolt();

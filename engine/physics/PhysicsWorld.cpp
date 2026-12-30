@@ -112,6 +112,27 @@ JPH::Quat ToJolt(Quat q) {
 }
 Quat FromJolt(JPH::Quat q) { return {q.GetX(), q.GetY(), q.GetZ(), q.GetW()}; }
 
+Vec3 RotateVec(Quat q, Vec3 v) {
+    const float len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (len <= 1.0e-8f) return v;
+    const float inv = 1.0f / len;
+    const Vec3 u{q.x * inv, q.y * inv, q.z * inv};
+    const float w = q.w * inv;
+    const Vec3 uv{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
+    const Vec3 uuv{u.y * uv.z - u.z * uv.y, u.z * uv.x - u.x * uv.z, u.x * uv.y - u.y * uv.x};
+    return {v.x + 2.0f * (w * uv.x + uuv.x), v.y + 2.0f * (w * uv.y + uuv.y),
+            v.z + 2.0f * (w * uv.z + uuv.z)};
+}
+
+Quat QuatMul(Quat a, Quat b) {
+    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+            a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+
+Quat QuatConj(Quat q) { return {-q.x, -q.y, -q.z, q.w}; }
+
 bool IsNonZero(Vec3 v) { return v.x * v.x + v.y * v.y + v.z * v.z > 1.0e-8f; }
 bool IsPerpendicular(Vec3 a, Vec3 b) {
     const float dot = a.x * b.x + a.y * b.y + a.z * b.z;
@@ -148,6 +169,13 @@ struct PhysicsWorld::Impl {
     double accumulator = 0.0;
     std::string lastError;
     float gravity = PhysicsWorld::DefaultGravity;
+    struct KinematicMotion {
+        Vec3 linear{};
+        Vec3 angular{};
+    };
+    std::unordered_map<uint32_t, KinematicMotion> kinematicMotions;
+    std::unordered_map<uint32_t, ParentFrame> bodyParents;
+    std::unordered_map<uint32_t, ParentFrame> characterParents;
 
     Impl()
         : jobSystem(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers,
@@ -166,7 +194,8 @@ BodyId AddCreatedShape(PhysicsWorld::Impl &impl, const JPH::RefConst<JPH::Shape>
         return {};
     }
     const bool dynamic = settings.dynamic;
-    JPH::ObjectLayer objectLayer = dynamic ? kLayerMoving : kLayerStatic;
+    const bool kinematic = settings.kinematic && !dynamic;
+    JPH::ObjectLayer objectLayer = (dynamic || kinematic) ? kLayerMoving : kLayerStatic;
     if (settings.objectLayer >= 0) {
         if (settings.objectLayer > 0xffff) {
             impl.lastError = "object layer out of range";
@@ -174,8 +203,10 @@ BodyId AddCreatedShape(PhysicsWorld::Impl &impl, const JPH::RefConst<JPH::Shape>
         }
         objectLayer = static_cast<JPH::ObjectLayer>(settings.objectLayer);
     }
-    JPH::BodyCreationSettings body(shape, ToJoltR(settings.position), ToJolt(settings.rotation),
-                                   dynamic ? JPH::EMotionType::Dynamic : JPH::EMotionType::Static, objectLayer);
+    JPH::EMotionType motionType = dynamic ? JPH::EMotionType::Dynamic
+                                 : kinematic ? JPH::EMotionType::Kinematic
+                                             : JPH::EMotionType::Static;
+    JPH::BodyCreationSettings body(shape, ToJoltR(settings.position), ToJolt(settings.rotation), motionType, objectLayer);
     body.mFriction = settings.friction;
     body.mRestitution = settings.restitution;
     body.mLinearDamping = settings.linearDamping;
@@ -186,7 +217,7 @@ BodyId AddCreatedShape(PhysicsWorld::Impl &impl, const JPH::RefConst<JPH::Shape>
         body.mMassPropertiesOverride.mMass = settings.mass;
     }
     const JPH::BodyID id = impl.system.GetBodyInterface().CreateAndAddBody(
-        body, dynamic ? JPH::EActivation::Activate : JPH::EActivation::DontActivate);
+        body, (dynamic || kinematic) ? JPH::EActivation::Activate : JPH::EActivation::DontActivate);
     if (id.IsInvalid()) {
         impl.lastError = "failed to create body";
         return {};
@@ -892,7 +923,112 @@ float PhysicsWorld::Gravity() const {
     return mImpl ? mImpl->gravity : DefaultGravity;
 }
 
+bool PhysicsWorld::MoveKinematic(BodyId body, Vec3 linearVelocity, Vec3 angularVelocity) {
+    if (!mImpl || !IsAdded(*mImpl, body)) {
+        if (mImpl) mImpl->lastError = "MoveKinematic requires a live body";
+        return false;
+    }
+    mImpl->kinematicMotions[body.value] = {linearVelocity, angularVelocity};
+    return true;
+}
+
+bool PhysicsWorld::AttachToParent(BodyId child, BodyId parent, Vec3 localPosition, Quat localRotation) {
+    if (!mImpl || !IsAdded(*mImpl, child) || !IsAdded(*mImpl, parent) || child.value == parent.value) {
+        if (mImpl) mImpl->lastError = "AttachToParent requires two distinct live bodies";
+        return false;
+    }
+    mImpl->bodyParents[child.value] = ParentFrame{parent, localPosition, localRotation, true};
+    return true;
+}
+
+bool PhysicsWorld::DetachFromParent(BodyId child) {
+    if (!mImpl) return false;
+    return mImpl->bodyParents.erase(child.value) != 0;
+}
+
+bool PhysicsWorld::AttachCharacterToParent(CharacterId child, BodyId parent, Vec3 localPosition, Quat localRotation) {
+    if (!mImpl || !child.IsValid() || child.value >= mImpl->characters.size() || !IsAdded(*mImpl, parent)) {
+        if (mImpl) mImpl->lastError = "AttachCharacterToParent requires a valid character and parent";
+        return false;
+    }
+    mImpl->characterParents[child.value] = ParentFrame{parent, localPosition, localRotation, true};
+    return true;
+}
+
+bool PhysicsWorld::DetachCharacterFromParent(CharacterId child) {
+    if (!mImpl) return false;
+    return mImpl->characterParents.erase(child.value) != 0;
+}
+
+bool PhysicsWorld::LocalToWorld(BodyId parent, Vec3 localPosition, Quat localRotation, Vec3 &worldPosition,
+                                Quat &worldRotation) const {
+    if (!mImpl || !IsAdded(*mImpl, parent)) return false;
+    const Vec3 pp = GetPosition(parent);
+    const Quat pr = GetRotation(parent);
+    const Vec3 rp = RotateVec(pr, localPosition);
+    worldPosition = {pp.x + rp.x, pp.y + rp.y, pp.z + rp.z};
+    worldRotation = QuatMul(pr, localRotation);
+    return true;
+}
+
+bool PhysicsWorld::WorldToLocal(BodyId parent, Vec3 worldPosition, Quat worldRotation, Vec3 &localPosition,
+                                Quat &localRotation) const {
+    if (!mImpl || !IsAdded(*mImpl, parent)) return false;
+    const Vec3 pp = GetPosition(parent);
+    const Quat pr = GetRotation(parent);
+    const Vec3 d{worldPosition.x - pp.x, worldPosition.y - pp.y, worldPosition.z - pp.z};
+    localPosition = RotateVec(QuatConj(pr), d);
+    localRotation = QuatMul(QuatConj(pr), worldRotation);
+    return true;
+}
+
 void PhysicsWorld::StepFixed() {
+    JPH::BodyInterface &bodies = mImpl->system.GetBodyInterface();
+    // 1) Advance kinematic parent bodies by their stored linear/angular velocity.
+    for (auto &kv : mImpl->kinematicMotions) {
+        const BodyId id{kv.first};
+        if (!IsAdded(*mImpl, id)) continue;
+        const Vec3 p = GetPosition(id);
+        const Quat r = GetRotation(id);
+        const Vec3 lin = kv.second.linear;
+        const Vec3 ang = kv.second.angular;
+        const float angLen = std::sqrt(ang.x * ang.x + ang.y * ang.y + ang.z * ang.z);
+        Vec3 newPos{p.x + lin.x * float(kFixedDelta), p.y + lin.y * float(kFixedDelta),
+                    p.z + lin.z * float(kFixedDelta)};
+        Quat newRot = r;
+        if (angLen > 1e-8f) {
+            const Quat dq = Quat::FromAxisAngle({ang.x / angLen, ang.y / angLen, ang.z / angLen},
+                                                angLen * float(kFixedDelta));
+            newRot = QuatMul(r, dq);
+        }
+        bodies.SetPositionAndRotation(JPH::BodyID(id.value), ToJoltR(newPos), ToJolt(newRot),
+                                      JPH::EActivation::Activate);
+    }
+    // 2) Attached dynamic bodies ride their parent frame rigidly.
+    for (const auto &kv : mImpl->bodyParents) {
+        const BodyId child{kv.first};
+        const ParentFrame &pf = kv.second;
+        if (!IsAdded(*mImpl, child) || !IsAdded(*mImpl, pf.parent)) continue;
+        Vec3 wp;
+        Quat wr;
+        if (LocalToWorld(pf.parent, pf.localPosition, pf.localRotation, wp, wr)) {
+            bodies.SetPositionAndRotation(JPH::BodyID(child.value), ToJoltR(wp), ToJolt(wr),
+                                          JPH::EActivation::Activate);
+        }
+    }
+    // 3) Attached characters are placed at their parent-local anchor before stepping.
+    for (const auto &kv : mImpl->characterParents) {
+        if (kv.first >= mImpl->characters.size()) continue;
+        const ParentFrame &pf = kv.second;
+        if (!IsAdded(*mImpl, pf.parent)) continue;
+        Vec3 wp;
+        Quat wr;
+        if (LocalToWorld(pf.parent, pf.localPosition, pf.localRotation, wp, wr)) {
+            CharacterEntry &entry = *mImpl->characters[kv.first];
+            entry.character->SetPosition(ToJoltR(wp));
+            entry.character->SetRotation(ToJolt(wr));
+        }
+    }
     for (const std::unique_ptr<CharacterEntry> &entry : mImpl->characters) {
         StepCharacter(*mImpl, *entry);
     }

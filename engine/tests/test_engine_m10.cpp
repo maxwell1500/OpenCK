@@ -687,6 +687,41 @@ void TestStreaming3x3(const std::filesystem::path &tempDir)
         CHECK(session.World().FindStreamedCell(-1, 0) == nullptr);
         CHECK(session.World().FindStreamedCell(2, 0) != nullptr);
     }
+    // Async streaming: background preparation, main-thread commit, cancellation.
+    {
+        GameWorld asyncWorld;
+        error.clear();
+        CHECK(LoadGameWorld(esmPath.u8string(), asyncWorld, error, "Cell_0_0"));
+        bool ach = false;
+        error.clear();
+        CHECK(StreamExteriorWindowAsync(asyncWorld, 1, 0, ach, error));
+        FlushExteriorWindowAsync(asyncWorld, 1, 0, ach, error);
+        CHECK(error.empty());
+        CHECK(asyncWorld.cell.gridX == 1 && asyncWorld.cell.gridY == 0);
+        CHECK(asyncWorld.FindStreamedCell(2, 0) != nullptr);
+        CHECK(asyncWorld.FindStreamedCell(-1, 0) == nullptr);
+        CHECK(asyncWorld.cell.instances.size() == 8);
+        const size_t committedBefore = AsyncStreamCommittedCount(asyncWorld);
+        CHECK(committedBefore > 0);
+        // Repeated commit must not double-spawn.
+        StreamExteriorWindowAsync(asyncWorld, 1, 0, ach, error);
+        CHECK(asyncWorld.cell.instances.size() == 8);
+        CHECK(AsyncStreamCommittedCount(asyncWorld) == committedBefore);
+
+        // Request a far window, then immediately return: pending jobs outside the new
+        // window must be cancelled/dropped.
+        GameWorld cancelWorld;
+        error.clear();
+        CHECK(LoadGameWorld(esmPath.u8string(), cancelWorld, error, "Cell_0_0"));
+        bool cch = false;
+        StreamExteriorWindowAsync(cancelWorld, 2, 0, cch, error);
+        StreamExteriorWindowAsync(cancelWorld, 0, 0, cch, error);
+        CHECK(AsyncStreamCancelledCount(cancelWorld) > 0);
+        // The far cells were cancelled, so they never commit.
+        FlushExteriorWindowAsync(cancelWorld, 0, 0, cch, error);
+        CHECK(cancelWorld.FindStreamedCell(2, 0) == nullptr);
+        CHECK(cancelWorld.FindStreamedCell(3, 0) == nullptr);
+    }
     std::printf("3x3 streaming: initial=9 shift(1,0)=8 unloaded=(-1,-1..1) loaded=(2,-1..0) missing(2,1)=skipped "
                 "sessionUpdate=ok\n");
 }

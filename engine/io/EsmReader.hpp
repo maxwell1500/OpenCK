@@ -1023,6 +1023,14 @@ public:
     static bool LoadWithOverlays(const std::string &masterPath, const std::vector<std::string> &overlayPaths,
                                  EsmPlugin &out, std::string *error = nullptr,
                                  const std::string &stringsLanguage = "en");
+    // Discovers the enabled plugin load order from plugins.txt (leading '*' = enabled),
+    // loadorder.txt, and Creation Club .ccc lists in dataDir. Explicit masters are ordered
+    // before dependents; comments (#) and blank lines are ignored.
+    static bool DiscoverLoadOrder(const std::string &dataDir, std::vector<std::string> &outPluginPaths,
+                                  std::string *error = nullptr);
+    // TES4 header flag probes: 0x200 = light/ESL master, 0x400 = medium master.
+    static bool IsLightPlugin(const std::string &path);
+    static bool IsMediumMasterPlugin(const std::string &path);
     // Merges patch onto base: TES3 by case-insensitive editorId, TES4/TES5 by formId.
     static bool ApplyOverlay(EsmPlugin &base, const EsmPlugin &patch, std::string &error);
     static bool ReadMasterNames(const std::string &path, std::vector<std::string> &out, std::string &error);

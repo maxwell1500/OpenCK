@@ -437,17 +437,26 @@ bool BtdReader::LoadLodBlockRaw(uint32_t lodLevel, uint32_t blockX, uint32_t blo
     std::vector<uint8_t> compressed;
     if (!ReadRange(blockStart, compSize, compressed, error))
         return false;
-    uLongf destLen = static_cast<uLongf>(kLod0RawBytes);
-    outRaw.resize(kLod0RawBytes, 0);
-    const int rc = uncompress(reinterpret_cast<Bytef *>(outRaw.data()), &destLen,
-                              reinterpret_cast<const Bytef *>(compressed.data()),
-                              static_cast<uLong>(compressed.size()));
-    if (rc != Z_OK) {
-        outRaw.clear();
-        return Fail(error, "BTDB LOD zlib decompression failed (" + std::to_string(rc) + ")");
+    // LOD1..3 blocks may differ in raw size from LOD0; grow until zlib fits (bounded).
+    size_t cap = kLod0RawBytes;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        uLongf destLen = static_cast<uLongf>(cap);
+        outRaw.assign(cap, 0);
+        const int rc = uncompress(reinterpret_cast<Bytef *>(outRaw.data()), &destLen,
+                                  reinterpret_cast<const Bytef *>(compressed.data()),
+                                  static_cast<uLong>(compressed.size()));
+        if (rc == Z_OK) {
+            outRaw.resize(static_cast<size_t>(destLen));
+            return true;
+        }
+        if (rc != Z_BUF_ERROR) {
+            outRaw.clear();
+            return Fail(error, "BTDB LOD zlib decompression failed (" + std::to_string(rc) + ")");
+        }
+        cap *= 2u;
     }
-    outRaw.resize(static_cast<size_t>(destLen));
-    return true;
+    outRaw.clear();
+    return Fail(error, "BTDB LOD zlib decompression exceeded buffer cap");
 }
 
 bool BtdReader::LoadLod4Maps(std::vector<uint16_t> &outHeights, std::vector<uint16_t> &outTextures,

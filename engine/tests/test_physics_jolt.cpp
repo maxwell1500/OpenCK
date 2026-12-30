@@ -513,6 +513,7 @@ void TestCharacterStairs() {
     PhysicsWorld world;
     CHECK(AddFlatFloor(world).IsValid());
     const int stepCount = 5;
+
     const float stepHeight = 0.2f;
     const float stepDepth = 0.4f;
     const float startX = 1.5f;
@@ -543,6 +544,61 @@ void TestCharacterStairs() {
     CHECK(st.onGround);
 }
 
+void TestMovingParentFrames() {
+    PhysicsWorld world;
+    CHECK(AddFlatFloor(world).IsValid());
+    BodySettings plat;
+    plat.kinematic = true;
+    plat.position = {0.0f, 0.5f, 0.0f};
+    plat.friction = 0.9f;
+    BodyId platform = world.AddBox({3.0f, 0.5f, 3.0f}, plat);
+    CHECK(platform.IsValid());
+
+    CharacterId c = world.AddCharacter({{1.5f, 1.05f, 0.0f}});
+    CHECK(c.IsValid());
+    CharacterInput in;
+    for (int i = 0; i < 10; ++i) {
+        world.SetCharacterInput(c, in);
+        world.StepFixed();
+    }
+    CharacterState st = world.GetCharacterState(c);
+    Vec3 localPos{};
+    Quat localRot{};
+    CHECK(world.WorldToLocal(platform, st.position, Quat{}, localPos, localRot));
+    const Vec3 anchor = localPos;
+
+    CHECK(world.AttachCharacterToParent(c, platform, localPos, Quat{}));
+    // Moving + yaw-rotating kinematic platform.
+    CHECK(world.MoveKinematic(platform, {0.4f, 0.0f, 0.0f}, {0.0f, 0.5f, 0.0f}));
+    for (int i = 0; i < 60; ++i) {
+        world.SetCharacterInput(c, in);
+        world.StepFixed();
+    }
+    st = world.GetCharacterState(c);
+    CHECK(world.WorldToLocal(platform, st.position, Quat{}, localPos, localRot));
+    CHECK_NEAR(localPos.x, anchor.x, 0.12);
+    CHECK_NEAR(localPos.y, anchor.y, 0.12);
+    CHECK_NEAR(localPos.z, anchor.z, 0.12);
+    // Platform actually moved and rotated.
+    const Vec3 platformPos = world.GetPosition(platform);
+    CHECK(platformPos.x > 0.2f);
+
+    // Zero-G: gravity off, character still rides the parent.
+    world.SetGravity(0.0f);
+    CHECK_NEAR(world.Gravity(), 0.0, 1e-6);
+    CHECK(world.MoveKinematic(platform, {0.0f, 0.0f, 0.3f}, {0.0f, 0.0f, 0.0f}));
+    for (int i = 0; i < 30; ++i) {
+        world.SetCharacterInput(c, in);
+        world.StepFixed();
+    }
+    st = world.GetCharacterState(c);
+    CHECK(world.WorldToLocal(platform, st.position, Quat{}, localPos, localRot));
+    CHECK_NEAR(localPos.x, anchor.x, 0.12);
+    CHECK_NEAR(localPos.y, anchor.y, 0.12);
+    CHECK_NEAR(localPos.z, anchor.z, 0.12);
+    CHECK(world.DetachCharacterFromParent(c));
+}
+
 } // namespace
 
 int main() {
@@ -557,6 +613,7 @@ int main() {
     TestCharacterJump();
     TestCharacterCrouch();
     TestCharacterStairs();
+    TestMovingParentFrames();
     PhysicsWorld::ShutdownJolt();
 
     if (g_failures != 0) {

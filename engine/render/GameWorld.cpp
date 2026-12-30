@@ -9,13 +9,18 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace openck {
@@ -1327,6 +1332,98 @@ void RecomputeCounters(GameWorld &world)
     world.lodTerrainTileCount = world.lodTerrainTiles.size();
 }
 
+bool BuildBtdLodTileFromGrid(GameWorld &world, const std::vector<float> &raw, uint32_t gridSide,
+                             int32_t gridX, int32_t gridY, EsmLandData &land)
+{
+    if (gridSide == 0 || raw.size() < size_t(gridSide) * size_t(gridSide))
+        return false;
+    constexpr int kBtdLodGrid = 17;
+    land = EsmLandData{};
+    land.gridX = gridX;
+    land.gridY = gridY;
+    land.gridSize = kBtdLodGrid;
+    land.tes4 = false;
+    land.hasHeights = true;
+    land.heights.resize(size_t(kBtdLodGrid) * size_t(kBtdLodGrid));
+    float minH = raw[0];
+    float maxH = raw[0];
+    for (int iy = 0; iy < kBtdLodGrid; ++iy) {
+        const uint32_t sy = std::min<uint32_t>(
+            gridSide - 1u, static_cast<uint32_t>((iy * (gridSide - 1u)) / (kBtdLodGrid - 1)));
+        for (int ix = 0; ix < kBtdLodGrid; ++ix) {
+            const uint32_t sx = std::min<uint32_t>(
+                gridSide - 1u, static_cast<uint32_t>((ix * (gridSide - 1u)) / (kBtdLodGrid - 1)));
+            const float h = raw[size_t(sy) * gridSide + size_t(sx)];
+            land.heights[size_t(iy) * kBtdLodGrid + size_t(ix)] = h;
+            minH = std::min(minH, h);
+            maxH = std::max(maxH, h);
+        }
+    }
+    land.minHeight = minH;
+    land.maxHeight = maxH;
+    return true;
+}
+
+bool LoadBtdLodTile(GameWorld &world, int32_t gridX, int32_t gridY, EsmLandData &land)
+{
+    const BtdHeader &hdr = world.starfieldBtd.Header();
+    const float hSpan = hdr.maxHeight - hdr.minHeight;
+    const int64_t dx = int64_t(gridX) - int64_t(hdr.minCellX);
+    const int64_t dy = int64_t(gridY) - int64_t(hdr.minCellY);
+    if (dx < 0 || dy < 0 || dx >= int64_t(hdr.cellCountX) || dy >= int64_t(hdr.cellCountY))
+        return false;
+    // Prefer decoded LOD1..3 block maps (LoadLodBlockRaw) for the distant ring.
+    for (uint32_t lod = 1u; lod <= 3u; ++lod) {
+        const int64_t cellsPerBlock = int64_t(1) << lod;
+        const uint32_t blockX = static_cast<uint32_t>(dx / cellsPerBlock);
+        const uint32_t blockY = static_cast<uint32_t>(dy / cellsPerBlock);
+        const uint32_t subX = static_cast<uint32_t>(dx % cellsPerBlock);
+        const uint32_t subY = static_cast<uint32_t>(dy % cellsPerBlock);
+        std::vector<uint8_t> raw;
+        if (!world.starfieldBtd.LoadLodBlockRaw(lod, blockX, blockY, raw, nullptr) || raw.size() < 4u)
+            continue;
+        const size_t totalSamples = raw.size() / 4u; // u16 height + u16 texture per sample
+        uint32_t samplesPerSide = 0;
+        while (uint32_t(samplesPerSide + 1) * uint32_t(samplesPerSide + 1) <= totalSamples) ++samplesPerSide;
+        if (samplesPerSide == 0 || (samplesPerSide % uint32_t(cellsPerBlock)) != 0)
+            continue;
+        const uint32_t samplesPerCell = samplesPerSide / uint32_t(cellsPerBlock);
+        const size_t heightSamples = totalSamples; // first half of block is heights (u16)
+        const size_t baseX = size_t(subX) * samplesPerCell;
+        const size_t baseY = size_t(subY) * samplesPerCell;
+        std::vector<float> cellHeights(size_t(samplesPerCell) * size_t(samplesPerCell));
+        for (uint32_t y = 0; y < samplesPerCell; ++y) {
+            for (uint32_t x = 0; x < samplesPerCell; ++x) {
+                const size_t src = (baseY + y) * samplesPerSide + (baseX + x);
+                if (src >= heightSamples) continue;
+                const uint16_t v = uint16_t(raw[src * 2u]) | (uint16_t(raw[src * 2u + 1u]) << 8);
+                cellHeights[size_t(y) * samplesPerCell + x] =
+                    hdr.minHeight + (static_cast<float>(v) / 65535.0f) * hSpan;
+            }
+        }
+        if (BuildBtdLodTileFromGrid(world, cellHeights, samplesPerCell, gridX, gridY, land)) {
+            ++world.starfieldBtdLodBlockCount;
+            return true;
+        }
+    }
+    // Fallback: global LOD4 maps (8x8 samples per cell).
+    if (!world.starfieldBtdLod4Heights.empty()) {
+        const uint32_t lod4PerCell = BtdReader::kLod4GridPerCell;
+        const size_t cellIndex = size_t(dy) * size_t(hdr.cellCountX) + size_t(dx);
+        const size_t base = cellIndex * size_t(lod4PerCell) * size_t(lod4PerCell);
+        if (base + size_t(lod4PerCell) * size_t(lod4PerCell) <= world.starfieldBtdLod4Heights.size()) {
+            std::vector<float> cellHeights(size_t(lod4PerCell) * size_t(lod4PerCell));
+            for (size_t i = 0; i < cellHeights.size(); ++i) {
+                const uint16_t v = world.starfieldBtdLod4Heights[base + i];
+                cellHeights[i] = hdr.minHeight + (static_cast<float>(v) / 65535.0f) * hSpan;
+            }
+            if (BuildBtdLodTileFromGrid(world, cellHeights, lod4PerCell, gridX, gridY, land))
+                return true;
+        }
+    }
+    return false;
+}
+
 bool LoadLodTerrainTile(GameWorld &world, int32_t gridX, int32_t gridY)
 {
     EsmLandData land;
@@ -1334,37 +1431,15 @@ bool LoadLodTerrainTile(GameWorld &world, int32_t gridX, int32_t gridY)
     if (!EsmReader::LoadLand(world.esm, world.exteriorWorldspaceFormId, gridX, gridY, land, &landError)) {
         if (world.esm.format != EsmPlugin::Starfield || !world.starfieldBtd.IsLoaded())
             return false;
-        std::vector<float> rawHeights;
-        if (!world.starfieldBtd.LoadCellHeights(gridX, gridY, rawHeights, nullptr) ||
-            rawHeights.size() != BtdReader::kCellSampleCount) {
-            return false;
-        }
-        constexpr int kBtdLodGrid = 17;
-        land = EsmLandData{};
-        land.gridX = gridX;
-        land.gridY = gridY;
-        land.gridSize = kBtdLodGrid;
-        land.tes4 = false;
-        land.hasHeights = true;
-        land.heights.resize(size_t(kBtdLodGrid) * size_t(kBtdLodGrid));
-        float minH = rawHeights[0];
-        float maxH = rawHeights[0];
-        for (int iy = 0; iy < kBtdLodGrid; ++iy) {
-            const uint32_t sy = std::min<uint32_t>(
-                BtdReader::kCellGridSize - 1u,
-                static_cast<uint32_t>((iy * (BtdReader::kCellGridSize - 1u)) / (kBtdLodGrid - 1)));
-            for (int ix = 0; ix < kBtdLodGrid; ++ix) {
-                const uint32_t sx = std::min<uint32_t>(
-                    BtdReader::kCellGridSize - 1u,
-                    static_cast<uint32_t>((ix * (BtdReader::kCellGridSize - 1u)) / (kBtdLodGrid - 1)));
-                const float h = rawHeights[size_t(sy) * BtdReader::kCellGridSize + size_t(sx)];
-                land.heights[size_t(iy) * kBtdLodGrid + size_t(ix)] = h;
-                minH = std::min(minH, h);
-                maxH = std::max(maxH, h);
+        if (!LoadBtdLodTile(world, gridX, gridY, land)) {
+            std::vector<float> rawHeights;
+            if (!world.starfieldBtd.LoadCellHeights(gridX, gridY, rawHeights, nullptr) ||
+                rawHeights.size() != BtdReader::kCellSampleCount) {
+                return false;
             }
+            if (!BuildBtdLodTileFromGrid(world, rawHeights, BtdReader::kCellGridSize, gridX, gridY, land))
+                return false;
         }
-        land.minHeight = minH;
-        land.maxHeight = maxH;
     }
     const int gridSize = land.gridSize > 1 ? land.gridSize : EsmLandData::kSize;
     if (!land.hasHeights || land.heights.size() != size_t(gridSize) * size_t(gridSize))
@@ -1590,6 +1665,13 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                     std::string btdSource;
                     if (TryLoadAssetBytes(btdRel, "", world.manifest.dataDirPath, world, btdBytes, btdSource)) {
                         world.starfieldBtd.LoadMemory(btdBytes.data(), btdBytes.size(), nullptr);
+                        world.starfieldBtdLod4Heights.clear();
+                        world.starfieldBtdLod4Textures.clear();
+                        world.starfieldBtdLodBlockCount = 0;
+                        if (world.starfieldBtd.IsLoaded()) {
+                            world.starfieldBtd.LoadLod4Maps(world.starfieldBtdLod4Heights,
+                                                             world.starfieldBtdLod4Textures, nullptr);
+                        }
                     }
                 }
             }
@@ -3021,19 +3103,6 @@ const CharacterAnimSet *GameWorld::FindCharacterAnimSet(const std::string &kind)
     return it == characterAnimSets.end() ? nullptr : &it->second;
 }
 
-GameWorld::~GameWorld()
-{
-    // Destroy ragdolls before physics (their bodies/constraints live in physics) and
-    // release every remaining cell body explicitly so PhysicsWorld teardown sees zero.
-    characterInstances.clear();
-    for (GameInstance &inst : cell.instances) {
-        if (inst.body.IsValid())
-            physics.RemoveBody(inst.body);
-        inst.body = BodyId{};
-    }
-    cell.instances.clear();
-}
-
 void EnginePositionToCellGrid(Vec3 enginePosition, int32_t &gridX, int32_t &gridY)
 {
     const float gameX = enginePosition.x / kNifGameUnitToMeters;
@@ -3442,6 +3511,265 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     return true;
 }
 
+
+namespace {
+
+struct PreparedModel {
+    std::string path;
+    NifModel nif;
+};
+
+struct AsyncCellJob {
+    int32_t gx = 0;
+    int32_t gy = 0;
+    uint64_t generation = 0;
+    bool cancelled = false;
+    bool ready = false;
+    bool committed = false;
+    bool failed = false;
+    std::string error;
+    std::vector<PreparedModel> models;
+};
+
+bool PrepareCellModels(const GameWorld &world, int32_t gx, int32_t gy, std::vector<PreparedModel> &out,
+                       std::string &error)
+{
+    out.clear();
+    error.clear();
+    const EsmCell *esmCell = world.esm.FindExteriorCell(world.exteriorWorldspaceFormId, gx, gy);
+    if (esmCell == nullptr)
+        return true;
+    std::vector<const EsmRef *> refs;
+    refs.reserve(esmCell->refs.size());
+    for (const EsmRef &r : esmCell->refs)
+        refs.push_back(&r);
+    const EsmCell *persCell = world.esm.FindWorldspacePersistentCell(world.exteriorWorldspaceFormId);
+    if (persCell != nullptr && persCell != esmCell) {
+        const float cellUnits = CellUnitsForEsm(world.esm);
+        for (const EsmRef &pref : persCell->refs) {
+            const int32_t pgx = static_cast<int32_t>(std::floor(pref.position.x / cellUnits));
+            const int32_t pgy = static_cast<int32_t>(std::floor(pref.position.y / cellUnits));
+            if (pgx == gx && pgy == gy)
+                refs.push_back(&pref);
+        }
+    }
+    std::unordered_set<std::string> seen;
+    for (const EsmRef *rp : refs) {
+        const EsmObject *base = world.esm.FindObject(rp->baseFormId);
+        if (base == nullptr || base->modelPath.empty())
+            continue;
+        const std::string key = LowerAscii(base->modelPath);
+        if (!seen.insert(key).second)
+            continue;
+        std::vector<uint8_t> bytes;
+        std::string source;
+        if (!TryLoadAssetBytes(base->modelPath, "", world.manifest.dataDirPath, world, bytes, source))
+            continue;
+        NifModel nif;
+        std::string perr;
+        if (!NifReader::Parse(bytes.data(), bytes.size(), nif, perr))
+            continue;
+        out.push_back({base->modelPath, std::move(nif)});
+    }
+    return true;
+}
+
+} // namespace
+
+class AsyncCellStreamer {
+public:
+    explicit AsyncCellStreamer(GameWorld *world) : mWorld(world) {
+        mThread = std::thread([this] { WorkerLoop(); });
+    }
+    ~AsyncCellStreamer() {
+        {
+            std::lock_guard<std::mutex> lk(mMutex);
+            mStop = true;
+        }
+        mCv.notify_all();
+        if (mThread.joinable())
+            mThread.join();
+    }
+
+    static uint64_t Key(int32_t gx, int32_t gy) {
+        return (uint64_t(uint32_t(gx)) << 32) | uint64_t(uint32_t(gy));
+    }
+
+    void Request(int32_t gx, int32_t gy) {
+        std::lock_guard<std::mutex> lk(mMutex);
+        const uint64_t key = Key(gx, gy);
+        auto it = mJobs.find(key);
+        if (it != mJobs.end() && !it->second.cancelled && !it->second.committed)
+            return;
+        AsyncCellJob job;
+        job.gx = gx;
+        job.gy = gy;
+        job.generation = ++mGeneration;
+        mJobs[key] = std::move(job);
+        mQueue.push_back(key);
+        mCv.notify_one();
+    }
+
+    void CancelOutside(int32_t cx, int32_t cy, int radius) {
+        std::lock_guard<std::mutex> lk(mMutex);
+        for (auto &kv : mJobs) {
+            if (kv.second.cancelled || kv.second.committed)
+                continue;
+            if (std::abs(kv.second.gx - cx) > radius || std::abs(kv.second.gy - cy) > radius) {
+                kv.second.cancelled = true;
+                kv.second.models.clear();
+                ++mCancelled;
+            }
+        }
+    }
+
+    bool CommitReady(GameWorld &world, bool &anyCommitted, std::string &error) {
+        anyCommitted = false;
+        std::vector<std::pair<uint64_t, std::pair<int32_t, int32_t>>> pending;
+        {
+            std::lock_guard<std::mutex> lk(mMutex);
+            for (auto &kv : mJobs) {
+                if (!kv.second.ready || kv.second.cancelled || kv.second.committed)
+                    continue;
+                pending.push_back({kv.first, {kv.second.gx, kv.second.gy}});
+            }
+        }
+        if (pending.empty())
+            return true;
+        std::unordered_map<std::string, size_t> modelCache;
+        RebuildModelCache(world, modelCache);
+        for (auto &entry : pending) {
+            const uint64_t key = entry.first;
+            const int32_t gx = entry.second.first;
+            const int32_t gy = entry.second.second;
+            std::vector<PreparedModel> models;
+            {
+                std::lock_guard<std::mutex> lk(mMutex);
+                auto it = mJobs.find(key);
+                if (it == mJobs.end() || it->second.cancelled || it->second.committed)
+                    continue;
+                models = std::move(it->second.models);
+            }
+            if (world.FindStreamedCell(gx, gy) != nullptr) {
+                std::lock_guard<std::mutex> lk(mMutex);
+                mJobs[key].committed = true;
+                continue;
+            }
+            for (auto &pm : models) {
+                const std::string lk2 = LowerAscii(pm.path);
+                if (modelCache.find(lk2) != modelCache.end())
+                    continue;
+                const size_t idx = world.models.size();
+                GameModel gm;
+                gm.relativePath = pm.path;
+                gm.nif = std::move(pm.nif);
+                world.models.push_back(std::move(gm));
+                modelCache[lk2] = idx;
+            }
+            const EsmCell *cell = world.esm.FindExteriorCell(world.exteriorWorldspaceFormId, gx, gy);
+            StreamedCell info;
+            std::string cerr;
+            if (!LoadCellIntoWorld(world, cell, gx, gy, true, modelCache, info, cerr)) {
+                error = cerr;
+                std::lock_guard<std::mutex> lk(mMutex);
+                mJobs[key].cancelled = true;
+                mJobs[key].error = cerr;
+                ++mCancelled;
+                continue;
+            }
+            world.streamedCells.push_back(info);
+            {
+                std::lock_guard<std::mutex> lk(mMutex);
+                mJobs[key].committed = true;
+                ++mCommitted;
+            }
+            anyCommitted = true;
+        }
+        return true;
+    }
+
+    void WaitIdle() {
+        std::unique_lock<std::mutex> lk(mMutex);
+        mIdleCv.wait(lk, [this] {
+            for (const auto &kv : mJobs)
+                if (!kv.second.committed && !kv.second.cancelled && !kv.second.ready)
+                    return false;
+            return mQueue.empty() && !mRunning;
+        });
+    }
+
+    size_t PendingCount() const {
+        std::lock_guard<std::mutex> lk(mMutex);
+        size_t n = 0;
+        for (const auto &kv : mJobs)
+            if (!kv.second.cancelled && !kv.second.committed && !kv.second.ready)
+                ++n;
+        return n;
+    }
+    size_t ReadyCount() const {
+        std::lock_guard<std::mutex> lk(mMutex);
+        size_t n = 0;
+        for (const auto &kv : mJobs)
+            if (kv.second.ready && !kv.second.cancelled && !kv.second.committed)
+                ++n;
+        return n;
+    }
+    size_t CancelledCount() const { std::lock_guard<std::mutex> lk(mMutex); return mCancelled; }
+    size_t CommittedCount() const { std::lock_guard<std::mutex> lk(mMutex); return mCommitted; }
+
+private:
+    void WorkerLoop() {
+        for (;;) {
+            uint64_t key = 0;
+            int32_t gx = 0, gy = 0;
+            uint64_t gen = 0;
+            {
+                std::unique_lock<std::mutex> lk(mMutex);
+                mCv.wait(lk, [this] { return mStop || !mQueue.empty(); });
+                if (mStop && mQueue.empty())
+                    return;
+                key = mQueue.front();
+                mQueue.pop_front();
+                auto it = mJobs.find(key);
+                if (it == mJobs.end() || it->second.cancelled || it->second.committed)
+                    continue;
+                gx = it->second.gx;
+                gy = it->second.gy;
+                gen = it->second.generation;
+                mRunning = true;
+            }
+            std::vector<PreparedModel> models;
+            std::string err;
+            const bool ok = mWorld != nullptr && PrepareCellModels(*mWorld, gx, gy, models, err);
+            {
+                std::lock_guard<std::mutex> lk(mMutex);
+                mRunning = false;
+                auto it = mJobs.find(key);
+                if (it != mJobs.end() && it->second.generation == gen && !it->second.cancelled) {
+                    it->second.models = std::move(models);
+                    it->second.ready = true;
+                    it->second.failed = !ok;
+                    it->second.error = err;
+                }
+            }
+            mIdleCv.notify_all();
+        }
+    }
+
+    GameWorld *mWorld = nullptr;
+    mutable std::mutex mMutex;
+    std::condition_variable mCv;
+    std::condition_variable mIdleCv;
+    std::thread mThread;
+    bool mStop = false;
+    bool mRunning = false;
+    uint64_t mGeneration = 0;
+    std::deque<uint64_t> mQueue;
+    std::unordered_map<uint64_t, AsyncCellJob> mJobs;
+    size_t mCancelled = 0;
+    size_t mCommitted = 0;
+};
+
 bool StreamExteriorWindow(GameWorld &world, int32_t centerGridX, int32_t centerGridY, bool &changed,
                           std::string &error)
 {
@@ -3550,6 +3878,131 @@ bool StreamExteriorWindow(GameWorld &world, int32_t centerGridX, int32_t centerG
     UpdateLodTerrainRing(world, centerGridX, centerGridY);
     changed = true;
     return true;
+}
+
+bool StreamExteriorWindowAsync(GameWorld &world, int32_t centerGridX, int32_t centerGridY, bool &changed,
+                               std::string &error)
+{
+    changed = false;
+    error.clear();
+    if (!world.cell.exterior)
+        return true;
+    if (world.cell.gridX == centerGridX && world.cell.gridY == centerGridY &&
+        world.FindStreamedCell(centerGridX, centerGridY) != nullptr &&
+        (!world.asyncStreamer ||
+         (world.asyncStreamer->PendingCount() == 0 && world.asyncStreamer->ReadyCount() == 0)))
+        return true;
+    if (!world.asyncStreamer)
+        world.asyncStreamer = std::make_unique<AsyncCellStreamer>(&world);
+    auto inWindow = [](int32_t gx, int32_t gy, int32_t cx, int32_t cy) {
+        return std::abs(gx - cx) <= 1 && std::abs(gy - cy) <= 1;
+    };
+    // Unload cells outside the new 3x3 window and remove their Jolt bodies.
+    for (auto it = world.streamedCells.begin(); it != world.streamedCells.end();) {
+        if (!inWindow(it->gridX, it->gridY, centerGridX, centerGridY)) {
+            const int32_t ugx = it->gridX;
+            const int32_t ugy = it->gridY;
+            for (auto iit = world.cell.instances.begin(); iit != world.cell.instances.end();) {
+                if (iit->cellExterior && iit->cellGridX == ugx && iit->cellGridY == ugy) {
+                    if (iit->body.IsValid())
+                        world.physics.RemoveBody(iit->body);
+                    iit = world.cell.instances.erase(iit);
+                } else {
+                    ++iit;
+                }
+            }
+            it = world.streamedCells.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    PruneUnusedModels(world);
+    PruneUnloadedCharacters(world);
+    world.asyncStreamer->CancelOutside(centerGridX, centerGridY, 1);
+    for (int32_t dy = -1; dy <= 1; ++dy) {
+        for (int32_t dx = -1; dx <= 1; ++dx) {
+            const int32_t gx = centerGridX + dx;
+            const int32_t gy = centerGridY + dy;
+            if (world.FindStreamedCell(gx, gy) != nullptr)
+                continue;
+            const EsmCell *c = world.esm.FindExteriorCell(world.exteriorWorldspaceFormId, gx, gy);
+            const bool hasLand = world.esm.FindLandRef(world.exteriorWorldspaceFormId, gx, gy) != nullptr;
+            const bool hasBtd = world.starfieldBtd.IsLoaded() &&
+                                gx >= world.starfieldBtd.Header().minCellX &&
+                                gx <= world.starfieldBtd.Header().maxCellX &&
+                                gy >= world.starfieldBtd.Header().minCellY &&
+                                gy <= world.starfieldBtd.Header().maxCellY;
+            if (c == nullptr && !hasLand && !hasBtd)
+                continue;
+            world.asyncStreamer->Request(gx, gy);
+        }
+    }
+    bool anyCommitted = false;
+    world.asyncStreamer->CommitReady(world, anyCommitted, error);
+    const StreamedCell *active = world.FindStreamedCell(centerGridX, centerGridY);
+    if (active != nullptr) {
+        world.cell.editorId = active->editorId;
+        world.cell.name = active->name;
+        ApplyActiveCounts(world, *active);
+        world.cell.gridX = centerGridX;
+        world.cell.gridY = centerGridY;
+        world.cell.exterior = true;
+    }
+    std::sort(world.streamedCells.begin(), world.streamedCells.end(),
+              [](const StreamedCell &a, const StreamedCell &b) {
+                  if (a.gridX != b.gridX)
+                      return a.gridX < b.gridX;
+                  return a.gridY < b.gridY;
+              });
+    if (anyCommitted) {
+        world.physics.OptimizeBroadPhase();
+        RecomputeCounters(world);
+        UpdateLodTerrainRing(world, centerGridX, centerGridY);
+        changed = true;
+    }
+    return true;
+}
+
+void FlushExteriorWindowAsync(GameWorld &world, int32_t centerGridX, int32_t centerGridY, bool &changed,
+                              std::string &error)
+{
+    changed = false;
+    error.clear();
+    if (!world.cell.exterior)
+        return;
+    if (!world.asyncStreamer) {
+        StreamExteriorWindow(world, centerGridX, centerGridY, changed, error);
+        return;
+    }
+    for (int iter = 0; iter < 256; ++iter) {
+        bool ch = false;
+        StreamExteriorWindowAsync(world, centerGridX, centerGridY, ch, error);
+        changed = changed || ch;
+        if (!error.empty())
+            return;
+        const bool jobsDone = AsyncStreamPendingCount(world) == 0 && AsyncStreamReadyCount(world) == 0;
+        if (jobsDone && world.cell.gridX == centerGridX && world.cell.gridY == centerGridY &&
+            world.FindStreamedCell(centerGridX, centerGridY) != nullptr)
+            return;
+        world.asyncStreamer->WaitIdle();
+    }
+}
+
+size_t AsyncStreamPendingCount(const GameWorld &world)
+{
+    return world.asyncStreamer ? world.asyncStreamer->PendingCount() : 0;
+}
+size_t AsyncStreamReadyCount(const GameWorld &world)
+{
+    return world.asyncStreamer ? world.asyncStreamer->ReadyCount() : 0;
+}
+size_t AsyncStreamCancelledCount(const GameWorld &world)
+{
+    return world.asyncStreamer ? world.asyncStreamer->CancelledCount() : 0;
+}
+size_t AsyncStreamCommittedCount(const GameWorld &world)
+{
+    return world.asyncStreamer ? world.asyncStreamer->CommittedCount() : 0;
 }
 
 bool SetWorldLodRadius(GameWorld &world, int lodRadius, bool &changed, std::string &error)
@@ -3719,6 +4172,21 @@ bool VerifyGameWorld(GameWorld &world, std::string &error)
     if (!wallHit.hit || wallHit.point.z < 5.0f)
         return Fail(error, "wall ray cast missed the Jolt collision wall");
     return true;
+}
+
+GameWorld::GameWorld() = default;
+
+GameWorld::~GameWorld()
+{
+    // Destroy ragdolls before physics (their bodies/constraints live in physics) and
+    // release every remaining cell body explicitly so PhysicsWorld teardown sees zero.
+    characterInstances.clear();
+    for (GameInstance &inst : cell.instances) {
+        if (inst.body.IsValid())
+            physics.RemoveBody(inst.body);
+        inst.body = BodyId{};
+    }
+    cell.instances.clear();
 }
 
 } // namespace openck

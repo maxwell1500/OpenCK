@@ -208,6 +208,8 @@ struct CharacterInstance {
     std::unique_ptr<openck::Ragdoll> ragdoll;
 };
 
+class AsyncCellStreamer;
+
 struct GameWorld {
     GameManifest manifest;
     EsmPlugin esm;
@@ -220,6 +222,9 @@ struct GameWorld {
     StarfieldCdb starfieldCdb;          // Starfield compiled material DB (materialsbeta.cdb)
     BtdReader starfieldBtd;             // Starfield planetary terrain heightmap for active worldspace
     uint32_t starfieldBtdWorldspace = 0;
+    std::vector<uint16_t> starfieldBtdLod4Heights;  // global LOD4 height map (64 u16 per cell)
+    std::vector<uint16_t> starfieldBtdLod4Textures; // global LOD4 land-texture map
+    size_t starfieldBtdLodBlockCount = 0;           // decompressed LOD1..3 blocks cached for the ring
     std::vector<GameModel> models;
     GameCell cell; // active cell metadata + instances from every loaded cell
     std::vector<StreamedCell> streamedCells; // loaded cells (1 interior or up to 9 exterior)
@@ -269,7 +274,9 @@ struct GameWorld {
     CharacterInstance *FindCharacterForInstance(const GameInstance &inst);
     const CharacterInstance *FindCharacterForInstance(const GameInstance &inst) const;
     const CharacterAnimSet *FindCharacterAnimSet(const std::string &kind) const;
+    GameWorld();
     ~GameWorld();
+    std::unique_ptr<AsyncCellStreamer> asyncStreamer; // background exterior cell preparation
 };
 
 // Options for LoadGameWorld: overlay masters, data directory override and PIE spawn.
@@ -297,6 +304,20 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
 // outside the new window and loading only newly entered cells.
 bool StreamExteriorWindow(GameWorld &world, int32_t centerGridX, int32_t centerGridY, bool &changed,
                           std::string &error);
+
+// Async exterior streaming: queues background cell asset preparation (NIF parsing) for
+// newly entered cells, cancels stale/out-of-window jobs, and commits ready cells on the
+// main thread without double-spawning. StreamExteriorWindow remains the synchronous fallback.
+bool StreamExteriorWindowAsync(GameWorld &world, int32_t centerGridX, int32_t centerGridY, bool &changed,
+                               std::string &error);
+// Blocking flush of pending async jobs for the given window (deterministic fallback).
+void FlushExteriorWindowAsync(GameWorld &world, int32_t centerGridX, int32_t centerGridY, bool &changed,
+                              std::string &error);
+// Introspection for tests / UI: number of pending, ready, cancelled and committed async jobs.
+size_t AsyncStreamPendingCount(const GameWorld &world);
+size_t AsyncStreamReadyCount(const GameWorld &world);
+size_t AsyncStreamCancelledCount(const GameWorld &world);
+size_t AsyncStreamCommittedCount(const GameWorld &world);
 
 // Updates the distant terrain LOD ring radius (clamped 0..8) for the loaded world and
 // rebuilds the ring around the current active cell. changed is false when unchanged.
