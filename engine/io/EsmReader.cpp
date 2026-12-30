@@ -265,7 +265,7 @@ bool IsTes4ObjectType(const std::string &type)
         "QUST", "CLFM", "WTHR", "WTHS", "IMGS", "IMAD", "WATR", "LGTM", "GRAS", "SNDR",
         "SNCT", "MUSC", "MUST", "FLST", "KYWD", "SHOU", "PERK", "DLBR", "DLVW",
         "MESG", "VOLI", "LENS", "GDRY", "FOGV", "ATMO", "BIOM", "PNDT", "STDT",
-        "SUNP", "PDCL", "MATO",
+        "SUNP", "PDCL", "MATO", "GBFM", "PKIN", "AVIF",
     };
     for (const char *tag : extra) {
         if (type == tag)
@@ -1543,7 +1543,7 @@ bool IsKnownTes4Sig(uint32_t sig)
             "SLGM", "SCRL", "PROJ", "ARMA", "HDPT", "OTFT", "PACK", "QUST", "CLFM", "WTHR",
             "WTHS", "IMGS", "IMAD", "WATR", "LGTM", "GRAS", "SNDR", "SNCT", "MUSC", "MUST",
             "FLST", "KYWD", "SHOU", "PERK", "DLBR", "DLVW", "MESG", "VOLI", "LENS", "GDRY",
-            "FOGV", "ATMO", "BIOM", "PNDT", "STDT", "SUNP", "PDCL", "MATO",
+            "FOGV", "ATMO", "BIOM", "PNDT", "STDT", "SUNP", "PDCL", "MATO", "GBFM", "PKIN", "AVIF",
         };
         std::unordered_set<uint32_t> s;
         s.reserve(sizeof(tags) / sizeof(tags[0]) * 2u);
@@ -2088,6 +2088,24 @@ struct ParsedSubrecords {
     bool hasGlobType = false;
     float globValue = 0.0f;
     bool hasGlobValue = false;
+    // Starfield spaceship (GBFM) / pack-in (PKIN) capture.
+    std::vector<uint8_t> shipBuo4;
+    std::vector<uint32_t> shipBodc;
+    uint32_t shipBodm = 0;
+    uint32_t shipBoid = 0;
+    uint32_t shipShwb[3] = {0, 0, 0};
+    bool hasShipShwb = false;
+    uint32_t shipHull = 0;
+    bool hasShipHull = false;
+    std::vector<EsmShipPrps> shipPrps;
+    std::vector<uint32_t> shipFlkw;
+    std::vector<uint32_t> shipFlfm;
+    std::vector<uint8_t> shipStrd;
+    std::vector<uint8_t> shipNvnm;
+    uint32_t pkinCnam = 0;
+    bool hasPkinCnam = false;
+    std::string pkinFltr;
+    std::vector<uint32_t> pkinKwda;
 };
 
 bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::string &recordType, bool localized,
@@ -2252,6 +2270,51 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
         } else if ((recordType == "WTHS" || recordType == "IMGS" || recordType == "VOLI") &&
                    std::memcmp(type, "RFDP", 4) == 0 && size >= 4) {
             out.rfdp = LeU32(body);
+        }
+        if (recordType == "GBFM") {
+            if (std::memcmp(type, "BUO4", 4) == 0) {
+                out.shipBuo4.assign(body, body + size);
+            } else if (std::memcmp(type, "BODC", 4) == 0 && size >= 4) {
+                out.shipBodc.push_back(LeU32(body));
+            } else if (std::memcmp(type, "BODM", 4) == 0 && size >= 4) {
+                out.shipBodm = LeU32(body);
+            } else if (std::memcmp(type, "BOID", 4) == 0 && size >= 4) {
+                out.shipBoid = LeU32(body);
+            } else if (std::memcmp(type, "SHWB", 4) == 0 && size >= 12) {
+                out.shipShwb[0] = LeU32(body);
+                out.shipShwb[1] = LeU32(body + 4);
+                out.shipShwb[2] = LeU32(body + 8);
+                out.hasShipShwb = true;
+            } else if (std::memcmp(type, "HULL", 4) == 0 && size >= 4) {
+                out.shipHull = LeU32(body);
+                out.hasShipHull = true;
+            } else if (std::memcmp(type, "PRPS", 4) == 0) {
+                for (size_t p = 0; p + 12 <= size; p += 12) {
+                    EsmShipPrps e;
+                    e.avif = LeU32(body + p);
+                    std::memcpy(&e.value, body + p + 4, 4);
+                    out.shipPrps.push_back(e);
+                }
+            } else if (std::memcmp(type, "FLKW", 4) == 0 && size >= 4) {
+                out.shipFlkw.push_back(LeU32(body));
+            } else if (std::memcmp(type, "FLFM", 4) == 0 && size >= 4) {
+                out.shipFlfm.push_back(LeU32(body));
+            } else if (std::memcmp(type, "STRD", 4) == 0) {
+                out.shipStrd.assign(body, body + size);
+            } else if (std::memcmp(type, "NVNM", 4) == 0) {
+                out.shipNvnm.assign(body, body + size);
+            }
+        }
+        if (recordType == "PKIN") {
+            if (std::memcmp(type, "CNAM", 4) == 0 && size >= 4) {
+                out.pkinCnam = LeU32(body);
+                out.hasPkinCnam = true;
+            } else if (std::memcmp(type, "FLTR", 4) == 0) {
+                out.pkinFltr = ZString(body, size);
+            } else if (std::memcmp(type, "KWDA", 4) == 0) {
+                for (size_t p = 0; p + 4 <= size; p += 4)
+                    out.pkinKwda.push_back(LeU32(body + p));
+            }
         }
         if (recordType == "NPC_") {
             if (std::memcmp(type, "ACBS", 4) == 0) {
@@ -3318,6 +3381,28 @@ struct Parser {
                     }
                 }
             }
+        } else if (type == "GBFM") {
+            obj.spaceship.present = true;
+            obj.spaceship.buo4 = sub.shipBuo4;
+            obj.spaceship.bodc = sub.shipBodc;
+            obj.spaceship.bodm = sub.shipBodm;
+            obj.spaceship.boid = sub.shipBoid;
+            obj.spaceship.shwb[0] = sub.shipShwb[0];
+            obj.spaceship.shwb[1] = sub.shipShwb[1];
+            obj.spaceship.shwb[2] = sub.shipShwb[2];
+            obj.spaceship.hasShwb = sub.hasShipShwb;
+            obj.spaceship.hull = sub.shipHull;
+            obj.spaceship.hasHull = sub.hasShipHull;
+            obj.spaceship.prps = sub.shipPrps;
+            obj.spaceship.flkw = sub.shipFlkw;
+            obj.spaceship.flfm = sub.shipFlfm;
+            obj.spaceship.strd = sub.shipStrd;
+            obj.spaceship.nvnm = sub.shipNvnm;
+        } else if (type == "PKIN") {
+            obj.packIn.present = true;
+            obj.packIn.cellFormId = sub.pkinCnam;
+            obj.packIn.filter = sub.pkinFltr;
+            obj.packIn.keywords = sub.pkinKwda;
         } else if (type == "WATR") {
             obj.water.present = true;
             if (sub.anamRaw != nullptr && sub.anamRawSize >= 1)

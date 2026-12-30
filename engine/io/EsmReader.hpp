@@ -617,6 +617,35 @@ struct EsmFactionData {
     std::vector<std::string> rankNames; // RNAM
 };
 
+struct EsmShipPrps {
+    uint32_t avif = 0;
+    float value = 0.0f;
+};
+
+struct EsmSpaceshipData {
+    bool present = false;
+    std::vector<uint8_t> buo4;       // Blueprint_Component BUO4 (20 x 36B entries)
+    std::vector<uint32_t> bodc;
+    uint32_t bodm = 0;
+    uint32_t boid = 0;
+    uint32_t shwb[3] = {0, 0, 0};    // weapon group indices
+    bool hasShwb = false;
+    uint32_t hull = 0;
+    bool hasHull = false;
+    std::vector<EsmShipPrps> prps;   // BGSPropertySheet_Component
+    std::vector<uint32_t> flkw;      // form-link keywords
+    std::vector<uint32_t> flfm;      // form-link form ids (PKIN)
+    std::vector<uint8_t> strd;       // stored traversals
+    std::vector<uint8_t> nvnm;       // embedded NVNM v17 navmesh
+};
+
+struct EsmPackInData {
+    bool present = false;
+    uint32_t cellFormId = 0;         // PKIN CNAM
+    std::string filter;              // FLTR
+    std::vector<uint32_t> keywords;
+};
+
 struct EsmObject {
     uint32_t formId = 0;
     std::string type; // STAT, NPC_, DOOR, CONT, WEAP, ARMO, ALCH, AMMO, ...
@@ -692,6 +721,8 @@ struct EsmObject {
     EsmVmAd vmad;                      // TES5 VMAD scripts and fragments
     EsmWeatherSettingsData weatherSettings;       // Starfield WTHS (BETH REFL/RDIF)
     EsmVolumetricLightingData volumetricLighting; // Starfield VOLI (BETH REFL)
+    EsmSpaceshipData spaceship; // Starfield GBFM (BUO4/BODM/BLUF/SHWB/PRPS/FLKW/FLFM/STRD/NVNM)
+    EsmPackInData packIn;       // Starfield PKIN (CNAM cell, FLTR, KWDA)
 };
 
 struct EsmBodyPart {
