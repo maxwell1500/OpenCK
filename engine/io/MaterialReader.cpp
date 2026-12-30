@@ -1520,74 +1520,83 @@ bool StarfieldCdb::Resolve(const std::string &matPath, MaterialInfo &out) const
             if (!out.diffuseTexture.empty())
                 break;
         }
-    } else if (layerIds[1] != 0 && blenderIds[0] != 0) {
-        // Resolve secondary overlay layer (LayerID[1] + BlenderID[0]) for multi-layer blending.
-        uint32_t mat1 = 0, uv1 = 0;
-        int8_t l1Oct = -1;
-        walkChain(layerIds[1], [&](const OidNode &n) {
-            if (mat1 == 0 && n.materialId != 0) mat1 = n.materialId;
-            if (uv1 == 0 && n.uvStreamId != 0) uv1 = n.uvStreamId;
-            if (l1Oct < 0 && n.overrideColorType >= 0) l1Oct = n.overrideColorType;
-        });
-        if (mat1 != 0) {
-            uint32_t ts1 = 0;
-            int8_t m1Oct = -1;
-            float r1 = 1.0f, g1 = 1.0f, b1 = 1.0f, w1 = 1.0f;
-            bool hasC1 = false;
-            walkChain(mat1, [&](const OidNode &n) {
-                if (ts1 == 0 && n.textureSetId != 0) ts1 = n.textureSetId;
-                if (m1Oct < 0 && n.overrideColorType >= 0) m1Oct = n.overrideColorType;
-                if (!hasC1 && n.hasColor) {
-                    hasC1 = true;
-                    r1 = n.colorR; g1 = n.colorG; b1 = n.colorB; w1 = n.colorW;
-                }
+    } else {
+        // Resolve the first available secondary overlay layer (LayerID[1..5] + BlenderID[0..4]).
+        for (size_t li = 1; li < layerIds.size() && (li - 1) < blenderIds.size() && !out.hasLayer1; ++li) {
+            if (layerIds[li] == 0 || blenderIds[li - 1] == 0)
+                continue;
+            uint32_t mat1 = 0, uv1 = 0;
+            int8_t l1Oct = -1;
+            walkChain(layerIds[li], [&](const OidNode &n) {
+                if (mat1 == 0 && n.materialId != 0) mat1 = n.materialId;
+                if (uv1 == 0 && n.uvStreamId != 0) uv1 = n.uvStreamId;
+                if (l1Oct < 0 && n.overrideColorType >= 0) l1Oct = n.overrideColorType;
             });
-            if (ts1 != 0) {
-                walkChain(ts1, [&](const OidNode &n) {
-                    if (out.layer1Diffuse.empty() && !n.colorDds.empty()) out.layer1Diffuse = n.colorDds;
-                    if (out.layer1Normal.empty() && !n.normalDds.empty()) out.layer1Normal = n.normalDds;
-                    if (out.layer1Roughness.empty() && !n.roughDds.empty()) out.layer1Roughness = n.roughDds;
+            std::string l1Diff, l1Norm, l1Rough, l1Mask;
+            if (mat1 != 0) {
+                uint32_t ts1 = 0;
+                int8_t m1Oct = -1;
+                float r1 = 1.0f, g1 = 1.0f, b1 = 1.0f, w1 = 1.0f;
+                bool hasC1 = false;
+                walkChain(mat1, [&](const OidNode &n) {
+                    if (ts1 == 0 && n.textureSetId != 0) ts1 = n.textureSetId;
+                    if (m1Oct < 0 && n.overrideColorType >= 0) m1Oct = n.overrideColorType;
+                    if (!hasC1 && n.hasColor) {
+                        hasC1 = true;
+                        r1 = n.colorR; g1 = n.colorG; b1 = n.colorB; w1 = n.colorW;
+                    }
                 });
-            }
-            if (hasC1) {
-                const int8_t eff = (m1Oct >= 0) ? m1Oct : ((l1Oct >= 0) ? l1Oct : rootOverrideColorType);
-                auto c01 = [](float v) { return std::max(0.0f, std::min(1.0f, v)); };
-                out.layer1HasTint = true;
-                if (eff == 1) {
-                    out.layer1TintIsLerp = true;
-                    out.layer1Tint[0] = c01(r1); out.layer1Tint[1] = c01(g1); out.layer1Tint[2] = c01(b1);
-                    out.layer1TintWeight = c01(w1);
-                } else {
-                    const float s = (w1 > 0.0f && w1 <= 1.0f) ? w1 : 1.0f;
-                    out.layer1TintIsLerp = false;
-                    out.layer1Tint[0] = c01(1.0f + (r1 - 1.0f) * s);
-                    out.layer1Tint[1] = c01(1.0f + (g1 - 1.0f) * s);
-                    out.layer1Tint[2] = c01(1.0f + (b1 - 1.0f) * s);
-                    out.layer1TintWeight = 1.0f;
+                if (ts1 != 0) {
+                    walkChain(ts1, [&](const OidNode &n) {
+                        if (l1Diff.empty() && !n.colorDds.empty()) l1Diff = n.colorDds;
+                        if (l1Norm.empty() && !n.normalDds.empty()) l1Norm = n.normalDds;
+                        if (l1Rough.empty() && !n.roughDds.empty()) l1Rough = n.roughDds;
+                    });
+                }
+                if (hasC1 && !l1Diff.empty()) {
+                    const int8_t eff = (m1Oct >= 0) ? m1Oct : ((l1Oct >= 0) ? l1Oct : rootOverrideColorType);
+                    auto c01 = [](float v) { return std::max(0.0f, std::min(1.0f, v)); };
+                    out.layer1HasTint = true;
+                    if (eff == 1) {
+                        out.layer1TintIsLerp = true;
+                        out.layer1Tint[0] = c01(r1); out.layer1Tint[1] = c01(g1); out.layer1Tint[2] = c01(b1);
+                        out.layer1TintWeight = c01(w1);
+                    } else {
+                        const float s = (w1 > 0.0f && w1 <= 1.0f) ? w1 : 1.0f;
+                        out.layer1TintIsLerp = false;
+                        out.layer1Tint[0] = c01(1.0f + (r1 - 1.0f) * s);
+                        out.layer1Tint[1] = c01(1.0f + (g1 - 1.0f) * s);
+                        out.layer1Tint[2] = c01(1.0f + (b1 - 1.0f) * s);
+                        out.layer1TintWeight = 1.0f;
+                    }
                 }
             }
-        }
-        if (uv1 != 0) {
-            walkChain(uv1, [&](const OidNode &n) {
-                if (n.hasUvScale) {
-                    out.layer1UvScale[0] = n.uvScaleU;
-                    out.layer1UvScale[1] = n.uvScaleV;
-                }
-                if (n.hasUvOffset) {
-                    out.layer1UvOffset[0] = n.uvOffsetU;
-                    out.layer1UvOffset[1] = n.uvOffsetV;
-                }
+            walkChain(blenderIds[li - 1], [&](const OidNode &n) {
+                if (l1Mask.empty() && !n.colorDds.empty())
+                    l1Mask = n.colorDds;
+                if (l1Mask.empty() && !n.opacityDds.empty())
+                    l1Mask = n.opacityDds;
             });
-        }
-        walkChain(blenderIds[0], [&](const OidNode &n) {
-            if (out.blendMaskTexture.empty() && !n.colorDds.empty())
-                out.blendMaskTexture = n.colorDds;
-            if (out.blendMaskTexture.empty() && !n.opacityDds.empty())
-                out.blendMaskTexture = n.opacityDds;
-        });
-        if (!out.layer1Diffuse.empty() && !out.blendMaskTexture.empty()) {
-            out.hasLayer1 = true;
-            out.layer1BlendMode = 5u; // mask-driven blend only; never stomp Layer0 with default vColor.a=1.0
+            if (!l1Diff.empty() && !l1Mask.empty()) {
+                out.layer1Diffuse = std::move(l1Diff);
+                out.layer1Normal = std::move(l1Norm);
+                out.layer1Roughness = std::move(l1Rough);
+                out.blendMaskTexture = std::move(l1Mask);
+                if (uv1 != 0) {
+                    walkChain(uv1, [&](const OidNode &n) {
+                        if (n.hasUvScale) {
+                            out.layer1UvScale[0] = n.uvScaleU;
+                            out.layer1UvScale[1] = n.uvScaleV;
+                        }
+                        if (n.hasUvOffset) {
+                            out.layer1UvOffset[0] = n.uvOffsetU;
+                            out.layer1UvOffset[1] = n.uvOffsetV;
+                        }
+                    });
+                }
+                out.hasLayer1 = true;
+                out.layer1BlendMode = 5u; // mask-driven blend only; never stomp Layer0 with default vColor.a=1.0
+            }
         }
     }
 

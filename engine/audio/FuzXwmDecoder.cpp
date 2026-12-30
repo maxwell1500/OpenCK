@@ -108,7 +108,7 @@ bool ParseXwmaContainer(const uint8_t *data, size_t size, XwmaInfo &info, std::s
     if (info.formatTag != 0x0161u && info.formatTag != 0x0162u)
         return SetError(&error, "unsupported XWMA format tag " + std::to_string(info.formatTag) +
                                     " (expected 0x0161 WMAv2 or 0x0162 WMA Pro)");
-    if (info.channels < 1 || info.channels > 2)
+    if (info.channels < 1 || info.channels > 8)
         return SetError(&error, "unsupported XWMA channel count " + std::to_string(info.channels));
     if (info.sampleRate < 8000 || info.sampleRate > 192000)
         return SetError(&error, "XWMA sample rate out of range: " + std::to_string(info.sampleRate));

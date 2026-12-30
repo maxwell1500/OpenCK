@@ -2747,6 +2747,52 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
             return Fail(error, "truncated NiFloatInterpolator");
         return true;
     }
+    if (type == "NiGeomMorpherController") {
+        // NiTimeController(26) + extraFlags(2) + dataRef(4) + alwaysUpdate(1) + numInterpolators(4) + refs[]
+        if (!c.Skip(33u))
+            return Fail(error, "truncated NiGeomMorpherController header");
+        const uint32_t numInterp = c.U32();
+        if (!c.ok || numInterp > 4096u || !c.Skip(size_t(numInterp) * 4u))
+            return Fail(error, "truncated NiGeomMorpherController interpolators");
+        // Gamebryo 20.0.0.4+: trailing numUnknownInts(4) + unknownInts[numUnknownInts * 4]
+        if (h.version >= 0x14000004u) {
+            const uint32_t numUnk = c.U32();
+            if (!c.ok || numUnk > 4096u || !c.Skip(size_t(numUnk) * 4u))
+                return Fail(error, "truncated NiGeomMorpherController trailing array");
+        }
+        return true;
+    }
+    if (type == "NiMorphData") {
+        const uint32_t numMorphs = c.U32();
+        const uint32_t numVerts = c.U32();
+        (void)c.U8(); // relativeTargets
+        if (!c.ok || numMorphs > 1024u || numVerts > kMaxVertices)
+            return Fail(error, "invalid NiMorphData header");
+        for (uint32_t mi = 0; mi < numMorphs; ++mi) {
+            if (h.version >= 0x0A01006Au) {
+                std::string frameName;
+                if (!ReadNifString(c, h, frameName, error))
+                    return Fail(error, "truncated NiMorphData frameName");
+            }
+            // In Gamebryo 20.0.0.4+, morph keys live in NiGeomMorpherController::interpolators[].
+            if (h.version < 0x14000004u) {
+                const uint32_t nk = c.U32();
+                if (!c.ok || nk > 100000u)
+                    return Fail(error, "invalid NiMorphData key count");
+                if (nk > 0u) {
+                    const uint32_t interp = c.U32();
+                    if (!c.ok || interp < 1u || interp > 5u)
+                        return Fail(error, "unsupported NiMorphData interpolation " + std::to_string(interp));
+                    const size_t keySize = (interp == 2u) ? 16u : (interp == 3u) ? 20u : 8u;
+                    if (!c.Skip(size_t(nk) * keySize))
+                        return Fail(error, "truncated NiMorphData keys");
+                }
+            }
+            if (!c.Skip(size_t(numVerts) * 12u))
+                return Fail(error, "truncated NiMorphData vertices");
+        }
+        return true;
+    }
     if (type == "NiCamera") {
         // NiAVObject base + unknownShort(2) + frustum(24) + useOrtho(1) + viewport(16) + lodAdjust(4) + scene(4) + numScreenPolygons(4) + numScreenTextures(4) = 59B
         NodeHeader node;
