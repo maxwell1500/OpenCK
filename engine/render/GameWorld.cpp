@@ -2062,8 +2062,27 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                 characterModelIndex = static_cast<size_t>(characterModel);
                 ++info.assembledNpcs;
             } else if (!base->modelPath.empty()) {
+                std::string resolvedCreaModel = base->modelPath;
+                const std::string lowerCrea = LowerAscii(resolvedCreaModel);
+                if (lowerCrea.size() > 13u &&
+                    (lowerCrea.compare(lowerCrea.size() - 13u, 13u, "\\skeleton.nif") == 0 ||
+                     lowerCrea.compare(lowerCrea.size() - 13u, 13u, "/skeleton.nif") == 0)) {
+                    // Oblivion/FO3 CREA MODL points at Skeleton.NIF; probe sibling <dir><creature>.nif.
+                    const std::string dir = resolvedCreaModel.substr(0, resolvedCreaModel.size() - 12u);
+                    std::string trimmedDir = dir;
+                    while (!trimmedDir.empty() && (trimmedDir.back() == '\\' || trimmedDir.back() == '/'))
+                        trimmedDir.pop_back();
+                    const size_t sep = trimmedDir.find_last_of("\\/");
+                    const std::string folderName =
+                        (sep == std::string::npos) ? trimmedDir : trimmedDir.substr(sep + 1u);
+                    if (!folderName.empty()) {
+                        const std::string sibling = dir + folderName + ".nif";
+                        if (AssetExistsInWorld(sibling, "meshes", world.manifest.dataDirPath, world))
+                            resolvedCreaModel = sibling;
+                    }
+                }
                 std::string modelError;
-                if (!LoadCachedModel(base->modelPath, world.manifest.dataDirPath, world, modelCache, modelIndex,
+                if (!LoadCachedModel(resolvedCreaModel, world.manifest.dataDirPath, world, modelCache, modelIndex,
                                      modelError)) {
                     RecordModelError(world, modelError);
                     if (world.directPlugin) {
@@ -2072,7 +2091,7 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                     }
                     return Fail(error, "REFR '" + ref.editorId + "': " + modelError);
                 }
-                modelCache[LowerAscii(base->modelPath)] = modelIndex;
+                modelCache[LowerAscii(resolvedCreaModel)] = modelIndex;
             } else {
                 ++info.skippedRefCount;
                 ++info.skippedNoModelRefs;
@@ -2102,10 +2121,30 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
             ++info.skippedNoModelRefs;
             continue;
         } else {
+            std::string resolvedModelPath = base->modelPath;
+            if (base->type == "CREA") {
+                const std::string lowerCrea = LowerAscii(resolvedModelPath);
+                if (lowerCrea.size() > 13u &&
+                    (lowerCrea.compare(lowerCrea.size() - 13u, 13u, "\\skeleton.nif") == 0 ||
+                     lowerCrea.compare(lowerCrea.size() - 13u, 13u, "/skeleton.nif") == 0)) {
+                    const std::string dir = resolvedModelPath.substr(0, resolvedModelPath.size() - 12u);
+                    std::string trimmedDir = dir;
+                    while (!trimmedDir.empty() && (trimmedDir.back() == '\\' || trimmedDir.back() == '/'))
+                        trimmedDir.pop_back();
+                    const size_t sep = trimmedDir.find_last_of("\\/");
+                    const std::string folderName =
+                        (sep == std::string::npos) ? trimmedDir : trimmedDir.substr(sep + 1u);
+                    if (!folderName.empty()) {
+                        const std::string sibling = dir + folderName + ".nif";
+                        if (AssetExistsInWorld(sibling, "meshes", world.manifest.dataDirPath, world))
+                            resolvedModelPath = sibling;
+                    }
+                }
+            }
             std::string modelError;
-            if (!LoadCachedModel(base->modelPath, world.manifest.dataDirPath, world, modelCache, modelIndex,
+            if (!LoadCachedModel(resolvedModelPath, world.manifest.dataDirPath, world, modelCache, modelIndex,
                                  modelError)) {
-                modelCache[LowerAscii(base->modelPath)] = std::numeric_limits<size_t>::max();
+                modelCache[LowerAscii(resolvedModelPath)] = std::numeric_limits<size_t>::max();
                 RecordModelError(world, modelError);
                 if (world.directPlugin) {
                     ++info.skippedRefCount;
@@ -2113,7 +2152,7 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
                 }
                 return Fail(error, "REFR '" + ref.editorId + "': " + modelError);
             }
-            modelCache[LowerAscii(base->modelPath)] = modelIndex;
+            modelCache[LowerAscii(resolvedModelPath)] = modelIndex;
         }
         (void)usePlaceholder;
 
