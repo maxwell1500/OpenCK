@@ -435,11 +435,29 @@ namespace {
         }
     }
 
+    void AppendParticleRuntimeVfx(const openck::ParticleRuntime &runtime,
+                                  std::vector<openck::RenderVfxParticle> &out) {
+        for (const openck::RuntimeParticle &p : runtime.Particles()) {
+            if (p.a <= 0.002f || p.size <= 0.0f)
+                continue;
+            openck::RenderVfxParticle v;
+            v.position = p.position;
+            v.r = p.r;
+            v.g = p.g;
+            v.b = p.b;
+            v.a = std::clamp(p.a, 0.0f, 1.0f);
+            v.size = std::max(0.05f, p.size * 1.6f);
+            out.push_back(v);
+        }
+    }
+
     void ConfigureShipEnvironment(openck::RenderEnvironment &env, bool interiorView) {
         env.spaceMode = true;
         env.sunDirection = {-0.55f, 0.12f, -0.82f};
-        env.planetDir = {0.62f, 0.32f, -0.72f};
-        env.planetRadius = 0.085f;
+        // Framed inside the exterior chase-camera view (up-right of the ship) for a clear
+        // planet disc against the dark space/stars gradient.
+        env.planetDir = {-0.30f, -0.08f, -0.95f};
+        env.planetRadius = 0.11f;
         env.fogStart = 5000.0f;
         env.fogEnd = 20000.0f;
         if (interiorView) {
@@ -1255,7 +1273,7 @@ namespace {
         std::printf("audio: backend=%s music=%s\n", audio.BackendName().c_str(), audio.MusicStatus().c_str());
         std::unordered_map<std::string, openck::AudioEngine::SoundHandle> musicHandles;
         int musicGroup = -1;
-        openck::AudioEngine::VoiceHandle musicVoice = 0;
+        openck::AudioEngine::StreamHandle musicVoice = 0;
         std::string currentMusicPath;
         float musicFade = 1.0f;
         const float musicVolume = 0.42f;
@@ -1265,9 +1283,9 @@ namespace {
             const float step = static_cast<float>(std::max(0.0, std::min(deltaSeconds, 0.1))) * 1.6f;
             if (musicVoice != 0 && musicGroup != desired) {
                 musicFade = std::max(0.0f, musicFade - step);
-                audio.SetVoiceVolume(musicVoice, musicVolume * musicFade);
+                audio.SetStreamVolume(musicVoice, musicVolume * musicFade);
                 if (musicFade <= 0.0f) {
-                    audio.Stop(musicVoice);
+                    audio.StopStreaming(musicVoice);
                     musicVoice = 0;
                     currentMusicPath.clear();
                 }
@@ -1299,18 +1317,18 @@ namespace {
                 if (handle != 0) {
                     currentMusicPath = path;
                     musicFade = 0.02f;
-                    musicVoice = audio.Play(handle, {}, musicVolume * musicFade, true, true);
+                    musicVoice = audio.PlayStreaming(handle, musicVolume * musicFade, true, true);
                 }
                 return;
             }
             if (musicFade < 1.0f) {
                 musicFade = std::min(1.0f, musicFade + step);
-                audio.SetVoiceVolume(musicVoice, musicVolume * musicFade);
+                audio.SetStreamVolume(musicVoice, musicVolume * musicFade);
             }
         };
         tickMusic(0, 0.0);
         std::unordered_map<std::string, openck::AudioEngine::SoundHandle> ambientHandles;
-        openck::AudioEngine::VoiceHandle ambientVoice = 0;
+        openck::AudioEngine::StreamHandle ambientVoice = 0;
         std::string ambientPath;
         auto updateAmbient = [&](const openck::RenderEnvironment &env, const openck::CharacterState &st,
                                  bool interior) {
@@ -1343,7 +1361,7 @@ namespace {
             if (desired == ambientPath)
                 return;
             if (ambientVoice != 0) {
-                audio.Stop(ambientVoice);
+                audio.StopStreaming(ambientVoice);
                 ambientVoice = 0;
             }
             ambientPath = desired;
@@ -1358,7 +1376,7 @@ namespace {
                     ambientHandles[desired] = handle;
             }
             if (handle != 0)
-                ambientVoice = audio.Play(handle, {}, interior ? 0.30f : 0.26f, true, true);
+                ambientVoice = audio.PlayStreaming(handle, interior ? 0.30f : 0.26f, true, true);
         };
         auto triggerNpcVoice = [&](const openck::NpcSnapshot &npc, const std::string &prefix, float volume) {
             if (!audioInitialized)
@@ -1818,6 +1836,12 @@ namespace {
                 std::vector<openck::RenderVfxParticle> shipVfx;
                 if (world.spaceshipActive && cli.shipFire)
                     CollectShipVfxParticles(world.shipRuntime, shipVfx);
+                if (world.particles.EmitterCount() > 0) {
+                    // Pre-warm authored emitters so the still frame shows steady-state particles.
+                    for (int warm = 0; warm < 90; ++warm)
+                        world.particles.Step(1.0f / 60.0f, {0.0f, world.gravity, 0.0f});
+                    AppendParticleRuntimeVfx(world.particles, shipVfx);
+                }
                 renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &screenshotEnvironment, 0.0f,
                                      shipVfx);
                 glFinish();
@@ -2726,6 +2750,27 @@ namespace {
                 }
                 tickMusic(session.InCombat() ? 1 : 0, dt);
                 updateAmbient(environment, st, !session.World().cell.exterior);
+                if (audioInitialized && audio.HasDevice()) {
+                    const bool interiorCell = !session.World().cell.exterior;
+                    openck::AudioZone zone = openck::AudioZone::Exterior;
+                    if (world.spaceshipActive && world.shipRuntime.interiorView) {
+                        zone = openck::AudioZone::ShipCabin;
+                    } else if (interiorCell) {
+                        std::string cellName = session.World().cell.editorId;
+                        for (char &ch : cellName)
+                            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        const bool large = cellName.find("hall") != std::string::npos ||
+                                           cellName.find("palace") != std::string::npos ||
+                                           cellName.find("keep") != std::string::npos ||
+                                           cellName.find("temple") != std::string::npos;
+                        zone = large ? openck::AudioZone::InteriorHall : openck::AudioZone::InteriorStone;
+                    }
+                    audio.SetAcousticZone(zone);
+                    const bool underwaterNow = world.hasWater && !interiorCell &&
+                                               camera.eye.y < world.waterLevel - 0.15f;
+                    audio.SetUnderwater(underwaterNow);
+                    audio.UpdateStreams();
+                }
                 std::vector<openck::RenderVfxParticle> vfxParticles;
                 for (const ActiveVfx &av : activeVfx) {
                     const double life = av.event.kind == openck::VfxEvent::Kind::SpellBurst ? 0.55
@@ -2780,6 +2825,8 @@ namespace {
                 }
                 if (world.spaceshipActive)
                     CollectShipVfxParticles(world.shipRuntime, vfxParticles);
+                world.particles.Step(float(dt), {0.0f, world.gravity, 0.0f});
+                AppendParticleRuntimeVfx(world.particles, vfxParticles);
                 renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &environment, float(elapsedTime),
                                      vfxParticles);
 

@@ -436,6 +436,32 @@ constexpr ALenum AL_BUFFER = 0x1009;
 constexpr ALenum AL_GAIN = 0x100A;
 constexpr ALenum AL_ORIENTATION = 0x100F;
 constexpr ALenum AL_SOURCE_RELATIVE = 0x0202;
+// OpenAL EFX constants (efx.h) used for cell reverb and direct low-pass filtering.
+constexpr ALenum AL_DIRECT_FILTER = 0x20005;
+constexpr ALenum AL_AUXILIARY_SEND_FILTER = 0x20006;
+constexpr ALenum AL_EFFECT_TYPE = 0x8001;
+constexpr ALenum AL_EFFECT_REVERB = 0x0001;
+constexpr ALenum AL_REVERB_DENSITY = 0x0001;
+constexpr ALenum AL_REVERB_DIFFUSION = 0x0002;
+constexpr ALenum AL_REVERB_GAIN = 0x0003;
+constexpr ALenum AL_REVERB_GAINHF = 0x0004;
+constexpr ALenum AL_REVERB_DECAY_TIME = 0x0005;
+constexpr ALenum AL_REVERB_DECAY_HFRATIO = 0x0006;
+constexpr ALenum AL_REVERB_REFLECTIONS_GAIN = 0x0007;
+constexpr ALenum AL_REVERB_REFLECTIONS_DELAY = 0x0008;
+constexpr ALenum AL_REVERB_LATE_REVERB_GAIN = 0x0009;
+constexpr ALenum AL_REVERB_LATE_REVERB_DELAY = 0x000A;
+constexpr ALenum AL_REVERB_AIR_ABSORPTION_GAINHF = 0x000B;
+constexpr ALenum AL_REVERB_ROOM_ROLLOFF_FACTOR = 0x000C;
+constexpr ALenum AL_EFFECTSLOT_EFFECT = 0x0001;
+constexpr ALenum AL_FILTER_TYPE = 0x8001;
+constexpr ALenum AL_FILTER_NULL = 0x0000;
+constexpr ALenum AL_FILTER_LOWPASS = 0x0001;
+constexpr ALenum AL_LOWPASS_GAIN = 0x0001;
+constexpr ALenum AL_LOWPASS_GAINHF = 0x0002;
+constexpr ALenum AL_BUFFERS_PROCESSED = 0x1016;
+constexpr ALenum AL_SOURCE_STATE = 0x1010;
+constexpr ALenum AL_PLAYING = 0x1012;
 
 #if defined(_WIN32)
 #define OAL_APIENTRY __cdecl
@@ -469,6 +495,27 @@ struct OpenALApi {
     void (OAL_APIENTRY *alBufferData)(ALuint, ALenum, const void *, ALsizei, ALint) = nullptr;
     void (OAL_APIENTRY *alListener3f)(ALenum, ALfloat, ALfloat, ALfloat) = nullptr;
     void (OAL_APIENTRY *alListenerfv)(ALenum, const ALfloat *) = nullptr;
+    // Extension lookup entry points (EFX functions are resolved through alGetProcAddress on
+    // OpenAL32.dll builds that do not export them directly).
+    void *(OAL_APIENTRY *alGetProcAddress)(const ALchar *) = nullptr;
+    ALCboolean (OAL_APIENTRY *alcIsExtensionPresent)(ALCdevice *, const ALCchar *) = nullptr;
+    // Optional EFX / streaming queue entry points (may be null on a bare OpenAL build).
+    void (OAL_APIENTRY *alGenFilters)(ALsizei, ALuint *) = nullptr;
+    void (OAL_APIENTRY *alDeleteFilters)(ALsizei, const ALuint *) = nullptr;
+    void (OAL_APIENTRY *alFilteri)(ALuint, ALenum, ALint) = nullptr;
+    void (OAL_APIENTRY *alFilterf)(ALuint, ALenum, ALfloat) = nullptr;
+    void (OAL_APIENTRY *alSource3i)(ALuint, ALenum, ALint, ALint, ALint) = nullptr;
+    void (OAL_APIENTRY *alGenEffects)(ALsizei, ALuint *) = nullptr;
+    void (OAL_APIENTRY *alDeleteEffects)(ALsizei, const ALuint *) = nullptr;
+    void (OAL_APIENTRY *alEffecti)(ALuint, ALenum, ALint) = nullptr;
+    void (OAL_APIENTRY *alEffectf)(ALuint, ALenum, ALfloat) = nullptr;
+    void (OAL_APIENTRY *alGenAuxiliaryEffectSlots)(ALsizei, ALuint *) = nullptr;
+    void (OAL_APIENTRY *alDeleteAuxiliaryEffectSlots)(ALsizei, const ALuint *) = nullptr;
+    void (OAL_APIENTRY *alAuxiliaryEffectSloti)(ALuint, ALenum, ALint) = nullptr;
+    void (OAL_APIENTRY *alSourceQueueBuffers)(ALuint, ALsizei, const ALuint *) = nullptr;
+    void (OAL_APIENTRY *alSourceUnqueueBuffers)(ALuint, ALsizei, ALuint *) = nullptr;
+    void (OAL_APIENTRY *alGetSourcei)(ALuint, ALenum, ALint *) = nullptr;
+    bool efxSupported = false;
 
     bool Load(std::string &error)
     {
@@ -535,8 +582,67 @@ struct OpenALApi {
         OAL_LOAD_WIN(alBufferData)
         OAL_LOAD_WIN(alListener3f)
         OAL_LOAD_WIN(alListenerfv)
+        OAL_LOAD_WIN(alGetProcAddress)
+        OAL_LOAD_WIN(alcIsExtensionPresent)
 #undef OAL_LOAD_WIN
+        // Optional EFX + queued-buffer entry points: missing symbols degrade gracefully.
+#if defined(_WIN32)
+#define OAL_LOAD_OPT(fn) fn = reinterpret_cast<decltype(fn)>(GetProcAddress(module, #fn))
+#else
+#define OAL_LOAD_OPT(fn) fn = reinterpret_cast<decltype(fn)>(dlsym(module, #fn))
+#endif
+        OAL_LOAD_OPT(alGenFilters);
+        OAL_LOAD_OPT(alDeleteFilters);
+        OAL_LOAD_OPT(alFilteri);
+        OAL_LOAD_OPT(alFilterf);
+        OAL_LOAD_OPT(alSource3i);
+        OAL_LOAD_OPT(alGenEffects);
+        OAL_LOAD_OPT(alDeleteEffects);
+        OAL_LOAD_OPT(alEffecti);
+        OAL_LOAD_OPT(alEffectf);
+        OAL_LOAD_OPT(alGenAuxiliaryEffectSlots);
+        OAL_LOAD_OPT(alDeleteAuxiliaryEffectSlots);
+        OAL_LOAD_OPT(alAuxiliaryEffectSloti);
+        OAL_LOAD_OPT(alSourceQueueBuffers);
+        OAL_LOAD_OPT(alSourceUnqueueBuffers);
+        OAL_LOAD_OPT(alGetSourcei);
+#undef OAL_LOAD_OPT
+        efxSupported = alGenFilters != nullptr && alDeleteFilters != nullptr && alFilteri != nullptr &&
+                       alFilterf != nullptr && alSource3i != nullptr && alGenEffects != nullptr &&
+                       alDeleteEffects != nullptr && alEffecti != nullptr && alEffectf != nullptr &&
+                       alGenAuxiliaryEffectSlots != nullptr && alDeleteAuxiliaryEffectSlots != nullptr &&
+                       alAuxiliaryEffectSloti != nullptr;
         return true;
+    }
+
+    void ResolveEfx(ALCdevice *device)
+    {
+        if (efxSupported || alGetProcAddress == nullptr)
+            return;
+        if (device != nullptr && alcIsExtensionPresent != nullptr &&
+            alcIsExtensionPresent(device, "ALC_EXT_EFX") == 0)
+            return;
+#define OAL_RESOLVE_EFX(fn)                                                                                            \
+    if (fn == nullptr)                                                                                                 \
+        fn = reinterpret_cast<decltype(fn)>(alGetProcAddress(#fn));
+        OAL_RESOLVE_EFX(alGenFilters)
+        OAL_RESOLVE_EFX(alDeleteFilters)
+        OAL_RESOLVE_EFX(alFilteri)
+        OAL_RESOLVE_EFX(alFilterf)
+        OAL_RESOLVE_EFX(alSource3i)
+        OAL_RESOLVE_EFX(alGenEffects)
+        OAL_RESOLVE_EFX(alDeleteEffects)
+        OAL_RESOLVE_EFX(alEffecti)
+        OAL_RESOLVE_EFX(alEffectf)
+        OAL_RESOLVE_EFX(alGenAuxiliaryEffectSlots)
+        OAL_RESOLVE_EFX(alDeleteAuxiliaryEffectSlots)
+        OAL_RESOLVE_EFX(alAuxiliaryEffectSloti)
+#undef OAL_RESOLVE_EFX
+        efxSupported = alGenFilters != nullptr && alDeleteFilters != nullptr && alFilteri != nullptr &&
+                       alFilterf != nullptr && alSource3i != nullptr && alGenEffects != nullptr &&
+                       alDeleteEffects != nullptr && alEffecti != nullptr && alEffectf != nullptr &&
+                       alGenAuxiliaryEffectSlots != nullptr && alDeleteAuxiliaryEffectSlots != nullptr &&
+                       alAuxiliaryEffectSloti != nullptr;
     }
 
     void Unload()
@@ -570,6 +676,24 @@ struct OpenALApi {
         alBufferData = nullptr;
         alListener3f = nullptr;
         alListenerfv = nullptr;
+        alGetProcAddress = nullptr;
+        alcIsExtensionPresent = nullptr;
+        alGenFilters = nullptr;
+        alDeleteFilters = nullptr;
+        alFilteri = nullptr;
+        alFilterf = nullptr;
+        alSource3i = nullptr;
+        alGenEffects = nullptr;
+        alDeleteEffects = nullptr;
+        alEffecti = nullptr;
+        alEffectf = nullptr;
+        alGenAuxiliaryEffectSlots = nullptr;
+        alDeleteAuxiliaryEffectSlots = nullptr;
+        alAuxiliaryEffectSloti = nullptr;
+        alSourceQueueBuffers = nullptr;
+        alSourceUnqueueBuffers = nullptr;
+        alGetSourcei = nullptr;
+        efxSupported = false;
         loadedName.clear();
     }
 };
@@ -2027,9 +2151,23 @@ struct AudioEngine::Impl {
         bool active = false;
         bool loop = false;
         bool speech = false;
+        bool occluded = false;
         float volume = 1.0f;
         SoundHandle sound = 0;
+        ALuint filter = 0;
         std::chrono::steady_clock::time_point startTime{};
+    };
+    struct StreamVoice {
+        ALuint source = 0;
+        SoundHandle sound = 0;
+        float volume = 1.0f;
+        bool loop = false;
+        bool active = false;
+        bool eosQueued = false;
+        size_t queued = 0;
+        size_t chunkFrames = 0;
+        StreamRingCursor cursor;
+        std::vector<ALuint> buffers;
     };
 
     ALCdevice *device = nullptr;
@@ -2044,6 +2182,11 @@ struct AudioEngine::Impl {
     Vec3 listenerUp{0.0f, 1.0f, 0.0f};
     std::vector<Sound> sounds;
     std::vector<Voice> voices;
+    std::vector<StreamVoice> streams;
+    AudioZone zone = AudioZone::Exterior;
+    bool underwater = false;
+    ALuint reverbEffect = 0;
+    ALuint reverbSlot = 0;
     MusicLibrary music;
     std::string musicStatus = "not scanned";
     std::unordered_map<std::string, SoundHandle> sfxCache;
@@ -2066,6 +2209,78 @@ struct AudioEngine::Impl {
         if (!hasDevice || !voice.active || voice.source == 0)
             return;
         al.alSourcef(voice.source, AL_GAIN, voice.volume * masterVolume);
+    }
+
+    void ApplyEfxReverbPreset()
+    {
+        if (!hasDevice || !al.efxSupported || reverbEffect == 0 || reverbSlot == 0)
+            return;
+        al.alGetError();
+        const EfxReverbPreset p = EfxReverbPresetForZone(zone);
+        al.alEffecti(reverbEffect, AL_EFFECT_TYPE, AL_EFFECT_REVERB);
+        al.alEffectf(reverbEffect, AL_REVERB_DENSITY, p.density);
+        al.alEffectf(reverbEffect, AL_REVERB_DIFFUSION, p.diffusion);
+        al.alEffectf(reverbEffect, AL_REVERB_GAIN, p.gain);
+        al.alEffectf(reverbEffect, AL_REVERB_GAINHF, p.gainHF);
+        al.alEffectf(reverbEffect, AL_REVERB_DECAY_TIME, p.decayTime);
+        al.alEffectf(reverbEffect, AL_REVERB_DECAY_HFRATIO, p.decayHFRatio);
+        al.alEffectf(reverbEffect, AL_REVERB_REFLECTIONS_GAIN, p.reflectionsGain);
+        al.alEffectf(reverbEffect, AL_REVERB_REFLECTIONS_DELAY, p.reflectionsDelay);
+        al.alEffectf(reverbEffect, AL_REVERB_LATE_REVERB_GAIN, p.lateReverbGain);
+        al.alEffectf(reverbEffect, AL_REVERB_LATE_REVERB_DELAY, p.lateReverbDelay);
+        al.alEffectf(reverbEffect, AL_REVERB_AIR_ABSORPTION_GAINHF, p.airAbsorptionGainHF);
+        al.alEffectf(reverbEffect, AL_REVERB_ROOM_ROLLOFF_FACTOR, p.roomRolloffFactor);
+        if (reverbSlot != 0)
+            al.alAuxiliaryEffectSloti(reverbSlot, AL_EFFECTSLOT_EFFECT, static_cast<ALint>(reverbEffect));
+        (void)al.alGetError();
+    }
+
+    void ApplyVoiceLowPass(Voice &voice)
+    {
+        if (!hasDevice || !al.efxSupported || !voice.active || voice.source == 0)
+            return;
+        const float gainHF = LowPassGainHF(underwater, voice.occluded);
+        if (gainHF >= 0.999f) {
+            if (voice.filter != 0) {
+                al.alSourcei(voice.source, AL_DIRECT_FILTER, 0);
+                al.alDeleteFilters(1, &voice.filter);
+                voice.filter = 0;
+            }
+            return;
+        }
+        if (voice.filter == 0) {
+            al.alGenFilters(1, &voice.filter);
+            if (voice.filter == 0)
+                return;
+            al.alFilteri(voice.filter, AL_FILTER_TYPE, AL_FILTER_LOWPASS);
+            al.alFilterf(voice.filter, AL_LOWPASS_GAIN, 1.0f);
+        }
+        al.alFilterf(voice.filter, AL_LOWPASS_GAINHF, gainHF);
+        al.alSourcei(voice.source, AL_DIRECT_FILTER, static_cast<ALint>(voice.filter));
+    }
+
+    void ApplySourceEfx(ALuint source)
+    {
+        if (!hasDevice || !al.efxSupported || source == 0 || reverbSlot == 0)
+            return;
+        al.alGetError();
+        // EFX: alSource3i(AL_AUXILIARY_SEND_FILTER, sendIndex, slot, filter). Some Creative
+        // OpenAL32 builds validate the legacy reversed order, so fall back to it.
+        al.alSource3i(source, AL_AUXILIARY_SEND_FILTER, 0, static_cast<ALint>(reverbSlot), AL_FILTER_NULL);
+        if (al.alGetError() != AL_NO_ERROR) {
+            al.alSource3i(source, AL_AUXILIARY_SEND_FILTER, static_cast<ALint>(reverbSlot), 0, AL_FILTER_NULL);
+            (void)al.alGetError();
+        }
+    }
+
+    void DestroyVoiceFilter(Voice &voice)
+    {
+        if (voice.filter != 0 && hasDevice && al.efxSupported) {
+            if (voice.source != 0)
+                al.alSourcei(voice.source, AL_DIRECT_FILTER, 0);
+            al.alDeleteFilters(1, &voice.filter);
+        }
+        voice.filter = 0;
     }
 
     SoundHandle RegisterClip(PcmClip clip, std::string *error)
@@ -2136,7 +2351,9 @@ bool AudioEngine::Initialize(std::string *statusOut)
             *statusOut = mImpl->lastError;
         return true;
     }
-    ALCcontext *context = mImpl->al.alcCreateContext(device, nullptr);
+    // Request EFX auxiliary sends up front (ALC_MAX_AUXILIARY_SENDS); ignored by non-EFX drivers.
+    const ALCint contextAttrs[] = {0x20003, 2, 0};
+    ALCcontext *context = mImpl->al.alcCreateContext(device, contextAttrs);
     if (context == nullptr || !mImpl->al.alcMakeContextCurrent(context)) {
         if (context != nullptr)
             mImpl->al.alcDestroyContext(context);
@@ -2155,6 +2372,25 @@ bool AudioEngine::Initialize(std::string *statusOut)
     mImpl->lastError.clear();
     mImpl->al.alGetError();
     mImpl->ApplyListener();
+    mImpl->al.ResolveEfx(device);
+    if (mImpl->al.efxSupported) {
+        mImpl->al.alGenEffects(1, &mImpl->reverbEffect);
+        mImpl->al.alGenAuxiliaryEffectSlots(1, &mImpl->reverbSlot);
+        if (mImpl->reverbEffect != 0 && mImpl->reverbSlot != 0) {
+            mImpl->al.alGetError();
+            mImpl->al.alEffecti(mImpl->reverbEffect, AL_EFFECT_TYPE, AL_EFFECT_REVERB);
+            mImpl->al.alAuxiliaryEffectSloti(mImpl->reverbSlot, AL_EFFECTSLOT_EFFECT,
+                                             static_cast<ALint>(mImpl->reverbEffect));
+            mImpl->al.alGetError();
+            mImpl->ApplyEfxReverbPreset();
+        } else {
+            if (mImpl->reverbEffect != 0) mImpl->al.alDeleteEffects(1, &mImpl->reverbEffect);
+            if (mImpl->reverbSlot != 0) mImpl->al.alDeleteAuxiliaryEffectSlots(1, &mImpl->reverbSlot);
+            mImpl->reverbEffect = 0;
+            mImpl->reverbSlot = 0;
+        }
+    }
+    mImpl->backendName += mImpl->reverbEffect != 0 ? " +EFX" : " (no EFX)";
     if (statusOut != nullptr)
         *statusOut = mImpl->backendName;
     return true;
@@ -2167,10 +2403,24 @@ void AudioEngine::Shutdown()
     if (!mImpl->initialized && !mImpl->hasDevice && mImpl->al.module == nullptr)
         return;
     if (mImpl->hasDevice) {
+        for (Impl::StreamVoice &stream : mImpl->streams) {
+            if (stream.source != 0) {
+                mImpl->al.alSourceStop(stream.source);
+                if (mImpl->al.alSourceQueueBuffers != nullptr)
+                    mImpl->al.alSourceQueueBuffers(stream.source, 0, nullptr);
+                mImpl->al.alDeleteSources(1, &stream.source);
+            }
+            for (ALuint b : stream.buffers) {
+                if (b != 0)
+                    mImpl->al.alDeleteBuffers(1, &b);
+            }
+        }
+        mImpl->streams.clear();
         for (Impl::Voice &voice : mImpl->voices) {
             if (voice.active && voice.source != 0) {
                 mImpl->al.alSourceStop(voice.source);
                 mImpl->al.alSourcei(voice.source, AL_BUFFER, 0);
+                mImpl->DestroyVoiceFilter(voice);
                 mImpl->al.alDeleteSources(1, &voice.source);
             }
             voice.active = false;
@@ -2181,6 +2431,15 @@ void AudioEngine::Shutdown()
                 mImpl->al.alDeleteBuffers(1, &sound.buffer);
                 sound.buffer = 0;
             }
+        }
+        if (mImpl->reverbSlot != 0) {
+            mImpl->al.alAuxiliaryEffectSloti(mImpl->reverbSlot, AL_EFFECTSLOT_EFFECT, 0);
+            mImpl->al.alDeleteAuxiliaryEffectSlots(1, &mImpl->reverbSlot);
+            mImpl->reverbSlot = 0;
+        }
+        if (mImpl->reverbEffect != 0) {
+            mImpl->al.alDeleteEffects(1, &mImpl->reverbEffect);
+            mImpl->reverbEffect = 0;
         }
         if (mImpl->context != nullptr) {
             mImpl->al.alcMakeContextCurrent(nullptr);
@@ -2193,7 +2452,12 @@ void AudioEngine::Shutdown()
         }
     }
     mImpl->voices.clear();
+    mImpl->streams.clear();
     mImpl->sounds.clear();
+    mImpl->reverbEffect = 0;
+    mImpl->reverbSlot = 0;
+    mImpl->underwater = false;
+    mImpl->zone = AudioZone::Exterior;
     mImpl->al.Unload();
     mImpl->hasDevice = false;
     mImpl->initialized = false;
@@ -2325,6 +2589,9 @@ AudioEngine::VoiceHandle AudioEngine::Play(SoundHandle sound, Vec3 position, flo
     }
     mImpl->al.alSourcei(source, AL_LOOPING, loop ? 1 : 0);
     mImpl->al.alSourcef(source, AL_GAIN, voice.volume * mImpl->masterVolume);
+    mImpl->ApplySourceEfx(source);
+    if (mImpl->underwater || voice.occluded)
+        mImpl->ApplyVoiceLowPass(voice);
     mImpl->al.alSourcePlay(source);
     if (mImpl->al.alGetError() != AL_NO_ERROR) {
         mImpl->al.alDeleteSources(1, &source);
@@ -2344,6 +2611,7 @@ void AudioEngine::Stop(VoiceHandle voiceHandle)
         return;
     mImpl->al.alSourceStop(voice.source);
     mImpl->al.alSourcei(voice.source, AL_BUFFER, 0);
+    mImpl->DestroyVoiceFilter(voice);
     mImpl->al.alDeleteSources(1, &voice.source);
     voice = Impl::Voice{};
 }
@@ -2526,6 +2794,223 @@ float AudioEngine::VoiceLoudness() const
         loudest = std::max(loudest, ComputeClipLoudness(clip, t));
     }
     return std::clamp(loudest, 0.0f, 1.0f);
+}
+
+void AudioEngine::SetAcousticZone(AudioZone zone)
+{
+    if (mImpl->zone == zone)
+        return;
+    mImpl->zone = zone;
+    mImpl->ApplyEfxReverbPreset();
+}
+
+AudioZone AudioEngine::AcousticZone() const { return mImpl->zone; }
+
+bool AudioEngine::HasEfx() const
+{
+    return mImpl->initialized && mImpl->hasDevice && mImpl->al.efxSupported &&
+           mImpl->reverbEffect != 0 && mImpl->reverbSlot != 0;
+}
+
+void AudioEngine::SetUnderwater(bool underwater)
+{
+    if (mImpl->underwater == underwater)
+        return;
+    mImpl->underwater = underwater;
+    if (!mImpl->hasDevice || !mImpl->initialized)
+        return;
+    for (Impl::Voice &voice : mImpl->voices) {
+        if (voice.active)
+            mImpl->ApplyVoiceLowPass(voice);
+    }
+}
+
+bool AudioEngine::Underwater() const { return mImpl->underwater; }
+
+void AudioEngine::SetVoiceOccluded(VoiceHandle voiceHandle, bool occluded)
+{
+    if (voiceHandle == 0 || voiceHandle > mImpl->voices.size())
+        return;
+    Impl::Voice &voice = mImpl->voices[voiceHandle - 1];
+    if (!voice.active || voice.occluded == occluded)
+        return;
+    voice.occluded = occluded;
+    mImpl->ApplyVoiceLowPass(voice);
+}
+
+namespace {
+void UploadStreamChunk(const OpenALApi &al, const PcmClip &clip, const StreamChunk &chunk, ALuint buffer)
+{
+    const size_t channels = clip.channels == 1 ? 1 : 2;
+    if (chunk.startFrame >= clip.FrameCount() || clip.channels <= 0)
+        return;
+    const size_t frames = std::min(chunk.frameCount, clip.FrameCount() - chunk.startFrame);
+    const size_t sampleOffset = chunk.startFrame * static_cast<size_t>(clip.channels);
+    const size_t sampleCount = frames * channels;
+    if (sampleCount == 0 || sampleOffset + sampleCount > clip.samples.size())
+        return;
+    const ALenum format = channels == 1 ? AL_FORMAT_MONO16 : AL_FORMAT_STEREO16;
+    al.alBufferData(buffer, format, clip.samples.data() + sampleOffset,
+                    static_cast<ALsizei>(sampleCount * sizeof(int16_t)), static_cast<ALint>(clip.sampleRate));
+}
+} // namespace
+
+AudioEngine::StreamHandle AudioEngine::PlayStreaming(SoundHandle sound, float volume, bool loop, bool relative)
+{
+    mImpl->lastError.clear();
+    if (!mImpl->initialized || !mImpl->hasDevice) {
+        mImpl->lastError = "AudioEngine is not initialized or has no device";
+        return 0;
+    }
+    if (mImpl->al.alSourceQueueBuffers == nullptr || mImpl->al.alSourceUnqueueBuffers == nullptr ||
+        mImpl->al.alGetSourcei == nullptr) {
+        mImpl->lastError = "OpenAL queued-buffer streaming unavailable";
+        return 0;
+    }
+    if (sound == 0 || sound > mImpl->sounds.size() || mImpl->sounds[sound - 1].clip.FrameCount() == 0) {
+        mImpl->lastError = "invalid streaming sound handle";
+        return 0;
+    }
+    if (!std::isfinite(volume)) {
+        mImpl->lastError = "invalid stream volume";
+        return 0;
+    }
+    const PcmClip &clip = mImpl->sounds[sound - 1].clip;
+    constexpr size_t kStreamBuffers = 4;
+    const size_t chunkFrames = std::clamp<size_t>(static_cast<size_t>(clip.sampleRate) / 8, 1024, 16384);
+    size_t slot = mImpl->streams.size();
+    for (size_t i = 0; i < mImpl->streams.size(); ++i) {
+        if (!mImpl->streams[i].active) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == mImpl->streams.size())
+        mImpl->streams.push_back(Impl::StreamVoice{});
+    Impl::StreamVoice &stream = mImpl->streams[slot];
+    if (stream.source != 0)
+        StopStreaming(static_cast<StreamHandle>(slot + 1));
+    ALuint source = 0;
+    mImpl->al.alGetError();
+    mImpl->al.alGenSources(1, &source);
+    if (source == 0 || mImpl->al.alGetError() != AL_NO_ERROR) {
+        mImpl->lastError = "OpenAL alGenSources failed (stream)";
+        return 0;
+    }
+    stream.source = source;
+    stream.sound = sound;
+    stream.volume = std::max(0.0f, volume);
+    stream.loop = loop;
+    stream.eosQueued = false;
+    stream.queued = 0;
+    stream.chunkFrames = chunkFrames;
+    stream.cursor.Reset(clip.FrameCount(), chunkFrames, loop);
+    stream.buffers.resize(kStreamBuffers, 0);
+    mImpl->al.alGenBuffers(static_cast<ALsizei>(kStreamBuffers), stream.buffers.data());
+    mImpl->al.alSourcef(source, AL_GAIN, stream.volume * mImpl->masterVolume);
+    mImpl->al.alSourcei(source, AL_SOURCE_RELATIVE, relative ? 1 : 0);
+    if (relative) {
+        mImpl->al.alSource3f(source, AL_POSITION, 0.0f, 0.0f, 0.0f);
+    } else {
+        mImpl->al.alSource3f(source, AL_POSITION, 0.0f, 0.0f, 0.0f);
+    }
+    mImpl->al.alSourcei(source, AL_LOOPING, 0); // looping handled by the ring cursor
+    mImpl->ApplySourceEfx(source);
+    stream.active = true;
+    for (size_t i = 0; i < kStreamBuffers; ++i) {
+        StreamChunk chunk;
+        if (!stream.cursor.Next(chunk)) {
+            stream.eosQueued = true;
+            break;
+        }
+        UploadStreamChunk(mImpl->al, clip, chunk, stream.buffers[i]);
+        mImpl->al.alSourceQueueBuffers(source, 1, &stream.buffers[i]);
+        ++stream.queued;
+    }
+    if (stream.queued == 0) {
+        StopStreaming(static_cast<StreamHandle>(slot + 1));
+        mImpl->lastError = "stream produced no audio chunks";
+        return 0;
+    }
+    mImpl->al.alSourcePlay(source);
+    if (mImpl->al.alGetError() != AL_NO_ERROR) {
+        StopStreaming(static_cast<StreamHandle>(slot + 1));
+        mImpl->lastError = "OpenAL failed to start stream";
+        return 0;
+    }
+    return static_cast<StreamHandle>(slot + 1);
+}
+
+void AudioEngine::StopStreaming(StreamHandle streamHandle)
+{
+    if (!mImpl->hasDevice || streamHandle == 0 || streamHandle > mImpl->streams.size())
+        return;
+    Impl::StreamVoice &stream = mImpl->streams[streamHandle - 1];
+    if (stream.source != 0) {
+        mImpl->al.alSourceStop(stream.source);
+        if (mImpl->al.alSourceUnqueueBuffers != nullptr) {
+            while (stream.queued > 0) {
+                ALuint discarded = 0;
+                mImpl->al.alSourceUnqueueBuffers(stream.source, 1, &discarded);
+                --stream.queued;
+            }
+        }
+        mImpl->al.alSourcei(stream.source, AL_BUFFER, 0);
+        mImpl->al.alDeleteSources(1, &stream.source);
+    }
+    for (ALuint buffer : stream.buffers) {
+        if (buffer != 0)
+            mImpl->al.alDeleteBuffers(1, &buffer);
+    }
+    stream = Impl::StreamVoice{};
+}
+
+void AudioEngine::SetStreamVolume(StreamHandle streamHandle, float volume)
+{
+    if (!std::isfinite(volume) || streamHandle == 0 || streamHandle > mImpl->streams.size())
+        return;
+    Impl::StreamVoice &stream = mImpl->streams[streamHandle - 1];
+    if (!stream.active || stream.source == 0)
+        return;
+    stream.volume = std::max(0.0f, volume);
+    if (mImpl->hasDevice)
+        mImpl->al.alSourcef(stream.source, AL_GAIN, stream.volume * mImpl->masterVolume);
+}
+
+void AudioEngine::UpdateStreams()
+{
+    if (!mImpl->initialized || !mImpl->hasDevice || mImpl->al.alGetSourcei == nullptr)
+        return;
+    for (Impl::StreamVoice &stream : mImpl->streams) {
+        if (!stream.active || stream.source == 0 || stream.sound == 0 || stream.sound > mImpl->sounds.size())
+            continue;
+        const PcmClip &clip = mImpl->sounds[stream.sound - 1].clip;
+        ALint processed = 0;
+        mImpl->al.alGetSourcei(stream.source, AL_BUFFERS_PROCESSED, &processed);
+        while (processed-- > 0) {
+            ALuint buffer = 0;
+            mImpl->al.alSourceUnqueueBuffers(stream.source, 1, &buffer);
+            if (stream.queued > 0)
+                --stream.queued;
+            if (stream.eosQueued || buffer == 0)
+                continue;
+            StreamChunk chunk;
+            if (!stream.cursor.Next(chunk)) {
+                stream.eosQueued = true;
+                continue;
+            }
+            UploadStreamChunk(mImpl->al, clip, chunk, buffer);
+            mImpl->al.alSourceQueueBuffers(stream.source, 1, &buffer);
+            ++stream.queued;
+        }
+        // Keep the source fed if it underran (e.g. decoder hiccup or initial starvation).
+        ALint state = 0;
+        mImpl->al.alGetSourcei(stream.source, AL_SOURCE_STATE, &state);
+        if (state != AL_PLAYING && !stream.eosQueued && stream.queued > 0)
+            mImpl->al.alSourcePlay(stream.source);
+        if (stream.eosQueued && stream.queued == 0 && state != AL_PLAYING)
+            stream.active = false;
+    }
 }
 
 std::vector<std::string> BuiltinSfxIds()

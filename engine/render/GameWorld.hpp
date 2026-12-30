@@ -14,6 +14,7 @@
 #include "io/MaterialReader.hpp"
 #include "io/NifReader.hpp"
 #include "game/SpaceshipSystem.hpp"
+#include "render/ParticleRuntime.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -288,7 +289,11 @@ struct GameWorld {
     ShipRuntime shipRuntime;       // Phase 2b kinematic flight/weapons/targets runtime
     std::vector<std::string> shipFilteredHelpers; // REFR/base/model lines skipped by IsSpaceshipHelperRef
     uint64_t revision = 0; // bumped on cell/world reload/streaming changes (render cache invalidation)
+    ParticleRuntime particles; // Phase 3 authored NIF particle emitter runtime
 };
+
+// Rebuilds world.particles emitters from all loaded instances whose models carry NIF particle emitters.
+void RebuildWorldParticleEmitters(GameWorld &world);
 
 // Options for LoadGameWorld: overlay masters, data directory override and PIE spawn.
 struct GameWorldLoadOptions {

@@ -618,6 +618,125 @@ void TestFlacAndWemDecoders()
     std::printf("M46 FLAC + WEM decoders: ok\n");
 }
 
+void TestPhase3EfxAndStreaming()
+{
+    using namespace openck;
+    // EFX zone presets: interiors reverberate longer than open air; halls > stone > ship cabin.
+    const EfxReverbPreset ext = EfxReverbPresetForZone(AudioZone::Exterior);
+    const EfxReverbPreset stone = EfxReverbPresetForZone(AudioZone::InteriorStone);
+    const EfxReverbPreset hall = EfxReverbPresetForZone(AudioZone::InteriorHall);
+    const EfxReverbPreset cabin = EfxReverbPresetForZone(AudioZone::ShipCabin);
+    auto valid = [](const EfxReverbPreset &p) {
+        return p.density >= 0.0f && p.density <= 1.0f && p.diffusion >= 0.0f && p.diffusion <= 1.0f &&
+               p.gain >= 0.0f && p.gain <= 1.0f && p.gainHF >= 0.0f && p.gainHF <= 1.0f &&
+               p.decayTime > 0.0f && p.decayHFRatio > 0.0f && p.reflectionsGain >= 0.0f &&
+               p.reflectionsDelay >= 0.0f && p.lateReverbGain >= 0.0f && p.lateReverbDelay >= 0.0f &&
+               p.airAbsorptionGainHF >= 0.0f && p.airAbsorptionGainHF <= 1.0f && p.roomRolloffFactor >= 0.0f;
+    };
+    CHECK(valid(ext) && valid(stone) && valid(hall) && valid(cabin));
+    CHECK(hall.decayTime > stone.decayTime && stone.decayTime > ext.decayTime);
+    CHECK(hall.gain > stone.gain && stone.gain > ext.gain);
+    CHECK(stone.decayTime > cabin.decayTime && cabin.decayTime > ext.decayTime);
+    CHECK(ext.roomRolloffFactor == 0.0f && stone.roomRolloffFactor > 0.0f);
+
+    // Low-pass direct filter: underwater muffled hardest, occluded partially, open air unity.
+    const float openHF = LowPassGainHF(false, false);
+    const float occHF = LowPassGainHF(false, true);
+    const float uwHF = LowPassGainHF(true, false);
+    const float uwOccHF = LowPassGainHF(true, true);
+    CHECK(openHF == 1.0f);
+    CHECK(occHF > 0.0f && occHF < 0.5f);
+    CHECK(uwHF > 0.0f && uwHF < occHF);
+    CHECK(uwOccHF == uwHF);
+
+    // Ring cursor non-loop: exact chunking, last chunk flagged EOS, then finished.
+    {
+        StreamRingCursor cursor(1000, 320, false);
+        StreamChunk c;
+        CHECK(cursor.Next(c) && c.startFrame == 0 && c.frameCount == 320 && !c.endOfStream);
+        CHECK(cursor.Next(c) && c.startFrame == 320 && c.frameCount == 320 && !c.endOfStream);
+        CHECK(cursor.Next(c) && c.startFrame == 640 && c.frameCount == 320 && !c.endOfStream);
+        CHECK(cursor.Next(c) && c.startFrame == 960 && c.frameCount == 40 && c.endOfStream);
+        CHECK(!cursor.Next(c));
+        CHECK(cursor.Finished() && cursor.ChunksProduced() == 4u);
+    }
+    // Ring cursor loop: wraps at the end, never finishes, chunk sizes never exceed total.
+    {
+        StreamRingCursor cursor(1000, 320, true);
+        StreamChunk c;
+        size_t totalFrames = 0;
+        bool allValid = true;
+        for (int i = 0; i < 10; ++i) {
+            if (!cursor.Next(c)) { allValid = false; break; }
+            allValid = allValid && c.frameCount > 0 && c.startFrame + c.frameCount <= 1000u && !c.endOfStream;
+            totalFrames += c.frameCount;
+        }
+        CHECK(allValid && totalFrames == 2u * 1000u + 320u + 320u); // two loops plus first two chunks
+        CHECK(!cursor.Finished() && cursor.ChunksProduced() == 10u);
+    }
+    // Chunk larger than clip and zero-total edge cases.
+    {
+        StreamRingCursor cursor(50, 512, false);
+        StreamChunk c;
+        CHECK(cursor.Next(c) && c.startFrame == 0 && c.frameCount == 50 && c.endOfStream);
+        CHECK(!cursor.Next(c));
+        StreamRingCursor empty(0, 128, true);
+        CHECK(!empty.Next(c));
+    }
+
+    // Live device path (graceful when no OpenAL device): zone switch, EFX query, streaming queue.
+    AudioEngine audio;
+    std::string status;
+    const bool init = audio.Initialize(&status);
+    std::printf("M46 phase3 audio backend: %s\n", audio.BackendName().c_str());
+    CHECK(init || !status.empty());
+    if (init && audio.HasDevice()) {
+        audio.SetAcousticZone(AudioZone::InteriorStone);
+        CHECK(audio.AcousticZone() == AudioZone::InteriorStone);
+        audio.SetAcousticZone(AudioZone::InteriorHall);
+        CHECK(audio.AcousticZone() == AudioZone::InteriorHall);
+        audio.SetAcousticZone(AudioZone::Exterior);
+        CHECK(audio.AcousticZone() == AudioZone::Exterior);
+        std::printf("M46 phase3 EFX available: %s\n", audio.HasEfx() ? "yes" : "no");
+
+        std::vector<int16_t> samples(16000);
+        for (size_t i = 0; i < samples.size(); ++i)
+            samples[i] = static_cast<int16_t>(8000.0 * std::sin(double(i) * 0.12));
+        const std::vector<uint8_t> wav = MakeSyntheticWav(8000, 1, samples); // 2s -> >1 chunk
+        std::string loadErr;
+        const AudioEngine::SoundHandle sound = audio.LoadSoundFromMemory(wav, &loadErr);
+        CHECK(sound != 0);
+        if (sound != 0) {
+            const AudioEngine::StreamHandle stream = audio.PlayStreaming(sound, 0.5f, true, true);
+            CHECK(stream != 0);
+            if (stream == 0)
+                std::printf("stream error: %s\n", audio.LastError().c_str());
+            if (stream != 0) {
+                audio.SetStreamVolume(stream, 0.3f);
+                for (int i = 0; i < 8; ++i)
+                    audio.UpdateStreams();
+                audio.StopStreaming(stream);
+            }
+            const AudioEngine::VoiceHandle voice = audio.Play(sound, {}, 0.4f, false, true);
+            CHECK(voice != 0);
+            if (voice == 0)
+                std::printf("voice error: %s\n", audio.LastError().c_str());
+            if (voice != 0) {
+                audio.SetVoiceOccluded(voice, true);
+                audio.SetVoiceOccluded(voice, false);
+                audio.SetUnderwater(true);
+                CHECK(audio.Underwater());
+                audio.SetUnderwater(false);
+                audio.Stop(voice);
+            }
+        }
+    } else {
+        std::printf("M46 phase3 live OpenAL checks skipped (no device)\n");
+    }
+    audio.Shutdown();
+    std::printf("M46 Phase3 EFX + streaming ring helper: ok\n");
+}
+
 } // namespace
 
 int main()
@@ -627,6 +746,7 @@ int main()
     TestProceduralBuiltinSfx();
     TestLiveSkyrimFuzOrXwm();
     TestFlacAndWemDecoders();
+    TestPhase3EfxAndStreaming();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", gFailures, gChecks);

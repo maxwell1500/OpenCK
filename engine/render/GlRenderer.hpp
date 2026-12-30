@@ -44,14 +44,98 @@ inline ResolvedLightEmission ResolveLightEmission(bool isDat2, uint32_t packedCo
         out.color = {std::min(2.5f, r * intensity), std::min(2.5f, g * intensity),
                      std::min(2.5f, b * intensity)};
     } else {
+        // Legacy non-DAT2 interior lighting: compensate for pure-Lambert point diffuse and
+        // the tighter 1/(1+0.35*d^2) falloff (was 0.73 * fade) without touching DAT2.
         out.radius = std::clamp(radiusRaw * unitScale, 0.75f, 30.0f);
         const float fade = (std::isfinite(fadeValue) && fadeValue > 0.0f)
                                ? std::clamp(fadeValue, 0.25f, 4.0f)
                                : 1.0f;
-        out.color = {std::min(3.5f, r * fade * 0.73f), std::min(3.5f, g * fade * 0.73f),
-                     std::min(3.5f, b * fade * 0.73f)};
+        out.color = {std::min(3.5f, r * fade * 1.25f), std::min(3.5f, g * fade * 1.25f),
+                     std::min(3.5f, b * fade * 1.25f)};
     }
     return out;
+}
+
+// ---- Shadow atlas + spot shadow matrix helpers (GL 3.3 Core, pure/unit-testable) ----
+struct ShadowAtlasRect {
+    float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+};
+inline constexpr int kShadowSpotCasters = 2;
+inline constexpr int kSpotShadowAtlasWidth = 1024;
+inline constexpr int kSpotShadowAtlasHeight = 512;
+inline constexpr int kSpotShadowSize = 512;
+inline ShadowAtlasRect SpotShadowAtlasRect(int index)
+{
+    if (index == 0) return {0.0f, 0.0f, 0.5f, 1.0f};
+    return {0.5f, 0.0f, 1.0f, 1.0f};
+}
+
+// Column-major look-at * perspective for a spotlight (down -Z in light space).
+inline void BuildSpotShadowViewProj(Vec3 lightPos, Vec3 lightDir, float fovYDeg, float nearZ, float farZ,
+                                    float out[16])
+{
+    float dl = std::sqrt(lightDir.x * lightDir.x + lightDir.y * lightDir.y + lightDir.z * lightDir.z);
+    Vec3 f = dl > 1e-6f ? Vec3{lightDir.x / dl, lightDir.y / dl, lightDir.z / dl} : Vec3{0.0f, -1.0f, 0.0f};
+    Vec3 upRef{0.0f, 1.0f, 0.0f};
+    if (std::fabs(f.y) > 0.95f)
+        upRef = {1.0f, 0.0f, 0.0f};
+    Vec3 r{f.y * upRef.z - f.z * upRef.y, f.z * upRef.x - f.x * upRef.z, f.x * upRef.y - f.y * upRef.x};
+    float rl = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z);
+    if (rl > 1e-6f) {
+        r.x /= rl;
+        r.y /= rl;
+        r.z /= rl;
+    } else {
+        r = {1.0f, 0.0f, 0.0f};
+    }
+    Vec3 u{r.y * f.z - r.z * f.y, r.z * f.x - r.x * f.z, r.x * f.y - r.y * f.x};
+    float ul = std::sqrt(u.x * u.x + u.y * u.y + u.z * u.z);
+    if (ul > 1e-6f) {
+        u.x /= ul;
+        u.y /= ul;
+        u.z /= ul;
+    }
+    float view[16] = {r.x, u.x, -f.x, 0.0f, r.y, u.y, -f.y, 0.0f, r.z, u.z, -f.z, 0.0f,
+                      -(r.x * lightPos.x + r.y * lightPos.y + r.z * lightPos.z),
+                      -(u.x * lightPos.x + u.y * lightPos.y + u.z * lightPos.z),
+                      (f.x * lightPos.x + f.y * lightPos.y + f.z * lightPos.z), 1.0f};
+    const float fovRad = std::clamp(fovYDeg, 1.0f, 179.0f) * 3.14159265358979f / 180.0f;
+    const float focal = 1.0f / std::tan(fovRad * 0.5f);
+    const float aspect = 1.0f;
+    const float nz = std::max(nearZ, 0.01f), fz = std::max(farZ, nz + 0.1f);
+    float proj[16] = {focal / aspect, 0, 0, 0, 0, focal, 0, 0, 0, 0, (fz + nz) / (nz - fz), -1.0f,
+                      0, 0, 2.0f * fz * nz / (nz - fz), 0};
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k)
+                sum += proj[k * 4 + row] * view[col * 4 + k];
+            out[col * 4 + row] = sum;
+        }
+    }
+}
+
+// Packs a bone palette as 4 RGBA32F texels per mat4 (column-major) for a samplerBuffer.
+inline void PackBonePaletteForTexelBuffer(const std::vector<anim::Mat4> &palette, std::vector<float> &out)
+{
+    out.resize(palette.size() * 16u);
+    for (size_t i = 0; i < palette.size(); ++i) {
+        for (int k = 0; k < 16; ++k)
+            out[i * 16u + size_t(k)] = palette[i].m[k];
+    }
+}
+
+// Water composite helpers shared with unit tests: depth absorption + Schlick Fresnel.
+inline float WaterDepthAbsorption(float depthBelowSurface, float density)
+{
+    if (!(depthBelowSurface > 0.0f) || !(density > 0.0f))
+        return 0.0f;
+    return 1.0f - std::exp(-depthBelowSurface * density);
+}
+inline float WaterFresnelTerm(float cosTheta)
+{
+    const float c = std::clamp(1.0f - cosTheta, 0.0f, 1.0f);
+    return 0.04f + 0.96f * c * c * c * c * c;
 }
 
 inline uint64_t HashCombine64(uint64_t seed, uint64_t value)
@@ -156,6 +240,8 @@ struct RenderMesh {
         bool normalMapSigned = false;
         bool layer1NormalSigned = false;
         bool modelSpaceNormals = false;
+        bool ssr = false;        // BGSM SSR material flag
+        bool wetnessSsr = false; // BGSM wetness-SSR flag
     };
     std::vector<Range> ranges;
     bool hasLodRanges = false; // true when ranges span multiple lodLevel slots (0..3)
@@ -201,6 +287,8 @@ struct SkinnedMeshRange {
     bool alphaTest = true;
     float alphaCutoff = 0.33f;
     bool modelSpaceNormals = false;
+    bool ssr = false;
+    bool wetnessSsr = false;
 };
 
 struct RenderCamera {

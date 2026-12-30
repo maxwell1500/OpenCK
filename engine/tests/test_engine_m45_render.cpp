@@ -511,16 +511,79 @@ void TestLightPolicy()
     const ResolvedLightEmission hi = ResolveLightEmission(true, 0x00FFFFFFu, 99.0f, 10000.0f, 1.0f, 0.01f);
     CHECK(lo.radius == 0.75f && hi.radius == 30.0f);
 
-    // Legacy non-DAT2 path keeps radius*unitScale and fade*0.73 calibration.
+    // Legacy non-DAT2 path keeps radius*unitScale and fade*1.25 interior calibration.
     const ResolvedLightEmission legacy = ResolveLightEmission(false, 0x00FFFFFFu, 128.0f, 0.0f, 1.0f, 0.01f);
     CHECK(std::fabs(legacy.radius - 1.28f) < 1e-4f);
-    CHECK(std::fabs(legacy.color.x - 0.73f) < 1e-3f);
+    CHECK(std::fabs(legacy.color.x - 1.25f) < 1e-3f);
 
     // Light cache signature: hash-combine (baseEditorId + revision) is not additive mixing.
     const uint64_t s1 = HashCombine64(0x1234ULL, HashString64("LightA"));
     const uint64_t s2 = HashCombine64(0x1234ULL, HashString64("LightB"));
     const uint64_t s3 = HashCombine64(0x1235ULL, HashString64("LightA"));
     CHECK(s1 != s2 && s1 != s3 && s2 != s3);
+}
+
+void TestPhase3RenderHelpers()
+{
+    using namespace openck;
+    // Spot shadow atlas: two 512x512 halves covering the 1024x512 atlas with no overlap.
+    const ShadowAtlasRect r0 = SpotShadowAtlasRect(0);
+    const ShadowAtlasRect r1 = SpotShadowAtlasRect(1);
+    CHECK(kSpotShadowSize * kShadowSpotCasters == kSpotShadowAtlasWidth);
+    CHECK(kSpotShadowSize == kSpotShadowAtlasHeight);
+    CHECK(r0.u0 == 0.0f && r0.u1 == 0.5f && r1.u0 == 0.5f && r1.u1 == 1.0f);
+    CHECK(r0.v0 == 0.0f && r0.v1 == 1.0f && r1.v0 == 0.0f && r1.v1 == 1.0f);
+
+    // Spot shadow matrix: point straight ahead down the light axis lands at NDC center.
+    float spotMat[16];
+    BuildSpotShadowViewProj({1.0f, 2.0f, 3.0f}, {0.0f, 0.0f, -1.0f}, 90.0f, 0.15f, 20.0f, spotMat);
+    bool finite = true;
+    for (float v : spotMat) finite = finite && std::isfinite(v);
+    CHECK(finite);
+    auto project = [&](Vec3 p, float ndc[4]) {
+        const float x = spotMat[0] * p.x + spotMat[4] * p.y + spotMat[8] * p.z + spotMat[12];
+        const float y = spotMat[1] * p.x + spotMat[5] * p.y + spotMat[9] * p.z + spotMat[13];
+        const float z = spotMat[2] * p.x + spotMat[6] * p.y + spotMat[10] * p.z + spotMat[14];
+        const float w = spotMat[3] * p.x + spotMat[7] * p.y + spotMat[11] * p.z + spotMat[15];
+        ndc[0] = x / w; ndc[1] = y / w; ndc[2] = z / w; ndc[3] = w;
+    };
+    float ahead[4];
+    project({1.0f, 2.0f, 3.0f - 5.0f}, ahead);
+    CHECK(std::fabs(ahead[0]) < 1e-4f && std::fabs(ahead[1]) < 1e-4f);
+    CHECK(ahead[2] > -1.0f && ahead[2] < 1.0f && ahead[3] > 0.0f);
+    // A point behind the light is clipped (w < 0).
+    float behind[4];
+    project({1.0f, 2.0f, 3.0f + 5.0f}, behind);
+    CHECK(behind[3] < 0.0f);
+
+    // Bone palette texel buffer packing supports >240 bones (300-bone skin) with 4 RGBA32F texels/mat4.
+    std::vector<anim::Mat4> palette(300);
+    for (size_t i = 0; i < palette.size(); ++i) {
+        palette[i] = anim::Mat4{};
+        palette[i].m[0] = float(i) + 1.0f;
+        palette[i].m[5] = 2.0f;
+        palette[i].m[10] = 3.0f;
+        palette[i].m[15] = 1.0f;
+        palette[i].m[12] = float(i) * 0.5f;
+    }
+    std::vector<float> packed;
+    PackBonePaletteForTexelBuffer(palette, packed);
+    CHECK(palette.size() == 300u);
+    CHECK(packed.size() == 300u * 16u);
+    CHECK(std::fabs(packed[299u * 16u] - 300.0f) < 1e-4f);
+    CHECK(std::fabs(packed[299u * 16u + 12u] - 149.5f) < 1e-4f);
+    CHECK(std::fabs(packed[299u * 16u + 15u] - 1.0f) < 1e-4f);
+
+    // Water composite helpers: absorption monotonic in depth, Fresnel 0.04 head-on -> 1 grazing.
+    CHECK(WaterDepthAbsorption(-1.0f, 0.5f) == 0.0f);
+    CHECK(WaterDepthAbsorption(0.0f, 0.5f) == 0.0f);
+    const float shallow = WaterDepthAbsorption(0.5f, 0.5f);
+    const float deep = WaterDepthAbsorption(4.0f, 0.5f);
+    CHECK(shallow > 0.1f && shallow < 0.5f);
+    CHECK(deep > shallow && deep < 1.0f);
+    CHECK(std::fabs(WaterFresnelTerm(1.0f) - 0.04f) < 1e-4f);
+    CHECK(std::fabs(WaterFresnelTerm(0.0f) - 1.0f) < 1e-4f);
+    CHECK(WaterFresnelTerm(0.5f) > 0.04f && WaterFresnelTerm(0.5f) < 1.0f);
 }
 
 } // namespace
@@ -531,6 +594,7 @@ int main()
     TestAcesToneMap();
     TestComputeCascadeSplits();
     TestLightPolicy();
+    TestPhase3RenderHelpers();
     TestSyntheticGoldenFrame();
     TestLiveRiverwoodRender();
 

@@ -60,10 +60,137 @@ float ComputeClipLoudness(const PcmClip &clip, float timeSeconds, float windowSe
 std::vector<std::string> BuiltinSfxIds();
 bool SynthesizeBuiltinSfx(const std::string &id, PcmClip &out);
 
+// ---- Phase 3 audio DSP / streaming pure helpers (unit-testable without a device) ----
+enum class AudioZone {
+    Exterior = 0,
+    InteriorStone = 1,
+    InteriorHall = 2,
+    ShipCabin = 3,
+};
+
+struct EfxReverbPreset {
+    float density = 1.0f;
+    float diffusion = 1.0f;
+    float gain = 0.05f;
+    float gainHF = 0.9f;
+    float decayTime = 0.6f;
+    float decayHFRatio = 0.8f;
+    float reflectionsGain = 0.05f;
+    float reflectionsDelay = 0.007f;
+    float lateReverbGain = 0.4f;
+    float lateReverbDelay = 0.011f;
+    float airAbsorptionGainHF = 0.994f;
+    float roomRolloffFactor = 0.0f;
+};
+
+inline EfxReverbPreset EfxReverbPresetForZone(AudioZone zone)
+{
+    EfxReverbPreset p;
+    switch (zone) {
+    case AudioZone::InteriorStone:
+        p.density = 0.9f; p.diffusion = 0.85f; p.gain = 0.26f; p.gainHF = 0.72f; p.decayTime = 1.35f;
+        p.decayHFRatio = 0.62f; p.reflectionsGain = 0.22f; p.reflectionsDelay = 0.015f;
+        p.lateReverbGain = 0.85f; p.lateReverbDelay = 0.032f; p.roomRolloffFactor = 0.35f;
+        break;
+    case AudioZone::InteriorHall:
+        p.density = 1.0f; p.diffusion = 0.95f; p.gain = 0.36f; p.gainHF = 0.80f; p.decayTime = 2.4f;
+        p.decayHFRatio = 0.72f; p.reflectionsGain = 0.32f; p.reflectionsDelay = 0.022f;
+        p.lateReverbGain = 1.1f; p.lateReverbDelay = 0.045f; p.roomRolloffFactor = 0.45f;
+        break;
+    case AudioZone::ShipCabin:
+        p.density = 0.75f; p.diffusion = 0.80f; p.gain = 0.20f; p.gainHF = 0.78f; p.decayTime = 0.85f;
+        p.decayHFRatio = 0.70f; p.reflectionsGain = 0.18f; p.reflectionsDelay = 0.010f;
+        p.lateReverbGain = 0.55f; p.lateReverbDelay = 0.020f; p.roomRolloffFactor = 0.30f;
+        break;
+    case AudioZone::Exterior:
+    default:
+        p.density = 0.5f; p.diffusion = 0.6f; p.gain = 0.045f; p.gainHF = 0.92f; p.decayTime = 0.45f;
+        p.decayHFRatio = 0.85f; p.reflectionsGain = 0.03f; p.reflectionsDelay = 0.005f;
+        p.lateReverbGain = 0.18f; p.lateReverbDelay = 0.008f; p.roomRolloffFactor = 0.0f;
+        break;
+    }
+    return p;
+}
+
+// Direct low-pass high-frequency gain: underwater is heavily muffled, occluded sources
+// behind walls are partially muffled, open air is unity.
+inline float LowPassGainHF(bool underwater, bool occluded)
+{
+    if (underwater) return 0.12f;
+    if (occluded) return 0.34f;
+    return 1.0f;
+}
+
+struct StreamChunk {
+    size_t startFrame = 0;
+    size_t frameCount = 0;
+    bool endOfStream = false;
+};
+
+// Deterministic ring-buffer chunk planner for queued OpenAL streaming buffers.
+class StreamRingCursor {
+public:
+    StreamRingCursor() = default;
+    StreamRingCursor(size_t totalFrames, size_t chunkFrames, bool loop)
+    {
+        Reset(totalFrames, chunkFrames, loop);
+    }
+    void Reset(size_t totalFrames, size_t chunkFrames, bool loop)
+    {
+        mTotalFrames = totalFrames;
+        mChunkFrames = chunkFrames > 0 ? chunkFrames : 1;
+        mLoop = loop;
+        mNextFrame = 0;
+        mProduced = 0;
+        mFinished = false;
+    }
+    bool Next(StreamChunk &out)
+    {
+        if (mTotalFrames == 0 || mFinished)
+            return false;
+        if (mNextFrame >= mTotalFrames) {
+            if (!mLoop) {
+                mFinished = true;
+                return false;
+            }
+            mNextFrame = 0;
+        }
+        const size_t remaining = mTotalFrames - mNextFrame;
+        const size_t count = remaining < mChunkFrames ? remaining : mChunkFrames;
+        out.startFrame = mNextFrame;
+        out.frameCount = count;
+        mNextFrame += count;
+        ++mProduced;
+        if (mNextFrame >= mTotalFrames) {
+            if (mLoop) {
+                mNextFrame = 0;
+                out.endOfStream = false;
+            } else {
+                out.endOfStream = true;
+                mFinished = true;
+            }
+        } else {
+            out.endOfStream = false;
+        }
+        return true;
+    }
+    size_t ChunksProduced() const { return mProduced; }
+    bool Finished() const { return mFinished; }
+
+private:
+    size_t mTotalFrames = 0;
+    size_t mChunkFrames = 1;
+    size_t mNextFrame = 0;
+    size_t mProduced = 0;
+    bool mLoop = false;
+    bool mFinished = false;
+};
+
 class AudioEngine {
 public:
     using SoundHandle = uint32_t; // 0 = invalid
     using VoiceHandle = uint32_t; // 0 = invalid
+    using StreamHandle = uint32_t; // 0 = invalid
 
     AudioEngine();
     ~AudioEngine();
@@ -109,6 +236,20 @@ public:
     float MasterVolume() const;
     // Current RMS loudness (0..1) of active relative voice lines (dialogue speech envelope).
     float VoiceLoudness() const;
+
+    // Phase 3 DSP: EFX reverb zone preset + underwater/occlusion low-pass (graceful no-op
+    // when OpenAL EFX is unavailable).
+    void SetAcousticZone(AudioZone zone);
+    AudioZone AcousticZone() const;
+    bool HasEfx() const;
+    void SetUnderwater(bool underwater);
+    bool Underwater() const;
+    void SetVoiceOccluded(VoiceHandle voice, bool occluded);
+    // Streaming ring-buffer path (queued OpenAL buffers) for long music/ambient tracks.
+    StreamHandle PlayStreaming(SoundHandle sound, float volume = 1.0f, bool loop = false, bool relative = true);
+    void StopStreaming(StreamHandle stream);
+    void SetStreamVolume(StreamHandle stream, float volume);
+    void UpdateStreams();
 
     struct Impl;
 

@@ -138,6 +138,7 @@ struct Header {
     std::vector<uint32_t> rootIndices; // -1 entries dropped
     std::vector<Block> blocks;
     std::vector<std::string> strings;
+    std::vector<NifParticleEmitter> particleEmitters;
 };
 
 bool ReadIndexedString(Cursor &c, const Header &h, std::string &out, std::string &error)
@@ -196,7 +197,8 @@ bool SkipObjectNetPrefix(Cursor &c, const Header &h, std::string &error, std::st
     return true;
 }
 
-bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::string &error);
+bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::string &error,
+                     std::vector<NifParticleEmitter> *emitters = nullptr);
 
 bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error)
 {
@@ -423,7 +425,7 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
             }
             const size_t start = c.pos;
             Cursor walk = c;
-            if (!WalkLegacyBlock(walk, h, type, error)) {
+            if (!WalkLegacyBlock(walk, h, type, error, &h.particleEmitters)) {
                 const std::string detail = error.empty() ? ("unsupported NIF block '" + type + "'") : error;
                 return Fail(error, "NIF block " + std::to_string(i) + " (" + type + "): " + detail);
             }
@@ -2258,7 +2260,8 @@ bool ResolveLegacyShapeAppearance(const Header &h, NodeHeader &shape, std::strin
     return true;
 }
 
-bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::string &error)
+bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::string &error,
+                     std::vector<NifParticleEmitter> *emitters)
 {
     if (type == "NiNode" || type == "NiBillboardNode") {
         NodeHeader node;
@@ -2913,8 +2916,8 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         const uint8_t hasShader = c.U8();
         if (!c.ok)
             return Fail(error, "truncated " + type + " hasShader");
+        std::string shaderName;
         if (hasShader != 0u) {
-            std::string shaderName;
             if (!ReadNifString(c, h, shaderName, error) || !c.Skip(4u))
                 return Fail(error, "truncated " + type + " shader");
         }
@@ -2923,6 +2926,27 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         const uint32_t numMods = c.U32();
         if (!c.ok || numMods > 4096u || !c.Skip(size_t(numMods) * 4u))
             return Fail(error, "truncated " + type + " modifiers");
+        if (emitters != nullptr) {
+            // Profile selection from the node/shader naming; emitter position uses the node
+            // origin converted to engine metres (shortcut: controller-driven offsets are not
+            // evaluated; upgrade when full NiPSys emitter controller parsing lands).
+            NifParticleEmitter emitter;
+            emitter.position = {node.translation[0] * 0.01f, node.translation[2] * 0.01f,
+                                -node.translation[1] * 0.01f};
+            emitter.scale = std::isfinite(node.scale) && node.scale > 0.0f ? node.scale : 1.0f;
+            std::string profile = node.name + " " + shaderName;
+            for (char &ch : profile) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (profile.find("smoke") != std::string::npos || profile.find("steam") != std::string::npos ||
+                profile.find("fog") != std::string::npos || profile.find("mist") != std::string::npos ||
+                profile.find("dust") != std::string::npos)
+                emitter.style = 1;
+            else if (profile.find("spark") != std::string::npos || profile.find("ember") != std::string::npos ||
+                     profile.find("glow") != std::string::npos || profile.find("magic") != std::string::npos)
+                emitter.style = 2;
+            else
+                emitter.style = 0;
+            emitters->push_back(emitter);
+        }
         // Oblivion 20.0.0.4 NiMeshParticleSystem (rainheavy.nif) ends right after modifiers[].
         return true;
     }
@@ -5933,6 +5957,7 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
     if ((out.shapes.empty() && !out.hasCollision && out.connectPoints.empty()) ||
         (!out.shapes.empty() && !starfieldExternal && (out.vertices.empty() || out.indices.empty())))
         return Fail(error, "NIF contains no supported geometry");
+    out.particleEmitters = h.particleEmitters;
     return true;
 }
 

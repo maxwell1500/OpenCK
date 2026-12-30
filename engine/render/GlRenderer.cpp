@@ -77,6 +77,18 @@
 #ifndef GL_TEXTURE3
 #define GL_TEXTURE3 0x84C3
 #endif
+#ifndef GL_TEXTURE_BUFFER
+#define GL_TEXTURE_BUFFER 0x8C2A
+#endif
+#ifndef GL_TEXTURE_2D_ARRAY
+#define GL_TEXTURE_2D_ARRAY 0x8C1A
+#endif
+#ifndef GL_RGBA32F
+#define GL_RGBA32F 0x8814
+#endif
+#ifndef GL_DEPTH_COMPONENT
+#define GL_DEPTH_COMPONENT 0x1902
+#endif
 
 namespace openck {
 namespace {
@@ -121,7 +133,11 @@ struct GlApi {
     X(PFNGLVERTEXATTRIBIPOINTERPROC, glVertexAttribIPointer)                                                           \
     X(PFNGLACTIVETEXTUREPROC, glActiveTexture)                                                                         \
     X(PFNGLGENERATEMIPMAPPROC, glGenerateMipmap)                                                                       \
-    X(PFNGLCOMPRESSEDTEXIMAGE2DPROC, glCompressedTexImage2D)
+    X(PFNGLCOMPRESSEDTEXIMAGE2DPROC, glCompressedTexImage2D)                                                           \
+    X(PFNGLTEXBUFFERPROC, glTexBuffer)                                                                                 \
+    X(PFNGLFRAMEBUFFERTEXTURELAYERPROC, glFramebufferTextureLayer)                                                     \
+    X(PFNGLTEXIMAGE3DPROC, glTexImage3D)                                                                               \
+    X(PFNGLDRAWBUFFERSPROC, glDrawBuffers)
 
 #define OPENCK_DECL_GL(type, name) type name = nullptr;
     OPENCK_GL_FUNCTIONS(OPENCK_DECL_GL)
@@ -157,6 +173,51 @@ Mat4 MulMat(const Mat4 &a, const Mat4 &b)
         }
     }
     return r;
+}
+
+bool InvertMat4(const Mat4 &in, Mat4 &out)
+{
+    const float *m = in.m;
+    float inv[16];
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] +
+             m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] -
+             m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] +
+             m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] -
+              m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] -
+             m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] +
+             m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] -
+             m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] +
+              m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] +
+             m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] -
+             m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] +
+              m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] -
+              m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] -
+             m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] +
+             m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] -
+              m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] +
+              m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+    float det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if (std::fabs(det) < 1e-12f)
+        return false;
+    const float invDet = 1.0f / det;
+    for (int i = 0; i < 16; ++i)
+        out.m[i] = inv[i] * invDet;
+    return true;
 }
 
 Mat4 Perspective(float fovY, float aspect, float nearZ, float farZ)
@@ -279,7 +340,7 @@ layout(location = 5) in vec4 aBoneWeights;
 layout(location = 6) in vec4 aTangent;
 uniform mat4 uModel;
 uniform mat4 uViewProj;
-uniform mat4 uBonePalette[240];
+uniform samplerBuffer uBonePaletteTex; // RGBA32F texel buffer: 4 texels per bone matrix
 uniform int uSkinned;
 out vec3 vWorldPos;
 out vec3 vNormal;
@@ -289,13 +350,18 @@ out vec4 vTangent;
 out vec3 vNormalMat0;
 out vec3 vNormalMat1;
 out vec3 vNormalMat2;
+mat4 fetchBone(int index) {
+    int base = index * 4;
+    return mat4(texelFetch(uBonePaletteTex, base + 0), texelFetch(uBonePaletteTex, base + 1),
+                texelFetch(uBonePaletteTex, base + 2), texelFetch(uBonePaletteTex, base + 3));
+}
 void main() {
     mat4 skinMatrix = mat4(1.0);
     if (uSkinned != 0) {
-        skinMatrix = uBonePalette[aBoneIndices.x] * aBoneWeights.x +
-                     uBonePalette[aBoneIndices.y] * aBoneWeights.y +
-                     uBonePalette[aBoneIndices.z] * aBoneWeights.z +
-                     uBonePalette[aBoneIndices.w] * aBoneWeights.w;
+        skinMatrix = fetchBone(aBoneIndices.x) * aBoneWeights.x +
+                     fetchBone(aBoneIndices.y) * aBoneWeights.y +
+                     fetchBone(aBoneIndices.z) * aBoneWeights.z +
+                     fetchBone(aBoneIndices.w) * aBoneWeights.w;
     }
     vec4 world = uModel * (skinMatrix * vec4(aPos, 1.0));
     mat3 nm = mat3(uModel) * mat3(skinMatrix);
@@ -318,16 +384,21 @@ layout(location = 4) in ivec4 aBoneIndices;
 layout(location = 5) in vec4 aBoneWeights;
 uniform mat4 uModel;
 uniform mat4 uLightViewProj;
-uniform mat4 uBonePalette[240];
+uniform samplerBuffer uBonePaletteTex;
 uniform int uSkinned;
 out vec2 vUV;
+mat4 fetchBone(int index) {
+    int base = index * 4;
+    return mat4(texelFetch(uBonePaletteTex, base + 0), texelFetch(uBonePaletteTex, base + 1),
+                texelFetch(uBonePaletteTex, base + 2), texelFetch(uBonePaletteTex, base + 3));
+}
 void main() {
     mat4 skinMatrix = mat4(1.0);
     if (uSkinned != 0) {
-        skinMatrix = uBonePalette[aBoneIndices.x] * aBoneWeights.x +
-                     uBonePalette[aBoneIndices.y] * aBoneWeights.y +
-                     uBonePalette[aBoneIndices.z] * aBoneWeights.z +
-                     uBonePalette[aBoneIndices.w] * aBoneWeights.w;
+        skinMatrix = fetchBone(aBoneIndices.x) * aBoneWeights.x +
+                     fetchBone(aBoneIndices.y) * aBoneWeights.y +
+                     fetchBone(aBoneIndices.z) * aBoneWeights.z +
+                     fetchBone(aBoneIndices.w) * aBoneWeights.w;
     }
     vec4 world = uModel * (skinMatrix * vec4(aPos, 1.0));
     vUV = aUV;
@@ -421,6 +492,12 @@ uniform float uShadowTexel0;
 uniform float uShadowTexel1;
 uniform mat4 uLightViewProj[2];
 uniform vec3 uShadowSplits;
+uniform sampler2DArray uShadowMaps; // layer 0/1 = sun cascades
+uniform sampler2D uShadowAtlas;    // two 512x512 spot shadow maps side by side
+uniform vec2 uSpotShadowTexel;
+uniform int uSpotShadowCount;
+uniform mat4 uSpotShadowMat[2];
+uniform vec4 uSpotShadowRect[2]; // xy = atlas offset, zw = atlas scale
 uniform int uPointLightCount;
 uniform vec4 uPointLightPosRadius[64];
 uniform vec4 uPointLightColor[64];
@@ -429,7 +506,9 @@ uniform vec4 uSpotLightPosRadius[16];
 uniform vec4 uSpotLightDirCos[16]; // xyz = unit direction from light, w = outer cone cosine
 uniform vec4 uSpotLightColor[16];
 uniform int uHdrOutput;
-out vec4 fragColor;
+uniform float uSsrWeight; // 0 = matte/no SSR, 0.75 = wetnessSsr, 1 = ssr
+layout(location = 0) out vec4 fragColor;
+layout(location = 1) out vec4 gBuffer; // world normal xyz + (1+roughness when SSR enabled, else 0)
 
 vec3 toLinear(vec3 c) {
     return pow(max(c, vec3(0.0)), vec3(2.2));
@@ -502,7 +581,7 @@ float sampleShadowCascade0(vec3 worldPos, float ndl) {
     for (int x = -1; x <= 1; ++x) {
         for (int y = -1; y <= 1; ++y) {
             vec2 uv = sc.xy + vec2(float(x), float(y)) * uShadowTexel0;
-            float depth = texture(uShadowMap0, uv).r;
+            float depth = texture(uShadowMaps, vec3(uv, 0.0)).r;
             occ += (sc.z - bias > depth) ? 0.0 : 1.0;
         }
     }
@@ -519,7 +598,27 @@ float sampleShadowCascade1(vec3 worldPos, float ndl) {
     for (int x = -1; x <= 1; ++x) {
         for (int y = -1; y <= 1; ++y) {
             vec2 uv = sc.xy + vec2(float(x), float(y)) * uShadowTexel1;
-            float depth = texture(uShadowMap1, uv).r;
+            float depth = texture(uShadowMaps, vec3(uv, 1.0)).r;
+            occ += (sc.z - bias > depth) ? 0.0 : 1.0;
+        }
+    }
+    return occ / 9.0;
+}
+
+float sampleSpotShadow(int slot, vec3 worldPos, float ndl) {
+    if (slot >= uSpotShadowCount) return 1.0;
+    vec4 clip = uSpotShadowMat[slot] * vec4(worldPos, 1.0);
+    if (clip.w <= 1e-5) return 1.0;
+    vec3 sc = clip.xyz / clip.w * 0.5 + 0.5;
+    if (sc.x <= 0.0 || sc.x >= 1.0 || sc.y <= 0.0 || sc.y >= 1.0 || sc.z <= 0.0 || sc.z >= 1.0)
+        return 1.0;
+    vec4 rect = uSpotShadowRect[slot];
+    float bias = 0.0009 + 0.0030 * (1.0 - ndl);
+    float occ = 0.0;
+    for (int x = -1; x <= 1; ++x) {
+        for (int y = -1; y <= 1; ++y) {
+            vec2 uv = rect.xy + (sc.xy + vec2(float(x), float(y)) * uSpotShadowTexel) * rect.zw;
+            float depth = texture(uShadowAtlas, uv).r;
             occ += (sc.z - bias > depth) ? 0.0 : 1.0;
         }
     }
@@ -767,7 +866,8 @@ void main() {
                       geometrySmith(NdotV, max(sndl, 0.001), rough) /
                       max(4.0 * NdotV * max(sndl, 0.001), 0.001);
         vec3 sContrib = sKD * albedoLin * sndl + sF * sSpec * sndl * 0.45;
-        color += sContrib * uSpotLightColor[i].rgb * att;
+        float spotShadow = (i < 2) ? sampleSpotShadow(i, vWorldPos, sndl) : 1.0;
+        color += sContrib * uSpotLightColor[i].rgb * att * spotShadow;
     }
     float fog = clamp((camDist - uFogStart) / max(uFogEnd - uFogStart, 0.001), 0.0, 1.0);
     float mieExp = (uVoliEnabled != 0) ? mix(2.0, 12.0, clamp(uVoliAniso, 0.0, 0.9)) : 6.0;
@@ -776,6 +876,7 @@ void main() {
     vec3 atmFog = mix(fogBase, toLinear(uSunColor) * 0.95 + fogBase * 0.35, mie * 0.38);
     color = mix(color, atmFog, fog * fog * (3.0 - 2.0 * fog));
     fragColor = vec4(encodeDisplay(color), opacity);
+    gBuffer = vec4(N, (uSsrWeight > 0.0) ? (1.0 + clamp(rough, 0.0, 0.98)) : 0.0);
 }
 )GLSL";
 
@@ -1210,6 +1311,7 @@ in vec2 vUV;
 uniform sampler2D uScene;
 uniform sampler2D uBloom;
 uniform sampler2D uDepth;
+uniform sampler2D uGBuffer;
 uniform vec2 uTexelSize;
 uniform float uNear;
 uniform float uFar;
@@ -1218,6 +1320,22 @@ uniform int uImgHasGrading;
 uniform vec3 uImgSatBrightContrast;
 uniform vec4 uImgTint; // rgb + amount
 uniform int uSsaoEnabled;
+uniform mat4 uInvViewProj;
+uniform mat4 uViewProj;
+uniform vec3 uCamPos;
+uniform int uSsrEnabled;
+uniform vec3 uSsrSkyZenith;
+uniform vec3 uSsrSkyHorizon;
+uniform vec3 uSsrGround;
+uniform int uWaterEnabled;
+uniform float uWaterLevel;
+uniform float uWaterTime;
+uniform vec3 uWaterColor;
+uniform vec3 uWaterSkyZenith;
+uniform vec3 uWaterSkyHorizon;
+uniform vec3 uWaterSunDir;
+uniform vec3 uWaterSunColor;
+uniform vec4 uWaterBounds; // xy = xz center, zw = half extents (huge zw = unbounded exterior)
 out vec4 fragColor;
 
 float linearizeDepth(float d) {
@@ -1230,7 +1348,6 @@ float computeSsao(vec2 uv) {
     if (rawD >= 0.9999) return 1.0;
     float centerD = linearizeDepth(rawD);
     if (centerD > 120.0) return 1.0;
-    // Reconstruct approximate screen-space normal from depth derivatives to avoid flat-wall halos.
     vec3 surfN = normalize(vec3(-dFdx(centerD) * (1.0 / max(uTexelSize.x, 1e-5)) * 0.002,
                                 -dFdy(centerD) * (1.0 / max(uTexelSize.y, 1e-5)) * 0.002,
                                 1.0));
@@ -1256,6 +1373,102 @@ float computeSsao(vec2 uv) {
     }
     float fade = 1.0 - smoothstep(50.0, 110.0, centerD);
     return clamp(1.0 - (occ / max(wSum, 1.0)) * 0.72 * fade, 0.30, 1.0);
+}
+
+vec3 reconstructWorld(vec2 uv, float rawDepth) {
+    vec4 clip = vec4(uv * 2.0 - 1.0, rawDepth * 2.0 - 1.0, 1.0);
+    vec4 world = uInvViewProj * clip;
+    return world.xyz / max(abs(world.w), 1e-6) * (world.w < 0.0 ? -1.0 : 1.0);
+}
+
+vec3 computeSsr(vec2 uv, vec3 worldPos, vec3 hdr) {
+    vec4 gb = texture(uGBuffer, uv);
+    if (gb.a <= 0.5) return hdr;
+    float rough = clamp(gb.a - 1.0, 0.0, 0.98);
+    vec3 N = normalize(gb.xyz);
+    vec3 toCam = uCamPos - worldPos;
+    float camDist = length(toCam);
+    if (camDist < 0.05) return hdr;
+    vec3 V = toCam / camDist;
+    if (dot(N, V) < 0.0) N = -N;
+    vec3 R = reflect(-V, N);
+    float ndv = max(dot(N, V), 0.0);
+    float fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+    vec3 origin = worldPos + N * 0.06;
+    float maxDist = mix(7.0, 24.0, 1.0 - rough);
+    float stepLen = max(0.35, maxDist / 22.0);
+    float t = 0.25;
+    bool hit = false;
+    vec2 hitUv = vec2(0.0);
+    for (int i = 0; i < 24; ++i) {
+        t += stepLen * (1.0 + 0.07 * float(i));
+        if (t > maxDist) break;
+        vec3 p = origin + R * t;
+        vec4 clip = uViewProj * vec4(p, 1.0);
+        if (clip.w <= 1e-4) break;
+        vec3 ndc = clip.xyz / clip.w;
+        if (ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 || ndc.z < -1.0 || ndc.z > 1.0)
+            continue;
+        vec2 suv = ndc.xy * 0.5 + 0.5;
+        float rawD = texture(uDepth, suv).r;
+        if (rawD >= 0.9999) continue;
+        float sceneZ = rawD * 2.0 - 1.0;
+        float dz = ndc.z - sceneZ;
+        if (dz > 0.008 && dz < 0.12) {
+            hit = true;
+            hitUv = suv;
+            break;
+        }
+    }
+    vec3 fallback = mix(uSsrGround,
+                        mix(uSsrSkyHorizon, uSsrSkyZenith, clamp(R.y * 0.5 + 0.5, 0.0, 1.0)),
+                        smoothstep(-0.2, 0.25, R.y));
+    vec3 reflected = fallback;
+    if (hit) {
+        vec3 sceneHit = max(texture(uScene, hitUv).rgb, vec3(0.0));
+        vec2 edge = smoothstep(vec2(0.0), vec2(0.08), hitUv) * (1.0 - smoothstep(vec2(0.92), vec2(1.0), hitUv));
+        float edgeFade = edge.x * edge.y;
+        reflected = mix(fallback, sceneHit, edgeFade * mix(0.85, 0.40, rough));
+    }
+    float gloss = 1.0 - rough * rough;
+    float weight = fresnel * mix(0.35, 1.0, gloss);
+    return hdr + reflected * weight;
+}
+
+vec3 computeWater(vec2 uv, float rawDepth, vec3 worldPos, vec3 hdr) {
+    vec3 toPoint = worldPos - uCamPos;
+    float pointDist = length(toPoint);
+    if (pointDist < 0.05) return hdr;
+    vec3 rayDir = toPoint / pointDist;
+    if (abs(rayDir.y) < 1e-4) return hdr;
+    float t = (uWaterLevel - uCamPos.y) / rayDir.y;
+    if (t <= 0.05) return hdr;
+    vec3 surf = uCamPos + rayDir * t;
+    if (uWaterBounds.z < 1e7) {
+        if (abs(surf.x - uWaterBounds.x) > uWaterBounds.z || abs(surf.z - uWaterBounds.y) > uWaterBounds.w)
+            return hdr;
+    }
+    float sceneDist = (rawDepth >= 0.9999) ? uFar * 4.0 : pointDist;
+    if (t >= sceneDist) return hdr;
+    float depthBehind = max(sceneDist - t, 0.0);
+    vec2 p = surf.xz;
+    float r1 = sin(p.x * 0.55 + uWaterTime * 0.8) + sin(p.y * 0.8 - uWaterTime * 0.6);
+    float r2 = cos(p.y * 1.3 + uWaterTime * 0.9) + sin((p.x + p.y) * 0.4 - uWaterTime * 0.5);
+    vec3 N = normalize(vec3(r1 * 0.035, 1.0, r2 * 0.035));
+    vec3 V = -rayDir;
+    float ndv = max(dot(N, V), 0.02);
+    float fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+    vec3 R = reflect(rayDir, N);
+    vec3 skyRefl = mix(uWaterSkyHorizon, uWaterSkyZenith, pow(clamp(R.y, 0.0, 1.0), 0.55));
+    float absorb = 1.0 - exp(-depthBehind * 0.42);
+    float foam = 1.0 - smoothstep(0.0, 0.9, depthBehind);
+    vec3 sunDirN = normalize(uWaterSunDir);
+    float spec = pow(max(dot(R, sunDirN), 0.0), 140.0) * 1.2;
+    vec3 deepCol = uWaterColor * mix(0.95, 0.42, absorb);
+    vec3 waterCol = mix(deepCol, skyRefl, clamp(fresnel * 0.85, 0.0, 0.82)) +
+                    uWaterSunColor * spec + vec3(0.75, 0.82, 0.86) * foam * 0.16;
+    float alpha = clamp(mix(0.45, 0.90, absorb) + fresnel * 0.25 + foam * 0.18, 0.0, 0.96);
+    return mix(hdr, waterCol, alpha);
 }
 
 vec3 acesToneMap(vec3 x) {
@@ -1293,14 +1506,21 @@ vec3 sampleSceneFxaa(vec2 uv) {
 }
 
 void main() {
+    float rawDepth = texture(uDepth, vUV).r;
+    vec3 worldPos = reconstructWorld(vUV, rawDepth);
     vec3 hdr = sampleSceneFxaa(vUV);
     vec3 bloom = max(texture(uBloom, vUV).rgb, vec3(0.0));
     float ao = (uSsaoEnabled != 0) ? computeSsao(vUV) : 1.0;
     // Fade SSAO out in bright directly-lit/emissive regions so it grounds shadows without darkening sun/glow.
     float lum = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
     float aoApply = mix(ao, 1.0, smoothstep(0.6, 2.2, lum));
+    hdr *= aoApply;
+    if (uSsrEnabled != 0 && rawDepth < 0.9999)
+        hdr = computeSsr(vUV, worldPos, hdr);
+    if (uWaterEnabled != 0)
+        hdr = computeWater(vUV, rawDepth, worldPos, hdr);
     float bScale = (uImgHasGrading != 0) ? uBloomScale : 0.22;
-    vec3 col = hdr * aoApply + bloom * bScale;
+    vec3 col = hdr + bloom * bScale;
     vec3 mapped = acesToneMap(max(col, vec3(0.0)) * 0.72);
     // Gentle S-curve contrast lift in display space for crisp modern dynamic range.
     float contrastPow = (uImgHasGrading != 0) ? clamp(uImgSatBrightContrast.z, 0.5, 2.0) : 1.06;
@@ -1328,7 +1548,10 @@ struct GlRenderer::Impl {
     unsigned int compositeProgram = 0;
     unsigned int hdrFbo = 0;
     unsigned int hdrColorTex = 0;
+    unsigned int hdrNormalTex = 0;
     unsigned int hdrDepthTex = 0;
+    unsigned int bonePaletteBuffer = 0;
+    unsigned int bonePaletteTex = 0;
     unsigned int bloomFbo[2] = {0, 0};
     unsigned int bloomTex[2] = {0, 0};
     int hdrWidth = 0;
@@ -1338,7 +1561,8 @@ struct GlRenderer::Impl {
     unsigned int waterProgram = 0;
     unsigned int weatherProgram = 0;
     static constexpr int kShadowCascades = 2;
-    static constexpr int kShadowSizes[2] = {2048, 1024};
+    static constexpr int kShadowSizes[2] = {2048, 2048};
+    // [0] = 2-layer GL_TEXTURE_2D_ARRAY cascade maps, [1] = 2-spot 2D atlas.
     unsigned int shadowFbo[2] = {0, 0};
     unsigned int shadowDepthTex[2] = {0, 0};
     unsigned int skyVao = 0;
@@ -1382,9 +1606,11 @@ struct GlRenderer::Impl {
     int uLitAlphaTest = -1,
         uLitAlphaCutoff = -1;
     int uLitBones = -1, uLitSkinned = -1;
-    int uLitLightViewProj = -1, uLitShadowMap0 = -1, uLitShadowMap1 = -1, uLitShadowEnabled = -1;
+    int uLitLightViewProj = -1, uLitShadowMaps = -1, uLitShadowAtlas = -1, uLitShadowEnabled = -1;
     int uLitShadowTexel0 = -1, uLitShadowTexel1 = -1, uLitShadowSplits = -1;
-    int uShadowModel = -1, uShadowLightViewProj = -1, uShadowBones = -1, uShadowSkinned = -1;
+    int uLitSpotShadowTexel = -1, uLitSpotShadowCount = -1, uLitSpotShadowMat = -1, uLitSpotShadowRect = -1;
+    int uLitSsrWeight = -1;
+    int uShadowModel = -1, uShadowLightViewProj = -1, uShadowSkinned = -1, uShadowBones = -1;
     int uShadowDiffuse = -1, uShadowHasDiffuse = -1, uShadowOpacityMap = -1, uShadowHasOpacityMap = -1;
     int uShadowAlphaTest = -1, uShadowAlphaCutoff = -1;
     int uLitPointCount = -1, uLitPointPosRadius = -1, uLitPointColor = -1;
@@ -1401,9 +1627,14 @@ struct GlRenderer::Impl {
     int uWeatherViewProj = -1, uWeatherCamPos = -1, uWeatherTime = -1, uWeatherKind = -1, uWeatherIntensity = -1;
     int uLitHdrOutput = -1, uSkyHdrOutput = -1, uWaterHdrOutput = -1;
     int uBloomExtractScene = -1, uBloomBlurTex = -1, uBloomBlurDir = -1;
-    int uCompScene = -1, uCompBloom = -1, uCompDepth = -1, uCompTexelSize = -1;
+    int uCompScene = -1, uCompBloom = -1, uCompDepth = -1, uCompGBuffer = -1, uCompTexelSize = -1;
     int uCompNear = -1, uCompFar = -1, uCompSsaoEnabled = -1;
     int uCompBloomScale = -1, uCompImgHasGrading = -1, uCompImgSatBrightContrast = -1, uCompImgTint = -1;
+    int uCompInvViewProj = -1, uCompViewProj = -1, uCompCamPos = -1, uCompSsrEnabled = -1;
+    int uCompSsrSkyZenith = -1, uCompSsrSkyHorizon = -1, uCompSsrGround = -1;
+    int uCompWaterEnabled = -1, uCompWaterLevel = -1, uCompWaterTime = -1, uCompWaterColor = -1;
+    int uCompWaterSkyZenith = -1, uCompWaterSkyHorizon = -1, uCompWaterSunDir = -1, uCompWaterSunColor = -1;
+    int uCompWaterBounds = -1;
     int uVfxViewProj = -1;
     int uWeatherColor = -1;
 
@@ -1514,6 +1745,10 @@ struct GlRenderer::Impl {
             glDeleteTextures(1, &hdrColorTex);
             hdrColorTex = 0;
         }
+        if (hdrNormalTex != 0) {
+            glDeleteTextures(1, &hdrNormalTex);
+            hdrNormalTex = 0;
+        }
         if (hdrDepthTex != 0) {
             glDeleteTextures(1, &hdrDepthTex);
             hdrDepthTex = 0;
@@ -1548,6 +1783,15 @@ struct GlRenderer::Impl {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
+        // G-buffer attachment 1: world normal xyz + SSR packed roughness/mask.
+        glGenTextures(1, &hdrNormalTex);
+        glBindTexture(GL_TEXTURE_2D, hdrNormalTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
         glGenTextures(1, &hdrDepthTex);
         glBindTexture(GL_TEXTURE_2D, hdrDepthTex);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
@@ -1559,7 +1803,10 @@ struct GlRenderer::Impl {
         gl.glGenFramebuffers(1, &hdrFbo);
         gl.glBindFramebuffer(GL_FRAMEBUFFER, hdrFbo);
         gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, hdrColorTex, 0);
+        gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, hdrNormalTex, 0);
         gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, hdrDepthTex, 0);
+        const GLenum hdrDrawBuffers[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+        gl.glDrawBuffers(2, hdrDrawBuffers);
         if (gl.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
             gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
             DeleteHdrResources();
@@ -2255,31 +2502,67 @@ bool GlRenderer::Initialize(std::string &error)
     disablePost = (noPost != nullptr && noPost[0] != '\0' && noPost[0] != '0');
 #endif
     mImpl->postProcessEnabled = !disablePost;
-    for (int cascade = 0; cascade < GlRenderer::Impl::kShadowCascades; ++cascade) {
-        const int sz = GlRenderer::Impl::kShadowSizes[cascade];
-        glGenTextures(1, &mImpl->shadowDepthTex[cascade]);
-        glBindTexture(GL_TEXTURE_2D, mImpl->shadowDepthTex[cascade]);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, sz, sz, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        mImpl->gl.glGenFramebuffers(1, &mImpl->shadowFbo[cascade]);
-        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->shadowFbo[cascade]);
-        mImpl->gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D,
-                                         mImpl->shadowDepthTex[cascade], 0);
+    // Directional shadow cascades: 2-layer 2048x2048 depth array (uses one texture unit).
+    {
+        const int sz = GlRenderer::Impl::kShadowSizes[0];
+        glGenTextures(1, &mImpl->shadowDepthTex[0]);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, mImpl->shadowDepthTex[0]);
+        mImpl->gl.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT24, sz, sz, 2, 0, GL_DEPTH_COMPONENT,
+                               GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+        mImpl->gl.glGenFramebuffers(1, &mImpl->shadowFbo[0]);
+        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->shadowFbo[0]);
+        mImpl->gl.glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, mImpl->shadowDepthTex[0], 0, 0);
         glDrawBuffer(GL_NONE);
         glReadBuffer(GL_NONE);
         const GLenum status = mImpl->gl.glCheckFramebufferStatus(GL_FRAMEBUFFER);
         mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
         if (status != GL_FRAMEBUFFER_COMPLETE) {
-            error = "shadow framebuffer incomplete for cascade " + std::to_string(cascade);
+            error = "shadow cascade array framebuffer incomplete";
             mImpl->DeleteShadowResources();
             mImpl->DeletePrograms();
             return false;
         }
     }
+    // Primary local spot shadow atlas: two 512x512 depth maps side by side.
+    {
+        glGenTextures(1, &mImpl->shadowDepthTex[1]);
+        glBindTexture(GL_TEXTURE_2D, mImpl->shadowDepthTex[1]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, kSpotShadowAtlasWidth, kSpotShadowAtlasHeight, 0,
+                     GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        mImpl->gl.glGenFramebuffers(1, &mImpl->shadowFbo[1]);
+        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->shadowFbo[1]);
+        mImpl->gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D,
+                                         mImpl->shadowDepthTex[1], 0);
+        glDrawBuffer(GL_NONE);
+        glReadBuffer(GL_NONE);
+        const GLenum status = mImpl->gl.glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
+            error = "spot shadow atlas framebuffer incomplete";
+            mImpl->DeleteShadowResources();
+            mImpl->DeletePrograms();
+            return false;
+        }
+    }
+    // Bone palette texel buffer (RGBA32F, 4 texels per mat4) bound to texture unit 15.
+    glGenTextures(1, &mImpl->bonePaletteTex);
+    glBindTexture(GL_TEXTURE_BUFFER, mImpl->bonePaletteTex);
+    mImpl->gl.glGenBuffers(1, &mImpl->bonePaletteBuffer);
+    mImpl->gl.glBindBuffer(GL_TEXTURE_BUFFER, mImpl->bonePaletteBuffer);
+    mImpl->gl.glBufferData(GL_TEXTURE_BUFFER, GLsizeiptr(64 * sizeof(float)), nullptr, GL_DYNAMIC_DRAW);
+    mImpl->gl.glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, mImpl->bonePaletteBuffer);
+    mImpl->gl.glBindBuffer(GL_TEXTURE_BUFFER, 0);
+    glBindTexture(GL_TEXTURE_BUFFER, 0);
     mImpl->gl.glGenVertexArrays(1, &mImpl->skyVao);
     mImpl->gl.glGenVertexArrays(1, &mImpl->weatherVao);
     mImpl->gl.glGenBuffers(1, &mImpl->weatherVbo);
@@ -2368,18 +2651,23 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uLitBlendMask = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBlendMask");
     mImpl->uLitAlphaTest = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaTest");
     mImpl->uLitAlphaCutoff = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uAlphaCutoff");
-    mImpl->uLitBones = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBonePalette[0]");
+    mImpl->uLitBones = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uBonePaletteTex");
     mImpl->uLitSkinned = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSkinned");
     mImpl->uLitLightViewProj = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uLightViewProj[0]");
-    mImpl->uLitShadowMap0 = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowMap0");
-    mImpl->uLitShadowMap1 = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowMap1");
+    mImpl->uLitShadowMaps = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowMaps");
+    mImpl->uLitShadowAtlas = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowAtlas");
     mImpl->uLitShadowEnabled = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowEnabled");
     mImpl->uLitShadowTexel0 = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowTexel0");
     mImpl->uLitShadowTexel1 = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowTexel1");
     mImpl->uLitShadowSplits = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uShadowSplits");
+    mImpl->uLitSpotShadowTexel = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSpotShadowTexel");
+    mImpl->uLitSpotShadowCount = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSpotShadowCount");
+    mImpl->uLitSpotShadowMat = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSpotShadowMat[0]");
+    mImpl->uLitSpotShadowRect = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSpotShadowRect[0]");
+    mImpl->uLitSsrWeight = mImpl->gl.glGetUniformLocation(mImpl->litProgram, "uSsrWeight");
     mImpl->uShadowModel = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uModel");
     mImpl->uShadowLightViewProj = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uLightViewProj");
-    mImpl->uShadowBones = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uBonePalette[0]");
+    mImpl->uShadowBones = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uBonePaletteTex");
     mImpl->uShadowSkinned = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uSkinned");
     mImpl->uShadowDiffuse = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uDiffuse");
     mImpl->uShadowHasDiffuse = mImpl->gl.glGetUniformLocation(mImpl->shadowProgram, "uHasDiffuse");
@@ -2444,6 +2732,7 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uCompScene = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uScene");
     mImpl->uCompBloom = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uBloom");
     mImpl->uCompDepth = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uDepth");
+    mImpl->uCompGBuffer = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uGBuffer");
     mImpl->uCompTexelSize = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uTexelSize");
     mImpl->uCompNear = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uNear");
     mImpl->uCompFar = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uFar");
@@ -2452,6 +2741,22 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uCompImgHasGrading = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uImgHasGrading");
     mImpl->uCompImgSatBrightContrast = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uImgSatBrightContrast");
     mImpl->uCompImgTint = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uImgTint");
+    mImpl->uCompInvViewProj = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uInvViewProj");
+    mImpl->uCompViewProj = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uViewProj");
+    mImpl->uCompCamPos = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uCamPos");
+    mImpl->uCompSsrEnabled = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uSsrEnabled");
+    mImpl->uCompSsrSkyZenith = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uSsrSkyZenith");
+    mImpl->uCompSsrSkyHorizon = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uSsrSkyHorizon");
+    mImpl->uCompSsrGround = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uSsrGround");
+    mImpl->uCompWaterEnabled = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uWaterEnabled");
+    mImpl->uCompWaterLevel = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uWaterLevel");
+    mImpl->uCompWaterTime = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uWaterTime");
+    mImpl->uCompWaterColor = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uWaterColor");
+    mImpl->uCompWaterSkyZenith = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uWaterSkyZenith");
+    mImpl->uCompWaterSkyHorizon = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uWaterSkyHorizon");
+    mImpl->uCompWaterSunDir = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uWaterSunDir");
+    mImpl->uCompWaterSunColor = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uWaterSunColor");
+    mImpl->uCompWaterBounds = mImpl->gl.glGetUniformLocation(mImpl->compositeProgram, "uWaterBounds");
 
     // 1x1 white texture for untextured ranges.
     const uint8_t white[4] = {255, 255, 255, 255};
@@ -2528,6 +2833,14 @@ void GlRenderer::Shutdown()
     if (mImpl->defaultNormalTexture != 0) {
         glDeleteTextures(1, &mImpl->defaultNormalTexture);
         mImpl->defaultNormalTexture = 0;
+    }
+    if (mImpl->bonePaletteTex != 0) {
+        glDeleteTextures(1, &mImpl->bonePaletteTex);
+        mImpl->bonePaletteTex = 0;
+    }
+    if (mImpl->bonePaletteBuffer != 0) {
+        mImpl->gl.glDeleteBuffers(1, &mImpl->bonePaletteBuffer);
+        mImpl->bonePaletteBuffer = 0;
     }
     if (mImpl->blackCubeTexture != 0) {
         glDeleteTextures(1, &mImpl->blackCubeTexture);
@@ -2753,6 +3066,8 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
         range.alphaCutoff = shape.alphaThreshold;
         range.alphaBlend = shape.alphaBlend;
         range.isDecal = shape.isDecal;
+        range.ssr = shape.ssr;
+        range.wetnessSsr = shape.wetnessSsr;
         range.alphaSrcBlend = shape.alphaSrcBlend;
         range.alphaDstBlend = shape.alphaDstBlend;
         range.lodLevel = shape.lodLevel;
@@ -2805,7 +3120,9 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
             return false;
         }
     }
-    constexpr int kMaxBones = 240;
+    // Bone palette is stored in an RGBA32F texel buffer (4 texels per mat4), so there is no
+    // 240-bone uniform limit; accept arbitrary skeleton sizes with a sanity cap.
+    constexpr uint32_t kMaxBoneIndex = 1u << 20;
     std::vector<SkinnedVertex> sanitized = vertices;
     int maxBoneIndex = -1;
     for (SkinnedVertex &v : sanitized) {
@@ -2816,8 +3133,8 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
                 w = 0.0f;
                 v.boneIndices[k] = 0;
             } else {
-                if (v.boneIndices[k] >= static_cast<uint32_t>(kMaxBones)) {
-                    error = "skinned vertex bone index out of range (max 240 bones)";
+                if (v.boneIndices[k] >= kMaxBoneIndex) {
+                    error = "skinned vertex bone index out of range";
                     return false;
                 }
                 maxBoneIndex = std::max(maxBoneIndex, static_cast<int>(v.boneIndices[k]));
@@ -2958,6 +3275,8 @@ bool GlRenderer::CreateSkinnedModelMesh(const std::vector<SkinnedVertex> &vertic
         range.alphaCutoff = srcRange.alphaCutoff;
         range.alphaBlend = srcRange.alphaBlend;
         range.isDecal = srcRange.isDecal;
+        range.ssr = srcRange.ssr;
+        range.wetnessSsr = srcRange.wetnessSsr;
         range.alphaSrcBlend = srcRange.alphaSrcBlend;
         range.alphaDstBlend = srcRange.alphaDstBlend;
         range.twoSided = srcRange.twoSided;
@@ -3334,268 +3653,6 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         glDepthMask(GL_TRUE);
     }
 
-    // 2-cascade directional sun shadow pass (crisp ~20m near @ 2048^2 + ~120m far @ 1024^2).
-    Mat4 shadowLightViewProj[Impl::kShadowCascades];
-    float shadowSplits[3] = {};
-    ComputeCascadeSplits(kNearPlane, mImpl->viewDistanceMeters, shadowSplits);
-    bool shadowEnabled = false;
-    if (mImpl->shadowFbo[0] != 0 && mImpl->shadowFbo[1] != 0 &&
-        mImpl->shadowDepthTex[0] != 0 && mImpl->shadowDepthTex[1] != 0 &&
-        (exteriorCell || exteriorShipShadows) && sunDir.y > 0.03f) {
-        const Vec3 lightForward{-sunDir.x, -sunDir.y, -sunDir.z};
-        Vec3 lightRight = Cross(lightForward, {0.0f, 1.0f, 0.0f});
-        const float lightRightLen =
-            std::sqrt(lightRight.x * lightRight.x + lightRight.y * lightRight.y + lightRight.z * lightRight.z);
-        lightRight = lightRightLen < 1.0e-4f
-                         ? Vec3{1.0f, 0.0f, 0.0f}
-                         : Vec3{lightRight.x / lightRightLen, lightRight.y / lightRightLen,
-                                lightRight.z / lightRightLen};
-        const Vec3 lightUp = Normalize(Cross(lightRight, lightForward));
-        const float tanHalfV = std::tan(fovY * 0.5f);
-        const float tanHalfH = tanHalfV * aspect;
-        const float kSq = tanHalfV * tanHalfV + tanHalfH * tanHalfH;
-
-        glDepthMask(GL_TRUE);
-        glEnable(GL_DEPTH_TEST);
-        glDisable(GL_BLEND);
-        glEnable(GL_POLYGON_OFFSET_FILL);
-        mImpl->gl.glUseProgram(mImpl->shadowProgram);
-        mImpl->gl.glUniform1i(mImpl->uShadowDiffuse, 0);
-        mImpl->gl.glUniform1i(mImpl->uShadowOpacityMap, 1);
-
-        for (int cascade = 0; cascade < Impl::kShadowCascades; ++cascade) {
-            const int cascadeRes = Impl::kShadowSizes[cascade];
-            const float sliceNear = (cascade == 0) ? shadowSplits[0] : shadowSplits[1];
-            const float sliceFar = (cascade == 0) ? shadowSplits[1] : shadowSplits[2];
-            const float midZ = 0.5f * (sliceNear + sliceFar);
-            const float sphereCenterZ =
-                std::clamp(midZ + (sliceFar - sliceNear) * 0.5f * kSq, midZ, sliceFar);
-            const float dzF = sliceFar - sphereCenterZ;
-            const float dzN = sphereCenterZ - sliceNear;
-            const float radF = std::sqrt(dzF * dzF + sliceFar * sliceFar * kSq);
-            const float radN = std::sqrt(dzN * dzN + sliceNear * sliceNear * kSq);
-            const float maxExtent = (cascade == 0) ? 28.0f : 140.0f;
-            const float halfExtent = (std::max)(8.0f, (std::min)((std::max)(radF, radN), maxExtent));
-
-            // Light-space texel snapping eliminates shadow-edge swimming under camera motion.
-            const Vec3 rawCenter{camera.eye.x + forward.x * sphereCenterZ,
-                                 camera.eye.y + forward.y * sphereCenterZ,
-                                 camera.eye.z + forward.z * sphereCenterZ};
-            const float texelWorld = (2.0f * halfExtent) / float(cascadeRes);
-            const float lx = rawCenter.x * lightRight.x + rawCenter.y * lightRight.y + rawCenter.z * lightRight.z;
-            const float ly = rawCenter.x * lightUp.x + rawCenter.y * lightUp.y + rawCenter.z * lightUp.z;
-            const float lz = rawCenter.x * lightForward.x + rawCenter.y * lightForward.y + rawCenter.z * lightForward.z;
-            const float snappedX = std::round(lx / texelWorld) * texelWorld;
-            const float snappedY = std::round(ly / texelWorld) * texelWorld;
-            const Vec3 shadowCenter{lightRight.x * snappedX + lightUp.x * snappedY + lightForward.x * lz,
-                                    lightRight.y * snappedX + lightUp.y * snappedY + lightForward.y * lz,
-                                    lightRight.z * snappedX + lightUp.z * snappedY + lightForward.z * lz};
-            const Vec3 lightEye{shadowCenter.x + sunDir.x * 160.0f, shadowCenter.y + sunDir.y * 160.0f,
-                                shadowCenter.z + sunDir.z * 160.0f};
-            const Mat4 lightView = ViewMatrix(lightEye, lightForward, lightRight, lightUp);
-            const Mat4 lightProj = OrthoMatrix(-halfExtent, halfExtent, -halfExtent, halfExtent, 1.0f, 360.0f);
-            shadowLightViewProj[cascade] = MulMat(lightProj, lightView);
-            const FrustumPlanes lightFrustum = ExtractFrustumPlanes(shadowLightViewProj[cascade].m);
-
-            mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->shadowFbo[cascade]);
-            glViewport(0, 0, cascadeRes, cascadeRes);
-            glClear(GL_DEPTH_BUFFER_BIT);
-            if (cascade == 0)
-                glPolygonOffset(1.5f, 3.0f);
-            else
-                glPolygonOffset(2.0f, 4.0f);
-
-            mImpl->gl.glUniformMatrix4fv(mImpl->uShadowLightViewProj, 1, GL_FALSE, shadowLightViewProj[cascade].m);
-            int lastShadowSkinned = -1;
-            int lastShadowAlphaTest = -1;
-            float lastShadowCutoff = -1.0f;
-            GLuint lastShadowTex0 = 0;
-            GLuint lastShadowTex1 = 0;
-            GLuint lastShadowVao = 0;
-            auto drawShadowRange = [&](const RenderMesh::Range &range) {
-                if (range.alphaTest && (range.opacityTexture != 0 || range.texture != 0)) {
-                    if (lastShadowAlphaTest != 1) {
-                        mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 1);
-                        lastShadowAlphaTest = 1;
-                    }
-                    if (lastShadowCutoff != range.alphaCutoff) {
-                        mImpl->gl.glUniform1f(mImpl->uShadowAlphaCutoff, range.alphaCutoff);
-                        lastShadowCutoff = range.alphaCutoff;
-                    }
-                    const GLuint tex0 = range.texture != 0 ? range.texture : mImpl->whiteTexture;
-                    if (lastShadowTex0 != tex0) {
-                        mImpl->gl.glActiveTexture(GL_TEXTURE0);
-                        glBindTexture(GL_TEXTURE_2D, tex0);
-                        lastShadowTex0 = tex0;
-                    }
-                    mImpl->gl.glUniform1i(mImpl->uShadowHasDiffuse, range.texture != 0 ? 1 : 0);
-                    const GLuint tex1 = range.opacityTexture != 0 ? range.opacityTexture : mImpl->whiteTexture;
-                    if (lastShadowTex1 != tex1) {
-                        mImpl->gl.glActiveTexture(GL_TEXTURE1);
-                        glBindTexture(GL_TEXTURE_2D, tex1);
-                        lastShadowTex1 = tex1;
-                    }
-                    mImpl->gl.glUniform1i(mImpl->uShadowHasOpacityMap, range.opacityTexture != 0 ? 1 : 0);
-                } else if (lastShadowAlphaTest != 0) {
-                    mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 0);
-                    lastShadowAlphaTest = 0;
-                }
-                glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
-                               reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
-            };
-            mImpl->gl.glUniform1i(mImpl->uShadowSkinned, 0);
-            lastShadowSkinned = 0;
-            for (const GameInstance &inst : world.cell.instances) {
-                if (inst.collected || inst.disabled || inst.modelIndex >= meshes.size() || inst.assembledCharacter)
-                    continue;
-                const RenderMesh &mesh = meshes[inst.modelIndex];
-                if (mesh.vao == 0 || mesh.skinned)
-                    continue;
-                if (mesh.boundsRadius > 0.0f) {
-                    Vec3 center{};
-                    float radius = 0.0f;
-                    instanceSphere(inst, mesh, center, radius);
-                    if (!FrustumIntersectsSphere(lightFrustum, center.x, center.y, center.z, radius)) {
-                        ++mImpl->lastShadowCulled;
-                        continue;
-                    }
-                }
-                const Mat4 model = ModelMatrix(inst.position, inst.rotation, inst.scale);
-                mImpl->gl.glUniformMatrix4fv(mImpl->uShadowModel, 1, GL_FALSE, model.m);
-                if (lastShadowVao != mesh.vao) {
-                    mImpl->gl.glBindVertexArray(mesh.vao);
-                    lastShadowVao = mesh.vao;
-                }
-                for (const RenderMesh::Range &range : mesh.ranges) {
-                    if (range.alphaBlend)
-                        continue;
-                    drawShadowRange(range);
-                }
-            }
-            constexpr size_t kMaxBones = 240;
-            for (const SkinnedDraw &draw : skinnedDraws) {
-                if (draw.viewModel)
-                    continue;
-                if (draw.mesh == nullptr || draw.mesh->vao == 0 || !draw.mesh->skinned)
-                    continue;
-                if (draw.bonePalette.empty() || draw.bonePalette.size() > kMaxBones ||
-                    draw.mesh->maxBoneIndex < 0 || static_cast<size_t>(draw.mesh->maxBoneIndex) >= draw.bonePalette.size())
-                    continue;
-                const Mat4 model = ModelMatrix(draw.position, draw.rotation, draw.scale);
-                if (draw.mesh->boundsRadius > 0.0f) {
-                    const Vec3 &bc = draw.mesh->boundsCenter;
-                    const float cx = model.m[0] * bc.x + model.m[4] * bc.y + model.m[8] * bc.z + model.m[12];
-                    const float cy = model.m[1] * bc.x + model.m[5] * bc.y + model.m[9] * bc.z + model.m[13];
-                    const float cz = model.m[2] * bc.x + model.m[6] * bc.y + model.m[10] * bc.z + model.m[14];
-                    const float wr = draw.mesh->boundsRadius * std::fabs(draw.scale);
-                    if (!FrustumIntersectsSphere(lightFrustum, cx, cy, cz, wr)) {
-                        ++mImpl->lastShadowCulled;
-                        continue;
-                    }
-                }
-                mImpl->gl.glUniformMatrix4fv(mImpl->uShadowModel, 1, GL_FALSE, model.m);
-                mImpl->gl.glUniformMatrix4fv(mImpl->uShadowBones, GLsizei(draw.bonePalette.size()), GL_FALSE,
-                                             &draw.bonePalette[0].m[0]);
-                if (lastShadowSkinned != 1) {
-                    mImpl->gl.glUniform1i(mImpl->uShadowSkinned, 1);
-                    lastShadowSkinned = 1;
-                }
-                if (lastShadowVao != draw.mesh->vao) {
-                    mImpl->gl.glBindVertexArray(draw.mesh->vao);
-                    lastShadowVao = draw.mesh->vao;
-                }
-                for (const RenderMesh::Range &range : draw.mesh->ranges) {
-                    if (range.alphaBlend)
-                        continue;
-                    drawShadowRange(range);
-                }
-            }
-            mImpl->gl.glActiveTexture(GL_TEXTURE0);
-        }
-        mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 0);
-        mImpl->gl.glUniform1i(mImpl->uShadowSkinned, 0);
-        glDisable(GL_POLYGON_OFFSET_FILL);
-        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, hdrActive ? mImpl->hdrFbo : 0);
-        glViewport(0, 0, width, height);
-        shadowEnabled = true;
-    }
-
-    // Opaque lit scene.
-    glDepthMask(GL_TRUE);
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LEQUAL);
-    const Mat4 &viewProj = mainViewProj;
-
-    mImpl->gl.glUseProgram(mImpl->litProgram);
-    mImpl->gl.glUniform1i(mImpl->uLitHdrOutput, hdrActive ? 1 : 0);
-    mImpl->gl.glUniformMatrix4fv(mImpl->uLitViewProj, 1, GL_FALSE, viewProj.m);
-    mImpl->gl.glUniformMatrix4fv(mImpl->uLitLightViewProj, Impl::kShadowCascades, GL_FALSE, shadowLightViewProj[0].m);
-    mImpl->gl.glUniform3f(mImpl->uLitShadowSplits, shadowSplits[0], shadowSplits[1], shadowSplits[2]);
-    mImpl->gl.glUniform1i(mImpl->uLitShadowMap0, 1);
-    mImpl->gl.glUniform1i(mImpl->uLitShadowMap1, 3);
-    mImpl->gl.glUniform1i(mImpl->uLitShadowEnabled, shadowEnabled ? 1 : 0);
-    mImpl->gl.glUniform1f(mImpl->uLitShadowTexel0, 1.0f / float(Impl::kShadowSizes[0]));
-    mImpl->gl.glUniform1f(mImpl->uLitShadowTexel1, 1.0f / float(Impl::kShadowSizes[1]));
-    if (mImpl->shadowDepthTex[0] != 0) {
-        mImpl->gl.glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, mImpl->shadowDepthTex[0]);
-    }
-    if (mImpl->shadowDepthTex[1] != 0) {
-        mImpl->gl.glActiveTexture(GL_TEXTURE3);
-        glBindTexture(GL_TEXTURE_2D, mImpl->shadowDepthTex[1]);
-    }
-    mImpl->gl.glActiveTexture(GL_TEXTURE0);
-    mImpl->gl.glUniform3f(mImpl->uLitCameraPos, camera.eye.x, camera.eye.y, camera.eye.z);
-    mImpl->gl.glUniform3f(mImpl->uLitSunDir, sunDir.x, sunDir.y, sunDir.z);
-    mImpl->gl.glUniform3f(mImpl->uLitSunColor, env.sunColor.x, env.sunColor.y, env.sunColor.z);
-    mImpl->gl.glUniform3f(mImpl->uLitAmbient, env.ambient.x, env.ambient.y, env.ambient.z);
-    mImpl->gl.glUniform1i(mImpl->uLitHasDalc, (!exteriorCell && !env.spaceMode && env.hasDalc) ? 1 : 0);
-    if (!exteriorCell && !env.spaceMode && env.hasDalc && mImpl->uLitDalcColors >= 0) {
-        float dalcFlat[24];
-        for (int di = 0; di < 6; ++di) {
-            dalcFlat[di * 4 + 0] = env.dalcColors[di].x;
-            dalcFlat[di * 4 + 1] = env.dalcColors[di].y;
-            dalcFlat[di * 4 + 2] = env.dalcColors[di].z;
-            dalcFlat[di * 4 + 3] = 1.0f;
-        }
-        mImpl->gl.glUniform4fv(mImpl->uLitDalcColors, 6, dalcFlat);
-    }
-    mImpl->gl.glUniform3f(mImpl->uLitFogColor, env.fogColor.x, env.fogColor.y, env.fogColor.z);
-    const Vec3 iblZenith =
-        exteriorCell ? env.skyZenith
-                     : Vec3{env.ambient.x * 1.1f, env.ambient.y * 1.1f, env.ambient.z * 1.15f};
-    const Vec3 iblHorizon = exteriorCell ? env.skyHorizon : env.ambient;
-    const Vec3 iblGround =
-        exteriorCell ? env.groundColor
-                     : Vec3{env.ambient.x * 0.6f, env.ambient.y * 0.6f, env.ambient.z * 0.62f};
-    mImpl->gl.glUniform3f(mImpl->uLitSkyZenith, iblZenith.x, iblZenith.y, iblZenith.z);
-    mImpl->gl.glUniform3f(mImpl->uLitSkyHorizon, iblHorizon.x, iblHorizon.y, iblHorizon.z);
-    mImpl->gl.glUniform3f(mImpl->uLitGroundColor, iblGround.x, iblGround.y, iblGround.z);
-    mImpl->gl.glUniform1f(mImpl->uLitFogStart, env.fogStart);
-    mImpl->gl.glUniform1f(mImpl->uLitFogEnd, env.fogEnd);
-    mImpl->gl.glUniform1i(mImpl->uLitVoliEnabled, env.hasVolumetricLighting ? 1 : 0);
-    if (env.hasVolumetricLighting) {
-        mImpl->gl.glUniform3f(mImpl->uLitVoliAlbedo, env.voliAlbedo.x, env.voliAlbedo.y, env.voliAlbedo.z);
-        mImpl->gl.glUniform1f(mImpl->uLitVoliAniso, env.voliAnisotropy);
-    }
-    mImpl->gl.glUniform1i(mImpl->uLitDiffuse, 0);
-    mImpl->gl.glUniform1i(mImpl->uLitNormalMap, 2);
-    mImpl->gl.glUniform1i(mImpl->uLitRoughnessMap, 4);
-    mImpl->gl.glUniform1i(mImpl->uLitMetalnessMap, 5);
-    mImpl->gl.glUniform1i(mImpl->uLitAoMap, 6);
-    mImpl->gl.glUniform1i(mImpl->uLitEmissiveMap, 7);
-    mImpl->gl.glUniform1i(mImpl->uLitOpacityMap, 8);
-    mImpl->gl.glUniform1i(mImpl->uLitEnvCubeMap, 9);
-    mImpl->gl.glUniform1i(mImpl->uLitEnvMaskMap, 10);
-    mImpl->gl.glUniform1i(mImpl->uLitLayer1Diffuse, 11);
-    mImpl->gl.glUniform1i(mImpl->uLitLayer1Normal, 12);
-    mImpl->gl.glUniform1i(mImpl->uLitLayer1Rough, 13);
-    mImpl->gl.glUniform1i(mImpl->uLitBlendMask, 14);
-    mImpl->gl.glUniform1i(mImpl->uLitAlphaTest, 1);
-    mImpl->gl.glUniform1f(mImpl->uLitAlphaCutoff, 0.33f);
-    mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
-    mImpl->gl.glActiveTexture(GL_TEXTURE0);
-
     // Forward-lit LIGH fixtures: shared DAT2/legacy resolver, spotlights split from point
     // lights, nearest-first culling and cache invalidated by instance/baseEditorId/revision hash.
     struct LightCandidate {
@@ -3693,6 +3750,382 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         mImpl->lightCacheSignature = lightSig;
     }
     constexpr float kLightCullMargin = 28.0f;
+
+    // Shadow pass: 2-layer directional cascade array + up to 2 nearest spot shadow maps
+    // packed in one 1024x512 depth atlas (16-unit texture budget).
+    Mat4 shadowLightViewProj[Impl::kShadowCascades];
+    float shadowSplits[3] = {};
+    ComputeCascadeSplits(kNearPlane, mImpl->viewDistanceMeters, shadowSplits);
+    bool shadowEnabled = false;
+    int shadowSpotCount = 0;
+    Mat4 shadowSpotMat[kShadowSpotCasters];
+    for (int i = 0; i < kShadowSpotCasters; ++i)
+        shadowSpotMat[i] = Mat4{};
+    auto uploadBonePalette = [&](const std::vector<anim::Mat4> &palette) {
+        if (palette.empty())
+            return;
+        mImpl->gl.glBindBuffer(GL_TEXTURE_BUFFER, mImpl->bonePaletteBuffer);
+        mImpl->gl.glBufferData(GL_TEXTURE_BUFFER, GLsizeiptr(palette.size() * 16u * sizeof(float)),
+                               palette[0].m, GL_DYNAMIC_DRAW);
+        mImpl->gl.glActiveTexture(GL_TEXTURE0 + 15);
+        glBindTexture(GL_TEXTURE_BUFFER, mImpl->bonePaletteTex);
+        mImpl->gl.glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, mImpl->bonePaletteBuffer);
+        mImpl->gl.glActiveTexture(GL_TEXTURE0);
+    };
+    struct SpotShadowInfo {
+        Vec3 position{};
+        Vec3 direction{0.0f, -1.0f, 0.0f};
+        float fovDeg = 90.0f;
+        float radius = 4.0f;
+        float distSq = 0.0f;
+    };
+    std::vector<SpotShadowInfo> shadowSpotInfos;
+    for (size_t spotSlot = 0; spotSlot < mImpl->cachedSpotIndices.size(); ++spotSlot) {
+        const GameInstance &inst = lightInstances[mImpl->cachedSpotIndices[spotSlot]];
+        if (inst.collected || inst.disabled)
+            continue;
+        const EsmObject *base = world.esm.FindObjectByEditorId(inst.baseEditorId);
+        if (base == nullptr || base->type != "LIGH" || !base->light.present)
+            continue;
+        const float fovDeg = base->light.fov;
+        if (!IsSpotLightFovDeg(fovDeg))
+            continue;
+        SpotShadowInfo info;
+        info.fovDeg = fovDeg;
+        info.radius = mImpl->cachedSpotRadii[spotSlot];
+        info.position = {inst.position.x, inst.position.y + mImpl->cachedSpotYOffset[spotSlot], inst.position.z};
+        const float ddx = info.position.x - camera.eye.x;
+        const float ddy = info.position.y - camera.eye.y;
+        const float ddz = info.position.z - camera.eye.z;
+        info.distSq = ddx * ddx + ddy * ddy + ddz * ddz;
+        const float range = info.radius + kLightCullMargin;
+        if (info.distSq > range * range)
+            continue;
+        const Vec3 baseDir{0.0f, -1.0f, 0.0f};
+        const Quat &qr = inst.rotation;
+        const float qlen = std::sqrt(qr.x * qr.x + qr.y * qr.y + qr.z * qr.z + qr.w * qr.w);
+        Vec3 dir = baseDir;
+        if (qlen > 1e-8f) {
+            const float inv = 1.0f / qlen;
+            const Vec3 u{qr.x * inv, qr.y * inv, qr.z * inv};
+            const float w = qr.w * inv;
+            const Vec3 uv{u.y * baseDir.z - u.z * baseDir.y, u.z * baseDir.x - u.x * baseDir.z,
+                          u.x * baseDir.y - u.y * baseDir.x};
+            const Vec3 uuv{u.y * uv.z - u.z * uv.y, u.z * uv.x - u.x * uv.z, u.x * uv.y - u.y * uv.x};
+            dir = {baseDir.x + 2.0f * (w * uv.x + uuv.x), baseDir.y + 2.0f * (w * uv.y + uuv.y),
+                   baseDir.z + 2.0f * (w * uv.z + uuv.z)};
+        }
+        const float dl = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+        info.direction = dl > 1e-6f ? Vec3{dir.x / dl, dir.y / dl, dir.z / dl} : baseDir;
+        shadowSpotInfos.push_back(info);
+    }
+    std::sort(shadowSpotInfos.begin(), shadowSpotInfos.end(),
+              [](const SpotShadowInfo &a, const SpotShadowInfo &b) { return a.distSq < b.distSq; });
+    if (shadowSpotInfos.size() > static_cast<size_t>(kShadowSpotCasters))
+        shadowSpotInfos.resize(static_cast<size_t>(kShadowSpotCasters));
+
+    const bool directionalShadowWanted = (exteriorCell || exteriorShipShadows) && sunDir.y > 0.03f;
+    const bool shadowResourcesReady = mImpl->shadowFbo[0] != 0 && mImpl->shadowFbo[1] != 0 &&
+                                      mImpl->shadowDepthTex[0] != 0 && mImpl->shadowDepthTex[1] != 0;
+    if (shadowResourcesReady && (directionalShadowWanted || !shadowSpotInfos.empty())) {
+        glDepthMask(GL_TRUE);
+        glEnable(GL_DEPTH_TEST);
+        glDisable(GL_BLEND);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        mImpl->gl.glUseProgram(mImpl->shadowProgram);
+        mImpl->gl.glUniform1i(mImpl->uShadowDiffuse, 0);
+        mImpl->gl.glUniform1i(mImpl->uShadowOpacityMap, 1);
+        mImpl->gl.glUniform1i(mImpl->uShadowBones, 15);
+
+        auto renderShadowGeometry = [&](const FrustumPlanes &lightFrustum) {
+            int lastShadowSkinned = -1;
+            int lastShadowAlphaTest = -1;
+            float lastShadowCutoff = -1.0f;
+            GLuint lastShadowTex0 = 0;
+            GLuint lastShadowTex1 = 0;
+            GLuint lastShadowVao = 0;
+            auto drawShadowRange = [&](const RenderMesh::Range &range) {
+                if (range.alphaTest && (range.opacityTexture != 0 || range.texture != 0)) {
+                    if (lastShadowAlphaTest != 1) {
+                        mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 1);
+                        lastShadowAlphaTest = 1;
+                    }
+                    if (lastShadowCutoff != range.alphaCutoff) {
+                        mImpl->gl.glUniform1f(mImpl->uShadowAlphaCutoff, range.alphaCutoff);
+                        lastShadowCutoff = range.alphaCutoff;
+                    }
+                    const GLuint tex0 = range.texture != 0 ? range.texture : mImpl->whiteTexture;
+                    if (lastShadowTex0 != tex0) {
+                        mImpl->gl.glActiveTexture(GL_TEXTURE0);
+                        glBindTexture(GL_TEXTURE_2D, tex0);
+                        lastShadowTex0 = tex0;
+                    }
+                    mImpl->gl.glUniform1i(mImpl->uShadowHasDiffuse, range.texture != 0 ? 1 : 0);
+                    const GLuint tex1 = range.opacityTexture != 0 ? range.opacityTexture : mImpl->whiteTexture;
+                    if (lastShadowTex1 != tex1) {
+                        mImpl->gl.glActiveTexture(GL_TEXTURE1);
+                        glBindTexture(GL_TEXTURE_2D, tex1);
+                        lastShadowTex1 = tex1;
+                    }
+                    mImpl->gl.glUniform1i(mImpl->uShadowHasOpacityMap, range.opacityTexture != 0 ? 1 : 0);
+                } else if (lastShadowAlphaTest != 0) {
+                    mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 0);
+                    lastShadowAlphaTest = 0;
+                }
+                glDrawElements(GL_TRIANGLES, GLsizei(range.indexCount), GL_UNSIGNED_INT,
+                               reinterpret_cast<const void *>(uintptr_t(range.firstIndex) * sizeof(uint32_t)));
+            };
+            mImpl->gl.glUniform1i(mImpl->uShadowSkinned, 0);
+            lastShadowSkinned = 0;
+            for (const GameInstance &inst : world.cell.instances) {
+                if (inst.collected || inst.disabled || inst.modelIndex >= meshes.size() || inst.assembledCharacter)
+                    continue;
+                const RenderMesh &mesh = meshes[inst.modelIndex];
+                if (mesh.vao == 0 || mesh.skinned)
+                    continue;
+                if (mesh.boundsRadius > 0.0f) {
+                    Vec3 center{};
+                    float radius = 0.0f;
+                    instanceSphere(inst, mesh, center, radius);
+                    if (!FrustumIntersectsSphere(lightFrustum, center.x, center.y, center.z, radius)) {
+                        ++mImpl->lastShadowCulled;
+                        continue;
+                    }
+                }
+                const Mat4 model = ModelMatrix(inst.position, inst.rotation, inst.scale);
+                mImpl->gl.glUniformMatrix4fv(mImpl->uShadowModel, 1, GL_FALSE, model.m);
+                if (lastShadowVao != mesh.vao) {
+                    mImpl->gl.glBindVertexArray(mesh.vao);
+                    lastShadowVao = mesh.vao;
+                }
+                for (const RenderMesh::Range &range : mesh.ranges) {
+                    if (range.alphaBlend)
+                        continue;
+                    drawShadowRange(range);
+                }
+            }
+            for (const SkinnedDraw &draw : skinnedDraws) {
+                if (draw.viewModel)
+                    continue;
+                if (draw.mesh == nullptr || draw.mesh->vao == 0 || !draw.mesh->skinned)
+                    continue;
+                if (draw.bonePalette.empty() || draw.mesh->maxBoneIndex < 0 ||
+                    static_cast<size_t>(draw.mesh->maxBoneIndex) >= draw.bonePalette.size())
+                    continue;
+                const Mat4 model = ModelMatrix(draw.position, draw.rotation, draw.scale);
+                if (draw.mesh->boundsRadius > 0.0f) {
+                    const Vec3 &bc = draw.mesh->boundsCenter;
+                    const float cx = model.m[0] * bc.x + model.m[4] * bc.y + model.m[8] * bc.z + model.m[12];
+                    const float cy = model.m[1] * bc.x + model.m[5] * bc.y + model.m[9] * bc.z + model.m[13];
+                    const float cz = model.m[2] * bc.x + model.m[6] * bc.y + model.m[10] * bc.z + model.m[14];
+                    const float wr = draw.mesh->boundsRadius * std::fabs(draw.scale);
+                    if (!FrustumIntersectsSphere(lightFrustum, cx, cy, cz, wr)) {
+                        ++mImpl->lastShadowCulled;
+                        continue;
+                    }
+                }
+                mImpl->gl.glUniformMatrix4fv(mImpl->uShadowModel, 1, GL_FALSE, model.m);
+                uploadBonePalette(draw.bonePalette);
+                if (lastShadowSkinned != 1) {
+                    mImpl->gl.glUniform1i(mImpl->uShadowSkinned, 1);
+                    lastShadowSkinned = 1;
+                }
+                if (lastShadowVao != draw.mesh->vao) {
+                    mImpl->gl.glBindVertexArray(draw.mesh->vao);
+                    lastShadowVao = draw.mesh->vao;
+                }
+                for (const RenderMesh::Range &range : draw.mesh->ranges) {
+                    if (range.alphaBlend)
+                        continue;
+                    drawShadowRange(range);
+                }
+            }
+            mImpl->gl.glActiveTexture(GL_TEXTURE0);
+        };
+
+        if (directionalShadowWanted) {
+            const Vec3 lightForward{-sunDir.x, -sunDir.y, -sunDir.z};
+            Vec3 lightRight = Cross(lightForward, {0.0f, 1.0f, 0.0f});
+            const float lightRightLen =
+                std::sqrt(lightRight.x * lightRight.x + lightRight.y * lightRight.y + lightRight.z * lightRight.z);
+            lightRight = lightRightLen < 1.0e-4f
+                             ? Vec3{1.0f, 0.0f, 0.0f}
+                             : Vec3{lightRight.x / lightRightLen, lightRight.y / lightRightLen,
+                                    lightRight.z / lightRightLen};
+            const Vec3 lightUp = Normalize(Cross(lightRight, lightForward));
+            const float tanHalfV = std::tan(fovY * 0.5f);
+            const float tanHalfH = tanHalfV * aspect;
+            const float kSq = tanHalfV * tanHalfV + tanHalfH * tanHalfH;
+            mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->shadowFbo[0]);
+            glDisable(GL_SCISSOR_TEST);
+            for (int cascade = 0; cascade < Impl::kShadowCascades; ++cascade) {
+                const int cascadeRes = Impl::kShadowSizes[cascade];
+                const float sliceNear = (cascade == 0) ? shadowSplits[0] : shadowSplits[1];
+                const float sliceFar = (cascade == 0) ? shadowSplits[1] : shadowSplits[2];
+                const float midZ = 0.5f * (sliceNear + sliceFar);
+                const float sphereCenterZ =
+                    std::clamp(midZ + (sliceFar - sliceNear) * 0.5f * kSq, midZ, sliceFar);
+                const float dzF = sliceFar - sphereCenterZ;
+                const float dzN = sphereCenterZ - sliceNear;
+                const float radF = std::sqrt(dzF * dzF + sliceFar * sliceFar * kSq);
+                const float radN = std::sqrt(dzN * dzN + sliceNear * sliceNear * kSq);
+                const float maxExtent = (cascade == 0) ? 28.0f : 140.0f;
+                const float halfExtent = (std::max)(8.0f, (std::min)((std::max)(radF, radN), maxExtent));
+                const Vec3 rawCenter{camera.eye.x + forward.x * sphereCenterZ,
+                                     camera.eye.y + forward.y * sphereCenterZ,
+                                     camera.eye.z + forward.z * sphereCenterZ};
+                const float texelWorld = (2.0f * halfExtent) / float(cascadeRes);
+                const float lx =
+                    rawCenter.x * lightRight.x + rawCenter.y * lightRight.y + rawCenter.z * lightRight.z;
+                const float ly =
+                    rawCenter.x * lightUp.x + rawCenter.y * lightUp.y + rawCenter.z * lightUp.z;
+                const float lz =
+                    rawCenter.x * lightForward.x + rawCenter.y * lightForward.y + rawCenter.z * lightForward.z;
+                const float snappedX = std::round(lx / texelWorld) * texelWorld;
+                const float snappedY = std::round(ly / texelWorld) * texelWorld;
+                const Vec3 shadowCenter{lightRight.x * snappedX + lightUp.x * snappedY + lightForward.x * lz,
+                                        lightRight.y * snappedX + lightUp.y * snappedY + lightForward.y * lz,
+                                        lightRight.z * snappedX + lightUp.z * snappedY + lightForward.z * lz};
+                const Vec3 lightEye{shadowCenter.x + sunDir.x * 160.0f, shadowCenter.y + sunDir.y * 160.0f,
+                                    shadowCenter.z + sunDir.z * 160.0f};
+                const Mat4 lightView = ViewMatrix(lightEye, lightForward, lightRight, lightUp);
+                const Mat4 lightProj = OrthoMatrix(-halfExtent, halfExtent, -halfExtent, halfExtent, 1.0f, 360.0f);
+                shadowLightViewProj[cascade] = MulMat(lightProj, lightView);
+                const FrustumPlanes lightFrustum = ExtractFrustumPlanes(shadowLightViewProj[cascade].m);
+                mImpl->gl.glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, mImpl->shadowDepthTex[0],
+                                                    0, cascade);
+                glViewport(0, 0, cascadeRes, cascadeRes);
+                glClear(GL_DEPTH_BUFFER_BIT);
+                glPolygonOffset(cascade == 0 ? 1.5f : 2.0f, cascade == 0 ? 3.0f : 4.0f);
+                mImpl->gl.glUniformMatrix4fv(mImpl->uShadowLightViewProj, 1, GL_FALSE,
+                                             shadowLightViewProj[cascade].m);
+                renderShadowGeometry(lightFrustum);
+            }
+            shadowEnabled = true;
+        }
+
+        if (!shadowSpotInfos.empty()) {
+            mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->shadowFbo[1]);
+            glDisable(GL_SCISSOR_TEST);
+            glViewport(0, 0, kSpotShadowAtlasWidth, kSpotShadowAtlasHeight);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            glPolygonOffset(1.5f, 3.0f);
+            for (size_t i = 0; i < shadowSpotInfos.size(); ++i) {
+                const SpotShadowInfo &spot = shadowSpotInfos[i];
+                float mat[16];
+                BuildSpotShadowViewProj(spot.position, spot.direction, spot.fovDeg, 0.15f, spot.radius + 4.0f, mat);
+                for (int k = 0; k < 16; ++k)
+                    shadowSpotMat[i].m[k] = mat[k];
+                const FrustumPlanes lightFrustum = ExtractFrustumPlanes(shadowSpotMat[i].m);
+                const int px = int(i) * kSpotShadowSize;
+                glViewport(px, 0, kSpotShadowSize, kSpotShadowSize);
+                mImpl->gl.glUniformMatrix4fv(mImpl->uShadowLightViewProj, 1, GL_FALSE, shadowSpotMat[i].m);
+                renderShadowGeometry(lightFrustum);
+            }
+            shadowSpotCount = static_cast<int>(shadowSpotInfos.size());
+        }
+        mImpl->gl.glUniform1i(mImpl->uShadowAlphaTest, 0);
+        mImpl->gl.glUniform1i(mImpl->uShadowSkinned, 0);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, hdrActive ? mImpl->hdrFbo : 0);
+        glViewport(0, 0, width, height);
+    }
+
+    // Opaque lit scene.
+    glDepthMask(GL_TRUE);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    const Mat4 &viewProj = mainViewProj;
+
+    mImpl->gl.glUseProgram(mImpl->litProgram);
+    mImpl->gl.glUniform1i(mImpl->uLitHdrOutput, hdrActive ? 1 : 0);
+    mImpl->gl.glUniformMatrix4fv(mImpl->uLitViewProj, 1, GL_FALSE, viewProj.m);
+    mImpl->gl.glUniformMatrix4fv(mImpl->uLitLightViewProj, Impl::kShadowCascades, GL_FALSE, shadowLightViewProj[0].m);
+    mImpl->gl.glUniform3f(mImpl->uLitShadowSplits, shadowSplits[0], shadowSplits[1], shadowSplits[2]);
+    mImpl->gl.glUniform1i(mImpl->uLitShadowMaps, 1);
+    mImpl->gl.glUniform1i(mImpl->uLitShadowAtlas, 3);
+    mImpl->gl.glUniform1i(mImpl->uLitShadowEnabled, shadowEnabled ? 1 : 0);
+    mImpl->gl.glUniform1f(mImpl->uLitShadowTexel0, 1.0f / float(Impl::kShadowSizes[0]));
+    mImpl->gl.glUniform1f(mImpl->uLitShadowTexel1, 1.0f / float(Impl::kShadowSizes[1]));
+    mImpl->gl.glUniform1i(mImpl->uLitBones, 15);
+    mImpl->gl.glUniform1i(mImpl->uLitSpotShadowCount, shadowSpotCount);
+    mImpl->gl.glUniform2f(mImpl->uLitSpotShadowTexel, 1.0f / float(kSpotShadowAtlasWidth),
+                          1.0f / float(kSpotShadowAtlasHeight));
+    {
+        float spotMats[2 * 16] = {};
+        float spotRects[2 * 4] = {};
+        for (int i = 0; i < kShadowSpotCasters; ++i) {
+            for (int k = 0; k < 16; ++k)
+                spotMats[i * 16 + k] = shadowSpotMat[i].m[k];
+            const ShadowAtlasRect r = SpotShadowAtlasRect(i);
+            spotRects[i * 4 + 0] = r.u0;
+            spotRects[i * 4 + 1] = r.v0;
+            spotRects[i * 4 + 2] = r.u1 - r.u0;
+            spotRects[i * 4 + 3] = r.v1 - r.v0;
+        }
+        mImpl->gl.glUniformMatrix4fv(mImpl->uLitSpotShadowMat, kShadowSpotCasters, GL_FALSE, spotMats);
+        mImpl->gl.glUniform4fv(mImpl->uLitSpotShadowRect, kShadowSpotCasters, spotRects);
+    }
+    if (mImpl->shadowDepthTex[0] != 0) {
+        mImpl->gl.glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, mImpl->shadowDepthTex[0]);
+    }
+    if (mImpl->shadowDepthTex[1] != 0) {
+        mImpl->gl.glActiveTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_2D, mImpl->shadowDepthTex[1]);
+    }
+    mImpl->gl.glActiveTexture(GL_TEXTURE0);
+    mImpl->gl.glUniform3f(mImpl->uLitCameraPos, camera.eye.x, camera.eye.y, camera.eye.z);
+    mImpl->gl.glUniform3f(mImpl->uLitSunDir, sunDir.x, sunDir.y, sunDir.z);
+    mImpl->gl.glUniform3f(mImpl->uLitSunColor, env.sunColor.x, env.sunColor.y, env.sunColor.z);
+    mImpl->gl.glUniform3f(mImpl->uLitAmbient, env.ambient.x, env.ambient.y, env.ambient.z);
+    mImpl->gl.glUniform1i(mImpl->uLitHasDalc, (!exteriorCell && !env.spaceMode && env.hasDalc) ? 1 : 0);
+    if (!exteriorCell && !env.spaceMode && env.hasDalc && mImpl->uLitDalcColors >= 0) {
+        float dalcFlat[24];
+        for (int di = 0; di < 6; ++di) {
+            dalcFlat[di * 4 + 0] = env.dalcColors[di].x;
+            dalcFlat[di * 4 + 1] = env.dalcColors[di].y;
+            dalcFlat[di * 4 + 2] = env.dalcColors[di].z;
+            dalcFlat[di * 4 + 3] = 1.0f;
+        }
+        mImpl->gl.glUniform4fv(mImpl->uLitDalcColors, 6, dalcFlat);
+    }
+    mImpl->gl.glUniform3f(mImpl->uLitFogColor, env.fogColor.x, env.fogColor.y, env.fogColor.z);
+    const Vec3 iblZenith =
+        exteriorCell ? env.skyZenith
+                     : Vec3{env.ambient.x * 1.1f, env.ambient.y * 1.1f, env.ambient.z * 1.15f};
+    const Vec3 iblHorizon = exteriorCell ? env.skyHorizon : env.ambient;
+    const Vec3 iblGround =
+        exteriorCell ? env.groundColor
+                     : Vec3{env.ambient.x * 0.6f, env.ambient.y * 0.6f, env.ambient.z * 0.62f};
+    mImpl->gl.glUniform3f(mImpl->uLitSkyZenith, iblZenith.x, iblZenith.y, iblZenith.z);
+    mImpl->gl.glUniform3f(mImpl->uLitSkyHorizon, iblHorizon.x, iblHorizon.y, iblHorizon.z);
+    mImpl->gl.glUniform3f(mImpl->uLitGroundColor, iblGround.x, iblGround.y, iblGround.z);
+    mImpl->gl.glUniform1f(mImpl->uLitFogStart, env.fogStart);
+    mImpl->gl.glUniform1f(mImpl->uLitFogEnd, env.fogEnd);
+    mImpl->gl.glUniform1i(mImpl->uLitVoliEnabled, env.hasVolumetricLighting ? 1 : 0);
+    if (env.hasVolumetricLighting) {
+        mImpl->gl.glUniform3f(mImpl->uLitVoliAlbedo, env.voliAlbedo.x, env.voliAlbedo.y, env.voliAlbedo.z);
+        mImpl->gl.glUniform1f(mImpl->uLitVoliAniso, env.voliAnisotropy);
+    }
+    mImpl->gl.glUniform1i(mImpl->uLitDiffuse, 0);
+    mImpl->gl.glUniform1i(mImpl->uLitNormalMap, 2);
+    mImpl->gl.glUniform1i(mImpl->uLitRoughnessMap, 4);
+    mImpl->gl.glUniform1i(mImpl->uLitMetalnessMap, 5);
+    mImpl->gl.glUniform1i(mImpl->uLitAoMap, 6);
+    mImpl->gl.glUniform1i(mImpl->uLitEmissiveMap, 7);
+    mImpl->gl.glUniform1i(mImpl->uLitOpacityMap, 8);
+    mImpl->gl.glUniform1i(mImpl->uLitEnvCubeMap, 9);
+    mImpl->gl.glUniform1i(mImpl->uLitEnvMaskMap, 10);
+    mImpl->gl.glUniform1i(mImpl->uLitLayer1Diffuse, 11);
+    mImpl->gl.glUniform1i(mImpl->uLitLayer1Normal, 12);
+    mImpl->gl.glUniform1i(mImpl->uLitLayer1Rough, 13);
+    mImpl->gl.glUniform1i(mImpl->uLitBlendMask, 14);
+    mImpl->gl.glUniform1i(mImpl->uLitAlphaTest, 1);
+    mImpl->gl.glUniform1f(mImpl->uLitAlphaCutoff, 0.33f);
+    mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
+    mImpl->gl.glActiveTexture(GL_TEXTURE0);
+
     std::vector<LightCandidate> lightCandidates;
     for (size_t lightSlot = 0; lightSlot < mImpl->cachedLightIndices.size(); ++lightSlot) {
         const GameInstance &inst = lightInstances[mImpl->cachedLightIndices[lightSlot]];
@@ -3835,6 +4268,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     int lastBaseTintMode = -1;
     float lastBaseTint[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
     int lastLayer1Mode = -1;
+    float lastSsrWeight = -1.0f;
     GLuint boundVao = 0;
 
     auto bindSlot = [&](int unit, unsigned int tex, int hasLoc, int hasVal) {
@@ -3859,6 +4293,11 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         if (lastAlphaCutoff != range.alphaCutoff) {
             mImpl->gl.glUniform1f(mImpl->uLitAlphaCutoff, range.alphaCutoff);
             lastAlphaCutoff = range.alphaCutoff;
+        }
+        const float ssrWeight = range.ssr ? 1.0f : (range.wetnessSsr ? 0.75f : 0.0f);
+        if (lastSsrWeight != ssrWeight) {
+            mImpl->gl.glUniform1f(mImpl->uLitSsrWeight, ssrWeight);
+            lastSsrWeight = ssrWeight;
         }
         bindSlot(0, range.texture, mImpl->uLitHasDiffuse, range.texture != 0 ? 1 : 0);
         bindSlot(2, range.normalTexture, mImpl->uLitHasNormalMap, range.normalTexture != 0 ? 1 : 0);
@@ -4053,11 +4492,10 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         mImpl->gl.glUniform1i(mImpl->uLitShadowEnabled, shadowEnabled ? 1 : 0);
     }
 
-    constexpr size_t kMaxBones = 240;
     for (const SkinnedDraw &draw : skinnedDraws) {
         if (draw.mesh == nullptr || draw.mesh->vao == 0 || !draw.mesh->skinned)
             continue;
-        if (draw.bonePalette.empty() || draw.bonePalette.size() > kMaxBones || draw.mesh->maxBoneIndex < 0 ||
+        if (draw.bonePalette.empty() || draw.mesh->maxBoneIndex < 0 ||
             static_cast<size_t>(draw.mesh->maxBoneIndex) >= draw.bonePalette.size())
             continue;
         const Mat4 model = ModelMatrix(draw.position, draw.rotation, draw.scale);
@@ -4078,8 +4516,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         const float dz = center.z - camera.eye.z;
         const float distSq = dx * dx + dy * dy + dz * dz;
         mImpl->gl.glUniformMatrix4fv(mImpl->uLitModel, 1, GL_FALSE, model.m);
-        mImpl->gl.glUniformMatrix4fv(mImpl->uLitBones, GLsizei(draw.bonePalette.size()), GL_FALSE,
-                                     &draw.bonePalette[0].m[0]);
+        uploadBonePalette(draw.bonePalette);
         mImpl->gl.glUniform1i(mImpl->uLitSkinned, 1);
         if (boundVao != draw.mesh->vao) {
             mImpl->gl.glBindVertexArray(draw.mesh->vao);
@@ -4116,6 +4553,10 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         GLenum lastDst = GL_ONE_MINUS_SRC_ALPHA;
         glBlendFunc(lastSrc, lastDst);
         glDepthMask(GL_FALSE);
+        if (hdrActive) {
+            const GLenum colorOnly[1] = {GL_COLOR_ATTACHMENT0};
+            mImpl->gl.glDrawBuffers(1, colorOnly);
+        }
         bool lastDecalOffset = false;
         glFrontFace(GL_CCW);
         glCullFace(GL_BACK);
@@ -4143,8 +4584,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
             mImpl->gl.glUniform1i(mImpl->uLitShadowEnabled, item.shadowEnabled ? 1 : 0);
             mImpl->gl.glUniformMatrix4fv(mImpl->uLitModel, 1, GL_FALSE, item.model.m);
             if (item.skinned && item.bonePalette != nullptr && !item.bonePalette->empty()) {
-                mImpl->gl.glUniformMatrix4fv(mImpl->uLitBones, GLsizei(item.bonePalette->size()), GL_FALSE,
-                                             &(*item.bonePalette)[0].m[0]);
+                uploadBonePalette(*item.bonePalette);
                 mImpl->gl.glUniform1i(mImpl->uLitSkinned, 1);
             } else {
                 mImpl->gl.glUniform1i(mImpl->uLitSkinned, 0);
@@ -4161,10 +4601,17 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         glDisable(GL_POLYGON_OFFSET_FILL);
         glDisable(GL_BLEND);
         glDepthMask(GL_TRUE);
+        if (hdrActive) {
+            const GLenum bothBuffers[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+            mImpl->gl.glDrawBuffers(2, bothBuffers);
+        }
     }
     mImpl->gl.glActiveTexture(GL_TEXTURE0);
 
-    if (skyDomeVisible && exteriorCell && world.hasWater) {
+    // Fallback world-space water when post-processing/composite is unavailable. With HDR
+    // active, water is shaded in the composite pass using the scene depth buffer for
+    // shoreline absorption/foam, Fresnel sky tint and interior cell bounds.
+    if (!hdrActive && skyDomeVisible && exteriorCell && world.hasWater) {
         // Exterior sea level: game z = 0 -> engine y = 0, depth-tested against terrain and refs.
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -4289,10 +4736,70 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         mImpl->gl.glActiveTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_2D, mImpl->hdrDepthTex);
         mImpl->gl.glUniform1i(mImpl->uCompDepth, 2);
+        mImpl->gl.glActiveTexture(GL_TEXTURE3);
+        glBindTexture(GL_TEXTURE_2D, mImpl->hdrNormalTex);
+        mImpl->gl.glUniform1i(mImpl->uCompGBuffer, 3);
         mImpl->gl.glUniform2f(mImpl->uCompTexelSize, 1.0f / float(width), 1.0f / float(height));
         mImpl->gl.glUniform1f(mImpl->uCompNear, kNearPlane);
         mImpl->gl.glUniform1f(mImpl->uCompFar, mImpl->viewDistanceMeters);
         mImpl->gl.glUniform1i(mImpl->uCompSsaoEnabled, 1);
+        Mat4 invViewProj{};
+        if (InvertMat4(viewProj, invViewProj)) {
+            mImpl->gl.glUniformMatrix4fv(mImpl->uCompInvViewProj, 1, GL_FALSE, invViewProj.m);
+        }
+        mImpl->gl.glUniformMatrix4fv(mImpl->uCompViewProj, 1, GL_FALSE, viewProj.m);
+        mImpl->gl.glUniform3f(mImpl->uCompCamPos, camera.eye.x, camera.eye.y, camera.eye.z);
+        mImpl->gl.glUniform1i(mImpl->uCompSsrEnabled, 1);
+        // Composite runs in linear HDR space: convert authored sRGB env colours like the lit/sky shaders do.
+        auto toLin3 = [](const Vec3 &c) {
+            return Vec3{std::pow(std::clamp(c.x, 0.0f, 1.0f), 2.2f),
+                        std::pow(std::clamp(c.y, 0.0f, 1.0f), 2.2f),
+                        std::pow(std::clamp(c.z, 0.0f, 1.0f), 2.2f)};
+        };
+        const Vec3 linSkyZenith = toLin3(env.skyZenith);
+        const Vec3 linSkyHorizon = toLin3(env.skyHorizon);
+        const Vec3 linGround = toLin3(env.groundColor);
+        // Reflection fallback blends sky and ambient so interior misses never go pitch black.
+        mImpl->gl.glUniform3f(mImpl->uCompSsrSkyZenith, linSkyZenith.x * 0.6f + env.ambient.x * 0.8f,
+                              linSkyZenith.y * 0.6f + env.ambient.y * 0.8f,
+                              linSkyZenith.z * 0.6f + env.ambient.z * 0.8f);
+        mImpl->gl.glUniform3f(mImpl->uCompSsrSkyHorizon, linSkyHorizon.x * 0.6f + env.ambient.x * 0.7f,
+                              linSkyHorizon.y * 0.6f + env.ambient.y * 0.7f,
+                              linSkyHorizon.z * 0.6f + env.ambient.z * 0.7f);
+        mImpl->gl.glUniform3f(mImpl->uCompSsrGround, linGround.x * 0.5f + env.ambient.x * 0.4f,
+                              linGround.y * 0.5f + env.ambient.y * 0.4f,
+                              linGround.z * 0.5f + env.ambient.z * 0.4f);
+        const bool waterVisible = world.hasWater;
+        mImpl->gl.glUniform1i(mImpl->uCompWaterEnabled, waterVisible ? 1 : 0);
+        if (waterVisible) {
+            float bounds[4] = {camera.eye.x, camera.eye.z, 1.0e9f, 1.0e9f};
+            if (!exteriorCell) {
+                float minX = 1.0e9f, maxX = -1.0e9f, minZ = 1.0e9f, maxZ = -1.0e9f;
+                for (const GameInstance &inst : world.cell.instances) {
+                    if (inst.collected)
+                        continue;
+                    minX = std::min(minX, inst.position.x);
+                    maxX = std::max(maxX, inst.position.x);
+                    minZ = std::min(minZ, inst.position.z);
+                    maxZ = std::max(maxZ, inst.position.z);
+                }
+                if (maxX >= minX && maxZ >= minZ) {
+                    bounds[0] = 0.5f * (minX + maxX);
+                    bounds[1] = 0.5f * (minZ + maxZ);
+                    bounds[2] = std::max(2.0f, 0.5f * (maxX - minX) + 2.0f);
+                    bounds[3] = std::max(2.0f, 0.5f * (maxZ - minZ) + 2.0f);
+                }
+            }
+            const Vec3 linWater = toLin3(env.waterColor);
+            mImpl->gl.glUniform1f(mImpl->uCompWaterLevel, world.waterLevel);
+            mImpl->gl.glUniform1f(mImpl->uCompWaterTime, timeSeconds);
+            mImpl->gl.glUniform3f(mImpl->uCompWaterColor, linWater.x, linWater.y, linWater.z);
+            mImpl->gl.glUniform3f(mImpl->uCompWaterSkyZenith, linSkyZenith.x, linSkyZenith.y, linSkyZenith.z);
+            mImpl->gl.glUniform3f(mImpl->uCompWaterSkyHorizon, linSkyHorizon.x, linSkyHorizon.y, linSkyHorizon.z);
+            mImpl->gl.glUniform3f(mImpl->uCompWaterSunDir, sunDir.x, sunDir.y, sunDir.z);
+            mImpl->gl.glUniform3f(mImpl->uCompWaterSunColor, env.sunColor.x, env.sunColor.y, env.sunColor.z);
+            mImpl->gl.glUniform4fv(mImpl->uCompWaterBounds, 1, bounds);
+        }
         mImpl->gl.glUniform1i(mImpl->uCompImgHasGrading, env.hasImageSpace ? 1 : 0);
         if (env.hasImageSpace) {
             mImpl->gl.glUniform1f(mImpl->uCompBloomScale, env.imgBloomScale);

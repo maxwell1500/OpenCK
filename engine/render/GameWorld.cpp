@@ -1344,6 +1344,9 @@ void RecomputeCounters(GameWorld &world)
             world.hasWater = true;
             if (sc.gridX == world.cell.gridX && sc.gridY == world.cell.gridY)
                 world.waterLevel = sc.waterLevel;
+        } else if (!sc.exterior && sc.hasWater && !world.cell.exterior) {
+            world.hasWater = true;
+            world.waterLevel = sc.waterLevel;
         }
         world.placeholderNpcs += sc.placeholderNpcs;
         world.assembledNpcs += sc.assembledNpcs;
@@ -1670,6 +1673,9 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
             }
             info.hasWater = true; // sea-level fallback even when no WRLD/cell water height is authored
             info.waterLevel = tes4Water ? tes4WaterGame * GameUnitToMetersForEsm(world.esm) : 0.0f;
+        } else if (esmCell != nullptr && esmCell->hasWaterHeight) {
+            info.hasWater = true;
+            info.waterLevel = esmCell->waterHeight * GameUnitToMetersForEsm(world.esm);
         }
         EsmLandData land;
         std::string landError;
@@ -2092,6 +2098,10 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
         } else if (!EsmPlugin::IsTes4Family(world.esm.format)) {
             info.hasWater = true; // no LAND record: open ocean
         }
+    } else if (esmCell != nullptr && esmCell->hasWaterHeight) {
+        // Interior XCLW water plane (engine y up).
+        info.hasWater = true;
+        info.waterLevel = esmCell->waterHeight * GameUnitToMetersForEsm(world.esm);
     }
 
     std::vector<const EsmRef *> cellRefs;
@@ -3022,6 +3032,8 @@ void ResolveModelExternalRefs(const GameWorld &world, const std::string &dataDir
                     shape.isDecal = true;
                 if (matInfo.twoSided)
                     shape.twoSided = true;
+                shape.ssr = shape.ssr || matInfo.ssr;
+                shape.wetnessSsr = shape.wetnessSsr || matInfo.wetnessSsr;
                 if (matInfo.hasBaseTint) {
                     shape.hasBaseTint = true;
                     shape.baseTintIsLerp = matInfo.baseTintIsLerp;
@@ -3616,6 +3628,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         if (!InitializeShipRuntime(world, interiorView))
             return Fail(error, "spaceship runtime init failed: " + world.physics.GetLastError());
     }
+    RebuildWorldParticleEmitters(world);
     ++world.revision;
     const auto tWorldEnd = std::chrono::steady_clock::now();
     const double spawnMs = std::chrono::duration<double, std::milli>(tWorldEnd - tSpawnStart).count();
@@ -4302,6 +4315,40 @@ bool VerifyGameWorld(GameWorld &world, std::string &error)
     if (!wallHit.hit || wallHit.point.z < 5.0f)
         return Fail(error, "wall ray cast missed the Jolt collision wall");
     return true;
+}
+
+void RebuildWorldParticleEmitters(GameWorld &world)
+{
+    world.particles.Clear();
+    if (world.models.empty())
+        return;
+    for (const GameInstance &inst : world.cell.instances) {
+        if (inst.collected || inst.disabled || inst.assembledCharacter || inst.modelIndex >= world.models.size())
+            continue;
+        const NifModel &nif = world.models[inst.modelIndex].nif;
+        if (nif.particleEmitters.empty())
+            continue;
+        const Quat &q = inst.rotation;
+        const float qlen = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+        const float inv = qlen > 1e-6f ? 1.0f / qlen : 1.0f;
+        const Quat qn{q.x * inv, q.y * inv, q.z * inv, q.w * inv};
+        const float instScale = std::isfinite(inst.scale) && inst.scale > 0.0f ? inst.scale : 1.0f;
+        for (const NifParticleEmitter &src : nif.particleEmitters) {
+            const Vec3 local{src.position.x * instScale, src.position.y * instScale, src.position.z * instScale};
+            // Rotate local emitter offset by instance rotation.
+            const Vec3 u{qn.x, qn.y, qn.z};
+            const Vec3 uv{u.y * local.z - u.z * local.y, u.z * local.x - u.x * local.z,
+                          u.x * local.y - u.y * local.x};
+            const Vec3 uuv{u.y * uv.z - u.z * uv.y, u.z * uv.x - u.x * uv.z, u.x * uv.y - u.y * uv.x};
+            const Vec3 rotated{local.x + 2.0f * (qn.w * uv.x + uuv.x), local.y + 2.0f * (qn.w * uv.y + uuv.y),
+                               local.z + 2.0f * (qn.w * uv.z + uuv.z)};
+            NifParticleEmitter worldEmitter = src;
+            worldEmitter.position = {inst.position.x + rotated.x, inst.position.y + rotated.y,
+                                     inst.position.z + rotated.z};
+            worldEmitter.scale = src.scale * std::min(instScale, 4.0f);
+            world.particles.AddEmitter(MakeParticleEmitterPreset(worldEmitter));
+        }
+    }
 }
 
 GameWorld::GameWorld() = default;

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "BhkToJolt.hpp"
+#include "render/ParticleRuntime.hpp"
 
 #include <array>
 #include <cstddef>
@@ -110,6 +111,8 @@ struct NifShape {
     std::vector<NifShapePart> dismemberParts; // SSE skinned partition ranges
     bool alphaBlend = false; // terrain ATXT overlays blend with vertex alpha over the opaque base
     bool isDecal = false;    // scope polygon offset strictly to decal geometry
+    bool ssr = false;        // BGSM/BGEM SSR material flag (wired to RenderMesh::Range::ssr)
+    bool wetnessSsr = false; // BGSM/BGEM wetness-SSR flag
     uint8_t alphaSrcBlend = 6; // NiAlphaProperty src blend mode (6 = SRC_ALPHA)
     uint8_t alphaDstBlend = 7; // NiAlphaProperty dst blend mode (7 = INV_SRC_ALPHA)
     bool twoSided = false;   // disable backface culling on transparent/decal shapes when true
@@ -192,6 +195,7 @@ struct NifModel {
     // Bhk collision from the node collision_object graph, converted to engine space.
     BhkBodyDesc collision;
     uint32_t sanitizedVertexCount = 0; // non-finite vertex positions clamped during parse (logged)
+    std::vector<NifParticleEmitter> particleEmitters; // parsed NiParticleSystem emitter profiles
 };
 
 // NetImmerse 4.0.0.2 keyframe (.kf / NiKeyframeController) data in engine space.

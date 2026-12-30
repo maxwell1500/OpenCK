@@ -9,12 +9,14 @@
 //   NiMaterialProperty, NiVertexColorProperty, NiTexturingProperty, bhkCollisionObject
 #include "io/HkxReader.hpp"
 #include "io/NifReader.hpp"
+#include "render/ParticleRuntime.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -948,6 +950,148 @@ void TestOblivion20005ExpandedWalker()
     std::printf("M48 Oblivion 20.0.0.5: 13 blocks (NiLODNode/NiBillboardNode/Stencil/Specular/VertexColor/bhkCollisionObject)=ok\n");
 }
 
+void TestPhase3ParticleRuntime()
+{
+    using namespace openck;
+    // Preset profiles for the three authored NIF emitter styles.
+    for (int style = 0; style < 3; ++style) {
+        NifParticleEmitter src;
+        src.style = style;
+        src.scale = 1.5f;
+        const ParticleEmitterDesc d = MakeParticleEmitterPreset(src);
+        CHECK(d.spawnRate > 0.0f && d.lifetime > 0.0f && d.maxParticles > 0);
+        CHECK(d.startSize > 0.0f && d.endSize > 0.0f && d.colorStartA > 0.0f && d.colorEndA == 0.0f);
+        CHECK(d.velocityMax.y > d.velocityMin.y);
+    }
+
+    // Stepping spawns particles, advances them, and applies gravity + fade.
+    {
+        ParticleRuntime rt;
+        rt.SetPoolCap(256);
+        ParticleEmitterDesc d;
+        d.position = {1.0f, 2.0f, 3.0f};
+        d.spawnRate = 60.0f;
+        d.lifetime = 1.0f;
+        d.gravityFactor = 1.0f;
+        d.velocityMin = {0.0f, 0.0f, 0.0f};
+        d.velocityMax = {0.0f, 0.0f, 0.0f};
+        d.startSize = 0.4f;
+        d.endSize = 0.1f;
+        d.colorStartA = 1.0f;
+        d.colorEndA = 0.0f;
+        d.maxParticles = 64;
+        rt.AddEmitter(d);
+        CHECK(rt.EmitterCount() == 1u);
+        rt.Step(1.0f / 60.0f, {0.0f, -10.0f, 0.0f});
+        CHECK(!rt.Particles().empty());
+        const RuntimeParticle first = rt.Particles().front();
+        CHECK(std::fabs(first.position.x - 1.0f) < 1e-5f && std::fabs(first.position.z - 3.0f) < 1e-5f);
+        const float y0 = first.position.y;
+        for (int i = 0; i < 20; ++i)
+            rt.Step(1.0f / 60.0f, {0.0f, -10.0f, 0.0f});
+        bool allFalling = true;
+        for (const RuntimeParticle &p : rt.Particles())
+            allFalling = allFalling && p.position.y < 2.0f + 1e-3f;
+        CHECK(allFalling);
+        CHECK(!rt.Particles().empty() && rt.Particles().front().position.y < y0);
+
+        // Fade: a particle's size/alpha interpolate from start to end over its life.
+        ParticleRuntime fade;
+        ParticleEmitterDesc fd = d;
+        fd.spawnRate = 0.0f; // manually seed via a tiny rate then inspect
+        fade.AddEmitter(fd);
+        // Seed one particle with spawnRate 1 for one tick, then stop spawning.
+        ParticleRuntime seeded;
+        ParticleEmitterDesc sd = d;
+        sd.spawnRate = 60.0f;
+        sd.maxParticles = 1;
+        seeded.AddEmitter(sd);
+        seeded.Step(0.5f / 6.0f, {0.0f, 0.0f, 0.0f}); // accumulator = 5 -> 0.0833*60 = 5 -> 1 capped
+        CHECK(seeded.Particles().size() == 1u);
+        if (!seeded.Particles().empty()) {
+            const RuntimeParticle p0 = seeded.Particles().front();
+            CHECK(p0.a > 0.9f && std::fabs(p0.size - 0.4f) < 0.05f);
+            seeded.Step(0.05f, {0.0f, 0.0f, 0.0f});
+            const RuntimeParticle p1 = seeded.Particles().front();
+            CHECK(p1.age > p0.age && p1.a < p0.a && p1.size < p0.size);
+        }
+    }
+
+    // Gravity changes trajectory: same seed, stronger gravity -> lower y.
+    {
+        auto runGravity = [](float g, std::vector<float> &ys) {
+            ParticleRuntime rt;
+            rt.SetPoolCap(64);
+            ParticleEmitterDesc d;
+            d.position = {0.0f, 10.0f, 0.0f};
+            d.spawnRate = 60.0f;
+            d.lifetime = 1.0f;
+            d.gravityFactor = 1.0f;
+            d.velocityMin = {0.0f, 0.0f, 0.0f};
+            d.velocityMax = {0.0f, 0.0f, 0.0f};
+            d.maxParticles = 32;
+            rt.AddEmitter(d);
+            for (int i = 0; i < 12; ++i) {
+                rt.Step(1.0f / 60.0f, {0.0f, g, 0.0f});
+                ys.push_back(rt.Particles().empty() ? 0.0f : rt.Particles().front().position.y);
+            }
+        };
+        std::vector<float> yZero, yG, yG2;
+        runGravity(0.0f, yZero);
+        runGravity(-10.0f, yG);
+        runGravity(-10.0f, yG2);
+        CHECK(yG == yG2); // deterministic RNG + stepping
+        CHECK(yG.back() < yZero.back());
+    }
+
+    // Pool cap: high spawn rate never exceeds pool or per-emitter cap.
+    {
+        ParticleRuntime rt;
+        rt.SetPoolCap(16);
+        ParticleEmitterDesc d;
+        d.spawnRate = 500.0f;
+        d.lifetime = 2.0f;
+        d.maxParticles = 100;
+        rt.AddEmitter(d);
+        for (int i = 0; i < 30; ++i) {
+            rt.Step(0.1f, {0.0f, -9.8f, 0.0f});
+            CHECK(rt.Particles().size() <= 16u);
+        }
+        CHECK(!rt.Particles().empty());
+    }
+
+    // Lifetime expiry: finite-duration emitter stops and all particles expire.
+    {
+        ParticleRuntime rt;
+        rt.SetPoolCap(128);
+        ParticleEmitterDesc d;
+        d.spawnRate = 120.0f;
+        d.lifetime = 0.3f;
+        d.duration = 0.1f;
+        d.maxParticles = 64;
+        rt.AddEmitter(d);
+        for (int i = 0; i < 5; ++i)
+            rt.Step(0.05f, {0.0f, -9.8f, 0.0f});
+        CHECK(!rt.Particles().empty());
+        for (int i = 0; i < 60; ++i)
+            rt.Step(0.05f, {0.0f, -9.8f, 0.0f});
+        CHECK(rt.Particles().empty());
+    }
+
+    // Invalid dt is ignored.
+    {
+        ParticleRuntime rt;
+        ParticleEmitterDesc d;
+        d.spawnRate = 60.0f;
+        rt.AddEmitter(d);
+        rt.Step(0.0f, {0.0f, -9.8f, 0.0f});
+        rt.Step(-1.0f, {0.0f, -9.8f, 0.0f});
+        rt.Step(std::numeric_limits<float>::quiet_NaN(), {0.0f, -9.8f, 0.0f});
+        CHECK(rt.Particles().empty());
+    }
+    std::printf("M48 Phase3 particle runtime (gravity/lifetime/cap): ok\n");
+}
+
 void TestBigEndianHkxPackfile()
 {
     auto pushBeU16 = [](std::vector<uint8_t> &b, uint16_t v) {
@@ -1082,6 +1226,7 @@ int main()
     TestBigEndianHkxPackfile();
     TestFo4BsSkinParsing();
     TestOblivion20005ExpandedWalker();
+    TestPhase3ParticleRuntime();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", g_failures, g_checks);
