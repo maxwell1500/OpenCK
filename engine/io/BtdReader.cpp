@@ -144,6 +144,9 @@ void BtdReader::Clear()
     mData.clear();
     mFileHandle.reset();
     mTotalSize = 0;
+    mLod4HeightOffset = 0;
+    mLod4TexOffset = 0;
+    mLodBlockTableOffset[0] = mLodBlockTableOffset[1] = mLodBlockTableOffset[2] = 0;
     mLod0TableOffset = 0;
     mBlockDataOffset = 0;
     mLoaded = false;
@@ -244,10 +247,13 @@ bool BtdReader::ValidateLayout(uint64_t totalSize, uint64_t afterLtexOffset, std
     // zlib block tables: LOD3, LOD2, LOD1, LOD0 (each entry = 8 bytes: relOffs u32, compSize u32).
     const uint64_t nX = mHeader.cellCountX;
     const uint64_t nY = mHeader.cellCountY;
-    for (uint64_t div : {8ull, 4ull, 2ull}) {
+    const uint64_t divs[3] = {8ull, 4ull, 2ull};
+    const uint32_t lodIdx[3] = {2u, 1u, 0u}; // store LOD3->[2], LOD2->[1], LOD1->[0]
+    for (int i = 0; i < 3; ++i) {
+        mLodBlockTableOffset[lodIdx[i]] = pos;
         uint64_t entries = 0;
-        if (!CheckedMul(CeilDiv(nX, div), CeilDiv(nY, div), entries) || !CheckedMul(entries, 8u, bytes) ||
-            !CheckedAdd(pos, bytes, pos) || pos > totalSize) {
+        if (!CheckedMul(CeilDiv(nX, divs[i]), CeilDiv(nY, divs[i]), entries) ||
+            !CheckedMul(entries, 8u, bytes) || !CheckedAdd(pos, bytes, pos) || pos > totalSize) {
             return Fail(error, "truncated BTDB LOD block table");
         }
     }

@@ -59,6 +59,10 @@ public:
     bool LoadCellQuadrantLtex(int32_t cellX, int32_t cellY, uint8_t outLtex[32],
                               std::string *error = nullptr) const;
 
+    uint64_t LodBlockTableOffset(uint32_t lodLevel) const {
+        return (lodLevel >= 1u && lodLevel <= 3u) ? mLodBlockTableOffset[lodLevel - 1u] : 0u;
+    }
+
     // Reads the LOD4 height and land-texture maps (cellCountY*8 * cellCountX*8 uint16 each).
     bool LoadLod4Maps(std::vector<uint16_t> &outHeights, std::vector<uint16_t> &outTextures,
                       std::string *error = nullptr) const;
@@ -78,6 +82,7 @@ private:
     uint64_t mQuadLtexOffset = 0;
     uint64_t mLod4HeightOffset = 0;
     uint64_t mLod4TexOffset = 0;
+    uint64_t mLodBlockTableOffset[3] = {0, 0, 0}; // LOD1, LOD2, LOD3
     uint64_t mLod0TableOffset = 0;
     uint64_t mBlockDataOffset = 0;
     struct FileHandle {

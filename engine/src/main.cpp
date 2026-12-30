@@ -3594,6 +3594,25 @@ namespace {
                                                openck::kMaxFogEndScale, "%.2fx")) {
                             fogEndScale = openck::ClampFogEndScale(fogEndScale);
                         }
+                        {
+                            static const char *kTexDimLabels[] = {"Uncapped", "512", "1024", "2048", "4096"};
+                            static const uint32_t kTexDimValues[] = {0u, 512u, 1024u, 2048u, 4096u};
+                            const uint32_t curDim = renderer.MaxTextureDim();
+                            int texIdx = 2;
+                            for (int i = 0; i < 5; ++i) {
+                                if (kTexDimValues[i] == curDim) {
+                                    texIdx = i;
+                                    break;
+                                }
+                            }
+                            if (ImGui::Combo("Max texture size", &texIdx, kTexDimLabels, 5)) {
+                                renderer.SetMaxTextureDim(kTexDimValues[texIdx]);
+                            }
+                            float af = renderer.MaxAnisotropy();
+                            if (ImGui::SliderFloat("Anisotropic filter", &af, 1.0f, 16.0f, "%.0fx")) {
+                                renderer.SetMaxAnisotropy(af);
+                            }
+                        }
                         ImGui::TextDisabled("LOD %d cells, far %.0f m, fog x%.2f", viewLodRadius, viewDistanceMeters,
                                             fogEndScale);
                     }

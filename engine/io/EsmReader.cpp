@@ -1752,7 +1752,12 @@ bool ParseVmadScripts(VmadReader &reader, uint16_t version, uint16_t objectForma
                 prop.typeName = "Array";
                 break;
             }
-            case 6:
+            case 6: { // Variable (FO4/SF: WString)
+                if (!reader.WString(prop.stringValue))
+                    return false;
+                prop.typeName = "Variable";
+                break;
+            }
             case 7:
             case 17:
             default:
@@ -1828,9 +1833,11 @@ bool ParseVmad(const uint8_t *body, size_t size, const std::string &recordType, 
                         return false;
                 if (!reader.U16(aliasVersion) || !reader.U16(aliasObjFormat))
                     return false;
-                std::vector<EsmVmAdScript> ignored;
-                if (!ParseVmadScripts(reader, aliasVersion, aliasObjFormat, ignored))
+                std::vector<EsmVmAdScript> aliasScripts;
+                if (!ParseVmadScripts(reader, aliasVersion, aliasObjFormat, aliasScripts))
                     return false;
+                for (EsmVmAdScript &s : aliasScripts)
+                    out.scripts.push_back(std::move(s));
             }
         }
         return true;
@@ -3531,8 +3538,7 @@ class DiskParser {
                 pos = payloadOffset + dataSize;
                 continue;
             }
-            if (sig == Tag('N', 'A', 'V', 'M') && EsmPlugin::IsTes4Family(out.format) &&
-                out.format != EsmPlugin::Oblivion) {
+            if (sig == Tag('N', 'A', 'V', 'M') && EsmPlugin::IsTes4Family(out.format)) {
                 const uint32_t formId = LeU32(header + 12);
                 const uint32_t cellFormId = current.activeCell ? current.activeCell : current.parentCell;
                 if (cellFormId != 0) {
@@ -4563,8 +4569,13 @@ bool EsmReader::ParseLand(const uint8_t *data, size_t size, EsmLandData &out, st
             for (size_t i = 0; i < EsmLandData::kNumTextures; ++i)
                 out.textures[i] = LeU16(body + i * 2u);
             out.hasTextures = true;
+        } else if (std::memcmp(tag, "WNAM", 4) == 0) {
+            if (subSize < 81u)
+                return Fail(error, "truncated TES3 LAND WNAM subrecord");
+        } else if (std::memcmp(tag, "DELE", 4) == 0) {
+            if (subSize < 4u)
+                return Fail(error, "truncated TES3 LAND DELE subrecord");
         }
-        // WNAM, VTEX, DELE and unknown subrecords are skipped.
     }
     if (pos != size)
         return Fail(error, "trailing bytes in TES3 LAND record");

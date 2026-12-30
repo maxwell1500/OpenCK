@@ -111,10 +111,17 @@ bool ReadValue(const uint8_t *&cur, const uint8_t *end, uint32_t typeOff, bool i
         return true;
     case 0xffffff0au: // uint32
     case 0xffffff0du: // FormID / BSComponentDB2 ID
+    case 0xffffff15u: // enum / flags32
         if (cur + 4 > end) return false;
         out.kind = BethValue::Kind::Uint;
         out.uintVal = LeU32(cur);
         cur += 4;
+        return true;
+    case 0xffffff0eu: // 64-bit handle / GUID ref
+        if (cur + 8 > end) return false;
+        out.kind = BethValue::Kind::Uint;
+        out.uintVal = LeU64(cur);
+        cur += 8;
         return true;
     case 0xffffff11u: // float
         if (cur + 4 > end) return false;
