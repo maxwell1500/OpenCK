@@ -149,7 +149,7 @@ if(NOT WIN32)
 endif()
 
 # Pure C++17 (zero Qt) gameplay session: stats, inventory, quests, combat, doors, atomic saves.
-add_library(openck_game STATIC game/GameSession.cpp game/DialogueSystem.cpp game/RpgSystem.cpp game/EconomySystem.cpp game/SpaceshipSystem.cpp script/PexVm.cpp)
+add_library(openck_game STATIC game/GameSession.cpp game/DialogueSystem.cpp game/RpgSystem.cpp game/EconomySystem.cpp script/PexVm.cpp)
 target_include_directories(openck_game PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(openck_game PRIVATE NOMINMAX)
 target_link_libraries(openck_game PUBLIC openck_world openck_ai openck_physics)
@@ -197,6 +197,7 @@ add_library(openck_world STATIC
     render/ImageLoader.cpp
     render/GameWorld.cpp
     render/CharacterAssembly.cpp
+    game/SpaceshipSystem.cpp
 )
 target_include_directories(openck_world PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(openck_world PRIVATE NOMINMAX)

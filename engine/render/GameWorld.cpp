@@ -1,4 +1,5 @@
 #include "render/GameWorld.hpp"
+#include "game/SpaceshipSystem.hpp"
 #include "io/MaterialReader.hpp"
 #include "io/MeshReader.hpp"
 #include "io/SptReader.hpp"
@@ -3121,6 +3122,41 @@ void EnginePositionToCellGrid(const EsmPlugin &esm, Vec3 enginePosition, int32_t
     gridY = static_cast<int32_t>(std::floor(gameY / units));
 }
 
+EsmCell BuildSpaceshipSyntheticCell(const EsmPlugin &esm, const AssembledSpaceship &ship, bool interior)
+{
+    EsmCell cell;
+    cell.formId = 0xFEEB0001u;
+    cell.editorId = interior ? "ShipTestInterior" : "ShipTestExterior";
+    cell.fullName = cell.editorId;
+    cell.flags = 0x01u; // interior: no exterior terrain/worldspace streaming
+    cell.isWorldspacePersistent = false;
+    for (const SpaceshipModuleInfo &m : ship.modules) {
+        const uint32_t cid = interior ? m.interiorCell : m.exteriorCell;
+        if (cid == 0u)
+            continue;
+        const EsmCell *src = esm.FindCellByFormId(cid);
+        if (src == nullptr)
+            continue;
+        const Vec3 modPos =
+            GameToEnginePoint(Vec3{m.placement.position[0], m.placement.position[1], m.placement.position[2]}, 1.0f);
+        const Quat modRot = EngineQuatFromGameEuler(
+            Vec3{m.placement.rotation[0], m.placement.rotation[1], m.placement.rotation[2]});
+        for (const EsmRef &r : src->refs) {
+            EsmRef nr = r;
+            const Vec3 localE = GameToEnginePoint(r.position, 1.0f);
+            const Vec3 shift = Rotate(modRot, localE);
+            const Vec3 targetE{modPos.x + shift.x, modPos.y + shift.y, modPos.z + shift.z};
+            // inverse of GameToEnginePoint(p,1) = (x, z, -y) -> game = (ex, -ez, ey)
+            nr.position = Vec3{targetE.x, -targetE.z, targetE.y};
+            nr.rotation = Vec3{m.placement.rotation[0] + r.rotation.x,
+                               m.placement.rotation[1] + r.rotation.y,
+                               m.placement.rotation[2] + r.rotation.z};
+            cell.refs.push_back(nr);
+        }
+    }
+    return cell;
+}
+
 bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::string &error,
                    const std::string &cellOverride, int32_t cellGridX, int32_t cellGridY,
                    EsmPlugin *reuseEsm, const GameWorldLoadOptions *loadOptions)
@@ -3223,9 +3259,28 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     }
     const double esmMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tEsmStart).count();
 
+    std::string shipCellOverride;
+    const uint32_t shipTestFormId = loadOptions != nullptr ? loadOptions->spaceshipTestFormId : 0u;
+    if (shipTestFormId != 0u) {
+        AssembledSpaceship ship;
+        std::string shipErr;
+        if (!AssembleSpaceship(world.esm, shipTestFormId, ship, shipErr))
+            return Fail(error, "spaceship test: " + shipErr);
+        world.spaceship = ship;
+        world.spaceshipActive = true;
+        const bool interiorView = loadOptions != nullptr && loadOptions->spaceshipView != 0;
+        EsmCell shipCell = BuildSpaceshipSyntheticCell(world.esm, ship, interiorView);
+        world.esm.cells.push_back(std::move(shipCell));
+        shipCellOverride = world.esm.cells.back().editorId;
+        world.gravity = 0.0f;
+        world.physics.SetGravity(0.0f);
+    }
+
     const bool hasGridOverride = cellGridX != std::numeric_limits<int32_t>::min() &&
                                  cellGridY != std::numeric_limits<int32_t>::min();
-    const std::string wantedCell = !cellOverride.empty() ? cellOverride : world.manifest.startCell;
+    const std::string wantedCell = !shipCellOverride.empty()
+                                       ? shipCellOverride
+                                       : (!cellOverride.empty() ? cellOverride : world.manifest.startCell);
     const EsmCell *sourceCell = nullptr;
     if (hasGridOverride) {
         sourceCell = world.esm.FindExteriorCell(cellGridX, cellGridY);

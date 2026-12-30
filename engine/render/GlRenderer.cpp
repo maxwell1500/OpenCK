@@ -804,6 +804,10 @@ uniform float uCloudCover;
 uniform float uMoonRed;
 uniform float uTime;
 uniform int uHdrOutput;
+uniform int uSpaceMode;
+uniform vec3 uPlanetDir;
+uniform vec3 uPlanetColor;
+uniform float uPlanetRadius;
 out vec4 fragColor;
 
 vec3 toLinear(vec3 c) {
@@ -850,6 +854,40 @@ float cloudFbm(vec2 p) {
 void main() {
     vec3 dir = normalize(uCamForward + uCamRight * (vNdc.x * uAspect * uTanHalfFov) +
                          uCamUp * (vNdc.y * uTanHalfFov));
+    if (uSpaceMode != 0) {
+        vec3 space = vec3(0.006, 0.009, 0.018);
+        // Starfield: deterministic hashed cells with varied brightness.
+        vec3 sc = floor(dir * 150.0);
+        float sh = fract(sin(dot(sc, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+        float bright = step(0.9935, sh);
+        space += vec3(0.85, 0.90, 1.0) * bright * (0.7 + 1.6 * fract(sh * 97.0));
+        // Subtle nebula bands along two tilted planes.
+        float band1 = exp(-pow(dot(dir, normalize(vec3(0.25, 0.85, -0.45))) * 3.2, 2.0));
+        space += vec3(0.14, 0.08, 0.26) * band1 * 0.7;
+        float band2 = exp(-pow(dot(dir, normalize(vec3(-0.6, -0.3, 0.7))) * 2.6, 2.0));
+        space += vec3(0.06, 0.13, 0.22) * band2 * 0.55;
+        // Solar disc + halo.
+        vec3 sunDirS = length(uSunDir) > 1e-5 ? normalize(uSunDir) : vec3(0.35, 0.5, 0.7);
+        float sdot = max(dot(dir, sunDirS), 0.0);
+        space += vec3(1.0, 0.96, 0.85) * smoothstep(0.9992, 0.9997, sdot) * 6.0;
+        space += vec3(1.0, 0.85, 0.65) * pow(sdot, 180.0) * 0.8;
+        space += vec3(0.7, 0.6, 0.45) * pow(sdot, 16.0) * 0.12;
+        // Optional nearby planet sphere.
+        if (uPlanetRadius > 0.001) {
+            vec3 pdir = normalize(uPlanetDir);
+            float pdot = dot(dir, pdir);
+            float edge = cos(uPlanetRadius);
+            if (pdot > edge) {
+                vec3 nd = (dir - pdir * pdot) / sin(uPlanetRadius);
+                float lit = clamp(0.45 + 0.55 * dot(nd, normalize(sunDirS)), 0.0, 1.0);
+                space = uPlanetColor * lit * 0.9;
+                float rim = smoothstep(edge, edge + 0.006, pdot) * (1.0 - smoothstep(edge + 0.006, edge + 0.02, pdot));
+                space += vec3(0.35, 0.5, 0.75) * rim * 0.5;
+            }
+        }
+        fragColor = vec4(encodeDisplay(space), 1.0);
+        return;
+    }
     float up = clamp(dir.y, -1.0, 1.0);
     float sunLen = length(uSunDir);
     vec3 sunDir = sunLen > 1e-5 ? (uSunDir / sunLen) : vec3(0.35, 0.80, 0.45);
@@ -1328,6 +1366,7 @@ struct GlRenderer::Impl {
     int uLitSpotCount = -1, uLitSpotPosRadius = -1, uLitSpotDirCos = -1, uLitSpotColor = -1;
     int uSkyForward = -1, uSkyRight = -1, uSkyUp = -1, uSkyTanHalfFov = -1, uSkyAspect = -1;
     int uSkyZenith = -1, uSkyHorizon = -1, uSkyGround = -1, uSkyFogColor = -1;
+    int uSkySpaceMode = -1, uSkyPlanetDir = -1, uSkyPlanetColor = -1, uSkyPlanetRadius = -1;
     int uSkySunDir = -1, uSkySunColor = -1, uSkyDayFactor = -1, uSkyCloudCover = -1;
     int uSkyMoonRed = -1, uSkyTime = -1;
     int uWaterViewProj = -1, uWaterCenter = -1, uWaterHalfExtent = -1, uWaterY = -1, uWaterCameraPos = -1;
@@ -2335,6 +2374,10 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uSkyTanHalfFov = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uTanHalfFov");
     mImpl->uSkyAspect = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uAspect");
     mImpl->uSkyZenith = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uSkyZenith");
+    mImpl->uSkySpaceMode = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uSpaceMode");
+    mImpl->uSkyPlanetDir = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uPlanetDir");
+    mImpl->uSkyPlanetColor = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uPlanetColor");
+    mImpl->uSkyPlanetRadius = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uPlanetRadius");
     mImpl->uSkyHorizon = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uSkyHorizon");
     mImpl->uSkyGround = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uGroundColor");
     mImpl->uSkyFogColor = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uFogColor");
@@ -3189,7 +3232,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     const Vec3 right = RightFromYaw(camera.yaw);
     const Vec3 up = Normalize(Cross(right, forward));
 
-    const bool exteriorCell = world.cell.exterior;
+    const bool exteriorCell = world.cell.exterior || env.spaceMode;
     constexpr float kNearPlane = 0.05f;
     const Mat4 mainView = ViewMatrix(camera.eye, forward, right, up);
     const Mat4 mainProj = Perspective(fovY, aspect, kNearPlane, mImpl->viewDistanceMeters);
@@ -3224,9 +3267,9 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         glClearColor(0.02f, 0.02f, 0.025f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    // Procedural sky dome: exterior only; interior cells must never show outdoor sky through gaps.
-    // Drawn at z = 1.0 with depth write disabled and GL_LEQUAL so world geometry always occludes it.
-    if (exteriorCell) {
+    // Procedural sky dome: exterior only (or orbital space mode); interior cells must never
+    // show outdoor sky through gaps. Drawn with depth write disabled so geometry occludes it.
+    if (exteriorCell || env.spaceMode) {
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LEQUAL);
         glDepthMask(GL_FALSE);
@@ -3241,6 +3284,10 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         mImpl->gl.glUniform3f(mImpl->uSkyHorizon, env.skyHorizon.x, env.skyHorizon.y, env.skyHorizon.z);
         mImpl->gl.glUniform3f(mImpl->uSkyGround, env.groundColor.x, env.groundColor.y, env.groundColor.z);
         mImpl->gl.glUniform3f(mImpl->uSkyFogColor, env.fogColor.x, env.fogColor.y, env.fogColor.z);
+        mImpl->gl.glUniform1i(mImpl->uSkySpaceMode, env.spaceMode ? 1 : 0);
+        mImpl->gl.glUniform3f(mImpl->uSkyPlanetDir, env.planetDir.x, env.planetDir.y, env.planetDir.z);
+        mImpl->gl.glUniform3f(mImpl->uSkyPlanetColor, env.planetColor.x, env.planetColor.y, env.planetColor.z);
+        mImpl->gl.glUniform1f(mImpl->uSkyPlanetRadius, env.planetRadius);
         mImpl->gl.glUniform3f(mImpl->uSkySunDir, sunDir.x, sunDir.y, sunDir.z);
         mImpl->gl.glUniform3f(mImpl->uSkySunColor, env.sunColor.x, env.sunColor.y, env.sunColor.z);
         mImpl->gl.glUniform1f(mImpl->uSkyDayFactor, std::clamp((sunDir.y + 0.08f) / 0.30f, 0.0f, 1.0f));

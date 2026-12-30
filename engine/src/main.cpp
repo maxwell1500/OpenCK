@@ -131,6 +131,9 @@ namespace {
         bool listDisplays = false;
         std::vector<std::string> masterPaths;
         std::string stringsLanguage = "en";
+        bool shipTest = false;
+        uint32_t shipFormId = 0x0000b730u;
+        int shipView = 0; // 0 exterior, 1 interior
     };
 
     bool ParseFiniteFloat(const std::string &text, float &out) {
@@ -482,6 +485,8 @@ namespace {
         worldOptions.groundSnap = cli.groundSnap;
         worldOptions.lodRadius = cli.lodRadius;
         worldOptions.stringsLanguage = cli.stringsLanguage;
+        worldOptions.spaceshipTestFormId = cli.shipTest ? cli.shipFormId : 0u;
+        worldOptions.spaceshipView = cli.shipView;
         if (!session.Initialize(gameJson, &error, cellOverride, &worldOptions)) {
             std::fprintf(stderr, "openck_engine: load failed: %s\n", error.c_str());
             openck::PhysicsWorld::ShutdownJolt();
@@ -1493,10 +1498,19 @@ namespace {
                 SDL_GL_GetDrawableSize(window, &dw, &dh);
                 openck::RenderCamera camera;
                 camera.eye = {st.position.x, st.position.y + 1.5f * session.PlayerScale(), st.position.z};
-                const bool explicitCamera = cli.hasYaw || cli.hasPitch;
+                const bool explicitCamera = cli.hasYaw || cli.hasPitch || cli.shipTest;
                 camera.yaw = cli.hasYaw ? cli.yaw
                                         : (world.hasDefaultYaw ? world.defaultYaw : session.PlayerYaw());
                 camera.pitch = cli.hasPitch ? cli.pitch : -0.04f;
+                if (cli.shipTest) {
+                    const openck::Vec3 target{0.0f, 0.0f, 0.0f};
+                    const openck::Vec3 eye{cli.shipView != 0 ? 0.0f : 20.0f, cli.shipView != 0 ? 1.5f : 9.0f,
+                                           cli.shipView != 0 ? 0.0f : 24.0f};
+                    camera.eye = eye;
+                    const openck::Vec3 dir{target.x - eye.x, target.y - eye.y, target.z - eye.z};
+                    camera.yaw = std::atan2(dir.x, -dir.z);
+                    camera.pitch = std::atan2(dir.y, std::sqrt(dir.x * dir.x + dir.z * dir.z));
+                }
                 // Frame an assembled character with a clear line of sight so the screenshot shows real bodies.
                 std::vector<const openck::GameInstance *> characterInstances;
                 if (!explicitCamera) {
@@ -1543,6 +1557,16 @@ namespace {
                 camera.aspect = dh > 0 ? float(dw) / float(dh) : 1.0f;
                 const std::vector<openck::SkinnedDraw> skinnedDraws = buildSkinnedDraws(0.0f);
                 openck::RenderEnvironment screenshotEnvironment = session.CurrentEnvironment();
+                if (cli.shipTest) {
+                    screenshotEnvironment.spaceMode = true;
+                    screenshotEnvironment.ambient = {0.16f, 0.18f, 0.22f};
+                    screenshotEnvironment.sunDirection = {-0.55f, 0.12f, -0.82f};
+                    screenshotEnvironment.sunColor = {1.35f, 1.25f, 1.05f};
+                    screenshotEnvironment.planetDir = {0.62f, 0.32f, -0.72f};
+                    screenshotEnvironment.planetRadius = 0.085f;
+                    screenshotEnvironment.fogStart = 5000.0f;
+                    screenshotEnvironment.fogEnd = 20000.0f;
+                }
                 openck::ApplyViewDistanceFog(screenshotEnvironment.fogStart, screenshotEnvironment.fogEnd,
                                              fogEndScale, viewDistanceMeters, screenshotEnvironment.fogStart,
                                              screenshotEnvironment.fogEnd);
@@ -3869,8 +3893,6 @@ int main(int argc, char **argv) {
     std::string smokeShotPath;
     bool wantHeadlessTicks = false;
     int ticks = 0;
-    bool shipTest = false;
-    uint32_t shipFormId = 0x0000b730u;
     EngineCliOptions cli;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -3894,10 +3916,13 @@ int main(int argc, char **argv) {
         } else if (arg == "--headless-load" && i + 1 < argc) {
             headlessLoadPath = argv[++i];
         } else if (arg == "--ship-test") {
-            shipTest = true;
+            cli.shipTest = true;
+        } else if (arg == "--ship-interior") {
+            cli.shipTest = true;
+            cli.shipView = 1;
         } else if (arg == "--ship-formid" && i + 1 < argc) {
-            shipFormId = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
-            shipTest = true;
+            cli.shipFormId = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+            cli.shipTest = true;
         } else if (arg == "--game" && i + 1 < argc) {
             gamePath = argv[++i];
         } else if (arg == "--cell" && i + 1 < argc) {
@@ -4087,41 +4112,6 @@ int main(int argc, char **argv) {
         if (!CheckOwnershipForTarget(gamePath, cli.masterPaths, cli.dataDir, blockReason)) {
             std::fprintf(stderr, "Ownership verification failed: %s\n", blockReason.c_str());
             return 2;
-        }
-        if (shipTest) {
-            openck::EsmPlugin esm;
-            std::string error;
-            if (!openck::EsmReader::LoadFile(gamePath, esm, error, cli.stringsLanguage)) {
-                std::fprintf(stderr, "ship-test: ESM load failed: %s\n", error.c_str());
-                return 1;
-            }
-            openck::AssembledSpaceship ship;
-            if (!openck::AssembleSpaceship(esm, shipFormId, ship, error)) {
-                std::fprintf(stderr, "ship-test: assemble failed: %s\n", error.c_str());
-                return 1;
-            }
-            std::printf("ship-test: template=0x%08x edid=%s fullName=%s modules=%zu\n", ship.templateFormId,
-                        ship.editorId.c_str(), ship.fullName.c_str(), ship.modules.size());
-            for (size_t i = 0; i < ship.modules.size(); ++i) {
-                const openck::SpaceshipModuleInfo &m = ship.modules[i];
-                std::printf("  module[%zu] 0x%08x %s enginePos=(%.2f,%.2f,%.2f) extCell=0x%08x intCell=0x%08x "
-                            "mass=%.0f health=%.0f\n",
-                            i, m.formId, m.editorId.c_str(), m.enginePosition.x, m.enginePosition.y,
-                            m.enginePosition.z, m.exteriorCell, m.interiorCell, m.mass, m.health);
-            }
-            const openck::SpaceshipStats &st = ship.stats;
-            std::printf("  stats: mass=%.0f hull=%.0f shield=%.0f thrust=%.0f reactor=%.0f gravThrust=%.0f fuel=%.0f "
-                        "crew=%.0f cargo=%.0f maxSpeed=%.0f boost=%.0f\n",
-                        st.mass, st.hullHealth, st.shieldCapacity, st.engineThrust, st.reactorPower,
-                        st.gravJumpThrust, st.fuel, st.crewSlots, st.cargoCapacity, st.maxForwardSpeed,
-                        st.boostSpeed);
-            for (int w = 0; w < 3; ++w) {
-                const openck::SpaceshipWeaponGroup &wg = ship.weapons[w];
-                std::printf("  weapon[%d] slot=%u module=0x%08x %s mount=(%.2f,%.2f,%.2f)\n", w, wg.slot,
-                            wg.moduleFormId, wg.moduleEditorId.c_str(), wg.mountPosition.x, wg.mountPosition.y,
-                            wg.mountPosition.z);
-            }
-            return 0;
         }
         if (autoSmoke) {
             // Keep the scripted title-button smoke independent from the player's real saves.

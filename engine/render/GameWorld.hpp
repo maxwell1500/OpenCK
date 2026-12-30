@@ -13,6 +13,7 @@
 #include "io/GameManifest.hpp"
 #include "io/MaterialReader.hpp"
 #include "io/NifReader.hpp"
+#include "game/SpaceshipSystem.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -59,6 +60,11 @@ struct RenderEnvironment {
     float voliFogDensity = 0.0f;
     Vec3 voliAlbedo{1.0f, 1.0f, 1.0f};
     float voliAnisotropy = 0.0f;
+    // Starfield orbital/space mode: deep starfield + nebula band + solar disc.
+    bool spaceMode = false;
+    Vec3 planetDir{0.0f, -0.35f, 1.0f}; // optional nearby planet direction
+    Vec3 planetColor{0.35f, 0.42f, 0.52f};
+    float planetRadius = 0.18f;         // angular radius in dot space (0 disables)
 };
 
 struct GameModel {
@@ -277,6 +283,8 @@ struct GameWorld {
     GameWorld();
     ~GameWorld();
     std::unique_ptr<AsyncCellStreamer> asyncStreamer; // background exterior cell preparation
+    AssembledSpaceship spaceship;  // Phase 2 assembled Starfield ship (when spaceshipActive)
+    bool spaceshipActive = false;
 };
 
 // Options for LoadGameWorld: overlay masters, data directory override and PIE spawn.
@@ -288,6 +296,8 @@ struct GameWorldLoadOptions {
     bool groundSnap = true;               // snap spawn to the floor below unless --no-ground-snap
     int lodRadius = 3;                    // distant LOD ring radius (0 = disabled)
     std::string stringsLanguage = "en";   // .strings language code (falls back to en)
+    uint32_t spaceshipTestFormId = 0;     // Phase 2: assemble a Starfield GBFM ship into the cell
+    int spaceshipView = 0;                // 0 = exterior modules, 1 = interior modules
 };
 
 // Spawns the cell (or 3x3 exterior neighborhood) as Jolt bodies and a character above the ground.
