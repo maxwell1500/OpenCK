@@ -214,8 +214,11 @@ EsmPlugin::Format ClassifyTes4Format(size_t headerSize, uint16_t formVersion, fl
     // Starfield uses formVersion >= 500 (e.g. 556+, HEDR 0.96).
     if (formVersion >= 500)
         return EsmPlugin::Starfield;
-    // Fallout 4 uses formVersion 131 (HEDR 0.95).
-    if (formVersion >= 120 && formVersion < 500)
+    // Fallout 76 uses formVersion 190..499 (e.g. 193..208).
+    if (formVersion >= 190 && formVersion < 500)
+        return EsmPlugin::Fallout76;
+    // Fallout 4 uses formVersion 120..189 (typically 131, HEDR 0.95).
+    if (formVersion >= 120 && formVersion < 190)
         return EsmPlugin::Fallout4;
     if (formVersion >= 44)
         return EsmPlugin::SkyrimSE;
@@ -1758,8 +1761,64 @@ bool ParseVmadScripts(VmadReader &reader, uint16_t version, uint16_t objectForma
                 prop.typeName = "Variable";
                 break;
             }
-            case 7:
-            case 17:
+            case 7: { // Struct (nested property list)
+                uint32_t fieldCount = 0;
+                if (!reader.U32(fieldCount) || fieldCount > 4096u)
+                    return false;
+                for (uint32_t fi = 0; fi < fieldCount; ++fi) {
+                    std::string fName;
+                    uint8_t fType = 0, fStatus = 0;
+                    if (!reader.WString(fName) || !reader.U8(fType) ||
+                        (version >= 5 && !reader.U8(fStatus)))
+                        return false;
+                    // Conservative skip for nested struct members of known primitive types.
+                    if (fType == 1) {
+                        if (!reader.Skip(objectFormat == 2 ? 8u : 8u)) return false;
+                    } else if (fType == 2 || fType == 6) {
+                        std::string s;
+                        if (!reader.WString(s)) return false;
+                    } else if (fType == 3 || fType == 4) {
+                        if (!reader.Skip(4u)) return false;
+                    } else if (fType == 5) {
+                        if (!reader.Skip(1u)) return false;
+                    } else {
+                        return false;
+                    }
+                }
+                prop.typeName = "Struct";
+                break;
+            }
+            case 17: { // StructArray
+                uint32_t count = 0;
+                if (!reader.U32(count) || count > 100000u)
+                    return false;
+                for (uint32_t si = 0; si < count; ++si) {
+                    uint32_t fieldCount = 0;
+                    if (!reader.U32(fieldCount) || fieldCount > 4096u)
+                        return false;
+                    for (uint32_t fi = 0; fi < fieldCount; ++fi) {
+                        std::string fName;
+                        uint8_t fType = 0, fStatus = 0;
+                        if (!reader.WString(fName) || !reader.U8(fType) ||
+                            (version >= 5 && !reader.U8(fStatus)))
+                            return false;
+                        if (fType == 1) {
+                            if (!reader.Skip(8u)) return false;
+                        } else if (fType == 2 || fType == 6) {
+                            std::string s;
+                            if (!reader.WString(s)) return false;
+                        } else if (fType == 3 || fType == 4) {
+                            if (!reader.Skip(4u)) return false;
+                        } else if (fType == 5) {
+                            if (!reader.Skip(1u)) return false;
+                        } else {
+                            return false;
+                        }
+                    }
+                }
+                prop.typeName = "StructArray";
+                break;
+            }
             default:
                 return false;
             }

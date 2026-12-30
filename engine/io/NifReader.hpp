@@ -115,6 +115,7 @@ struct NifShape {
     bool twoSided = false;   // disable backface culling on transparent/decal shapes when true
     bool isLod = false; // NiAVObject 0x08000000 LOD-only sub-shape; skip when detail shapes exist
     std::array<std::string, 3> lodMeshPaths{}; // Starfield BSGeometry LOD slots 1..3
+    uint8_t lodLevel = 0;                      // 0 = full detail, 1..3 = LOD slot
 };
 
 struct NifConnectPoint {

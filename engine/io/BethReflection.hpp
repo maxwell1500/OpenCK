@@ -20,6 +20,7 @@ struct BethValue {
         Double,
         String,
         Object,
+        Array,
     };
 
     Kind kind = Kind::Null;
@@ -30,6 +31,7 @@ struct BethValue {
     double doubleVal = 0.0;
     std::string strVal;
     std::unordered_map<std::string, BethValue> fields;
+    std::vector<BethValue> arrayVal;
 
     const BethValue *Find(const char *name) const
     {

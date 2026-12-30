@@ -63,6 +63,10 @@ public:
         return (lodLevel >= 1u && lodLevel <= 3u) ? mLodBlockTableOffset[lodLevel - 1u] : 0u;
     }
 
+    // Reads and decompresses a raw BTDB LOD1..LOD3 block at (blockX, blockY) in that LOD grid.
+    bool LoadLodBlockRaw(uint32_t lodLevel, uint32_t blockX, uint32_t blockY,
+                         std::vector<uint8_t> &outRaw, std::string *error = nullptr) const;
+
     // Reads the LOD4 height and land-texture maps (cellCountY*8 * cellCountX*8 uint16 each).
     bool LoadLod4Maps(std::vector<uint16_t> &outHeights, std::vector<uint16_t> &outTextures,
                       std::string *error = nullptr) const;

@@ -922,13 +922,16 @@ struct EsmPlugin {
         FalloutNewVegas,
         SkyrimLE,
         Fallout4,
+        Fallout76,
         Starfield,
+        OblivionRemastered,
         SkyrimSE = Tes4Tes5
     };
     static bool IsTes4Family(Format format)
     {
         return format == Oblivion || format == Fallout3 || format == FalloutNewVegas || format == SkyrimLE ||
-               format == SkyrimSE || format == Tes4Tes5 || format == Fallout4 || format == Starfield;
+               format == SkyrimSE || format == Tes4Tes5 || format == Fallout4 || format == Fallout76 ||
+               format == Starfield || format == OblivionRemastered;
     }
     Format format = Unknown;
     float hedrVersion = 0.0f;      // TES4 header HEDR version (e.g. 1.0, 0.94, 1.32, 1.70)

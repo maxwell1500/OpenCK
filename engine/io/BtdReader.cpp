@@ -407,6 +407,49 @@ bool BtdReader::LoadCellQuadrantLtex(int32_t cellX, int32_t cellY, uint8_t outLt
     return true;
 }
 
+bool BtdReader::LoadLodBlockRaw(uint32_t lodLevel, uint32_t blockX, uint32_t blockY,
+                                std::vector<uint8_t> &outRaw, std::string *error) const
+{
+    outRaw.clear();
+    if (error != nullptr)
+        error->clear();
+    if (!mLoaded)
+        return Fail(error, "BTDB archive is not loaded");
+    if (lodLevel < 1u || lodLevel > 3u)
+        return Fail(error, "BTDB LOD level out of range (expected 1..3)");
+    const uint64_t div = 1ull << lodLevel;
+    const uint64_t gridX = CeilDiv(mHeader.cellCountX, div);
+    const uint64_t gridY = CeilDiv(mHeader.cellCountY, div);
+    if (blockX >= gridX || blockY >= gridY)
+        return Fail(error, "BTDB LOD block coordinate out of bounds");
+    const uint64_t idx = uint64_t(blockY) * gridX + uint64_t(blockX);
+    const uint64_t tableOff = mLodBlockTableOffset[lodLevel - 1u];
+    std::vector<uint8_t> entry;
+    if (!ReadRange(tableOff + idx * 8u, 8u, entry, error))
+        return false;
+    const uint32_t relOffs = LeU32(entry.data());
+    const uint32_t compSize = LeU32(entry.data() + 4);
+    if (compSize == 0u)
+        return Fail(error, "BTDB LOD block is empty");
+    uint64_t blockStart = 0;
+    if (!CheckedAdd(mBlockDataOffset, relOffs, blockStart))
+        return Fail(error, "BTDB LOD block offset overflow");
+    std::vector<uint8_t> compressed;
+    if (!ReadRange(blockStart, compSize, compressed, error))
+        return false;
+    uLongf destLen = static_cast<uLongf>(kLod0RawBytes);
+    outRaw.resize(kLod0RawBytes, 0);
+    const int rc = uncompress(reinterpret_cast<Bytef *>(outRaw.data()), &destLen,
+                              reinterpret_cast<const Bytef *>(compressed.data()),
+                              static_cast<uLong>(compressed.size()));
+    if (rc != Z_OK) {
+        outRaw.clear();
+        return Fail(error, "BTDB LOD zlib decompression failed (" + std::to_string(rc) + ")");
+    }
+    outRaw.resize(static_cast<size_t>(destLen));
+    return true;
+}
+
 bool BtdReader::LoadLod4Maps(std::vector<uint16_t> &outHeights, std::vector<uint16_t> &outTextures,
                              std::string *error) const
 {

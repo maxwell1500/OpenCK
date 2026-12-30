@@ -40,6 +40,7 @@ double LeF64(const uint8_t *p)
 struct FieldDef {
     std::string name;
     uint32_t typeOff = 0;
+    uint32_t flags = 0;
 };
 
 struct ClassDef {
@@ -223,6 +224,7 @@ bool ParseBethReflection(const uint8_t *data, size_t size, BethValue &outRoot, s
                     FieldDef fd;
                     fd.name = getStr(LeU32(fp));
                     fd.typeOff = LeU32(fp + 4);
+                    fd.flags = LeU32(fp + 8);
                     cdef.fields.push_back(std::move(fd));
                 }
                 classes.emplace(cnameOff, std::move(cdef));

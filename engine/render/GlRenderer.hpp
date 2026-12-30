@@ -98,11 +98,13 @@ struct RenderMesh {
         bool isDecal = false;     // scope GL_POLYGON_OFFSET_FILL strictly to decals
         uint8_t alphaSrcBlend = 6; // NiAlphaProperty src blend mode (6 = SRC_ALPHA)
         uint8_t alphaDstBlend = 7; // NiAlphaProperty dst blend mode (7 = INV_SRC_ALPHA)
+        uint8_t lodLevel = 0;      // 0 = full detail, 1..3 = Starfield BSGeometry LOD slot
         bool twoSided = false;
         bool normalMapSigned = false;
         bool modelSpaceNormals = false;
     };
     std::vector<Range> ranges;
+    bool hasLodRanges = false; // true when ranges span multiple lodLevel slots (0..3)
 };
 
 // Skinned vertex with four bone influences (weights are normalized on upload).

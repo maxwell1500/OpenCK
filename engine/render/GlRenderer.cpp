@@ -419,6 +419,10 @@ uniform vec3 uShadowSplits;
 uniform int uPointLightCount;
 uniform vec4 uPointLightPosRadius[64];
 uniform vec4 uPointLightColor[64];
+uniform int uSpotLightCount;
+uniform vec4 uSpotLightPosRadius[16];
+uniform vec4 uSpotLightDirCos[16]; // xyz = unit direction from light, w = outer cone cosine
+uniform vec4 uSpotLightColor[16];
 uniform int uHdrOutput;
 out vec4 fragColor;
 
@@ -697,6 +701,31 @@ void main() {
                       max(4.0 * NdotV * max(pndl, 0.001), 0.001);
         vec3 pContrib = pKD * albedoLin * (0.25 + 0.75 * pndl) + pF * pSpec * pndl * 0.45;
         color += pContrib * uPointLightColor[i].rgb * att;
+    }
+    for (int i = 0; i < 16; ++i) {
+        if (i >= uSpotLightCount) break;
+        vec3 toLight = uSpotLightPosRadius[i].xyz - vWorldPos;
+        float ld = length(toLight);
+        float radius = max(uSpotLightPosRadius[i].w, 0.001);
+        float x = clamp(ld / radius, 0.0, 1.0);
+        float x2 = x * x;
+        float window = clamp(1.0 - x2 * x2, 0.0, 1.0);
+        vec3 sL = toLight / max(ld, 0.001);
+        float spotCos = dot(-sL, normalize(uSpotLightDirCos[i].xyz));
+        float outerCos = uSpotLightDirCos[i].w;
+        float innerCos = mix(outerCos, 1.0, 0.25);
+        float cone = smoothstep(outerCos, innerCos, spotCos);
+        if (cone <= 0.001) continue;
+        float att = cone * (window * window) / (1.0 + 0.12 * ld * ld);
+        float sndl = max(dot(N, sL), 0.0);
+        vec3 sH = normalize(sL + V);
+        vec3 sF = fresnelSchlick(max(dot(sH, V), 0.0), F0);
+        vec3 sKD = (vec3(1.0) - sF) * (1.0 - metal);
+        float sSpec = distributionGGX(max(dot(N, sH), 0.0), rough) *
+                      geometrySmith(NdotV, max(sndl, 0.001), rough) /
+                      max(4.0 * NdotV * max(sndl, 0.001), 0.001);
+        vec3 sContrib = sKD * albedoLin * sndl + sF * sSpec * sndl * 0.45;
+        color += sContrib * uSpotLightColor[i].rgb * att;
     }
     float fog = clamp((camDist - uFogStart) / max(uFogEnd - uFogStart, 0.001), 0.0, 1.0);
     float mieExp = (uVoliEnabled != 0) ? mix(2.0, 12.0, clamp(uVoliAniso, 0.0, 0.9)) : 6.0;
@@ -2581,7 +2610,10 @@ bool GlRenderer::CreateModelMesh(const NifModel &model, const std::string &dataD
         range.isDecal = shape.isDecal;
         range.alphaSrcBlend = shape.alphaSrcBlend;
         range.alphaDstBlend = shape.alphaDstBlend;
+        range.lodLevel = shape.lodLevel;
         range.twoSided = shape.twoSided;
+        if (shape.lodLevel != 0)
+            out.hasLodRanges = true;
         out.ranges.push_back(range);
     }
     if (out.ranges.empty()) {
@@ -3637,7 +3669,24 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
 
     auto drawMeshOpaqueOrQueueBlend = [&](const RenderMesh &mesh, const Mat4 &model, bool skinned,
                                            bool useShadow, const std::vector<anim::Mat4> *bonePalette, float distSq) {
+        uint8_t wantLod = 0;
+        if (mesh.hasLodRanges) {
+            const uint8_t targetLod = (distSq < 35.0f * 35.0f) ? 0u
+                                    : (distSq < 85.0f * 85.0f) ? 1u
+                                    : (distSq < 160.0f * 160.0f) ? 2u : 3u;
+            uint8_t bestDiff = 255u;
+            for (const RenderMesh::Range &r : mesh.ranges) {
+                const uint8_t diff = (r.lodLevel >= targetLod) ? uint8_t(r.lodLevel - targetLod)
+                                                               : uint8_t(targetLod - r.lodLevel);
+                if (diff < bestDiff) {
+                    bestDiff = diff;
+                    wantLod = r.lodLevel;
+                }
+            }
+        }
         for (const RenderMesh::Range &range : mesh.ranges) {
+            if (mesh.hasLodRanges && range.lodLevel != wantLod)
+                continue;
             if (range.alphaBlend) {
                 pendingBlends.push_back(
                     PendingBlendDraw{&mesh, &range, model, skinned, useShadow, bonePalette, distSq});
