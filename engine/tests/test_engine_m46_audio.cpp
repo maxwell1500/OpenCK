@@ -571,6 +571,10 @@ void TestFlacAndWemDecoders()
                     openck::PcmClip wclip;
                     std::string werr;
                     if (openck::DecodeWem(raw.data(), raw.size(), wclip, werr) && wclip.FrameCount() > 0u) {
+                        openck::WemVorbisInfo wvi;
+                        std::string ig;
+                        if (openck::ParseWemVorbisInfo(raw.data(), raw.size(), wvi, ig) && wvi.totalPcmFrames > 0u)
+                            CHECK(wclip.FrameCount() == wvi.totalPcmFrames);
                         double sumSq = 0.0;
                         int peak = 0;
                         for (int16_t s : wclip.samples) {

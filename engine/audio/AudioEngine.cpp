@@ -1804,7 +1804,11 @@ bool ReconstructWwiseVorbisToOgg(const uint8_t *data, size_t size, const uint8_t
         const size_t totalBits = size_t(pktLen) * 8u;
         for (size_t b = modeBits; b < totalBits; ++b)
             pbw.Write(ar.Read(1u), 1u);
-        AppendOggPage(outOgg, isLast ? 0x04u : 0x00u, granule, serial, seq++, pbw.Bytes());
+        const uint64_t pageGranule =
+            (isLast && vi.totalPcmFrames > 0u && granule > vi.totalPcmFrames)
+                ? uint64_t(vi.totalPcmFrames)
+                : granule;
+        AppendOggPage(outOgg, isLast ? 0x04u : 0x00u, pageGranule, serial, seq++, pbw.Bytes());
     }
     return seq > 3u;
 }
@@ -1876,8 +1880,17 @@ bool DecodeWem(const uint8_t *data, size_t size, PcmClip &out, std::string &erro
         }
         std::vector<uint8_t> oggBytes;
         std::string reconErr;
-        if (ReconstructWwiseVorbisToOgg(data, size, cbPtr, cbSize, oggBytes, reconErr))
-            return DecodeOgg(oggBytes.data(), oggBytes.size(), out, error);
+        if (ReconstructWwiseVorbisToOgg(data, size, cbPtr, cbSize, oggBytes, reconErr)) {
+            if (!DecodeOgg(oggBytes.data(), oggBytes.size(), out, error))
+                return false;
+            WemVorbisInfo vi;
+            std::string ignored;
+            if (ParseWemVorbisInfo(data, size, vi, ignored) && vi.totalPcmFrames > 0u &&
+                out.FrameCount() > vi.totalPcmFrames) {
+                out.samples.resize(size_t(vi.totalPcmFrames) * size_t(out.channels));
+            }
+            return true;
+        }
         WemVorbisInfo vi;
         std::string ignored;
         (void)ParseWemVorbisInfo(data, size, vi, ignored);
