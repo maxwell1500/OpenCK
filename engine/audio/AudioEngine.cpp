@@ -1,5 +1,6 @@
 #include "audio/AudioEngine.hpp"
 #include "audio/FuzXwmDecoder.hpp"
+#include "audio/wwise_codebooks_aotuv603.h"
 
 #include <algorithm>
 #include <cctype>
@@ -1650,7 +1651,7 @@ bool ReconstructWwiseVorbisToOgg(const uint8_t *data, size_t size, const uint8_t
                 setBw.Write(sr.Read(8u), 8u);
             const uint32_t subCount = 1u << sub;
             for (uint32_t s = 0; s < subCount; ++s)
-                setBw.Write(static_cast<uint32_t>(static_cast<int32_t>(sr.Read(8u)) - 1), 8u);
+                setBw.Write(sr.Read(8u), 8u);
         }
         setBw.Write(sr.Read(2u), 2u); // multiplier - 1
         const uint32_t rangeBits = sr.Read(4u);
@@ -1762,6 +1763,7 @@ bool ReconstructWwiseVorbisToOgg(const uint8_t *data, size_t size, const uint8_t
     size_t ap = vi.firstAudioPacketOffset;
     uint64_t granule = 0;
     uint32_t prevBlock = 0;
+    bool prevBlockFlag = false;
     while (ap + 2u <= audioSize) {
         const uint16_t pktLen = LeU16(audio + ap);
         ap += 2u;
@@ -1785,9 +1787,19 @@ bool ReconstructWwiseVorbisToOgg(const uint8_t *data, size_t size, const uint8_t
         if (modeBits > 0u)
             pbw.Write(modeIdx, modeBits);
         if (longWin) {
-            pbw.Write(0u, 1u); // previous window flag
-            pbw.Write(isLast ? 0u : 1u, 1u); // next window flag
+            bool nextBlockFlag = false;
+            if (!isLast) {
+                const uint16_t nextLen = LeU16(audio + ap);
+                if (nextLen > 0u && ap + 2u + nextLen <= audioSize) {
+                    LsbBitReader nr(audio + ap + 2u, nextLen);
+                    const uint32_t nextMode = modeBits > 0u ? nr.Read(modeBits) : 0u;
+                    nextBlockFlag = (nextMode < modeBlockFlags.size() && modeBlockFlags[nextMode] != 0u);
+                }
+            }
+            pbw.Write(prevBlockFlag ? 1u : 0u, 1u);
+            pbw.Write(nextBlockFlag ? 1u : 0u, 1u);
         }
+        prevBlockFlag = longWin;
         // Copy remaining bits verbatim.
         const size_t totalBits = size_t(pktLen) * 8u;
         for (size_t b = modeBits; b < totalBits; ++b)
@@ -1841,8 +1853,11 @@ bool DecodeWem(const uint8_t *data, size_t size, PcmClip &out, std::string &erro
     if (sampleRate < 8000u || sampleRate > 384000u)
         return SetError(&error, "WEM sample rate out of range");
 
-    // 0xFFFF = Wwise Vorbis (requires external aoTuV_603 packed codebooks to reconstruct Ogg headers).
+    // 0xFFFF = Wwise Vorbis (reconstruct Ogg headers using optional override or embedded aoTuV 6.03 codebooks).
     if (formatTag == 0xFFFFu) {
+        const uint8_t *cbPtr = kWwiseCodebooksAoTuV603;
+        size_t cbSize = sizeof(kWwiseCodebooksAoTuV603);
+        std::vector<uint8_t> overrideBytes;
         const std::string cbPath = ResolveWwiseCodebooksPath();
         if (!cbPath.empty()) {
             std::ifstream cbFile(std::filesystem::u8path(cbPath), std::ios::binary);
@@ -1851,26 +1866,24 @@ bool DecodeWem(const uint8_t *data, size_t size, PcmClip &out, std::string &erro
                 const std::streamoff cbLen = cbFile.tellg();
                 if (cbLen > 4 && cbLen <= 64ll * 1024ll * 1024ll) {
                     cbFile.seekg(0, std::ios::beg);
-                    std::vector<uint8_t> cbBytes(static_cast<size_t>(cbLen));
-                    if (cbFile.read(reinterpret_cast<char *>(cbBytes.data()), cbLen)) {
-                        std::vector<uint8_t> oggBytes;
-                        std::string reconErr;
-                        if (ReconstructWwiseVorbisToOgg(data, size, cbBytes.data(), cbBytes.size(), oggBytes, reconErr))
-                            return DecodeOgg(oggBytes.data(), oggBytes.size(), out, error);
-                        return SetError(&error, "Wwise Vorbis WEM reconstruction failed: " + reconErr);
+                    overrideBytes.resize(static_cast<size_t>(cbLen));
+                    if (cbFile.read(reinterpret_cast<char *>(overrideBytes.data()), cbLen)) {
+                        cbPtr = overrideBytes.data();
+                        cbSize = overrideBytes.size();
                     }
                 }
             }
         }
+        std::vector<uint8_t> oggBytes;
+        std::string reconErr;
+        if (ReconstructWwiseVorbisToOgg(data, size, cbPtr, cbSize, oggBytes, reconErr))
+            return DecodeOgg(oggBytes.data(), oggBytes.size(), out, error);
         WemVorbisInfo vi;
         std::string ignored;
         (void)ParseWemVorbisInfo(data, size, vi, ignored);
-        return SetError(&error, "Wwise Vorbis WEM (0xFFFF, " + std::to_string(sampleRate) + "Hz " +
-                                    std::to_string(channels) + "ch, pcmFrames=" + std::to_string(vi.totalPcmFrames) +
-                                    ", setupOff=" + std::to_string(vi.setupPacketOffset) +
-                                    ", audioOff=" + std::to_string(vi.firstAudioPacketOffset) +
-                                    ", fmt=" + std::to_string(fmtSize) +
-                                    "B) requires external aoTuV codebooks (set OPENCK_WW2OGG_CODEBOOKS)");
+        return SetError(&error, "Wwise Vorbis WEM reconstruction failed (0xFFFF, " + std::to_string(sampleRate) +
+                                    "Hz " + std::to_string(channels) + "ch, pcmFrames=" +
+                                    std::to_string(vi.totalPcmFrames) + "): " + reconErr);
     }
 
     // 0x0001 = PCM, 0xFFFE = Wwise WAVEFORMATEXTENSIBLE (raw PCM16/24/32/float in Starfield), 0x0003 = IEEE float.

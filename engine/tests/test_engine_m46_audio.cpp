@@ -3,6 +3,7 @@
 #include "audio/AudioEngine.hpp"
 #include "audio/FuzXwmDecoder.hpp"
 #include "io/BsaReader.hpp"
+#include "io/Ba2Reader.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -537,14 +538,78 @@ void TestFlacAndWemDecoders()
           vi.setupPacketOffset == 396u && vi.firstAudioPacketOffset == 613u &&
           vi.blockSize0Pow == 8u && vi.blockSize1Pow == 11u);
     CHECK(!openck::DecodeWem(wemVorb.data(), wemVorb.size(), clip, err));
-    CHECK(err.find("aoTuV") != std::string::npos && err.find("1632000") != std::string::npos);
+    CHECK(err.find("Wwise Vorbis") != std::string::npos && err.find("1632000") != std::string::npos);
 
-    // 5. Optional ww2ogg codebook hook + ReconstructWwiseVorbisToOgg bounds rejection.
+    // 5. Optional ww2ogg codebook override hook + ReconstructWwiseVorbisToOgg bounds rejection.
     openck::SetWwiseCodebooksPath("nonexistent_codebooks.bin");
     CHECK(openck::WwiseCodebooksPath() == "nonexistent_codebooks.bin");
     std::vector<uint8_t> oggOut;
     CHECK(!openck::ReconstructWwiseVorbisToOgg(wemVorb.data(), wemVorb.size(), nullptr, 0u, oggOut, err));
     openck::SetWwiseCodebooksPath("");
+
+    // 6. Live Starfield 0xFFFF WEM + 0xFFFE WEM end-to-end decode using embedded aoTuV 6.03 codebooks.
+    const std::string sfBa2Path = "F:\\XboxGames\\Starfield\\Content\\Data\\Starfield - WwiseSounds01.ba2";
+    if (std::filesystem::is_regular_file(sfBa2Path)) {
+        openck::Ba2Reader ba2;
+        std::string berr;
+        if (ba2.LoadFile(sfBa2Path, &berr)) {
+            int vorbOk = 0, vorbTried = 0, pcmOk = 0, pcmTried = 0;
+            std::string firstVorbErr;
+            for (const std::string &name : ba2.EntryNames()) {
+                if (vorbOk >= 10 && pcmOk >= 2)
+                    break;
+                if (vorbTried >= 40 && pcmTried >= 10)
+                    break;
+                std::vector<uint8_t> raw;
+                if (!ba2.Extract(name, raw, &berr) || raw.size() < 44u)
+                    continue;
+                if (std::memcmp(raw.data(), "RIFF", 4) != 0 || std::memcmp(raw.data() + 8, "WAVE", 4) != 0)
+                    continue;
+                const uint16_t tag = static_cast<uint16_t>(raw[20]) | (static_cast<uint16_t>(raw[21]) << 8);
+                if (tag == 0xFFFFu && vorbOk < 10 && vorbTried < 40) {
+                    ++vorbTried;
+                    openck::PcmClip wclip;
+                    std::string werr;
+                    if (openck::DecodeWem(raw.data(), raw.size(), wclip, werr) && wclip.FrameCount() > 0u) {
+                        double sumSq = 0.0;
+                        int peak = 0;
+                        for (int16_t s : wclip.samples) {
+                            const int a = s < 0 ? -int(s) : int(s);
+                            if (a > peak) peak = a;
+                            const double v = double(s) / 32768.0;
+                            sumSq += v * v;
+                        }
+                        const double rms = std::sqrt(sumSq / double(wclip.samples.size()));
+                        CHECK(std::isfinite(rms) && peak > 0);
+                        std::printf("M46 live SF WEM 0xFFFF OK: %s rate=%d ch=%d frames=%zu dur=%.2fs rms=%.4f peak=%d\n",
+                                    name.c_str(), wclip.sampleRate, wclip.channels, wclip.FrameCount(),
+                                    wclip.DurationSeconds(), rms, peak);
+                        ++vorbOk;
+                    } else if (firstVorbErr.empty()) {
+                        firstVorbErr = name + ": " + werr;
+                    }
+                } else if (tag == 0xFFFEu && pcmOk < 2 && pcmTried < 10) {
+                    ++pcmTried;
+                    openck::PcmClip wclip;
+                    std::string werr;
+                    if (openck::DecodeWem(raw.data(), raw.size(), wclip, werr) && wclip.FrameCount() > 0u) {
+                        std::printf("M46 live SF WEM 0xFFFE OK: %s rate=%d ch=%d frames=%zu dur=%.2fs\n",
+                                    name.c_str(), wclip.sampleRate, wclip.channels, wclip.FrameCount(),
+                                    wclip.DurationSeconds());
+                        ++pcmOk;
+                    }
+                }
+            }
+            std::printf("M46 live SF WEM summary: 0xFFFF=%d/%d 0xFFFE=%d/%d\n",
+                        vorbOk, vorbTried, pcmOk, pcmTried);
+            if (vorbOk < vorbTried && !firstVorbErr.empty())
+                std::fprintf(stderr, "First SF 0xFFFF error: %s\n", firstVorbErr.c_str());
+            CHECK(pcmOk >= 1);
+            CHECK(vorbOk >= 10 && vorbOk == vorbTried);
+        }
+    } else {
+        std::printf("M46 live SF WEM decode: skipped (Starfield - WwiseSounds01.ba2 not installed)\n");
+    }
 
     std::printf("M46 FLAC + WEM decoders: ok\n");
 }
