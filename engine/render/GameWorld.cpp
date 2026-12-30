@@ -2298,6 +2298,17 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
         const float scale = std::isfinite(ref.scale) && ref.scale > 0.0f ? ref.scale : 1.0f;
         inst.scale = scale;
 
+        auto meshBounds = [](const NifModel &nif, Vec3 &minOut, Vec3 &maxOut) -> bool {
+            if (nif.vertices.empty())
+                return false;
+            minOut = {nif.vertices[0].px, nif.vertices[0].py, nif.vertices[0].pz};
+            maxOut = minOut;
+            for (const NifVertex &v : nif.vertices) {
+                minOut.x = std::min(minOut.x, v.px); minOut.y = std::min(minOut.y, v.py); minOut.z = std::min(minOut.z, v.pz);
+                maxOut.x = std::max(maxOut.x, v.px); maxOut.y = std::max(maxOut.y, v.py); maxOut.z = std::max(maxOut.z, v.pz);
+            }
+            return true;
+        };
         if (assembled) {
             CharacterModel &character = world.characterModels[characterModelIndex];
             inst.assembledCharacter = true;
@@ -2305,11 +2316,20 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
             inst.modelIndex = 0; // assembled characters render via characterModels
             const bool creature = base->type == "CREA";
             BodySettings settings;
-            settings.position = {inst.position.x, inst.position.y + (creature ? 0.55f : 0.85f) * scale,
-                                 inst.position.z};
             settings.rotation = inst.rotation;
-            const Vec3 halfExtents = creature ? Vec3{0.45f * scale, 0.55f * scale, 0.45f * scale}
-                                              : Vec3{0.28f * scale, 0.85f * scale, 0.28f * scale};
+            Vec3 halfExtents = creature ? Vec3{0.45f * scale, 0.55f * scale, 0.45f * scale}
+                                        : Vec3{0.28f * scale, 0.85f * scale, 0.28f * scale};
+            float centerY = (creature ? 0.55f : 0.85f) * scale;
+            Vec3 boundsMin{}, boundsMax{};
+            if (creature && meshBounds(character.mesh, boundsMin, boundsMax)) {
+                halfExtents = {(boundsMax.x - boundsMin.x) * 0.5f * scale, (boundsMax.y - boundsMin.y) * 0.5f * scale,
+                               (boundsMax.z - boundsMin.z) * 0.5f * scale};
+                halfExtents.x = std::max(halfExtents.x, 0.08f);
+                halfExtents.y = std::max(halfExtents.y, 0.08f);
+                halfExtents.z = std::max(halfExtents.z, 0.08f);
+                centerY = (boundsMin.y + boundsMax.y) * 0.5f * scale;
+            }
+            settings.position = {inst.position.x, inst.position.y + centerY, inst.position.z};
             const BodyId id = world.physics.AddBox(halfExtents, settings);
             if (!id.IsValid()) {
                 const std::string message = "character collision body failed: " + world.physics.GetLastError();
@@ -2340,12 +2360,21 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
         GameModel &model = world.models[modelIndex];
 
         if (base->type == "CREA") {
-            // shortcut: creatures use a fixed 0.45x1.1m box collider and static MODL mesh with no skeletal
-            // animation; upgrade when CREA animation sets are assembled.
+            Vec3 halfExtents{0.45f * scale, 0.55f * scale, 0.45f * scale};
+            float centerY = 0.55f * scale;
+            Vec3 boundsMin{}, boundsMax{};
+            if (meshBounds(model.nif, boundsMin, boundsMax)) {
+                halfExtents = {(boundsMax.x - boundsMin.x) * 0.5f * scale, (boundsMax.y - boundsMin.y) * 0.5f * scale,
+                               (boundsMax.z - boundsMin.z) * 0.5f * scale};
+                halfExtents.x = std::max(halfExtents.x, 0.08f);
+                halfExtents.y = std::max(halfExtents.y, 0.08f);
+                halfExtents.z = std::max(halfExtents.z, 0.08f);
+                centerY = (boundsMin.y + boundsMax.y) * 0.5f * scale;
+            }
             BodySettings settings;
-            settings.position = {inst.position.x, inst.position.y + 0.55f * scale, inst.position.z};
+            settings.position = {inst.position.x, inst.position.y + centerY, inst.position.z};
             settings.rotation = inst.rotation;
-            const BodyId id = world.physics.AddBox({0.45f * scale, 0.55f * scale, 0.45f * scale}, settings);
+            const BodyId id = world.physics.AddBox(halfExtents, settings);
             if (!id.IsValid()) {
                 const std::string message = "creature collision body failed: " + world.physics.GetLastError();
                 if (world.directPlugin) {
@@ -2430,16 +2459,16 @@ bool LoadCellIntoWorld(GameWorld &world, const EsmCell *esmCell, int32_t gridX, 
             return id;
         };
 
-        // On Starfield, hknp/bhkPhysicsSystem payloads often yield coarse or partial hulls;
-        // use exact 1:1 visual triangle-mesh collision for static fixtures so floors, ramps,
-        // and walkways match rendered geometry cleanly.
-        if (model.nif.hasCollision &&
-            (pickup || world.esm.format != EsmPlugin::Starfield || model.nif.vertices.empty())) {
+        // Use decoded hknp/bhk collision when valid; malformed/missing payloads fall through to
+        // the visual-mesh triangle fallback below.
+        if (model.nif.hasCollision) {
             BhkBodyDesc body = model.nif.collision;
             if (pickup)
                 body.dynamic = true; // loose pickups are simulated even if their NIF authors a fixed box
-            else if (EsmPlugin::IsTes4Family(world.esm.format))
-                body.dynamic = false; // placed Skyrim fixtures stay static even if the NIF authors a movable body
+            else if (EsmPlugin::IsTes4Family(world.esm.format) &&
+                     (base->type == "STAT" || base->type == "SCOL" || base->type == "TREE" ||
+                      base->type == "ACTI"))
+                body.dynamic = false; // architectural/static records stay static; movable props keep authored motion
             ScaleBhkBody(body, scale);
             body.position = Add(inst.position, Rotate(inst.rotation, body.position));
             body.rotation = Multiply(inst.rotation, body.rotation);
@@ -3575,7 +3604,9 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     if (!world.player.IsValid())
         return Fail(error, "character spawn failed: " + world.physics.GetLastError());
     world.playerAvatarInstance = -1;
-    if (world.esm.format == EsmPlugin::Starfield && !world.characterModels.empty()) {
+    if (loadOptions != nullptr)
+        world.playerAvatarEnabled = loadOptions->playerAvatar;
+    if (world.playerAvatarEnabled && world.esm.format == EsmPlugin::Starfield && !world.characterModels.empty()) {
         size_t avatarModelIdx = world.characterModels.size();
         // Prefer an assembled human rig (matching the Player NPC) when available.
         for (size_t i = 0; i < world.characterModels.size(); ++i) {
@@ -3616,10 +3647,9 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
             boneCount = ait->second.skeleton.bones.size();
         }
         ci.anim = CreateCharacterAnimator(world, cm);
+        ci.consumeRootMotion = true;
         world.playerAvatarInstance = static_cast<int>(world.characterInstances.size());
         world.characterInstances.push_back(std::move(ci));
-        // Keep the player avatar rigged in characterInstances without rendering it directly
-        // inside the first-person camera at spawnPosition (prevents head/floor clipping).
         std::fprintf(stderr, "openck_engine: player_avatar: spawned=1 skeleton=%s bones=%zu idle=%d walk=%d\n",
                      cm.skeletonKind.c_str(), boneCount, hasIdle, hasWalk);
     }

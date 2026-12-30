@@ -617,9 +617,9 @@ void AppendFo4FullPrecisionQuad(Bytes &out)
         out.F32(0.0f); // unused W
         out.U16(FloatToHalf(uvs[i][0]));
         out.U16(FloatToHalf(uvs[i][1]));
-        out.U8(0);
-        out.U8(0);
-        out.U8(127); // normal (0,0,1)
+        out.U8(128); // normal (0,0,1), unsigned biased [0..255] -> [-1..+1]
+        out.U8(128);
+        out.U8(255);
         out.U8(0);   // bitangent X
         out.U8(255);
         out.U8(255);
@@ -725,9 +725,10 @@ Bytes MakeFo4NifBs130()
         p.U32(dataSize);
         AppendFo4HalfPrecisionTriangle(p);
     }
-    // 3: BSLightingShaderProperty (FO4 layout: no leading shader type).
+    // 3: BSLightingShaderProperty (FO4 layout begins with uint32 shaderType before NiObjectNET name).
     {
         Bytes &p = payloads[3];
+        p.U32(1u); // shaderType (matches retail FO4 bsVersion 130 NIFs)
         p.U32(stringIndex("M38Fo4Shader"));
         p.U32(0);
         p.I32(-1);
@@ -779,6 +780,7 @@ Bytes MakeFo4NifBs130()
     ExportString(out, "OpenCK");
     ExportString(out, "");
     ExportString(out, "");
+    ExportString(out, ""); // FO4 bsVersion 130 max filepath export string
     out.U16(static_cast<uint16_t>(types.size()));
     for (const std::string &t : types)
         NifSizedString(out, t);
@@ -1389,7 +1391,7 @@ void TestPex39(const std::filesystem::path &tempDir)
     CHECK(result.returnValue.type == PexValue::Type::Int);
     CHECK(result.returnValue.intValue == 42);
 
-    // FO4 struct opcode parses but the VM reports it as unimplemented, without crashing.
+    // FO4 STRUCT_CREATE executes and binds an empty struct value to the local variable.
     Bytes structInstr;
     structInstr.U8(0x25); // STRUCT_CREATE
     AppendPexIdent(structInstr, "tmp", instructionStrings);
@@ -1401,12 +1403,12 @@ void TestPex39(const std::filesystem::path &tempDir)
     PexVm structVm;
     CHECK(structVm.Load(structPex.b.data(), structPex.b.size(), &error));
     const PexExecutionResult structResult = structVm.Execute("Fragment_0");
-    CHECK(!structResult.ok);
-    CHECK(structResult.unsupportedOpcodes == 1u);
-    CHECK(structResult.error.find("unsupported PEX opcode") != std::string::npos);
-    CHECK(structResult.error.find("STRUCT_CREATE") != std::string::npos);
+    CHECK(structResult.ok);
+    CHECK(structResult.unsupportedOpcodes == 0u);
+    CHECK(structResult.error.empty());
+    CHECK(structResult.instructionsExecuted == 1u);
 
-    // FO4 guard opcode (varargs) parses and is reported honestly by the VM.
+    // FO4 guard opcode (varargs) parses and executes as a no-op lock set.
     Bytes guardInstr;
     guardInstr.U8(0x2F); // LOCKGUARDS
     guardInstr.U8(3);    // Int type
@@ -1424,10 +1426,10 @@ void TestPex39(const std::filesystem::path &tempDir)
     PexVm guardVm;
     CHECK(guardVm.Load(guardPex.b.data(), guardPex.b.size(), &error));
     const PexExecutionResult guardResult = guardVm.Execute("Fragment_0");
-    CHECK(!guardResult.ok);
-    CHECK(guardResult.unsupportedOpcodes == 1u);
-    CHECK(guardResult.error.find("unsupported PEX opcode") != std::string::npos);
-    CHECK(guardResult.error.find("LOCKGUARDS") != std::string::npos);
+    CHECK(guardResult.ok);
+    CHECK(guardResult.unsupportedOpcodes == 0u);
+    CHECK(guardResult.error.empty());
+    CHECK(guardResult.instructionsExecuted == 1u);
 
     const std::filesystem::path path = tempDir / "m38_pex39.pex";
     CHECK(WriteBytes(path, pex.b));

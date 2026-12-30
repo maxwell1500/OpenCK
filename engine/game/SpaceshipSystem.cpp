@@ -810,4 +810,45 @@ void TickShip(GameWorld &world, const ShipFlightInput &input, int fireMask, floa
     SyncShipRuntime(world);
 }
 
+
+ShipControlAction ClassifyShipControlKey(const ShipRuntime &rt, char key, bool seatNear)
+{
+    switch (key) {
+    case 'v': return rt.piloting ? ShipControlAction::ToggleCamera : ShipControlAction::None;
+    case 'c': return ShipControlAction::ToggleSeat;
+    case 'e': return (!rt.piloting && seatNear) ? ShipControlAction::ToggleSeat : ShipControlAction::None;
+    case 'x': return rt.piloting ? ShipControlAction::ToggleDampeners : ShipControlAction::None;
+    case 'g': return rt.piloting ? ShipControlAction::QueueMissile : ShipControlAction::None;
+    default: return ShipControlAction::None;
+    }
+}
+
+void ApplyShipControlAction(ShipRuntime &rt, ShipControlAction action, int &shipFireMask)
+{
+    switch (action) {
+    case ShipControlAction::ToggleCamera:
+        if (rt.piloting) rt.thirdPerson = !rt.thirdPerson;
+        break;
+    case ShipControlAction::ToggleDampeners:
+        if (rt.piloting) rt.dampeners = !rt.dampeners;
+        break;
+    case ShipControlAction::QueueMissile:
+        if (rt.piloting) shipFireMask |= 4;
+        break;
+    case ShipControlAction::ToggleSeat:
+    case ShipControlAction::None:
+        break;
+    }
+}
+
+int ResolveShipHoldFireMask(int queuedMask, bool leftMouse, bool rightMouse, bool uiCaptureMouse)
+{
+    int mask = queuedMask;
+    if (!uiCaptureMouse) {
+        if (leftMouse) mask |= 1;
+        if (rightMouse) mask |= 2;
+    }
+    return mask;
+}
+
 } // namespace openck

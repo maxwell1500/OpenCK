@@ -12,12 +12,33 @@
 
 namespace openck {
 
-// Authored NIF particle emitter descriptor (presence/profile derived from NiParticleSystem
-// blocks and node names; position is model-local engine space).
+// Authored NIF particle emitter descriptor. Legacy NiPSysBox/Sphere/CylinderEmitter parameters
+// and NiPSysGravityModifier / NiPSysEmitterCtlr timing are filled from parsed block payloads
+// (hasAuthoredParams); position/scale come from the resolved node world transform in engine space.
 struct NifParticleEmitter {
     Vec3 position{}; // engine space, model-local
-    int style = 0;   // 0 fire/ember, 1 smoke/steam, 2 sparks/dust
+    int style = 0;   // 0 fire/ember, 1 smoke/steam, 2 sparks/dust (palette hint)
     float scale = 1.0f;
+    bool hasAuthoredParams = false;
+    int shape = 0; // 0 point, 1 box, 2 sphere, 3 cylinder
+    float speed = 0.0f;
+    float speedVar = 0.0f;
+    float declination = 0.0f;
+    float declinationVar = 0.0f;
+    float planarAngle = 0.0f;
+    float planarAngleVar = 0.0f;
+    float minLife = 1.0f;
+    float maxLife = 1.0f;
+    float initialRadius = 0.0f;
+    float radiusVar = 0.0f;
+    float boxSize[3] = {0.0f, 0.0f, 0.0f}; // authored NIF units (game X/Y/Z extents)
+    float sphereRadius = 0.0f;
+    float cylinderRadius = 0.0f;
+    float cylinderHeight = 0.0f;
+    float gravityStrength = 0.0f;
+    Vec3 gravityDir{0.0f, 0.0f, -1.0f}; // NIF game space (Z up)
+    float controllerStart = 0.0f;      // seconds
+    float controllerStop = 0.0f;       // seconds (stop > start -> finite emission window)
 };
 
 struct ParticleEmitterDesc {
@@ -29,10 +50,25 @@ struct ParticleEmitterDesc {
     float endSize = 0.06f;
     Vec3 velocityMin{-0.35f, 0.7f, -0.35f};
     Vec3 velocityMax{0.35f, 1.7f, 0.35f};
+    // Authored cone emission (game Z-up declination/planar angle, converted per particle).
+    bool useConeEmission = false;
+    float speedMin = 0.0f;
+    float speedMax = 0.0f;
+    float declination = 0.0f;
+    float declinationVar = 0.0f;
+    float planarAngle = 0.0f;
+    float planarAngleVar = 0.0f;
+    // Authored emission volume in game local metres (X/Y/Z, Z up).
+    int emitShape = 0; // 0 point, 1 box, 2 sphere, 3 cylinder
+    Vec3 boxSize{};
+    float sphereRadius = 0.0f;
+    float cylinderRadius = 0.0f;
+    float cylinderHeight = 0.0f;
     float colorStartR = 1.0f, colorStartG = 0.55f, colorStartB = 0.18f, colorStartA = 0.95f;
     float colorEndR = 0.25f, colorEndG = 0.22f, colorEndB = 0.20f, colorEndA = 0.0f;
     int maxParticles = 48;
-    float duration = 0.0f; // 0 = infinite
+    float duration = 0.0f; // 0 = infinite emission window
+    float startTime = 0.0f; // controller start offset in seconds
 };
 
 struct RuntimeParticle {
@@ -84,6 +120,32 @@ inline ParticleEmitterDesc MakeParticleEmitterPreset(const NifParticleEmitter &s
         d.colorStartR = 1.0f; d.colorStartG = 0.62f; d.colorStartB = 0.18f; d.colorStartA = 0.95f;
         d.colorEndR = 0.55f; d.colorEndG = 0.12f; d.colorEndB = 0.04f; d.colorEndA = 0.0f;
         d.maxParticles = 48;
+    }
+    if (src.hasAuthoredParams) {
+        const float s = std::isfinite(src.scale) && src.scale > 0.0f ? std::clamp(src.scale, 0.25f, 4.0f) : 1.0f;
+        // NIF legacy units are centimetres; convert authored speeds/sizes to engine metres.
+        d.lifetime = std::max(0.05f, 0.5f * (std::max(0.0f, src.minLife) + std::max(0.0f, src.maxLife)));
+        d.useConeEmission = true;
+        d.speedMin = std::max(0.0f, (src.speed - std::fabs(src.speedVar)) * 0.01f);
+        d.speedMax = std::max(d.speedMin, (src.speed + std::fabs(src.speedVar)) * 0.01f);
+        d.declination = src.declination;
+        d.declinationVar = std::fabs(src.declinationVar);
+        d.planarAngle = src.planarAngle;
+        d.planarAngleVar = std::fabs(src.planarAngleVar);
+        d.emitShape = src.shape;
+        d.boxSize = {std::fabs(src.boxSize[0]) * 0.01f, std::fabs(src.boxSize[1]) * 0.01f,
+                     std::fabs(src.boxSize[2]) * 0.01f};
+        d.sphereRadius = std::max(0.0f, src.sphereRadius) * 0.01f;
+        d.cylinderRadius = std::max(0.0f, src.cylinderRadius) * 0.01f;
+        d.cylinderHeight = std::max(0.0f, src.cylinderHeight) * 0.01f;
+        d.gravityFactor = std::clamp(src.gravityStrength, -4.0f, 4.0f);
+        const float baseSize = std::max(0.02f, (src.initialRadius > 0.0f ? src.initialRadius * 0.01f : 0.12f) * 2.0f *
+                                                  s);
+        d.startSize = baseSize;
+        d.endSize = baseSize * 0.25f;
+        if (src.controllerStop > src.controllerStart)
+            d.duration = src.controllerStop - src.controllerStart;
+        d.startTime = std::max(0.0f, src.controllerStart);
     }
     return d;
 }
@@ -138,7 +200,9 @@ public:
         // Emit new particles.
         for (EmitterState &em : mEmitters) {
             em.age += dt;
-            if (em.desc.duration > 0.0f && em.age > em.desc.duration)
+            if (em.age < em.desc.startTime)
+                continue;
+            if (em.desc.duration > 0.0f && em.age > em.desc.startTime + em.desc.duration)
                 continue;
             const int activeForEmitter = CountEmitter(em.id);
             const int allowed = std::max(0, std::min(em.desc.maxParticles, int(mPoolCap) - int(mParticles.size())));
@@ -155,9 +219,45 @@ public:
                 p.life = std::max(0.05f, em.desc.lifetime * (0.75f + 0.5f * Rand01()));
                 p.age = 0.0f;
                 p.position = em.desc.position;
-                p.velocity = {Lerp(em.desc.velocityMin.x, em.desc.velocityMax.x, Rand01()),
-                              Lerp(em.desc.velocityMin.y, em.desc.velocityMax.y, Rand01()),
-                              Lerp(em.desc.velocityMin.z, em.desc.velocityMax.z, Rand01())};
+                if (em.desc.emitShape == 1) {
+                    const Vec3 off{(Rand01() * 2.0f - 1.0f) * em.desc.boxSize.x * 0.5f,
+                                   (Rand01() * 2.0f - 1.0f) * em.desc.boxSize.y * 0.5f,
+                                   (Rand01() * 2.0f - 1.0f) * em.desc.boxSize.z * 0.5f};
+                    p.position.x += off.x;
+                    p.position.y += off.z;
+                    p.position.z -= off.y;
+                } else if (em.desc.emitShape == 2 && em.desc.sphereRadius > 0.0f) {
+                    const float z = Rand01() * 2.0f - 1.0f;
+                    const float a = Rand01() * 6.2831853f;
+                    const float r = std::sqrt(std::max(0.0f, 1.0f - z * z));
+                    const float rr = em.desc.sphereRadius * std::cbrt(Rand01());
+                    const Vec3 off{rr * r * std::cos(a), rr * r * std::sin(a), rr * z};
+                    p.position.x += off.x;
+                    p.position.y += off.z;
+                    p.position.z -= off.y;
+                } else if (em.desc.emitShape == 3) {
+                    const float a = Rand01() * 6.2831853f;
+                    const float rr = em.desc.cylinderRadius * std::sqrt(Rand01());
+                    const float z = (Rand01() - 0.5f) * em.desc.cylinderHeight;
+                    p.position.x += rr * std::cos(a);
+                    p.position.y += z;
+                    p.position.z -= rr * std::sin(a);
+                }
+                if (em.desc.useConeEmission) {
+                    const float speed = Lerp(em.desc.speedMin, em.desc.speedMax, Rand01());
+                    const float decl = em.desc.declination + Lerp(-em.desc.declinationVar, em.desc.declinationVar, Rand01());
+                    const float planar =
+                        em.desc.planarAngle + Lerp(-em.desc.planarAngleVar, em.desc.planarAngleVar, Rand01());
+                    // Game Z-up cone around +Z, then Z-up -> engine Y-up {x, z, -y}.
+                    const float sx = std::sin(decl) * std::cos(planar);
+                    const float sy = std::sin(decl) * std::sin(planar);
+                    const float sz = std::cos(decl);
+                    p.velocity = {speed * sx, speed * sz, -speed * sy};
+                } else {
+                    p.velocity = {Lerp(em.desc.velocityMin.x, em.desc.velocityMax.x, Rand01()),
+                                  Lerp(em.desc.velocityMin.y, em.desc.velocityMax.y, Rand01()),
+                                  Lerp(em.desc.velocityMin.z, em.desc.velocityMax.z, Rand01())};
+                }
                 p.size = em.desc.startSize;
                 p.r = em.desc.colorStartR;
                 p.g = em.desc.colorStartG;

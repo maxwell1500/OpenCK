@@ -12,7 +12,8 @@ namespace openck {
 namespace anim {
 
 struct AnimParameters {
-    float speed = 0.0f;       // m/s: Idle when <= threshold, Walk when above
+    float speed = 0.0f;       // m/s: Idle when <= threshold, Walk when above; blend-space X
+    float strafe = 0.0f;      // lateral m/s for 2D locomotion blend spaces (Y axis)
     bool isAttacking = false; // Idle/Walk -> Attack; Attack returns to locomotion once finished and cleared
     bool isDead = false;      // any state -> Dead (terminal)
 };
@@ -20,6 +21,36 @@ struct AnimParameters {
 struct AnimEvent {
     float time = 0.0f;
     std::string name;
+};
+
+// Data-driven locomotion blend spaces (1D speed axis, 2D speed/strafe grid).
+class AnimBlendSpace1D {
+public:
+    void AddSample(float x, const AnimationClip &clip);
+    bool Empty() const { return mSamples.empty(); }
+    bool Sample(const Skeleton &skeleton, float x, float time, std::vector<Transform> &localOut) const;
+
+private:
+    struct Entry {
+        float x = 0.0f;
+        AnimationClip clip;
+    };
+    std::vector<Entry> mSamples;
+};
+
+class AnimBlendSpace2D {
+public:
+    void AddSample(float x, float y, const AnimationClip &clip);
+    bool Empty() const { return mSamples.empty(); }
+    bool Sample(const Skeleton &skeleton, float x, float y, float time, std::vector<Transform> &localOut) const;
+
+private:
+    struct Entry {
+        float x = 0.0f;
+        float y = 0.0f;
+        AnimationClip clip;
+    };
+    std::vector<Entry> mSamples;
 };
 
 class AnimStateMachine {
@@ -35,6 +66,13 @@ public:
 
     void SetClip(const std::string &stateName, const AnimationClip &clip);
     bool HasClip(const std::string &stateName) const;
+    // Custom blend-space states: evaluated from params.speed / params.strafe each Update().
+    void SetBlendSpace1D(const std::string &stateName, const AnimBlendSpace1D &space);
+    void SetBlendSpace2D(const std::string &stateName, const AnimBlendSpace2D &space);
+    // Root motion consumption (opt-in; clip rootMotionDelta is integrated over the clip duration).
+    void SetConsumeRootMotion(bool enabled) { mConsumeRootMotion = enabled; }
+    bool ConsumeRootMotion() const { return mConsumeRootMotion; }
+    Vec3 TakeRootMotionDelta(float deltaSeconds) const;
     void SetWalkSpeedThreshold(float threshold) { mWalkSpeedThreshold = threshold; }
     void SetDefaultCrossFade(float seconds) { mDefaultCrossFade = seconds; }
     float DefaultCrossFade() const { return mDefaultCrossFade; }
@@ -76,6 +114,11 @@ private:
 
     const Skeleton &mSkeleton;
     std::unordered_map<std::string, AnimationClip> mClips;
+    std::unordered_map<std::string, AnimBlendSpace1D> mBlend1D;
+    std::unordered_map<std::string, AnimBlendSpace2D> mBlend2D;
+    float mBlendX = 0.0f;
+    float mBlendY = 0.0f;
+    bool mConsumeRootMotion = false;
     std::string mCurrentState;
     float mStateTime = 0.0f;
     float mDefaultCrossFade = 0.2f;

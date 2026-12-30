@@ -7,9 +7,11 @@
 // - Oblivion (20.0.0.5, bsVersion 11) expanded sequential walker:
 //   NiLODNode, NiBillboardNode, NiStencilProperty, NiSpecularProperty,
 //   NiMaterialProperty, NiVertexColorProperty, NiTexturingProperty, bhkCollisionObject
+#include "anim/AnimStateMachine.hpp"
 #include "io/HkxReader.hpp"
 #include "io/NifReader.hpp"
 #include "render/ParticleRuntime.hpp"
+#include <filesystem>
 
 #include <algorithm>
 #include <cmath>
@@ -1092,6 +1094,170 @@ void TestPhase3ParticleRuntime()
     std::printf("M48 Phase3 particle runtime (gravity/lifetime/cap): ok\n");
 }
 
+void TestPhase4ParticleController()
+{
+    // Authored NiPSys emitter parameters -> cone velocity, sphere volume, controller emission window.
+    NifParticleEmitter src;
+    src.position = {1.0f, 2.0f, 3.0f};
+    src.hasAuthoredParams = true;
+    src.shape = 2;
+    src.sphereRadius = 50.0f; // cm -> 0.5 m
+    src.speed = 100.0f;       // cm/s -> 1.0 m/s
+    src.speedVar = 20.0f;
+    src.declination = 0.10f;
+    src.declinationVar = 0.05f;
+    src.planarAngleVar = 6.2831853f;
+    src.minLife = 1.0f;
+    src.maxLife = 1.0f;
+    src.initialRadius = 5.0f;
+    src.controllerStart = 0.5f;
+    src.controllerStop = 1.5f;
+    const ParticleEmitterDesc d = MakeParticleEmitterPreset(src);
+    CHECK(d.useConeEmission && d.emitShape == 2);
+    CHECK_NEAR(d.sphereRadius, 0.5, 1e-5);
+    CHECK_NEAR(d.speedMin, 0.8, 1e-5);
+    CHECK_NEAR(d.speedMax, 1.2, 1e-5);
+    CHECK_NEAR(d.startTime, 0.5, 1e-5);
+    CHECK_NEAR(d.duration, 1.0, 1e-5);
+    CHECK(d.lifetime > 0.9f && d.lifetime < 1.1f);
+
+    ParticleRuntime rt;
+    rt.SetPoolCap(256);
+    rt.AddEmitter(d);
+    for (int i = 0; i < 4; ++i)
+        rt.Step(0.1f, {0.0f, -9.81f, 0.0f});
+    CHECK(rt.Particles().empty()); // controller start offset (0.5 s) not reached yet
+    for (int i = 0; i < 2; ++i)
+        rt.Step(0.1f, {0.0f, -9.81f, 0.0f});
+    CHECK(!rt.Particles().empty());
+    if (!rt.Particles().empty()) {
+        const RuntimeParticle &p = rt.Particles().front();
+        const float dx = p.position.x - d.position.x;
+        const float dy = p.position.y - d.position.y;
+        const float dz = p.position.z - d.position.z;
+        CHECK(std::sqrt(dx * dx + dy * dy + dz * dz) <= d.sphereRadius + 1e-3f);
+        const float speed = std::sqrt(p.velocity.x * p.velocity.x + p.velocity.y * p.velocity.y +
+                                      p.velocity.z * p.velocity.z);
+        CHECK(speed >= 0.8f * 0.9f && speed <= 1.2f * 1.1f);
+        CHECK(p.velocity.y > 0.5f); // cone around +Z game -> +Y engine, declination ~0.1
+    }
+    // Finite controller window stops emitting after stopTime.
+    for (int i = 0; i < 20; ++i)
+        rt.Step(0.05f, {0.0f, -9.81f, 0.0f});
+    const size_t countAfterStop = rt.Particles().size();
+    for (int i = 0; i < 60; ++i)
+        rt.Step(0.05f, {0.0f, -9.81f, 0.0f});
+    CHECK(rt.Particles().size() < countAfterStop || rt.Particles().empty());
+    std::printf("M48 Phase4 particle controller: cone+sphere+window ok\n");
+
+    // Live binary probe: Oblivion NiPSysSphereEmitter + NiPSysEmitterCtlr parameters.
+    const std::filesystem::path nifPath =
+        "F:/XboxGames/The Elder Scrolls IV- Oblivion (PC)/Content/Oblivion GOTY English/Data/.openck_cache/Dungeons/"
+        "FortRuins/Traps/RFTrapDarts01.NIF";
+    if (std::filesystem::is_regular_file(nifPath)) {
+        openck::NifModel model;
+        std::string err;
+        const bool loaded = openck::NifReader::LoadFile(nifPath.u8string(), model, err);
+        CHECK(loaded);
+        if (loaded) {
+            CHECK(model.particleEmitters.size() >= 1u);
+            bool sawAuthored = false;
+            for (const NifParticleEmitter &em : model.particleEmitters) {
+                if (em.hasAuthoredParams) {
+                    sawAuthored = true;
+                    CHECK(em.shape == 2);
+                    CHECK(em.speed > 8.0f && em.speed < 16.0f);
+                    CHECK(em.minLife > 0.5f && em.maxLife < 2.5f);
+                    CHECK(em.initialRadius > 0.5f && em.initialRadius < 2.0f);
+                    CHECK(em.controllerStop > 2.0f && em.controllerStop < 3.5f);
+                }
+            }
+            CHECK(sawAuthored);
+            std::printf("M48 live Oblivion particles: emitters=%zu authored=%d\n", model.particleEmitters.size(),
+                        int(sawAuthored));
+        }
+    } else {
+        std::printf("M48 live Oblivion particle probe skipped (retail NIF not present)\n");
+    }
+}
+
+void TestPhase4AnimBlendAndRootMotion()
+{
+    anim::Skeleton skel = anim::MakeHumanoidSkeleton();
+    auto makeClip = [&](const char *name, float bx, float by, bool rootMotion) {
+        anim::AnimationClip c;
+        c.name = name;
+        c.loop = true;
+        c.duration = 1.0f;
+        anim::BoneTrack t;
+        t.boneIndex = 0;
+        const anim::Transform &bind = skel.bones[0].localBindPose;
+        t.translation.push_back({0.0f, {bind.translation.x + bx, bind.translation.y + by, bind.translation.z}});
+        t.translation.push_back({1.0f, {bind.translation.x + bx, bind.translation.y + by, bind.translation.z}});
+        c.tracks.push_back(std::move(t));
+        if (rootMotion) {
+            c.rootMotionDelta = {1.0f, 0.0f, 0.0f};
+            c.hasRootMotion = true;
+        }
+        return c;
+    };
+    // 1D blend space: x=0 poses at 0, x=2 poses at +2 -> x=1 blends to +1.
+    anim::AnimBlendSpace1D bs1;
+    bs1.AddSample(0.0f, makeClip("lo", 0.0f, 0.0f, false));
+    bs1.AddSample(2.0f, makeClip("hi", 2.0f, 0.0f, false));
+    {
+        anim::AnimStateMachine sm(skel, 0.1f);
+        sm.SetBlendSpace1D("Locomotion", bs1);
+        CHECK(sm.Start("Locomotion", 0.0f));
+        anim::AnimParameters p;
+        p.speed = 1.0f;
+        sm.Update(0.1f, p);
+        std::vector<anim::Transform> local;
+        CHECK(sm.SamplePose(local) && !local.empty());
+        CHECK_NEAR(local[0].translation.x - skel.bones[0].localBindPose.translation.x, 1.0f, 1e-3);
+        CHECK(sm.CurrentState() == "Locomotion");
+    }
+    // 2D blend space: exact sample hit at (2,0) resolves to that clip's pose.
+    anim::AnimBlendSpace2D bs2;
+    bs2.AddSample(0.0f, 0.0f, makeClip("c00", 0.0f, 0.0f, false));
+    bs2.AddSample(2.0f, 0.0f, makeClip("c20", 2.0f, 0.0f, false));
+    bs2.AddSample(0.0f, 2.0f, makeClip("c02", 0.0f, 4.0f, false));
+    {
+        anim::AnimStateMachine sm(skel, 0.1f);
+        sm.SetBlendSpace2D("Locomotion2D", bs2);
+        CHECK(sm.Start("Locomotion2D", 0.0f));
+        anim::AnimParameters p;
+        p.speed = 2.0f;
+        p.strafe = 0.0f;
+        sm.Update(0.1f, p);
+        std::vector<anim::Transform> local;
+        CHECK(sm.SamplePose(local) && !local.empty());
+        CHECK_NEAR(local[0].translation.x - skel.bones[0].localBindPose.translation.x, 2.0f, 1e-2);
+        p.speed = 0.0f;
+        p.strafe = 2.0f;
+        sm.Update(0.1f, p);
+        CHECK(sm.SamplePose(local) && !local.empty());
+        CHECK_NEAR(local[0].translation.y - skel.bones[0].localBindPose.translation.y, 4.0f, 1e-2);
+    }
+    // Root motion consumption is opt-in and integrates only locomotion clip deltas.
+    {
+        anim::AnimStateMachine sm(skel, 0.1f);
+        sm.SetClip(anim::AnimStateMachine::Idle, makeClip("idle", 0.0f, 0.0f, false));
+        sm.SetClip(anim::AnimStateMachine::Walk, makeClip("walk", 0.0f, 0.0f, true));
+        CHECK(sm.Start("Walk", 0.0f));
+        CHECK(sm.TakeRootMotionDelta(0.5f).x == 0.0f); // disabled by default
+        sm.SetConsumeRootMotion(true);
+        const Vec3 half = sm.TakeRootMotionDelta(0.5f);
+        CHECK_NEAR(half.x, 0.5f, 1e-4);
+        anim::AnimParameters p;
+        p.speed = 0.0f;
+        sm.Update(0.1f, p);
+        CHECK(sm.CurrentState() == anim::AnimStateMachine::Idle);
+        CHECK(sm.TakeRootMotionDelta(0.5f).x == 0.0f);
+    }
+    std::printf("M48 Phase4 anim state machine: 1D/2D blend spaces + opt-in root motion ok\n");
+}
+
 void TestBigEndianHkxPackfile()
 {
     auto pushBeU16 = [](std::vector<uint8_t> &b, uint16_t v) {
@@ -1227,6 +1393,8 @@ int main()
     TestFo4BsSkinParsing();
     TestOblivion20005ExpandedWalker();
     TestPhase3ParticleRuntime();
+    TestPhase4ParticleController();
+    TestPhase4AnimBlendAndRootMotion();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "FAIL: %d/%d checks failed\n", g_failures, g_checks);

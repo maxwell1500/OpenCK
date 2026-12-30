@@ -971,6 +971,7 @@ void TestM89SkeletonAndAfRoundTrip()
     putF32(rig, 176u + 0u, 1.0f);
     putI32(rig, 176u + 44u, 1);
     putU64(rig, 176u + 48u, strBase + 8u);
+    putI32(rig, 176u + 44u, 1); // twistFlag: twist/helper bone
     putI32(rig, 176u + 56u, 0);
     putI32(rig, 176u + 64u, 0);
     putI32(rig, 176u + 72u, 1);
@@ -981,8 +982,9 @@ void TestM89SkeletonAndAfRoundTrip()
               std::fabs(rigV5.bones[0].localQuat[3] - 0.7071068f) < 1e-4f &&
               std::fabs(rigV5.bones[0].localQuat[1] - 0.7071068f) < 1e-4f &&
               std::fabs(rigV5.bones[0].localPos.z - 0.052f) < 1e-4f &&
-              rigV5.bones[1].driverBone == 0 && rigV5.bones[1].mirrorIndex == 1,
-          "ParseStarfieldRig v5 decodes quat (wxyz->xyzw), localPos, driverBone, mirrorIndex");
+              rigV5.bones[1].driverBone == 0 && rigV5.bones[1].mirrorIndex == 1 &&
+              rigV5.bones[1].twistFlag == 1 && rigV5.bones[0].twistFlag == -1,
+          "ParseStarfieldRig v5 decodes quat (wxyz->xyzw), localPos, twistFlag, driverBone, mirrorIndex");
 
     // Starfield .af v5 single-block track round-trip with negative rot15 and negative pos24 values.
     std::vector<uint8_t> af;
@@ -992,19 +994,22 @@ void TestM89SkeletonAndAfRoundTrip()
     putU16(af, 44u, 10u); // numFrames
     putU16(af, 46u, 2u);  // sectionCount
     putU16(af, 50u, 0u);  // preBlockSize
+    putU32(af, 36u, 8u);  // flags: scale channel present
     PushU8(af, 0u); // skippedBones
     PushU8(af, 1u); // trackCount
-    // Track header: nRotA=1, nRotB=1, nPosA=1, nPosB=1, nScaleA=0, nScaleB=0
-    PushU8(af, 1u); PushU8(af, 1u); PushU8(af, 1u); PushU8(af, 1u); PushU8(af, 0u); PushU8(af, 0u);
+    // Track header: nRotA=1, nRotB=1, nPosA=1, nPosB=1, nScaleA=0, nScaleB=1
+    PushU8(af, 1u); PushU8(af, 1u); PushU8(af, 1u); PushU8(af, 1u); PushU8(af, 0u); PushU8(af, 1u);
     PushU8(af, 0u); // rotAFrame[0]
     PushU8(af, 0u); // posAFrame[0]
-    // rotA = {0x00, 0x00, 0x00}, rotB = {int7(-4)=0x7C, 0, int7(4)=0x04, (largest=3<<6)|runLenMinus1(0)}
-    // -> qx = -1024/32768 = -0.03125, qy = 0, qz = +1024/32768 = +0.03125
+    // rotA = {0x00, 0x00, 0x00}, rotB = {int7(-4)=0x7C, 0, 0x84 (bit7 zero-cross | int7(4)), largest=3|runLen=1}
+    // -> qx = -1024/32768 = -0.03125, qy = 0, qz = +1024/32768 = +0.03125, zeroCrossMask = 0b100
     PushU8(af, 0x00u); PushU8(af, 0x00u); PushU8(af, 0x00u);
-    PushU8(af, 0x7Cu); PushU8(af, 0x00u); PushU8(af, 0x04u); PushU8(af, 0xC0u);
+    PushU8(af, 0x7Cu); PushU8(af, 0x00u); PushU8(af, 0x84u); PushU8(af, 0xC0u);
     // posA = {0, 0, 0}, posB = {hx=-1, hy=0, hz=1, runLen=1} -> (-256/8192, 0, +256/8192) = (-0.03125, 0, +0.03125)
     PushU8(af, 0x00u); PushU8(af, 0x00u); PushU8(af, 0x00u);
     PushU16(af, 0xFFFFu); PushU16(af, 0x0000u); PushU16(af, 0x0001u); PushU16(af, 1u);
+    // nScaleB=1 delta key (u16/5000 fixed-point): 7500 -> 1.5x
+    PushU16(af, 7500u);
 
     openck::StarfieldAfInfo afInfo;
     std::vector<openck::StarfieldAfDecodedTrack> decoded;
@@ -1015,9 +1020,11 @@ void TestM89SkeletonAndAfRoundTrip()
     Check(std::fabs(decoded[0].rotKeys[0].qx + 0.03125f) < 1e-5f &&
               std::fabs(decoded[0].rotKeys[0].qz - 0.03125f) < 1e-5f &&
               decoded[0].rotKeys[0].qw > 0.99f &&
+              decoded[0].rotKeys[0].zeroCrossMask == 0x4u && decoded[0].zeroCrossFlags == 1u &&
               std::fabs(decoded[0].posKeys[0].x + 0.03125f) < 1e-5f &&
-              std::fabs(decoded[0].posKeys[0].z - 0.03125f) < 1e-5f,
-          "DecodeStarfieldAfTracks values match exact signed 15-bit rot and 24-bit pos math");
+              std::fabs(decoded[0].posKeys[0].z - 0.03125f) < 1e-5f &&
+              decoded[0].scaleBKeys.size() == 1u && std::fabs(decoded[0].scaleBKeys[0].scale - 1.5f) < 1e-4f,
+          "DecodeStarfieldAfTracks decodes 15-bit rot + zero-cross flag, 24-bit pos and scaleB keys");
 
     std::printf("M89 Skeleton+bs175+RigV5+AfDecode: ok\n");
 }

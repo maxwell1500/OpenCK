@@ -530,7 +530,7 @@ bool Ba2Reader::LoadFile(const std::string &path, std::string *error)
 #ifdef _WIN32
     {
         const std::wstring wpath = std::filesystem::u8path(path).wstring();
-        HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
             mOsHandle = std::make_unique<OsHandle>();

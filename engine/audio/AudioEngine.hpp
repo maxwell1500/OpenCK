@@ -3,6 +3,7 @@
 #pragma once
 
 #include "PhysicsWorld.hpp"
+#include "LipSync.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -11,10 +12,18 @@
 
 namespace openck {
 
+struct VoiceVisemeState {
+    bool valid = false;
+    float jaw = 0.0f;
+    int topSlot = -1;
+    float topWeight = 0.0f;
+};
+
 struct PcmClip {
     int sampleRate = 0;
     int channels = 0;
     std::vector<int16_t> samples; // interleaved signed 16-bit
+    LipSyncTrack lipTrack;        // parsed .lip visemes when decoded from a .fuz container
 
     size_t FrameCount() const { return channels > 0 ? samples.size() / static_cast<size_t>(channels) : 0; }
     float DurationSeconds() const
@@ -236,6 +245,8 @@ public:
     float MasterVolume() const;
     // Current RMS loudness (0..1) of active relative voice lines (dialogue speech envelope).
     float VoiceLoudness() const;
+    // Current .lip viseme sample of active relative voice lines (valid=false -> use VoiceLoudness fallback).
+    VoiceVisemeState VoiceViseme() const;
 
     // Phase 3 DSP: EFX reverb zone preset + underwater/occlusion low-pass (graceful no-op
     // when OpenAL EFX is unavailable).

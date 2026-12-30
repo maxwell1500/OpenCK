@@ -199,6 +199,7 @@ bool SkipObjectNetPrefix(Cursor &c, const Header &h, std::string &error, std::st
 
 bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::string &error,
                      std::vector<NifParticleEmitter> *emitters = nullptr);
+void ExtractLegacyParticles(Header &h);
 
 bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error)
 {
@@ -452,6 +453,8 @@ bool ParseHeader(const uint8_t *data, size_t size, Header &h, std::string &error
     }
     if (h.rootIndices.empty())
         return Fail(error, "NIF has no root blocks");
+    if (legacy)
+        ExtractLegacyParticles(h);
     return true;
 }
 
@@ -634,6 +637,217 @@ Xform LocalXform(const NodeHeader &n)
             x.m[r][col] = n.rotation[r * 3 + col] * n.scale;
     }
     return x;
+}
+
+namespace {
+
+// Post-pass over legacy block payloads: resolves node world transforms and reads authored
+// NiPSys* emitter / modifier / controller parameters for NiParticleSystem descriptors.
+void ExtractLegacyParticlesImpl(Header &h)
+{
+    h.particleEmitters.clear();
+    const size_t n = h.blocks.size();
+    if (n == 0)
+        return;
+    struct NodeRec {
+        bool valid = false;
+        bool isNode = false;
+        bool isParticle = false;
+        NodeHeader nh;
+        std::vector<int32_t> children;
+        std::vector<int32_t> modifiers;
+        std::string shaderName;
+    };
+    std::vector<NodeRec> recs(n);
+    auto isNodeType = [](const std::string &t) {
+        return t == "NiNode" || t == "NiBillboardNode" || t == "NiLODNode" || t == "NiSwitchNode";
+    };
+    auto isParticleType = [](const std::string &t) { return t == "NiParticleSystem" || t == "NiMeshParticleSystem"; };
+    for (size_t i = 0; i < n; ++i) {
+        const Block &b = h.blocks[i];
+        if (!isNodeType(b.type) && !isParticleType(b.type))
+            continue;
+        Cursor c(b.data, b.size);
+        std::string err;
+        NodeRec &r = recs[i];
+        if (!ReadObjectPrefix(c, h, r.nh, err))
+            continue;
+        if (isNodeType(b.type)) {
+            const uint32_t nc = c.U32();
+            if (!c.ok || nc > 100000u || !c.Has(size_t(nc) * 4u))
+                continue;
+            r.children.reserve(nc);
+            for (uint32_t k = 0; k < nc; ++k)
+                r.children.push_back(c.I32());
+            r.isNode = true;
+            r.valid = true;
+        } else {
+            c.I32(); // data ref
+            c.I32(); // skin instance
+            const uint8_t hasShader = c.U8();
+            if (!c.ok)
+                continue;
+            if (hasShader != 0u) {
+                if (!ReadNifString(c, h, r.shaderName, err) || !c.Skip(4u))
+                    continue;
+            }
+            c.U8(); // world space
+            const uint32_t nm = c.U32();
+            if (!c.ok || nm > 4096u || !c.Skip(size_t(nm) * 4u))
+                continue;
+            c.pos -= size_t(nm) * 4u;
+            r.modifiers.reserve(nm);
+            for (uint32_t k = 0; k < nm; ++k)
+                r.modifiers.push_back(c.I32());
+            r.isParticle = true;
+            r.valid = true;
+        }
+    }
+
+    std::vector<Xform> world(n);
+    std::vector<uint8_t> hasWorld(n, 0u);
+    std::vector<uint8_t> visited(n, 0u);
+    std::function<void(uint32_t, const Xform &, int)> visit = [&](uint32_t idx, const Xform &parent, int depth) {
+        if (idx >= n || depth > 64 || visited[idx] != 0u || !recs[idx].valid)
+            return;
+        visited[idx] = 1u;
+        const Xform w = MulXform(parent, LocalXform(recs[idx].nh));
+        world[idx] = w;
+        hasWorld[idx] = 1u;
+        if (!recs[idx].isNode)
+            return;
+        for (int32_t child : recs[idx].children) {
+            if (child >= 0)
+                visit(static_cast<uint32_t>(child), w, depth + 1);
+        }
+    };
+    for (uint32_t root : h.rootIndices)
+        visit(root, Xform{}, 0);
+
+    struct ControllerInfo {
+        int32_t target = -1;
+        float start = 0.0f;
+        float stop = 0.0f;
+    };
+    std::vector<ControllerInfo> controllers;
+    for (size_t i = 0; i < n; ++i) {
+        const Block &b = h.blocks[i];
+        if (b.type != "NiPSysEmitterCtlr" || h.version < kNifVersion10200)
+            continue;
+        Cursor c(b.data, b.size);
+        c.U32(); // next controller
+        c.U16(); // flags
+        c.F32(); // frequency
+        c.F32(); // phase
+        const float start = c.F32();
+        const float stop = c.F32();
+        const int32_t target = c.I32();
+        if (!c.ok || !std::isfinite(start) || !std::isfinite(stop))
+            continue;
+        controllers.push_back({target, std::max(0.0f, start), std::max(0.0f, stop)});
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        if (!recs[i].isParticle)
+            continue;
+        NifParticleEmitter em;
+        const NodeRec &r = recs[i];
+        if (hasWorld[i]) {
+            float ox, oy, oz;
+            TransformPoint(world[i], 0.0f, 0.0f, 0.0f, ox, oy, oz);
+            em.position = {ox * 0.01f, oz * 0.01f, -oy * 0.01f};
+            const float sx = std::sqrt(world[i].m[0][0] * world[i].m[0][0] + world[i].m[1][0] * world[i].m[1][0] +
+                                       world[i].m[2][0] * world[i].m[2][0]);
+            em.scale = (std::isfinite(sx) && sx > 1.0e-4f) ? sx : 1.0f;
+        }
+        std::string profile = r.nh.name + " " + r.shaderName;
+        for (char &ch : profile)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (profile.find("smoke") != std::string::npos || profile.find("steam") != std::string::npos ||
+            profile.find("fog") != std::string::npos || profile.find("mist") != std::string::npos ||
+            profile.find("dust") != std::string::npos)
+            em.style = 1;
+        else if (profile.find("spark") != std::string::npos || profile.find("ember") != std::string::npos ||
+                 profile.find("glow") != std::string::npos || profile.find("magic") != std::string::npos)
+            em.style = 2;
+        for (const ControllerInfo &ctl : controllers) {
+            if (ctl.target == static_cast<int32_t>(i)) {
+                em.controllerStart = ctl.start;
+                em.controllerStop = ctl.stop;
+                break;
+            }
+        }
+        for (int32_t modRef : r.modifiers) {
+            if (modRef < 0 || static_cast<size_t>(modRef) >= n)
+                continue;
+            const Block &mb = h.blocks[static_cast<size_t>(modRef)];
+            const bool isBox = mb.type == "NiPSysBoxEmitter";
+            const bool isSphere = mb.type == "NiPSysSphereEmitter";
+            const bool isCylinder = mb.type == "NiPSysCylinderEmitter";
+            if (!isBox && !isSphere && !isCylinder)
+                continue;
+            Cursor c(mb.data, mb.size);
+            std::string err;
+            std::string modName;
+            if (!ReadNifString(c, h, modName, err) || !c.Skip(9u))
+                continue; // order(4) + target(4) + active(1)
+            const float speed = c.F32();
+            const float speedVar = c.F32();
+            const float decl = c.F32();
+            const float declVar = c.F32();
+            const float planar = c.F32();
+            const float planarVar = c.F32();
+            const float minLife = c.F32();
+            const float maxLife = c.F32();
+            const float initRadius = c.F32();
+            const float radiusVar = c.F32();
+            c.F32(); // radius evolve
+            c.F32(); // radius evolve speed
+            const size_t baseEmit = (h.version <= kNifVersion10200) ? 56u : 60u;
+            if (!c.ok || !c.Skip(baseEmit - 48u))
+                continue;
+            if (isBox) {
+                for (float &d : em.boxSize)
+                    d = c.F32();
+                em.shape = 1;
+            } else if (isSphere) {
+                em.sphereRadius = c.F32();
+                em.shape = 2;
+            } else {
+                em.cylinderRadius = c.F32();
+                em.cylinderHeight = c.F32();
+                em.shape = 3;
+            }
+            if (!c.ok)
+                continue;
+            auto fin = [](float v, float def, float lo, float hi) { return std::isfinite(v) ? std::clamp(v, lo, hi) : def; };
+            em.speed = fin(speed, 0.0f, 0.0f, 100000.0f);
+            em.speedVar = fin(std::fabs(speedVar), 0.0f, 0.0f, 100000.0f);
+            em.declination = fin(decl, 0.0f, -8.0f, 8.0f);
+            em.declinationVar = fin(std::fabs(declVar), 0.0f, 0.0f, 8.0f);
+            em.planarAngle = fin(planar, 0.0f, -16.0f, 16.0f);
+            em.planarAngleVar = fin(std::fabs(planarVar), 0.0f, 0.0f, 16.0f);
+            em.minLife = fin(minLife, 1.0f, 0.01f, 60.0f);
+            em.maxLife = fin(maxLife, em.minLife, 0.01f, 60.0f);
+            em.initialRadius = fin(initRadius, 1.0f, 0.0f, 100000.0f);
+            em.radiusVar = fin(std::fabs(radiusVar), 0.0f, 0.0f, 100000.0f);
+            em.sphereRadius = fin(em.sphereRadius, 0.0f, 0.0f, 100000.0f);
+            em.cylinderRadius = fin(em.cylinderRadius, 0.0f, 0.0f, 100000.0f);
+            em.cylinderHeight = fin(em.cylinderHeight, 0.0f, 0.0f, 100000.0f);
+            for (float &d : em.boxSize)
+                d = fin(d, em.initialRadius, 0.0f, 100000.0f);
+            em.hasAuthoredParams = true;
+            break; // first emitter modifier on the particle system wins
+        }
+        h.particleEmitters.push_back(std::move(em));
+    }
+}
+
+} // namespace
+
+void ExtractLegacyParticles(Header &h)
+{
+    ExtractLegacyParticlesImpl(h);
 }
 
 struct ParsedShapeData {

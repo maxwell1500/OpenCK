@@ -166,7 +166,10 @@ bool ParseStarfieldRig(const uint8_t *data, size_t size, StarfieldRigInfo &out, 
                 std::memcpy(&parentIdx, rec + 56u, sizeof(parentIdx));
                 std::memcpy(&driverIdx, rec + 64u, sizeof(driverIdx));
                 std::memcpy(&mirrorIdx, rec + 72u, sizeof(mirrorIdx));
+                int32_t twistFlag = 0;
+                std::memcpy(&twistFlag, rec + 44u, sizeof(twistFlag));
                 bone.parentIndex = parentIdx;
+                bone.twistFlag = twistFlag;
                 bone.driverBone = driverIdx;
                 bone.mirrorIndex = mirrorIdx;
                 if (nameOff < size) {
@@ -544,6 +547,9 @@ bool DecodeStarfieldAfTracks(const uint8_t *data, size_t size, const StarfieldAf
                     return Fail(error, "Starfield .af rotB run length exceeds nRotA");
                 for (uint32_t r = 0; r < runLen; ++r, ++idxA) {
                     const uint8_t *ra = data + raOff + idxA * 3u;
+                    // Bit 7 of each rotB byte is a zero-crossing flag (verified on retail .af runs:
+                    // the 7-bit signed high part + rotA low byte stays monotonic across flagged runs).
+                    const uint8_t zeroCross = uint8_t(((rb[0] >> 7) & 1u) | ((rb[1] >> 6) & 2u) | ((rb[2] >> 5) & 4u));
                     const float small[3] = {
                         decodeRot15(rb[0], ra[0]),
                         decodeRot15(rb[1], ra[1]),
@@ -563,6 +569,9 @@ bool DecodeStarfieldAfTracks(const uint8_t *data, size_t size, const StarfieldAf
                     key.qy = q[1];
                     key.qz = q[2];
                     key.qw = q[3];
+                    key.zeroCrossMask = zeroCross;
+                    if (zeroCross != 0u)
+                        ++dt.zeroCrossFlags;
                     dt.rotKeys.push_back(key);
                 }
             }
@@ -601,11 +610,11 @@ bool DecodeStarfieldAfTracks(const uint8_t *data, size_t size, const StarfieldAf
 
         // Decode uniform scale keyframes (u16 / 5000.0f; empirically verified on retail
         // scale_test.af: 2500=0.5x, 5000=1.0x, 10000=2.0x; nScaleB == 0 across 683/683 retail clips).
-        if (tr.nScaleA > 0u) {
+        if (tr.nScaleA > 0u || tr.nScaleB > 0u) {
             constexpr float kScaleDiv = 5000.0f;
             const size_t sOff = tr.scaleAOffset;
-            if (sOff + static_cast<size_t>(tr.nScaleA) * 2u > size)
-                return Fail(error, "Starfield .af scaleAData is truncated");
+            if (sOff + (static_cast<size_t>(tr.nScaleA) + static_cast<size_t>(tr.nScaleB)) * 2u > size)
+                return Fail(error, "Starfield .af scale data is truncated");
             dt.scaleKeys.reserve(tr.nScaleA);
             for (uint16_t s = 0; s < tr.nScaleA; ++s) {
                 const uint16_t raw = LeU16(data + sOff + static_cast<size_t>(s) * 2u);
@@ -613,6 +622,17 @@ bool DecodeStarfieldAfTracks(const uint8_t *data, size_t size, const StarfieldAf
                 sk.frame = (s < tr.scaleAFrames.size()) ? tr.scaleAFrames[s] : 0u;
                 sk.scale = static_cast<float>(raw) / kScaleDiv;
                 dt.scaleKeys.push_back(sk);
+            }
+            // nScaleB is zero in every sampled retail clip; if present it uses the same u16/5000
+            // fixed-point scale after scaleA (delta channel without its own frame table).
+            dt.scaleBKeys.reserve(tr.nScaleB);
+            const size_t sbOff = sOff + static_cast<size_t>(tr.nScaleA) * 2u;
+            for (uint16_t s = 0; s < tr.nScaleB; ++s) {
+                const uint16_t raw = LeU16(data + sbOff + static_cast<size_t>(s) * 2u);
+                StarfieldAfScaleKey sk;
+                sk.frame = s;
+                sk.scale = static_cast<float>(raw) / kScaleDiv;
+                dt.scaleBKeys.push_back(sk);
             }
         }
 

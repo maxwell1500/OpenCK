@@ -2099,7 +2099,18 @@ bool DecodeAudioMemory(const uint8_t *data, size_t size, PcmClip &out, std::stri
         // Guard against pathological nested FUZE payloads.
         if (IsFuzData(audioBytes.data(), audioBytes.size()))
             return SetError(&error, "nested FUZE container is not allowed");
-        return DecodeAudioMemory(audioBytes.data(), audioBytes.size(), out, error);
+        PcmClip decoded;
+        if (!DecodeAudioMemory(audioBytes.data(), audioBytes.size(), decoded, error)) {
+            out = std::move(decoded);
+            return false;
+        }
+        out = std::move(decoded);
+        if (!lipBytes.empty()) {
+            std::string lipError;
+            if (!ParseLipSync(lipBytes.data(), lipBytes.size(), out.lipTrack, &lipError))
+                out.lipTrack = LipSyncTrack{}; // malformed lip payload falls back to RMS loudness
+        }
+        return true;
     }
     if (IsXwmData(data, size))
         return DecodeXwm(data, size, out, error);
@@ -2794,6 +2805,42 @@ float AudioEngine::VoiceLoudness() const
         loudest = std::max(loudest, ComputeClipLoudness(clip, t));
     }
     return std::clamp(loudest, 0.0f, 1.0f);
+}
+
+VoiceVisemeState AudioEngine::VoiceViseme() const
+{
+    VoiceVisemeState result;
+    if (!mImpl->initialized || !mImpl->hasDevice)
+        return result;
+    const auto now = std::chrono::steady_clock::now();
+    for (const Impl::Voice &voice : mImpl->voices) {
+        if (!voice.active || !voice.speech || voice.source == 0 || voice.sound == 0 ||
+            voice.sound > mImpl->sounds.size())
+            continue;
+        const PcmClip &clip = mImpl->sounds[voice.sound - 1].clip;
+        if (!clip.lipTrack.valid)
+            continue;
+        const float elapsed =
+            std::chrono::duration_cast<std::chrono::duration<float>>(now - voice.startTime).count();
+        if (elapsed < 0.0f)
+            continue;
+        const float duration = clip.DurationSeconds();
+        if (duration <= 0.0f)
+            continue;
+        if (!voice.loop && elapsed > duration)
+            continue;
+        const float t = voice.loop ? std::fmod(elapsed, duration) : elapsed;
+        const LipVisemeSample sample = clip.lipTrack.Sample(t);
+        if (!sample.valid)
+            continue;
+        if (!result.valid || sample.jaw > result.jaw) {
+            result.valid = true;
+            result.jaw = sample.jaw;
+            result.topSlot = sample.topSlot;
+            result.topWeight = sample.topWeight;
+        }
+    }
+    return result;
 }
 
 void AudioEngine::SetAcousticZone(AudioZone zone)

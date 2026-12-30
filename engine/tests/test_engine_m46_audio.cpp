@@ -142,6 +142,70 @@ void TestFuzExtractionAndRoundTrip()
                 lip.size(), wav.size(), decoded.FrameCount());
 }
 
+std::vector<uint8_t> MakeSyntheticLip()
+{
+    std::vector<uint8_t> lip;
+    auto u16 = [&](uint16_t v) { lip.push_back(uint8_t(v & 0xff)); lip.push_back(uint8_t(v >> 8)); };
+    auto u32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) lip.push_back(uint8_t((v >> (8 * i)) & 0xff)); };
+    auto f32 = [&](float v) { uint32_t bits = 0; std::memcpy(&bits, &v, 4); u32(bits); };
+    u32(1u);      // version
+    u32(132u * 2u + 28u); // duration ticks (Skyrim: 132/frame)
+    u32(2u);      // num curves
+    u16(2u);      // frame count
+    u16(3u);      // key mode
+    u32(static_cast<uint32_t>(-4)); // first frame
+    u16(16u);     // Skyrim vocabulary (stride 33)
+    u16(3u);      // u22
+    f32(0.0f);    // placeholder replaced below by sentinel bits
+    lip.resize(24u);
+    u32(0x268ae8f9u); // resting sentinel at frame0 slot0
+    lip.push_back(0); lip.push_back(84); lip.push_back(0); // skip 21 rest slots -> slot22
+    f32(0.25f);   // jaw slot22 frame0
+    lip.push_back(0); lip.push_back(128); lip.push_back(0); // skip 32 slots -> next frame slot22
+    f32(1.0f);    // jaw slot22 frame1
+    return lip;
+}
+
+void TestLipVisemeTrack()
+{
+    const std::vector<uint8_t> lip = MakeSyntheticLip();
+    openck::LipSyncTrack track;
+    std::string err;
+    CHECK(openck::ParseLipSync(lip.data(), lip.size(), track, &err));
+    CHECK(err.empty());
+    CHECK(track.valid && track.frameCount == 2 && track.stride == 33 && track.jawSlot == 22);
+    CHECK(track.DurationSeconds() > 0.066f && track.DurationSeconds() < 0.067f);
+    CHECK(std::fabs(track.SampleSlot(22, 0.0f) - 0.25f) < 1e-4f);
+    CHECK(std::fabs(track.SampleSlot(22, 0.5f / 30.0f) - 0.625f) < 1e-3f);
+    CHECK(std::fabs(track.SampleSlot(22, 1.0f / 30.0f) - 1.0f) < 1e-4f);
+    CHECK(std::fabs(track.SampleSlot(3, 0.0f)) < 1e-5f); // resting slots decode to 0
+    const openck::LipVisemeSample sample = track.Sample(1.0f / 30.0f);
+    CHECK(sample.valid && std::fabs(sample.jaw - 1.0f) < 1e-4f && sample.topSlot == 22);
+    CHECK(!openck::ParseLipSync(lip.data(), 16u, track, &err));
+    CHECK(!err.empty());
+    std::vector<uint8_t> bad = lip;
+    bad[0] = 2; // unsupported version
+    CHECK(!openck::ParseLipSync(bad.data(), bad.size(), track, &err));
+
+    // Decoding a FUZE container keeps the parsed .lip viseme track on the clip.
+    std::vector<int16_t> samples(64, 1000);
+    const std::vector<uint8_t> wav = MakeSyntheticWav(8000, 1, samples);
+    const std::vector<uint8_t> fuz = MakeFuzContainer(1u, lip, wav);
+    openck::PcmClip clip;
+    CHECK(openck::DecodeAudioMemory(fuz.data(), fuz.size(), clip, err));
+    CHECK(clip.lipTrack.valid && clip.lipTrack.jawSlot == 22);
+    CHECK(std::fabs(clip.lipTrack.Sample(0.0f).jaw - 0.25f) < 1e-4f);
+
+    // Malformed lip payload still decodes audio and falls back to loudness (invalid track).
+    std::vector<uint8_t> badLip = lip;
+    badLip.resize(10);
+    const std::vector<uint8_t> fuzBadLip = MakeFuzContainer(1u, badLip, wav);
+    CHECK(openck::DecodeAudioMemory(fuzBadLip.data(), fuzBadLip.size(), clip, err));
+    CHECK(!clip.lipTrack.valid);
+    CHECK(clip.samples == samples);
+    std::printf("M46 LIP visemes: frames=2 jaw=0.25->1.0 fallback=ok\n");
+}
+
 void TestCorruptFuzAndInvalidXwm()
 {
     std::vector<uint8_t> outAudio;
@@ -337,9 +401,12 @@ void TestLiveSkyrimFuzOrXwm()
         CHECK(clip.sampleRate > 0);
         CHECK(clip.channels >= 1 && clip.channels <= 2);
         CHECK(clip.FrameCount() > 0);
-        std::printf("M46 live SSE decode: archive='%s' entry='%s' raw=%zu rate=%d ch=%d frames=%zu dur=%.3fs\n",
+        if (openck::IsFuzData(raw.data(), raw.size()) && clip.lipTrack.valid)
+            CHECK(clip.lipTrack.DurationSeconds() > 0.0f && clip.lipTrack.jawSlot == 22);
+        std::printf("M46 live SSE decode: archive='%s' entry='%s' raw=%zu rate=%d ch=%d frames=%zu dur=%.3fs lip=%d\n",
                     bsaPath.filename().u8string().c_str(), target.c_str(), raw.size(),
-                    clip.sampleRate, clip.channels, clip.FrameCount(), clip.DurationSeconds());
+                    clip.sampleRate, clip.channels, clip.FrameCount(), clip.DurationSeconds(),
+                    int(clip.lipTrack.valid));
         testedOne = true;
         break;
     }
@@ -742,6 +809,7 @@ void TestPhase3EfxAndStreaming()
 int main()
 {
     TestFuzExtractionAndRoundTrip();
+    TestLipVisemeTrack();
     TestCorruptFuzAndInvalidXwm();
     TestProceduralBuiltinSfx();
     TestLiveSkyrimFuzOrXwm();

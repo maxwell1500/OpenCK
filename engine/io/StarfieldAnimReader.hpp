@@ -34,6 +34,7 @@ struct StarfieldAgxInfo {
 struct StarfieldRigBone {
     std::string name;
     int32_t parentIndex = -1;
+    int32_t twistFlag = 0; // -1 animated bone, 1 twist/helper bone
     int32_t driverBone = -1;
     int32_t mirrorIndex = -1;
     float localQuat[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // (x, y, z, w)
@@ -100,6 +101,7 @@ struct StarfieldAfRotKey {
     float qy = 0.0f;
     float qz = 0.0f;
     float qw = 1.0f;
+    uint8_t zeroCrossMask = 0; // rotB bit 7 per smallest-three component (value decode already masks bit 7)
 };
 
 struct StarfieldAfPosKey {
@@ -119,6 +121,8 @@ struct StarfieldAfDecodedTrack {
     std::vector<StarfieldAfRotKey> rotKeys;
     std::vector<StarfieldAfPosKey> posKeys;
     std::vector<StarfieldAfScaleKey> scaleKeys;
+    std::vector<StarfieldAfScaleKey> scaleBKeys; // nScaleB delta keys (zero in all sampled retail clips)
+    uint32_t zeroCrossFlags = 0;
 };
 
 bool ParseStarfieldAfx(const uint8_t *data, size_t size, StarfieldAfxInfo &out, std::string *error = nullptr);

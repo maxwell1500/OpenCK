@@ -6,9 +6,134 @@
 namespace openck {
 namespace anim {
 
+namespace {
+
+void BlendPosesWeighted(std::vector<Transform> &accPose, float &accWeight, const std::vector<Transform> &pose,
+                        float weight)
+{
+    if (weight <= 0.0f || pose.empty())
+        return;
+    if (accPose.empty()) {
+        accPose = pose;
+        accWeight = weight;
+        return;
+    }
+    if (accPose.size() != pose.size())
+        return;
+    const float alpha = weight / (accWeight + weight);
+    for (size_t i = 0; i < accPose.size(); ++i)
+        accPose[i] = BlendTransform(accPose[i], pose[i], alpha);
+    accWeight += weight;
+}
+
+} // namespace
+
+void AnimBlendSpace1D::AddSample(float x, const AnimationClip &clip)
+{
+    if (!std::isfinite(x))
+        return;
+    mSamples.push_back({x, clip});
+    std::sort(mSamples.begin(), mSamples.end(), [](const Entry &a, const Entry &b) { return a.x < b.x; });
+}
+
+bool AnimBlendSpace1D::Sample(const Skeleton &skeleton, float x, float time, std::vector<Transform> &localOut) const
+{
+    if (mSamples.empty() || !std::isfinite(x))
+        return false;
+    if (mSamples.size() == 1u)
+        return mSamples[0].clip.Sample(skeleton, time, localOut, nullptr);
+    // Piecewise-linear bracket between neighbouring speed samples; clamp outside the range.
+    if (x <= mSamples.front().x)
+        return mSamples.front().clip.Sample(skeleton, time, localOut, nullptr);
+    if (x >= mSamples.back().x)
+        return mSamples.back().clip.Sample(skeleton, time, localOut, nullptr);
+    for (size_t i = 0; i + 1 < mSamples.size(); ++i) {
+        if (x > mSamples[i + 1].x)
+            continue;
+        const float span = mSamples[i + 1].x - mSamples[i].x;
+        const float a = span > 1.0e-6f ? (x - mSamples[i].x) / span : 0.0f;
+        std::vector<Transform> pa, pb;
+        if (!mSamples[i].clip.Sample(skeleton, time, pa, nullptr) ||
+            !mSamples[i + 1].clip.Sample(skeleton, time, pb, nullptr) || pa.size() != pb.size())
+            return false;
+        localOut.resize(pa.size());
+        for (size_t b = 0; b < pa.size(); ++b)
+            localOut[b] = BlendTransform(pa[b], pb[b], a);
+        return true;
+    }
+    return false;
+}
+
+void AnimBlendSpace2D::AddSample(float x, float y, const AnimationClip &clip)
+{
+    if (!std::isfinite(x) || !std::isfinite(y))
+        return;
+    mSamples.push_back({x, y, clip});
+}
+
+bool AnimBlendSpace2D::Sample(const Skeleton &skeleton, float x, float y, float time,
+                              std::vector<Transform> &localOut) const
+{
+    if (mSamples.empty() || !std::isfinite(x) || !std::isfinite(y))
+        return false;
+    // Inverse-distance-squared kernel weights (exact hit at distance 0, bounded else).
+    std::vector<Transform> acc;
+    float accWeight = 0.0f;
+    bool any = false;
+    for (const Entry &s : mSamples) {
+        const float dx = x - s.x;
+        const float dy = y - s.y;
+        const float d2 = dx * dx + dy * dy;
+        const float w = (d2 <= 1.0e-8f) ? 1.0e6f : 1.0f / (d2 * d2);
+        std::vector<Transform> pose;
+        if (!s.clip.Sample(skeleton, time, pose, nullptr))
+            continue;
+        BlendPosesWeighted(acc, accWeight, pose, w);
+        any = true;
+    }
+    if (!any || acc.empty())
+        return false;
+    localOut = std::move(acc);
+    return true;
+}
+
 AnimStateMachine::AnimStateMachine(const Skeleton &skeleton, float defaultCrossFade)
     : mSkeleton(skeleton), mDefaultCrossFade(std::max(0.0f, defaultCrossFade))
 {
+}
+
+void AnimStateMachine::SetBlendSpace1D(const std::string &stateName, const AnimBlendSpace1D &space)
+{
+    if (stateName.empty() || space.Empty())
+        return;
+    mBlend1D[stateName] = space;
+    mBlend2D.erase(stateName);
+    mClips.erase(stateName);
+}
+
+void AnimStateMachine::SetBlendSpace2D(const std::string &stateName, const AnimBlendSpace2D &space)
+{
+    if (stateName.empty() || space.Empty())
+        return;
+    mBlend2D[stateName] = space;
+    mBlend1D.erase(stateName);
+    mClips.erase(stateName);
+}
+
+Vec3 AnimStateMachine::TakeRootMotionDelta(float deltaSeconds) const
+{
+    if (!mConsumeRootMotion || !std::isfinite(deltaSeconds) || deltaSeconds <= 0.0f)
+        return {};
+    if (mCurrentState != Idle && mCurrentState != Walk)
+        return {};
+    const auto it = mClips.find(mCurrentState);
+    if (it == mClips.end() || !it->second.hasRootMotion || it->second.duration <= 1.0e-4f)
+        return {};
+    const float scale = std::min(deltaSeconds, it->second.duration) / it->second.duration;
+    const Vec3 d = it->second.rootMotionDelta;
+    if (!std::isfinite(d.x) || !std::isfinite(d.y) || !std::isfinite(d.z))
+        return {};
+    return {d.x * scale, d.y * scale, d.z * scale};
 }
 
 void AnimStateMachine::SetClip(const std::string &stateName, const AnimationClip &clip)
@@ -38,6 +163,19 @@ void AnimStateMachine::EvaluateStateLocal(const std::string &stateName, float ti
     localOut.resize(mSkeleton.bones.size());
     for (size_t i = 0; i < mSkeleton.bones.size(); ++i)
         localOut[i] = mSkeleton.bones[i].localBindPose;
+    if (const auto b2 = mBlend2D.find(stateName); b2 != mBlend2D.end()) {
+        std::vector<Transform> blended;
+        if (b2->second.Sample(mSkeleton, mBlendX, mBlendY, time, blended) &&
+            blended.size() == mSkeleton.bones.size())
+            localOut = std::move(blended);
+        return;
+    }
+    if (const auto b1 = mBlend1D.find(stateName); b1 != mBlend1D.end()) {
+        std::vector<Transform> blended;
+        if (b1->second.Sample(mSkeleton, mBlendX, time, blended) && blended.size() == mSkeleton.bones.size())
+            localOut = std::move(blended);
+        return;
+    }
     auto it = mClips.find(stateName);
     if (it == mClips.end())
         return;
@@ -48,7 +186,8 @@ void AnimStateMachine::EvaluateStateLocal(const std::string &stateName, float ti
 
 bool AnimStateMachine::TransitionTo(const std::string &stateName, float crossFade)
 {
-    if (mClips.find(stateName) == mClips.end())
+    if (mClips.find(stateName) == mClips.end() && mBlend1D.find(stateName) == mBlend1D.end() &&
+        mBlend2D.find(stateName) == mBlend2D.end())
         return false;
     std::vector<Transform> from;
     if (SamplePose(from))
@@ -73,7 +212,8 @@ bool AnimStateMachine::TransitionTo(const std::string &stateName, float crossFad
 
 bool AnimStateMachine::Start(const std::string &stateName, float crossFade)
 {
-    if (mClips.find(stateName) == mClips.end())
+    if (mClips.find(stateName) == mClips.end() && mBlend1D.find(stateName) == mBlend1D.end() &&
+        mBlend2D.find(stateName) == mBlend2D.end())
         return false;
     if (mCurrentState.empty()) {
         mCurrentState = stateName;
@@ -144,11 +284,17 @@ void AnimStateMachine::Update(float deltaSeconds, const AnimParameters &params)
             const std::string first = mClips.begin()->first;
             Start(first, 0.0f);
         }
+        if (mCurrentState.empty() && !mBlend1D.empty())
+            Start(mBlend1D.begin()->first, 0.0f);
+        if (mCurrentState.empty() && !mBlend2D.empty())
+            Start(mBlend2D.begin()->first, 0.0f);
         if (mCurrentState.empty())
             return;
     }
     if (!std::isfinite(deltaSeconds) || deltaSeconds < 0.0f)
         deltaSeconds = 0.0f;
+    mBlendX = std::isfinite(params.speed) ? params.speed : 0.0f;
+    mBlendY = std::isfinite(params.strafe) ? params.strafe : 0.0f;
 
     const float prevStateTime = mStateTime;
     mStateTime += deltaSeconds;

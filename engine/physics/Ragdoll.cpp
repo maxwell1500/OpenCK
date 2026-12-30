@@ -191,11 +191,93 @@ bool Ragdoll::Create(PhysicsWorld &world, const anim::Skeleton &skeleton,
             return Fail(error, "ragdoll bone world matrix " + std::to_string(i) + " is not finite");
     }
 
-    int32_t boneIndices[kPartCount];
+    struct PartPlan {
+        std::string name;
+        int32_t boneIndex = -1;
+        int32_t parent = -1;
+        bool box = false;
+        float a = 0.1f, b = 0.08f, c = 0.08f;
+        float swingCone = 0.8f, twistMin = -0.3f, twistMax = 0.3f;
+    };
+    std::vector<PartPlan> plans;
+    int32_t humanoidBones[kPartCount];
+    bool humanoidComplete = true;
     for (size_t p = 0; p < kPartCount; ++p) {
-        boneIndices[p] = FindPartBone(skeleton, kPartSpecs[p].name);
-        if (boneIndices[p] < 0)
-            return Fail(error, std::string("ragdoll skeleton is missing bone '") + kPartSpecs[p].name + "'");
+        humanoidBones[p] = FindPartBone(skeleton, kPartSpecs[p].name);
+        if (humanoidBones[p] < 0)
+            humanoidComplete = false;
+    }
+    if (humanoidComplete) {
+        plans.reserve(kPartCount);
+        for (size_t p = 0; p < kPartCount; ++p) {
+            const PartSpec &spec = kPartSpecs[p];
+            PartPlan plan;
+            plan.name = spec.name;
+            plan.boneIndex = humanoidBones[p];
+            plan.box = spec.box;
+            plan.a = spec.a; plan.b = spec.b; plan.c = spec.c;
+            plan.swingCone = spec.swingCone; plan.twistMin = spec.twistMin; plan.twistMax = spec.twistMax;
+            if (spec.parent != nullptr) {
+                for (size_t q = 0; q < plans.size(); ++q) {
+                    if (plans[q].name == spec.parent) {
+                        plan.parent = static_cast<int32_t>(q);
+                        break;
+                    }
+                }
+                if (plan.parent < 0)
+                    return Fail(error, std::string("ragdoll part '") + spec.name + "' has an unknown parent");
+            }
+            plans.push_back(std::move(plan));
+        }
+    } else {
+        // Creature / non-humanoid fallback: build a chain of capsule parts from real skeleton
+        // bones (nearest included ancestor becomes the joint parent), skipping helper bones.
+        std::vector<int32_t> boneToPart(skeleton.bones.size(), -1);
+        for (size_t bi = 0; bi < skeleton.bones.size() && plans.size() < 16u; ++bi) {
+            const std::string lower = LowerBoneName(skeleton.bones[bi].name);
+            if (lower.find("twist") != std::string::npos || lower.find("ik") != std::string::npos ||
+                lower.find("weapon") != std::string::npos || lower.find("camera") != std::string::npos ||
+                lower.find("animobject") != std::string::npos || lower.find("prone") != std::string::npos)
+                continue;
+            if (lower.empty())
+                continue;
+            PartPlan plan;
+            plan.name = skeleton.bones[bi].name;
+            plan.boneIndex = static_cast<int32_t>(bi);
+            int32_t ancestor = skeleton.bones[bi].parentIndex;
+            int guard = 0;
+            while (ancestor >= 0 && static_cast<size_t>(ancestor) < boneToPart.size() && guard++ < 64) {
+                if (boneToPart[static_cast<size_t>(ancestor)] >= 0) {
+                    plan.parent = boneToPart[static_cast<size_t>(ancestor)];
+                    break;
+                }
+                ancestor = skeleton.bones[static_cast<size_t>(ancestor)].parentIndex;
+            }
+            plan.box = (plans.empty() && plan.parent < 0);
+            // Segment length to nearest child bone (or default) drives capsule dimensions.
+            const Vec3 pos = boneWorldMatrices[bi].GetTranslation();
+            float nearestChild = 0.0f;
+            for (size_t cj = 0; cj < skeleton.bones.size(); ++cj) {
+                if (skeleton.bones[cj].parentIndex != static_cast<int32_t>(bi))
+                    continue;
+                const Vec3 cp = boneWorldMatrices[cj].GetTranslation();
+                const float d = std::sqrt((cp.x - pos.x) * (cp.x - pos.x) + (cp.y - pos.y) * (cp.y - pos.y) +
+                                          (cp.z - pos.z) * (cp.z - pos.z));
+                if (d > 1.0e-4f && (nearestChild == 0.0f || d < nearestChild))
+                    nearestChild = d;
+            }
+            const float length = nearestChild > 0.0f ? nearestChild : 0.28f;
+            plan.a = std::clamp(length * 0.5f, 0.05f, 0.8f);
+            plan.b = std::clamp(length * 0.25f, 0.035f, 0.16f);
+            plan.c = plan.b;
+            plan.swingCone = 0.8f;
+            plan.twistMin = -0.3f;
+            plan.twistMax = 0.3f;
+            boneToPart[bi] = static_cast<int32_t>(plans.size());
+            plans.push_back(std::move(plan));
+        }
+        if (plans.empty())
+            return Fail(error, "ragdoll skeleton has no usable limb/spine bones");
     }
 
     uint32_t layer = 0;
@@ -212,12 +294,12 @@ bool Ragdoll::Create(PhysicsWorld &world, const anim::Skeleton &skeleton,
         return Fail(error, "ragdoll isolating collision layer space exhausted");
     mLayer = static_cast<uint16_t>(layer);
 
-    mParts.reserve(kPartCount);
+    mParts.reserve(plans.size());
     std::vector<Vec3> initialPositions;
-    initialPositions.reserve(kPartCount);
-    for (size_t p = 0; p < kPartCount; ++p) {
-        const PartSpec &spec = kPartSpecs[p];
-        const anim::Mat4 &worldMatrix = boneWorldMatrices[static_cast<size_t>(boneIndices[p])];
+    initialPositions.reserve(plans.size());
+    for (size_t p = 0; p < plans.size(); ++p) {
+        const PartPlan &spec = plans[p];
+        const anim::Mat4 &worldMatrix = boneWorldMatrices[static_cast<size_t>(spec.boneIndex)];
         const Vec3 position = worldMatrix.GetTranslation();
         const Quat rotation = worldMatrix.GetRotation();
 
@@ -230,17 +312,6 @@ bool Ragdoll::Create(PhysicsWorld &world, const anim::Skeleton &skeleton,
         settings.linearDamping = 0.08f;
         settings.angularDamping = 0.35f;
         settings.objectLayer = mLayer;
-        int32_t parentPart = -1;
-        if (spec.parent != nullptr) {
-            for (size_t q = 0; q < mParts.size(); ++q) {
-                if (mParts[q].name == spec.parent) {
-                    parentPart = static_cast<int32_t>(q);
-                    break;
-                }
-            }
-            if (parentPart < 0)
-                return Fail(error, std::string("ragdoll part '") + spec.name + "' has an unknown parent");
-        }
         const BodyId body = spec.box ? world.AddBox({spec.a, spec.b, spec.c}, settings)
                                      : world.AddCapsule(spec.a, spec.b, settings);
         if (!body.IsValid())
@@ -249,21 +320,21 @@ bool Ragdoll::Create(PhysicsWorld &world, const anim::Skeleton &skeleton,
 
         RagdollPart part;
         part.name = spec.name;
-        part.boneIndex = boneIndices[p];
+        part.boneIndex = spec.boneIndex;
         part.box = spec.box;
         part.body = body;
-        part.parentPart = parentPart;
+        part.parentPart = spec.parent;
         mParts.push_back(part);
         initialPositions.push_back(position);
     }
 
     // Link every child to its parent with a world-space SwingTwistConstraint anchored
     // midway between the parent and child bone centers.
-    for (size_t p = 0; p < kPartCount; ++p) {
+    for (size_t p = 0; p < plans.size(); ++p) {
         const RagdollPart &child = mParts[p];
         if (child.parentPart < 0)
             continue;
-        const PartSpec &spec = kPartSpecs[p];
+        const PartPlan &spec = plans[p];
         const RagdollPart &parent = mParts[static_cast<size_t>(child.parentPart)];
         const Vec3 parentPos = initialPositions[static_cast<size_t>(child.parentPart)];
         const Vec3 childPos = initialPositions[p];
@@ -307,6 +378,8 @@ bool Ragdoll::ApplyImpulse(Vec3 impulse)
     if (!IsValid() || !Finite(impulse))
         return false;
     const RagdollPart *spine = FindPart("spine");
+    if (spine == nullptr && !mParts.empty())
+        spine = &mParts[0];
     if (spine == nullptr)
         return false;
     return mWorld->ApplyImpulse(spine->body, impulse);

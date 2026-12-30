@@ -6080,13 +6080,19 @@ bool EsmReader::DiscoverLoadOrder(const std::string &dataDir, std::vector<std::s
     }
     for (const std::string &name : implicitMasters) addUnique(name);
     for (const std::string &name : enabled) addUnique(name);
-    // Creation Club .ccc lists: one plugin filename per line.
+    // Creation Club .ccc lists: one plugin filename per line (sorted by filename for deterministic order).
+    std::vector<std::filesystem::path> cccFiles;
     for (const auto &entry : dirEntries) {
         if (!entry.is_regular_file()) continue;
-        const std::string ext = LowerAscii(entry.path().extension().u8string());
-        if (ext != ".ccc") continue;
+        if (LowerAscii(entry.path().extension().u8string()) == ".ccc")
+            cccFiles.push_back(entry.path());
+    }
+    std::sort(cccFiles.begin(), cccFiles.end(), [](const std::filesystem::path &a, const std::filesystem::path &b) {
+        return LowerAscii(a.filename().u8string()) < LowerAscii(b.filename().u8string());
+    });
+    for (const std::filesystem::path &cccPath : cccFiles) {
         std::vector<std::string> ccc;
-        if (readLines(entry.path().u8string(), ccc)) {
+        if (readLines(cccPath.u8string(), ccc)) {
             for (const std::string &name : ccc) addUnique(name);
         }
     }

@@ -655,6 +655,47 @@ int main() {
         }
     }
 
+    // Phase 4 interactive input smoke: V camera toggle, C/E seat toggle, X dampeners, G/LMB/RMB fire.
+    {
+        ShipRuntime rt;
+        CHECK(!rt.piloting && rt.thirdPerson && rt.dampeners);
+        CHECK(ClassifyShipControlKey(rt, 'e', false) == ShipControlAction::None);
+        CHECK(ClassifyShipControlKey(rt, 'e', true) == ShipControlAction::ToggleSeat);
+        CHECK(ClassifyShipControlKey(rt, 'c', false) == ShipControlAction::ToggleSeat);
+        CHECK(ClassifyShipControlKey(rt, 'v', false) == ShipControlAction::None);
+        CHECK(ClassifyShipControlKey(rt, 'g', false) == ShipControlAction::None);
+        // Seat toggle mirrors main's setSeated(!rt.piloting).
+        rt.piloting = !rt.piloting;
+        CHECK(rt.piloting);
+        int fireMask = 0;
+        const ShipControlAction cam = ClassifyShipControlKey(rt, 'v', false);
+        CHECK(cam == ShipControlAction::ToggleCamera);
+        ApplyShipControlAction(rt, cam, fireMask);
+        CHECK(!rt.thirdPerson);
+        ApplyShipControlAction(rt, cam, fireMask);
+        CHECK(rt.thirdPerson);
+        const ShipControlAction damp = ClassifyShipControlKey(rt, 'x', false);
+        CHECK(damp == ShipControlAction::ToggleDampeners);
+        ApplyShipControlAction(rt, damp, fireMask);
+        CHECK(!rt.dampeners);
+        const ShipControlAction missile = ClassifyShipControlKey(rt, 'g', false);
+        CHECK(missile == ShipControlAction::QueueMissile);
+        ApplyShipControlAction(rt, missile, fireMask);
+        CHECK(fireMask == 4);
+        // LMB/RMB hold-to-fire bits; UI mouse capture suppresses held buttons but keeps queued G.
+        CHECK(ResolveShipHoldFireMask(0, true, false, false) == 1);
+        CHECK(ResolveShipHoldFireMask(0, false, true, false) == 2);
+        CHECK(ResolveShipHoldFireMask(0, true, true, false) == 3);
+        CHECK(ResolveShipHoldFireMask(fireMask, true, true, false) == 7);
+        CHECK(ResolveShipHoldFireMask(fireMask, true, true, true) == 4);
+        const ShipControlAction seat = ClassifyShipControlKey(rt, 'c', false);
+        CHECK(seat == ShipControlAction::ToggleSeat);
+        rt.piloting = !rt.piloting; // setSeated(false)
+        CHECK(!rt.piloting);
+        CHECK(ClassifyShipControlKey(rt, 'v', false) == ShipControlAction::None);
+        std::printf("Phase4 ship input smoke: V/C/E/X/G + LMB/RMB hold-to-fire ok\n");
+    }
+
     PhysicsWorld::ShutdownJolt();
     if (g_failures != 0) {
         std::printf("FAIL: %d of %d checks failed\n", g_failures, g_checks);

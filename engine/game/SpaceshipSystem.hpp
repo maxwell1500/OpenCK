@@ -224,4 +224,10 @@ void SyncShipRuntime(GameWorld &world);
 void MaintainShipCharacterAnchor(PhysicsWorld &physics, CharacterId character, BodyId parent, bool seated,
                                  Vec3 seatLocal);
 
+// Pure input mapping shared by the interactive loop and headless input tests.
+enum class ShipControlAction { None, ToggleCamera, ToggleSeat, ToggleDampeners, QueueMissile };
+ShipControlAction ClassifyShipControlKey(const ShipRuntime &rt, char key, bool seatNear);
+void ApplyShipControlAction(ShipRuntime &rt, ShipControlAction action, int &shipFireMask);
+int ResolveShipHoldFireMask(int queuedMask, bool leftMouse, bool rightMouse, bool uiCaptureMouse);
+
 } // namespace openck

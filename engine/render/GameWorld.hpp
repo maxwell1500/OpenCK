@@ -182,6 +182,7 @@ struct CharacterModel {
     std::string key; // "__character__:<lowercase base editor id>"
     std::string baseEditorId;
     std::string skeletonKind;
+    std::unordered_map<std::string, int32_t> boneAliases; // missing twist/helper bone -> driver skeleton bone
     NifModel mesh;
     std::vector<CharacterMorphSet> morphSets;
     std::vector<NifKfTextKey> textKeys; // head NIF Talk/Blink animation keys
@@ -211,6 +212,8 @@ struct CharacterInstance {
     bool talking = false;
     float talkPhase = 0.0f;
     float scale = 1.0f;
+    bool consumeRootMotion = false; // opt-in visual root motion for the player avatar (NPCs stay on navmesh)
+    Vec3 rootMotionOffset{};
     std::unique_ptr<anim::AnimStateMachine> anim;
     std::unique_ptr<openck::Ragdoll> ragdoll;
 };
@@ -237,7 +240,8 @@ struct GameWorld {
     std::vector<StreamedCell> streamedCells; // loaded cells (1 interior or up to 9 exterior)
     PhysicsWorld physics;
     CharacterId player;
-    int playerAvatarInstance = -1; // index into characterInstances for third-person player avatar (Starfield)
+    int playerAvatarInstance = -1; // index into characterInstances for opt-in player avatar (Starfield)
+    bool playerAvatarEnabled = false; // opt-in: allocate/render the player avatar rig
     // Active-cell ref counts (single-cell compatible).
     size_t esmRefCount = 0;
     size_t resolvedRefCount = 0;
@@ -306,6 +310,7 @@ struct GameWorldLoadOptions {
     std::string stringsLanguage = "en";   // .strings language code (falls back to en)
     uint32_t spaceshipTestFormId = 0;     // Phase 2: assemble a Starfield GBFM ship into the cell
     int spaceshipView = 0;                // 0 = exterior modules, 1 = interior modules
+    bool playerAvatar = false;            // opt-in first-person player avatar rig/visibility (Starfield)
 };
 
 // Spawns the cell (or 3x3 exterior neighborhood) as Jolt bodies and a character above the ground.

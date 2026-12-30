@@ -50,7 +50,7 @@ public:
     BodyId BodyForBone(const std::string &name) const;
     size_t JointCount() const { return mJointCount; }
     uint16_t ObjectLayer() const { return mLayer; }
-    bool IsValid() const { return mWorld != nullptr && mParts.size() == kPartCount; }
+    bool IsValid() const { return mWorld != nullptr && !mParts.empty(); }
 
 private:
     PhysicsWorld *mWorld = nullptr;

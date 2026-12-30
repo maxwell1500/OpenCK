@@ -135,6 +135,7 @@ namespace {
         bool shipFire = false; // scripted in-flight firing capture with HUD
         uint32_t shipFormId = 0x0000b730u;
         int shipView = 0; // 0 exterior, 1 interior
+        bool playerAvatar = false; // opt-in first-person player avatar rig/visibility
     };
 
     bool ParseFiniteFloat(const std::string &text, float &out) {
@@ -685,6 +686,7 @@ namespace {
         worldOptions.stringsLanguage = cli.stringsLanguage;
         worldOptions.spaceshipTestFormId = cli.shipTest ? cli.shipFormId : 0u;
         worldOptions.spaceshipView = cli.shipView;
+        worldOptions.playerAvatar = cli.playerAvatar;
         if (!session.Initialize(gameJson, &error, cellOverride, &worldOptions)) {
             std::fprintf(stderr, "openck_engine: load failed: %s\n", error.c_str());
             openck::PhysicsWorld::ShutdownJolt();
@@ -1107,10 +1109,13 @@ namespace {
                     bool wantMorph = false;
                     const bool hasAudioDevice = audioInitialized && audio.HasDevice();
                     const float voiceLoudness = hasAudioDevice ? audio.VoiceLoudness() : 0.0f;
-                    const bool sayActive = !hasAudioDevice || voiceLoudness > 0.0005f;
+                    const openck::VoiceVisemeState viseme = hasAudioDevice ? audio.VoiceViseme() : openck::VoiceVisemeState{};
+                    const bool sayActive = !hasAudioDevice || viseme.valid || voiceLoudness > 0.0005f;
                     if (ci->talking && sayActive && talkStop > talkStart) {
                         float envelope = 0.0f;
-                        if (hasAudioDevice) {
+                        if (hasAudioDevice && viseme.valid) {
+                            envelope = std::clamp(viseme.jaw, 0.0f, 1.0f);
+                        } else if (hasAudioDevice) {
                             envelope = std::clamp(voiceLoudness * 2.0f, 0.0f, 1.0f);
                         } else {
                             envelope = 0.25f + 0.25f * std::fabs(std::sin(ci->talkPhase * 0.9f));
@@ -1176,11 +1181,34 @@ namespace {
                 }
                 openck::SkinnedDraw draw;
                 draw.mesh = meshToDraw;
-                draw.position = inst.position;
+                draw.position = {inst.position.x + ci->rootMotionOffset.x, inst.position.y + ci->rootMotionOffset.y,
+                                 inst.position.z + ci->rootMotionOffset.z};
                 draw.rotation = inst.rotation;
                 draw.scale = ci->scale;
                 draw.bonePalette = std::move(palette);
                 draws.push_back(std::move(draw));
+            }
+            if (world.playerAvatarEnabled && world.playerAvatarInstance >= 0 &&
+                static_cast<size_t>(world.playerAvatarInstance) < world.characterInstances.size()) {
+                const openck::CharacterInstance &pa =
+                    world.characterInstances[static_cast<size_t>(world.playerAvatarInstance)];
+                if (pa.modelIndex < characterMeshes.size() && pa.modelIndex < world.characterModels.size() &&
+                    characterMeshes[pa.modelIndex].vao != 0 && characterMeshes[pa.modelIndex].skinned && pa.anim &&
+                    !pa.dead) {
+                    std::vector<openck::anim::Mat4> worldMats;
+                    std::vector<openck::anim::Mat4> palette;
+                    if (pa.anim->EvaluatePalette(worldMats, palette) && !palette.empty()) {
+                        const openck::CharacterState pst = world.physics.GetCharacterState(world.player);
+                        openck::SkinnedDraw draw;
+                        draw.mesh = &characterMeshes[pa.modelIndex];
+                        draw.position = {pst.position.x + pa.rootMotionOffset.x, pst.position.y + pa.rootMotionOffset.y,
+                                         pst.position.z + pa.rootMotionOffset.z};
+                        draw.rotation = openck::Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, -viewYaw);
+                        draw.scale = pa.scale * session.PlayerScale();
+                        draw.bonePalette = std::move(palette);
+                        draws.push_back(std::move(draw));
+                    }
+                }
             }
             if (session.IsWerewolf() && werewolfModelIndex >= 0 &&
                 werewolfModelIndex < static_cast<int>(characterMeshes.size()) &&
@@ -2260,20 +2288,13 @@ namespace {
                                     shipYawLast = yaw;
                                     shipPitchLast = pitch;
                                 };
-                                if (sym == SDLK_v && rt.piloting) {
-                                    rt.thirdPerson = !rt.thirdPerson;
-                                    shipKeyHandled = true;
-                                } else if (sym == SDLK_x && rt.piloting) {
-                                    rt.dampeners = !rt.dampeners;
-                                    shipKeyHandled = true;
-                                } else if (sym == SDLK_g && rt.piloting) {
-                                    shipFireMask |= 4;
-                                    shipKeyHandled = true;
-                                } else if (sym == SDLK_c) {
+                                const openck::ShipControlAction shipAction =
+                                    openck::ClassifyShipControlKey(rt, static_cast<char>(sym), seatDistanceSq() < 9.0f);
+                                if (shipAction == openck::ShipControlAction::ToggleSeat) {
                                     setSeated(!rt.piloting);
                                     shipKeyHandled = true;
-                                } else if (sym == SDLK_e && !rt.piloting && seatDistanceSq() < 9.0f) {
-                                    setSeated(true);
+                                } else if (shipAction != openck::ShipControlAction::None) {
+                                    openck::ApplyShipControlAction(rt, shipAction, shipFireMask);
                                     shipKeyHandled = true;
                                 }
                             }
@@ -2531,15 +2552,11 @@ namespace {
                                     std::clamp(wrapDelta(yaw - shipYawLast) * invDt * 0.12f, -1.0f, 1.0f);
                                 shipIn.pitch =
                                     std::clamp((pitch - shipPitchLast) * invDt * 0.12f, -1.0f, 1.0f);
-                                fire = shipFireMask;
-                                if (!(imguiInit && ImGui::GetIO().WantCaptureMouse)) {
-                                    // Hold-to-fire: LMB laser, RMB ballistic (G missile queues above).
-                                    const Uint32 mouseButtons = SDL_GetMouseState(nullptr, nullptr);
-                                    if (mouseButtons & SDL_BUTTON(1))
-                                        fire |= 1;
-                                    if (mouseButtons & SDL_BUTTON(2))
-                                        fire |= 2;
-                                }
+                                // Hold-to-fire: LMB laser, RMB ballistic (G missile queues above).
+                                const Uint32 mouseButtons = SDL_GetMouseState(nullptr, nullptr);
+                                fire = openck::ResolveShipHoldFireMask(
+                                    shipFireMask, (mouseButtons & SDL_BUTTON(1)) != 0,
+                                    (mouseButtons & SDL_BUTTON(2)) != 0, imguiInit && ImGui::GetIO().WantCaptureMouse);
                                 shipYawLast = yaw;
                                 shipPitchLast = pitch;
                                 shipFireMask = 0;
@@ -4321,6 +4338,7 @@ namespace {
                      "  --ship-test [--ship-formid <hex>]  assemble a Starfield GBFM ship and print modules/stats\n"
             "  --ship-interior                   render/enter the ship's hab + cockpit interior cells\n"
             "  --ship-fire --screenshot <ppm>    scripted in-flight firing shot at target asteroids + HUD\n"
+            "  --player-avatar                   opt-in player avatar rig/visibility (Starfield)\n"
                      "  --cell <editorId>                override start cell\n"
                      "  --play-in-editor                 skip title and enter gameplay immediately\n"
                      "  --spawn <x,y,z>                  PIE spawn position in engine metres\n"
@@ -4379,6 +4397,8 @@ int main(int argc, char **argv) {
             ticks = int(value);
         } else if (arg == "--headless-load" && i + 1 < argc) {
             headlessLoadPath = argv[++i];
+        } else if (arg == "--player-avatar") {
+            cli.playerAvatar = true;
         } else if (arg == "--ship-test") {
             cli.shipTest = true;
         } else if (arg == "--ship-interior") {

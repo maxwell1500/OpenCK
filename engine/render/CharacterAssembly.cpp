@@ -212,52 +212,6 @@ int32_t FindBoneIndexCI(const anim::Skeleton &skeleton, const std::string &name)
 
 // ---- Skeleton + animation clip loading ----------------------------------------
 
-void BuildFallbackHumanoidSkeleton(anim::Skeleton &skel)
-{
-    skel.bones.clear();
-    auto add = [&](const char *name, const char *parent, Vec3 localTranslation) {
-        anim::Bone bone;
-        bone.name = name;
-        bone.localBindPose.translation = localTranslation;
-        if (parent != nullptr) {
-            for (size_t i = 0; i < skel.bones.size(); ++i) {
-                if (skel.bones[i].name == parent) {
-                    bone.parentIndex = static_cast<int32_t>(i);
-                    break;
-                }
-            }
-        }
-        skel.bones.push_back(std::move(bone));
-    };
-    add("Bip01", nullptr, {0.0f, 0.76f, 0.0f});
-    add("Head", "Bip01", {0.0f, 0.46f, 0.0f});
-    add("Neck", "Bip01", {0.0f, 0.36f, 0.0f});
-    add("Chest", "Bip01", {0.0f, 0.22f, 0.0f});
-    add("Groin", "Bip01", {0.0f, -0.04f, 0.0f});
-    add("Right Clavicle", "Bip01", {0.06f, 0.28f, 0.0f});
-    add("Left Clavicle", "Bip01", {-0.06f, 0.28f, 0.0f});
-    add("Right Upper Arm", "Bip01", {0.18f, 0.24f, 0.0f});
-    add("Left Upper Arm", "Bip01", {-0.18f, 0.24f, 0.0f});
-    add("Right Forearm", "Bip01", {0.26f, 0.18f, 0.0f});
-    add("Left Forearm", "Bip01", {-0.26f, 0.18f, 0.0f});
-    add("Right Wrist", "Bip01", {0.32f, 0.14f, 0.0f});
-    add("Left Wrist", "Bip01", {-0.32f, 0.14f, 0.0f});
-    add("Right Hand", "Bip01", {0.36f, 0.10f, 0.0f});
-    add("Left Hand", "Bip01", {-0.36f, 0.10f, 0.0f});
-    add("Weapon Bone", "Right Hand", {0.0f, 0.0f, 0.0f});
-    add("Shield Bone", "Left Hand", {0.0f, 0.0f, 0.0f});
-    add("Right Upper Leg", "Bip01", {0.10f, -0.12f, 0.0f});
-    add("Left Upper Leg", "Bip01", {-0.10f, -0.12f, 0.0f});
-    add("Right Knee", "Bip01", {0.10f, -0.36f, 0.0f});
-    add("Left Knee", "Bip01", {-0.10f, -0.36f, 0.0f});
-    add("Right Ankle", "Bip01", {0.10f, -0.60f, 0.0f});
-    add("Left Ankle", "Bip01", {-0.10f, -0.60f, 0.0f});
-    add("Right Foot", "Bip01", {0.10f, -0.72f, 0.0f});
-    add("Left Foot", "Bip01", {-0.10f, -0.72f, 0.0f});
-    add("Tail", "Bip01", {0.0f, -0.06f, 0.18f});
-    skel.ComputeBindPose(nullptr);
-}
-
 bool BuildSkeletonFromNif(const NifModel &nif, anim::Skeleton &outSkeleton, std::string *error)
 {
     if (nif.skeleton.empty()) {
@@ -1221,7 +1175,12 @@ void AppendSkyrimShape(CharacterModel &cm, const NifModel &part, const NifShape 
                 }
                 if (boneName.empty())
                     continue;
-                const int32_t boneIndex = FindBoneIndexCI(skeleton, boneName);
+                int32_t boneIndex = FindBoneIndexCI(skeleton, boneName);
+                if (boneIndex < 0) {
+                    const auto aliasIt = cm.boneAliases.find(LowerAscii(boneName));
+                    if (aliasIt != cm.boneAliases.end())
+                        boneIndex = aliasIt->second;
+                }
                 if (boneIndex < 0)
                     continue;
                 int slot = -1;
@@ -1794,6 +1753,34 @@ long long EnsureSkyrimCharacterModel(GameWorld &world, const EsmObject &npcBase,
     cm.baseEditorId = npcBase.editorId;
     cm.skeletonKind = skeletonKind;
     cm.mesh.rootName = "SKYRIM_" + npcBase.editorId;
+    if (world.esm.format == EsmPlugin::Starfield) {
+        // Map twist/helper bones from skeleton.rig (driverBone + twistFlag) onto their driver
+        // skeleton bone instead of snapping their weighted vertices to an unrelated shape bone.
+        const std::string skelRel = NormalizeRel(skeletonKind.substr(7));
+        const size_t caPos = skelRel.find("/characterassets/");
+        if (caPos != std::string::npos) {
+            std::vector<uint8_t> rigBytes;
+            std::string rigErr;
+            StarfieldRigInfo rigInfo;
+            if (LoadBytesFromWorld(world, skelRel.substr(0, caPos) + "/characterassets/skeleton.rig", rigBytes,
+                                   rigErr) &&
+                ParseStarfieldRig(rigBytes.data(), rigBytes.size(), rigInfo, nullptr)) {
+                for (const StarfieldRigBone &rb : rigInfo.bones) {
+                    if (rb.name.empty() || rb.driverBone < 0 ||
+                        static_cast<size_t>(rb.driverBone) >= rigInfo.bones.size())
+                        continue;
+                    if (rb.twistFlag == 0 && rb.driverBone == rb.parentIndex)
+                        continue;
+                    if (FindBoneIndexCI(animSet->skeleton, rb.name) >= 0)
+                        continue;
+                    const int32_t driverIdx =
+                        FindBoneIndexCI(animSet->skeleton, rigInfo.bones[static_cast<size_t>(rb.driverBone)].name);
+                    if (driverIdx >= 0)
+                        cm.boneAliases[LowerAscii(rb.name)] = driverIdx;
+                }
+            }
+        }
+    }
 
     // Merge armor first so its dismember body parts (Skyrim/FO4) or BO64 slot masks (Starfield)
     // hide the matching base body/head slots cleanly.
@@ -2279,20 +2266,19 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
                 float walkDur = 1.0f;
                 bool decodedIdle = false;
                 bool decodedWalk = false;
+                bool decodedDead = false;
+                float deadDur = 0.8f;
                 // Load native Starfield .rig v5 bone table + verified single-block .af v5 keyframes.
                 {
                     std::string skelRel = LowerAscii(NormalizeRel(kind.substr(7)));
                     const size_t caPos = skelRel.find("/characterassets/");
                     if (caPos != std::string::npos) {
                         const std::string actorRoot = skelRel.substr(0, caPos);
-                        std::vector<uint8_t> rigBytes, idleAfBytes, idleAfxBytes, walkAfBytes;
+                        std::vector<uint8_t> rigBytes;
                         std::string tmpErr;
                         StarfieldRigInfo rigInfo;
                         if (LoadBytesFromWorld(world, actorRoot + "/characterassets/skeleton.rig", rigBytes, tmpErr))
                             ParseStarfieldRig(rigBytes.data(), rigBytes.size(), rigInfo, nullptr);
-                        StarfieldAfxInfo afxInfo;
-                        if (LoadBytesFromWorld(world, actorRoot + "/animations/chargen/idle_body.afx", idleAfxBytes, tmpErr))
-                            ParseStarfieldAfx(idleAfxBytes.data(), idleAfxBytes.size(), afxInfo, nullptr);
 
                         auto tryBuildFromAf = [&](const std::string &clipRel, const char *clipName,
                                                   anim::AnimationClip &outClip, float &outDur) -> bool {
@@ -2303,8 +2289,9 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
                             StarfieldAfInfo afInfo;
                             if (!ParseStarfieldAf(afBytes.data(), afBytes.size(), afInfo, nullptr))
                                 return false;
+                            // A valid bone map suffices even when the rig's animatedBones count differs
+                            // from the clip's track bone count (some combat/death clips animate subsets).
                             if (!afInfo.validTrackLayout || rigInfo.bones.empty() ||
-                                rigInfo.animatedBones != afInfo.numBones ||
                                 rigInfo.bones.size() < afInfo.numBones) {
                                 return false;
                             }
@@ -2383,6 +2370,13 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
                                 actorRoot + "/animations/chargen/walkforward_body.af",
                                 anim::AnimStateMachine::Walk, set.walk, walkDur);
                         }
+                        // Use real retail combat/death clips when present instead of only procedural poses.
+                        decodedDead = tryBuildFromAf(actorRoot + "/animations/common/death_boostpack_01.af",
+                                                     anim::AnimStateMachine::Dead, set.dead, deadDur);
+                        if (decodedDead) {
+                            set.dead.loop = false;
+                            set.hasDead = true;
+                        }
                     }
                 }
                 if (!decodedIdle) {
@@ -2429,16 +2423,18 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
                                 {0.0f, 0.02f, -0.02f, 0.0f});
                 set.hasAttack = !set.attack.tracks.empty();
 
-                const std::vector<float> tDead{0.0f, 0.4f, 0.8f};
-                set.dead.name = anim::AnimStateMachine::Dead;
-                set.dead.loop = false;
-                set.dead.duration = 0.8f;
-                addRotTrack(set.dead, "C_Hips", tDead, {0.0f, 0.8f, 1.5f}, 1.0f, 0.0f, 0.0f);
-                addBobTrack(set.dead, "C_Hips", tDead, {0.0f, -0.45f, -0.82f});
-                if (set.dead.tracks.empty())
-                    addBobTrack(set.dead, set.skeleton.bones[0].name.c_str(), tDead,
-                                {0.0f, -0.45f, -0.82f});
-                set.hasDead = !set.dead.tracks.empty();
+                if (!decodedDead) {
+                    const std::vector<float> tDead{0.0f, 0.4f, 0.8f};
+                    set.dead.name = anim::AnimStateMachine::Dead;
+                    set.dead.loop = false;
+                    set.dead.duration = 0.8f;
+                    addRotTrack(set.dead, "C_Hips", tDead, {0.0f, 0.8f, 1.5f}, 1.0f, 0.0f, 0.0f);
+                    addBobTrack(set.dead, "C_Hips", tDead, {0.0f, -0.45f, -0.82f});
+                    if (set.dead.tracks.empty())
+                        addBobTrack(set.dead, set.skeleton.bones[0].name.c_str(), tDead,
+                                    {0.0f, -0.45f, -0.82f});
+                    set.hasDead = !set.dead.tracks.empty();
+                }
             }
         }
         const auto inserted = world.characterAnimSets.emplace(kind, std::move(set));
@@ -2449,9 +2445,11 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
         anim::Skeleton skeleton;
         std::string error;
         if (!LoadSkeletonFromWorld(world, "meshes/xbase_anim.nif", skeleton, &error))
-            BuildFallbackHumanoidSkeleton(skeleton);
+            std::fprintf(stderr, "openck_engine: skeleton missing for '%s': %s (unskinned fallback)\n",
+                         kind.c_str(), error.c_str());
         NifSequence baseSeq;
-        const bool haveBaseKf = LoadKfFromWorld(world, "meshes/xbase_anim.kf", baseSeq, nullptr);
+        const bool haveBaseKf =
+            !skeleton.bones.empty() && LoadKfFromWorld(world, "meshes/xbase_anim.kf", baseSeq, nullptr);
 
         CharacterAnimSet maleSet;
         maleSet.kind = "male";
@@ -2508,12 +2506,13 @@ const CharacterAnimSet *EnsureCharacterAnimSet(GameWorld &world, const std::stri
     CharacterAnimSet set;
     set.kind = kind;
     std::string error;
-    if (!LoadSkeletonFromWorld(world, "meshes/xbase_animkna.nif", set.skeleton, &error)) {
-        if (!LoadSkeletonFromWorld(world, "meshes/xbase_anim.nif", set.skeleton, &error))
-            BuildFallbackHumanoidSkeleton(set.skeleton);
+    if (!LoadSkeletonFromWorld(world, "meshes/xbase_animkna.nif", set.skeleton, &error) &&
+        !LoadSkeletonFromWorld(world, "meshes/xbase_anim.nif", set.skeleton, &error)) {
+        std::fprintf(stderr, "openck_engine: skeleton missing for '%s': %s (unskinned fallback)\n",
+                     kind.c_str(), error.c_str());
     }
     NifSequence seq;
-    if (LoadKfFromWorld(world, "meshes/xbase_animkna.kf", seq, nullptr))
+    if (!set.skeleton.bones.empty() && LoadKfFromWorld(world, "meshes/xbase_animkna.kf", seq, nullptr))
         FillCharacterClips(seq, set);
     const auto inserted = world.characterAnimSets.emplace(kind, std::move(set));
     return &inserted.first->second;
@@ -2935,6 +2934,13 @@ void UpdateCharacterAnimations(GameWorld &world, float deltaSeconds)
                 ci.scriptedAnimation.clear();
         }
         ci.anim->Update(deltaSeconds, params);
+        if (ci.consumeRootMotion && deltaSeconds > 0.0f) {
+            ci.anim->SetConsumeRootMotion(true);
+            const Vec3 d = ci.anim->TakeRootMotionDelta(deltaSeconds);
+            ci.rootMotionOffset.x += d.x;
+            ci.rootMotionOffset.y += d.y;
+            ci.rootMotionOffset.z += d.z;
+        }
     }
 }
 
