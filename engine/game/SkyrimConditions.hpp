@@ -123,12 +123,22 @@ inline bool EvaluateSkyrimCondition(const EsmSkyrimCondition &cond, const Skyrim
 {
     if (supported != nullptr)
         *supported = false;
-    if ((cond.operatorFlags & 0x1bu) != 0)
-        return false; // OR/alias/pack-data/swap flags are not evaluated (use-global 0x04 is handled below)
+    if ((cond.operatorFlags & 0x1au) != 0)
+        return false; // alias/pack-data/swap flags are not evaluated (OR 0x01 handled by caller; use-global 0x04 below)
 
     double actual = 0.0;
     bool known = true;
     switch (cond.function) {
+    case 56: { // GetQuestRunning(quest)
+        const std::string quest = SkyrimEditorId(ctx, cond.param1);
+        actual = (!quest.empty() && SkyrimLookupIntCI(ctx.questStages, quest, 0) > 0) ? 1.0 : 0.0;
+        break;
+    }
+    case 57: { // GetQuestCompleted(quest)
+        const std::string quest = SkyrimEditorId(ctx, cond.param1);
+        actual = (!quest.empty() && SkyrimLookupIntCI(ctx.questStages, quest, 0) >= 100) ? 1.0 : 0.0;
+        break;
+    }
     case 58: { // GetStage(quest)
         const std::string quest = SkyrimEditorId(ctx, cond.param1);
         actual = quest.empty() ? 0.0 : static_cast<double>(SkyrimLookupIntCI(ctx.questStages, quest, 0));
@@ -212,6 +222,14 @@ inline bool EvaluateSkyrimCondition(const EsmSkyrimCondition &cond, const Skyrim
     case 248: // IsScenePlaying(scene): no scene runtime; every scene is not playing.
         actual = (ctx.scenePlaying && (cond.param1 == 0 || ctx.sceneFormId == cond.param1)) ? 1.0 : 0.0;
         break;
+    case 10: // GetKnockedState (0 = normal)
+    case 13: // GetSitting (0 = not sitting)
+    case 49: // GetSleeping (0 = not sleeping)
+        actual = 0.0;
+        break;
+    case 77: // GetRandomPercent (deterministic neutral mid-value when no RNG context is attached)
+        actual = 50.0;
+        break;
     default:
         known = false;
         break;
@@ -236,20 +254,33 @@ inline bool EvaluateSkyrimCondition(const EsmSkyrimCondition &cond, const Skyrim
     return SkyrimCompareValue(actual, expected, cond.operatorFlags);
 }
 
-// Only side-effect-free conditions we can actually answer are evaluated; unknown functions/empty lists skip.
+// Evaluates conditions respecting CTDA OR (0x01) chaining; unknown functions fail conservatively.
 inline bool SkyrimPackageConditionsPass(const EsmSkyrimPackage &pkg, const SkyrimConditionContext &context)
 {
     if (!pkg.hasConditions)
         return true;
     if (pkg.conditions.empty())
         return false;
+    bool inOrGroup = false;
+    bool orGroupPassed = false;
     for (const EsmSkyrimCondition &cond : pkg.conditions) {
         bool supported = false;
         const bool passed = EvaluateSkyrimCondition(cond, context, &supported);
-        if (!supported || !passed)
+        const bool isOr = (cond.operatorFlags & 0x01u) != 0u;
+        const bool ok = supported && passed;
+        if (isOr) {
+            inOrGroup = true;
+            orGroupPassed = orGroupPassed || ok;
+        } else if (inOrGroup) {
+            if (!(orGroupPassed || ok))
+                return false;
+            inOrGroup = false;
+            orGroupPassed = false;
+        } else if (!ok) {
             return false;
+        }
     }
-    return true;
+    return !inOrGroup || orGroupPassed;
 }
 
 } // namespace openck

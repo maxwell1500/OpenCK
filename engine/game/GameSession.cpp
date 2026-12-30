@@ -5519,8 +5519,12 @@ bool GameSession::Impl::ScriptTargetPosition(const std::string &refEditorId, boo
     z = 0.0;
     const bool player = refEditorId.empty() || LowerAscii(refEditorId) == "player";
     if (!position) {
-        if (player)
+        if (player) {
+            x = static_cast<double>(pitch) * 57.2957795;
+            y = 0.0;
+            z = static_cast<double>(yaw) * 57.2957795;
             return true;
+        }
         if (const auto it = scriptAngles.find(refEditorId); it != scriptAngles.end()) {
             x = it->second[0];
             y = it->second[1];
