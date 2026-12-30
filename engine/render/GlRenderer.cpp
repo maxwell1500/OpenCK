@@ -417,8 +417,8 @@ uniform float uShadowTexel1;
 uniform mat4 uLightViewProj[2];
 uniform vec3 uShadowSplits;
 uniform int uPointLightCount;
-uniform vec4 uPointLightPosRadius[24];
-uniform vec4 uPointLightColor[24];
+uniform vec4 uPointLightPosRadius[64];
+uniform vec4 uPointLightColor[64];
 uniform int uHdrOutput;
 out vec4 fragColor;
 
@@ -652,14 +652,20 @@ void main() {
     vec3 directSpec = (D * G * F) / max(4.0 * NdotV * max(ndl, 0.001), 0.001) * ndl * shadow;
     vec3 color = (directDiff + directSpec * 1.1) * sunHdr;
 
-    // Sky hemisphere irradiance + procedural sky IBL reflection.
+    // Sky hemisphere irradiance + procedural sky IBL reflection with analytical split-sum BRDF.
     vec3 F_ibl = fresnelSchlickRoughness(NdotV, F0, rough);
     vec3 kD_ibl = (vec3(1.0) - F_ibl) * (1.0 - metal);
     vec3 R = reflect(-V, N);
     vec3 iblRefl = sampleProceduralIBL(R, rough, L, sunHdr * 0.5);
+    // Karis analytical GGX split-sum BRDF LUT approximation.
+    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+    vec4 brdfR = rough * c0 + c1;
+    float brdfA004 = min(brdfR.x * brdfR.x, exp2(-9.28 * NdotV)) * brdfR.x + brdfR.y;
+    vec2 envBrdf = vec2(-1.04, 1.04) * brdfA004 + brdfR.zw;
     float specOcc = clamp(ao * 0.85 + 0.15, 0.15, 1.0);
     vec3 envDiff = kD_ibl * albedoLin * skyIrradiance * ao;
-    vec3 envSpec = iblRefl * F_ibl * mix(0.85, 0.10, rough) * specOcc;
+    vec3 envSpec = iblRefl * (F_ibl * envBrdf.x + envBrdf.y) * specOcc;
     color += envDiff + envSpec;
     if (uHasEnvCubeMap != 0 && uEnvMapScale > 0.0) {
         vec3 rGame = vec3(R.x, -R.z, R.y);
@@ -672,7 +678,7 @@ void main() {
     if (uHasEmissiveMap != 0) {
         color += toLinear(texture(uEmissiveMap, vUV).rgb) * 1.35;
     }
-    for (int i = 0; i < 24; ++i) {
+    for (int i = 0; i < 64; ++i) {
         if (i >= uPointLightCount) break;
         vec3 toLight = uPointLightPosRadius[i].xyz - vWorldPos;
         float ld = length(toLight);
@@ -1098,25 +1104,32 @@ float computeSsao(vec2 uv) {
     if (rawD >= 0.9999) return 1.0;
     float centerD = linearizeDepth(rawD);
     if (centerD > 120.0) return 1.0;
+    // Reconstruct approximate screen-space normal from depth derivatives to avoid flat-wall halos.
+    vec3 surfN = normalize(vec3(-dFdx(centerD) * (1.0 / max(uTexelSize.x, 1e-5)) * 0.002,
+                                -dFdy(centerD) * (1.0 / max(uTexelSize.y, 1e-5)) * 0.002,
+                                1.0));
     vec2 dirs[8] = vec2[](
         vec2( 1.0,  0.0), vec2(-1.0,  0.0), vec2( 0.0,  1.0), vec2( 0.0, -1.0),
         vec2( 0.707,  0.707), vec2(-0.707,  0.707), vec2( 0.707, -0.707), vec2(-0.707, -0.707)
     );
     float radiusPx = clamp(24.0 / max(centerD, 1.5), 2.5, 14.0);
     float occ = 0.0;
-    float count = 0.0;
+    float wSum = 0.0;
     for (int i = 0; i < 8; ++i) {
         float scale = (i < 4) ? 1.0 : 0.55;
-        vec2 suv = clamp(uv + dirs[i] * uTexelSize * radiusPx * scale, vec2(0.001), vec2(0.999));
+        vec2 stepUv = dirs[i] * uTexelSize * radiusPx * scale;
+        vec2 suv = clamp(uv + stepUv, vec2(0.001), vec2(0.999));
         float sd = linearizeDepth(texture(uDepth, suv).r);
         float diff = centerD - sd;
         float rangeCheck = smoothstep(0.0, 1.0, 1.8 / max(abs(diff), 0.001));
+        vec3 sDir = normalize(vec3(dirs[i] * scale, max(diff, 0.0)));
+        float nWeight = clamp(dot(surfN, sDir) * 0.8 + 0.2, 0.0, 1.0);
         if (diff > 0.08 && diff < 2.2)
-            occ += rangeCheck;
-        count += 1.0;
+            occ += rangeCheck * nWeight;
+        wSum += nWeight;
     }
     float fade = 1.0 - smoothstep(50.0, 110.0, centerD);
-    return clamp(1.0 - (occ / max(count, 1.0)) * 0.72 * fade, 0.30, 1.0);
+    return clamp(1.0 - (occ / max(wSum, 1.0)) * 0.72 * fade, 0.30, 1.0);
 }
 
 vec3 acesToneMap(vec3 x) {
@@ -3037,6 +3050,24 @@ void GlRenderer::SetViewDistanceMeters(float meters)
     if (mImpl)
         mImpl->viewDistanceMeters = ClampViewDistanceMeters(meters);
 }
+void GlRenderer::SetMaxTextureDim(uint32_t dim)
+{
+    if (mImpl)
+        mImpl->maxTextureDim = (dim == 0u) ? 0u : std::clamp(dim, 64u, 16384u);
+}
+uint32_t GlRenderer::MaxTextureDim() const
+{
+    return mImpl ? mImpl->maxTextureDim : 1024u;
+}
+void GlRenderer::SetMaxAnisotropy(float aniso)
+{
+    if (mImpl)
+        mImpl->maxAnisotropy = std::clamp(aniso, 1.0f, 16.0f);
+}
+float GlRenderer::MaxAnisotropy() const
+{
+    return mImpl ? mImpl->maxAnisotropy : 1.0f;
+}
 float GlRenderer::ViewDistanceMeters() const
 {
     return mImpl ? mImpl->viewDistanceMeters : kDefaultViewDistanceMeters;
@@ -3465,9 +3496,9 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     }
     std::sort(lightCandidates.begin(), lightCandidates.end(),
               [](const PointLightCandidate &a, const PointLightCandidate &b) { return a.distSq < b.distSq; });
-    const int pointLightCount = static_cast<int>(std::min<size_t>(24, lightCandidates.size()));
-    float pointPosRadius[24 * 4] = {};
-    float pointColors[24 * 4] = {};
+    const int pointLightCount = static_cast<int>(std::min<size_t>(64, lightCandidates.size()));
+    float pointPosRadius[64 * 4] = {};
+    float pointColors[64 * 4] = {};
     for (int i = 0; i < pointLightCount; ++i) {
         const PointLightCandidate &light = lightCandidates[static_cast<size_t>(i)];
         pointPosRadius[i * 4 + 0] = light.position.x;

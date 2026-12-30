@@ -403,6 +403,10 @@ public:
                           const std::vector<BsaReader> *bsaArchives = nullptr,
                           const std::vector<Ba2Reader> *ba2Archives = nullptr);
     void SetViewDistanceMeters(float meters);
+    void SetMaxTextureDim(uint32_t dim);
+    uint32_t MaxTextureDim() const;
+    void SetMaxAnisotropy(float aniso);
+    float MaxAnisotropy() const;
     float ViewDistanceMeters() const;
 
     struct Impl;
