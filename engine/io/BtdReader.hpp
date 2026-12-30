@@ -4,6 +4,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -77,6 +80,11 @@ private:
     uint64_t mLod4TexOffset = 0;
     uint64_t mLod0TableOffset = 0;
     uint64_t mBlockDataOffset = 0;
+    struct FileHandle {
+        std::mutex mutex;
+        std::ifstream stream;
+    };
+    mutable std::shared_ptr<FileHandle> mFileHandle;
     bool mLoaded = false;
     bool mFileBacked = false;
 };

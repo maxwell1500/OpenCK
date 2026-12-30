@@ -3549,7 +3549,7 @@ class DiskParser {
                 pos = payloadOffset + dataSize;
                 continue;
             }
-            if (sig == Tag('S', 'C', 'E', 'N') && out.format == EsmPlugin::Starfield) {
+            if (sig == Tag('S', 'C', 'E', 'N') && EsmPlugin::IsTes4Family(out.format)) {
                 const uint32_t formId = LeU32(header + 12);
                 if (formId != 0) {
                     EsmSceneRef ref;
@@ -4703,6 +4703,12 @@ bool EsmReader::ParseTes4Land(const uint8_t *data, size_t size, EsmLandData &out
             out.hasHeights = true;
             out.minHeight = minHeight;
             out.maxHeight = maxHeight;
+        } else if (std::memcmp(header, "VNML", 4) == 0) {
+            if (subSize < kNumVerts * 3u)
+                return Fail(error, "truncated TES4 LAND VNML subrecord");
+            out.normals.resize(kNumVerts * 3u);
+            std::memcpy(out.normals.data(), body, out.normals.size());
+            out.hasNormals = true;
         } else if (std::memcmp(header, "VCLR", 4) == 0) {
             if (subSize < kNumVerts * 3u)
                 return Fail(error, "truncated TES4 LAND VCLR subrecord");

@@ -142,6 +142,7 @@ void BtdReader::Clear()
     mHeader = BtdHeader{};
     mPath.clear();
     mData.clear();
+    mFileHandle.reset();
     mTotalSize = 0;
     mLod0TableOffset = 0;
     mBlockDataOffset = 0;
@@ -165,6 +166,17 @@ bool BtdReader::ReadRange(uint64_t offset, size_t count, std::vector<uint8_t> &o
         return true;
     }
 
+    if (mFileHandle) {
+        std::lock_guard<std::mutex> lock(mFileHandle->mutex);
+        mFileHandle->stream.clear();
+        mFileHandle->stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+        if (!mFileHandle->stream)
+            return Fail(error, "BTDB seek failed");
+        out.resize(count);
+        if (!mFileHandle->stream.read(reinterpret_cast<char *>(out.data()), static_cast<std::streamsize>(count)))
+            return Fail(error, "BTDB read failed");
+        return true;
+    }
     std::ifstream file(std::filesystem::u8path(mPath), std::ios::binary);
     if (!file)
         return Fail(error, "cannot open BTDB file '" + mPath + "'");
@@ -309,6 +321,9 @@ bool BtdReader::LoadFile(const std::string &path, std::string *error)
         Clear();
         return false;
     }
+    auto handle = std::make_shared<FileHandle>();
+    handle->stream = std::move(file);
+    mFileHandle = std::move(handle);
     mLoaded = true;
     return true;
 }
