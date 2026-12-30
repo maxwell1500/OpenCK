@@ -14,7 +14,9 @@
 namespace openck {
 namespace {
 
+constexpr uint32_t kNifVersion33013 = 0x0303000du;
 constexpr uint32_t kNifVersion4002 = 0x04000002u;
+constexpr uint32_t kNifVersion4210 = 0x04020100u;
 constexpr uint32_t kNifVersion10200 = 0x0a020000u;
 constexpr uint32_t kNifVersion20004 = 0x14000004u;
 constexpr uint32_t kNifVersion20005 = 0x14000005u;
@@ -648,6 +650,11 @@ bool ParseGeometryChannels(Cursor &c, const Header &h, ParsedShapeData &out, uin
         return Fail(error, "truncated NiGeometryData header");
     if (numVertices > kMaxVertices)
         return Fail(error, "NiGeometryData vertex count out of range");
+    if (hasVertices == 0 && numVertices == 0) {
+        out.vertexCount = 0;
+        numVerticesOut = 0;
+        return true;
+    }
     if (hasVertices != 1)
         return Fail(error, "NiGeometryData has no stored vertices (compressed/flags variant unsupported)");
 
@@ -2525,8 +2532,10 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     };
     if (type == "bhkNiTriStripsShape") {
-        // material(4) + radius(4) + unused(20) + growBy(4) + scale(16) = 48B
-        if (!c.Skip(48u))
+        // 10.0.1.x (kvatch castle int hallway01.nif): no scale(16B) -> 32B header.
+        // 10.2/20.0: material(4) + radius(4) + unused(20) + growBy(4) + scale(16) = 48B.
+        const size_t hdrBytes = (h.version <= 0x0A000102u) ? 32u : 48u;
+        if (!c.Skip(hdrBytes))
             return Fail(error, "truncated bhkNiTriStripsShape header");
         const uint32_t nsd = c.U32();
         if (!c.ok || nsd > 4096u || !c.Skip(size_t(nsd) * 4u))
@@ -2611,8 +2620,10 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "NiSkinInstance") {
-        // dataRef(4) + skinPartitionRef(4) + rootRef(4) + numBones(4) + refs(4*nb)
-        if (!c.Skip(12u))
+        // Pre-10.1.0.106 (minotaurold.nif): dataRef(4) + rootRef(4) + numBones(4) + refs (no partitionRef).
+        // 10.1.0.106+: dataRef(4) + skinPartitionRef(4) + rootRef(4) + numBones(4) + refs.
+        const size_t hdr = (h.version < 0x0A01006Au) ? 8u : 12u;
+        if (!c.Skip(hdr))
             return Fail(error, "truncated NiSkinInstance header");
         const uint32_t nb = c.U32();
         if (!c.ok || nb > 100000u || !c.Skip(size_t(nb) * 4u))
@@ -2625,7 +2636,7 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         const uint32_t nb = c.U32();
         if (!c.ok || nb > 100000u)
             return Fail(error, "invalid NiSkinData bone count");
-        if (h.version < kNifVersion10200 && !c.Skip(4u))
+        if (h.version < 0x0A01006Au && !c.Skip(4u))
             return Fail(error, "truncated NiSkinData partition ref");
         const uint8_t hasWeights = c.U8();
         if (!c.ok)
@@ -2653,10 +2664,10 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
             const uint16_t nbv = c.U16();
             if (!c.ok || !c.Skip(size_t(nb) * 2u))
                 return Fail(error, "truncated NiSkinPartition bones");
-            const uint8_t hasVm = c.U8();
+            const uint8_t hasVm = (h.version < 0x0A01006Au) ? 1u : c.U8();
             if (!c.ok || (hasVm != 0 && !c.Skip(size_t(nv) * 2u)))
                 return Fail(error, "truncated NiSkinPartition vertex map");
-            const uint8_t hasVw = c.U8();
+            const uint8_t hasVw = (h.version < 0x0A01006Au) ? 1u : c.U8();
             if (!c.ok || (hasVw != 0 && !c.Skip(size_t(nv) * size_t(nbv) * 4u)))
                 return Fail(error, "truncated NiSkinPartition vertex weights");
             size_t totalStrip = 0u;
@@ -2664,7 +2675,7 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
                 totalStrip += c.U16();
             if (!c.ok || totalStrip > 500000u)
                 return Fail(error, "invalid NiSkinPartition strip lengths");
-            const uint8_t hasFaces = c.U8();
+            const uint8_t hasFaces = (h.version < 0x0A01006Au) ? 1u : c.U8();
             if (!c.ok)
                 return Fail(error, "truncated NiSkinPartition faces flag");
             if (hasFaces != 0) {
@@ -2758,7 +2769,7 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
             return Fail(error, "truncated NiTransformInterpolator");
         return true;
     }
-    if (type == "NiTransformData") {
+    if (type == "NiTransformData" || type == "NiKeyframeData") {
         const uint32_t nr = c.U32();
         if (!c.ok || nr > 100000u)
             return Fail(error, "invalid NiTransformData rotation key count");
@@ -2767,6 +2778,8 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
             if (!c.ok)
                 return Fail(error, "truncated NiTransformData rotation type");
             if (rt == 4u) {
+                if (type == "NiKeyframeData" && !c.Skip(4u)) // rotationOrder in NiKeyframeData (minotaurold.nif)
+                    return Fail(error, "truncated NiKeyframeData rotationOrder");
                 if (!skipLegacyKeyGroupF32("NiTransformData rotX") ||
                     !skipLegacyKeyGroupF32("NiTransformData rotY") ||
                     !skipLegacyKeyGroupF32("NiTransformData rotZ"))
@@ -2784,8 +2797,16 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return skipLegacyKeyGroupVec3("NiTransformData trans") &&
                skipLegacyKeyGroupF32("NiTransformData scale");
     }
+    if (type == "BSKeyframeController") {
+        // Verified on minotaurold.nif (10.1.0.101): NiTimeController(26B) + dataRef(4B) + data2Ref(4B) = 34B.
+        if (!c.Skip(34u))
+            return Fail(error, "truncated BSKeyframeController");
+        return true;
+    }
     if (type == "NiTransformController" || type == "NiVisController") {
-        if (!c.Skip(30u))
+        // Pre-10.2 (10.1.0.x, _1stperson/skeleton.nif): NiSingleInterpController has +1B -> 31B.
+        const size_t sz = (h.version < kNifVersion10200) ? 31u : 30u;
+        if (!c.Skip(sz))
             return Fail(error, "truncated " + type);
         return true;
     }
@@ -2802,8 +2823,8 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         const uint32_t numInterp = c.U32();
         if (!c.ok || numInterp > 4096u || !c.Skip(size_t(numInterp) * 4u))
             return Fail(error, "truncated NiGeomMorpherController interpolators");
-        // Gamebryo 20.0.0.4+: trailing numUnknownInts(4) + unknownInts[numUnknownInts * 4]
-        if (h.version >= 0x14000004u) {
+        // Gamebryo 10.2.0.0 bs>=11 (mud crbeye l00.nif) and 20.0.0.4+: trailing numUnknownInts(4) + unknownInts[]
+        if (h.version >= 0x14000004u || (h.version == kNifVersion10200 && h.bsVersion >= 11u)) {
             const uint32_t numUnk = c.U32();
             if (!c.ok || numUnk > 4096u || !c.Skip(size_t(numUnk) * 4u))
                 return Fail(error, "truncated NiGeomMorpherController trailing array");
@@ -2822,8 +2843,9 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
                 if (!ReadNifString(c, h, frameName, error))
                     return Fail(error, "truncated NiMorphData frameName");
             }
-            // In Gamebryo 10.2.0.0+ (mud crbeye l00.nif), morph keys live in NiGeomMorpherController::interpolators[].
-            if (h.version < kNifVersion10200) {
+            // In Gamebryo 10.2.0.0 bs=11+ (mud crbeye l00.nif), morph keys live in NiGeomMorpherController::interpolators[].
+            // Earlier 10.1.0.x and 10.2.0.0 bs<=10 (goblin/head.nif, bs=9) still include the key count u32.
+            if (h.version < kNifVersion10200 || (h.version == kNifVersion10200 && h.bsVersion <= 10u)) {
                 const uint32_t nk = c.U32();
                 if (!c.ok || nk > 100000u)
                     return Fail(error, "invalid NiMorphData key count");
@@ -2868,18 +2890,13 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         const uint32_t numMods = c.U32();
         if (!c.ok || numMods > 4096u || !c.Skip(size_t(numMods) * 4u))
             return Fail(error, "truncated " + type + " modifiers");
-        if (type == "NiMeshParticleSystem") {
-            if (!c.Skip(9u)) // maxMeshes(4) + poolSize(4) + fillPoolsOnLoad(1)
-                return Fail(error, "truncated NiMeshParticleSystem pool");
-            const uint32_t numGen = c.U32();
-            if (!c.ok || numGen > 4096u || !c.Skip(size_t(numGen) * 4u))
-                return Fail(error, "truncated NiMeshParticleSystem generations");
-        }
+        // Oblivion 20.0.0.4 NiMeshParticleSystem (rainheavy.nif) ends right after modifiers[].
         return true;
     }
     if (type == "NiPSysData" || type == "NiMeshPSysData") {
-        // NiGeometryData base (Oblivion 20.0.0.4)
-        (void)c.U32(); // groupId
+        // NiGeometryData base: groupId arrived in 10.1.0.114 (absent in 10.1.0.106 arwelkydclusterfx01.nif).
+        if (h.version >= kNifVersionGeometryGroupId)
+            (void)c.U32(); // groupId
         const uint16_t nv = c.U16();
         if (!c.ok)
             return Fail(error, "truncated " + type + " header");
@@ -2913,8 +2930,8 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         const uint8_t hasRotations = c.U8();
         if (hasRotations != 0u && !c.Skip(size_t(nv) * 16u))
             return Fail(error, "truncated " + type + " rotations");
-        if (h.version == kNifVersion10200) {
-            // Gamebryo 10.2.0.0 (verified byte-exact on argreatwelkydstoneitem01.nif):
+        if (h.version <= kNifVersion10200) {
+            // Gamebryo 10.1.0.x & 10.2.0.0 (verified on argreatwelkydstoneitem01.nif & arwelkydclusterfx01.nif):
             // no additionalDataRef(4), no hasRotAngles/hasRotAxes/hasRotationSpeeds, 40B NiParticleInfo.
             if (!c.Skip(size_t(nv) * 40u + 4u)) // particleDesc[nv*40] + numAddedParticles(2) + addedParticlesBase(2)
                 return Fail(error, "truncated " + type + " 10.2 particle desc");
@@ -2960,21 +2977,22 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "NiPSysEmitterCtlr") {
-        if (h.version < kNifVersion10200) {
-            // Pre-10.2 (arwelkydclusterfx01.nif): NiTimeController(26) + unk(1) + interp(4) + visInterp(4) = 35B.
-            if (!c.Skip(35u))
-                return Fail(error, "truncated pre-10.2 NiPSysEmitterCtlr");
-            return true;
-        }
         std::string modName;
-        if (!c.Skip(30u) || !ReadNifString(c, h, modName, error) || !c.Skip(4u))
+        // Pre-10.2 (arwelkydclusterfx01.nif): +1B controller byte before interpolator -> 31B.
+        const size_t hdr = (h.version < kNifVersion10200) ? 31u : 30u;
+        if (!c.Skip(hdr) || !ReadNifString(c, h, modName, error) || !c.Skip(4u))
             return Fail(error, "truncated NiPSysEmitterCtlr");
+        return true;
+    }
+    if (type == "NiPSysResetOnLoopCtlr") {
+        // Verified on blackwoodpump01.nif: NiTimeController(26B) only, no modifier name.
+        if (!c.Skip(26u))
+            return Fail(error, "truncated NiPSysResetOnLoopCtlr");
         return true;
     }
     if (type == "NiPSysModifierActiveCtlr" || type == "NiPSysEmitterSpeedCtlr" ||
         type == "NiPSysGravityStrengthCtlr" || type == "NiPSysEmitterInitialRadiusCtlr" ||
-        type == "NiPSysEmitterLifeSpanCtlr" || type == "NiPSysEmitterDeclinationCtlr" ||
-        type == "NiPSysResetOnLoopCtlr") {
+        type == "NiPSysEmitterLifeSpanCtlr" || type == "NiPSysEmitterDeclinationCtlr") {
         std::string modName;
         if (!c.Skip(30u) || !ReadNifString(c, h, modName, error))
             return Fail(error, "truncated " + type);
@@ -2994,7 +3012,15 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
             return Fail(error, "truncated NiPSysSpawnModifier");
         return true;
     }
-    if (type == "NiPSysPositionModifier" || type == "NiPSysMeshUpdateModifier") {
+    if (type == "NiPSysMeshUpdateModifier") {
+        if (!skipPsysMod())
+            return Fail(error, "truncated " + type);
+        const uint32_t nm = c.U32();
+        if (!c.ok || nm > 4096u || !c.Skip(size_t(nm) * 4u))
+            return Fail(error, "truncated NiPSysMeshUpdateModifier meshes");
+        return true;
+    }
+    if (type == "NiPSysPositionModifier") {
         if (!skipPsysMod())
             return Fail(error, "truncated " + type);
         return true;
@@ -3046,7 +3072,8 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "NiPSysMeshEmitter") {
-        if (!skipPsysMod() || !c.Skip(56u))
+        const size_t base = (h.version <= kNifVersion10200) ? 52u : 56u;
+        if (!skipPsysMod() || !c.Skip(base))
             return Fail(error, "truncated NiPSysMeshEmitter header");
         const uint32_t nm = c.U32();
         if (!c.ok || nm > 4096u || !c.Skip(size_t(nm) * 4u + 20u))
@@ -3109,11 +3136,11 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "bhkMeshShape") {
-        // Legacy 10.0.1.x bhkMeshShape (binary-verified on ungrdltraphingedoor.nif, 5913..6117 = 204B):
-        //   material(4) + unused(4) + radius(4) + unused(8) + scale(16) = 36B
-        //   numUnknowns(4) + numUnknowns * 12B
-        //   unknowns(12) + numStripsData(4) + refs[numStripsData]
-        if (!c.Skip(36u))
+        // Legacy 10.0.1.x bhkMeshShape (ungrdltraphingedoor.nif):
+        //   4B zero block prefix is already stripped by header loop;
+        //   material(4) + radius(4) + unused(8) + scale(16) = 32B
+        //   numUnknowns(4) + numUnknowns * 12B + unknowns(12) + numStripsData(4) + refs[]
+        if (!c.Skip(32u))
             return Fail(error, "truncated bhkMeshShape header");
         const uint32_t numUnknowns = c.U32();
         if (!c.ok || numUnknowns > 4096u || !c.Skip(size_t(numUnknowns) * 12u))
@@ -3187,8 +3214,10 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "bhkBlendCollisionObject") {
-        // bhkCollisionObject(10B) + heirGain(4B) + velGain(4B) = 18B
-        if (!c.Skip(18u))
+        // 20.0.0.x: bhkCollisionObject(10B) + heirGain(4B) + velGain(4B) = 18B.
+        // 10.2.0.0 (boxtest/skeleton.nif): extra 8B -> 26B.
+        const size_t sz = (h.version <= kNifVersion10200) ? 26u : 18u;
+        if (!c.Skip(sz))
             return Fail(error, "truncated bhkBlendCollisionObject");
         return true;
     }
@@ -3225,6 +3254,13 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
                 return Fail(error, "truncated " + type + " light fields");
             return true;
         }
+        if (h.version == 0x0A010065u) {
+            // Gamebryo 10.1.0.101 (vine01.nif): no switchState byte before affectedNodes.
+            const uint32_t numAffected = c.U32();
+            if (!c.ok || numAffected > 100000u || !c.Skip(size_t(numAffected) * 4u) || !c.Skip(40u))
+                return Fail(error, "truncated " + type + " 10.1.0.101 light fields");
+            return true;
+        }
         // NiDynamicEffect: switchState(u8) + numAffectedNodes(u32) + refs + NiLight(40B)
         (void)c.U8();
         const uint32_t numAffected = c.U32();
@@ -3251,8 +3287,9 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         return true;
     }
     if (type == "NiMaterialColorController") {
-        // NiTimeController(26B) + interpolator(4B) + targetColor(2B)
-        if (!c.Skip(32u))
+        // NiTimeController(26B) [+ pre-10.2 unk(1B)] + interpolator(4B) + targetColor(2B)
+        const size_t sz = (h.version < kNifVersion10200) ? 33u : 32u;
+        if (!c.Skip(sz))
             return Fail(error, "truncated NiMaterialColorController");
         return true;
     }
@@ -3269,12 +3306,12 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
         // If !(flags & 0x01) (not MANAGER_CONTROLLED): arrayGrowBy(u8) + interpCount(u8) + singleIndex(u8)
         // + highPriority(u8) + nextHighPriority(u8) + singleTime(f32) + highWeightsSum(f32)
         // + nextHighWeightsSum(f32) + highEaseSpinner(f32) + InterpArrayItem[arraySize] (each 18B).
-        const uint8_t flags = c.U8();
-        const uint8_t arraySize = c.U8();
-        if (!c.ok || !c.Skip(4u)) // weightThreshold
+        const uint8_t flags = (h.version < kNifVersion10200) ? 0u : c.U8();
+        const uint8_t arraySize = (h.version < kNifVersion10200) ? static_cast<uint8_t>(c.U16()) : c.U8();
+        if (!c.ok || !c.Skip(4u)) // arrayGrowBy/weightThreshold
             return Fail(error, "truncated " + type + " header");
         if ((flags & 0x01u) == 0u) {
-            if (!c.Skip(21u))
+            if (!c.Skip((h.version < kNifVersion10200) ? 20u : 21u))
                 return Fail(error, "truncated " + type + " non-managed header");
             if (!c.Skip(size_t(arraySize) * 18u))
                 return Fail(error, "truncated " + type + " items");
@@ -3289,7 +3326,7 @@ bool WalkLegacyBlock(Cursor &c, const Header &h, const std::string &type, std::s
             if (!c.Skip(1u))
                 return Fail(error, "truncated NiBlendBoolInterpolator value");
         } else if (type == "NiBlendTransformInterpolator" && h.version < kNifVersion10200) {
-            // Pre-10.2 stores inline NiQuatTransform value (32B) + 3B tail (verified on a_b_c_d_seq.nif).
+            // Pre-10.2 stores inline NiQuatTransform value (32B) + 3B tail (total 97B with 20B hdr + 36B items).
             if (!c.Skip(35u))
                 return Fail(error, "truncated NiBlendTransformInterpolator value");
         }
@@ -4010,7 +4047,7 @@ bool ReadImmObjectNet(Cursor &c, ImmObjectNet &out, std::string &error)
     return true;
 }
 
-bool ReadImmAVObject(Cursor &c, Xform &xform, std::vector<int32_t> &properties, std::string &error)
+bool ReadImmAVObject(Cursor &c, Xform &xform, std::vector<int32_t> &properties, std::string &error, bool isNi42 = false)
 {
     c.U16(); // flags
     float t[3] = {c.F32(), c.F32(), c.F32()};
@@ -4026,7 +4063,7 @@ bool ReadImmAVObject(Cursor &c, Xform &xform, std::vector<int32_t> &properties, 
     properties.resize(propertyCount);
     for (int32_t &ref : properties)
         ref = c.I32();
-    const int32_t hasBounds = c.I32();
+    const int32_t hasBounds = isNi42 ? static_cast<int32_t>(c.U8()) : c.I32();
     if (!c.ok)
         return Fail(error, "truncated NetImmerse NiAVObject");
     if (hasBounds != 0 && !SkipImmBoundingVolume(c, 0, error))
@@ -4140,11 +4177,11 @@ bool SkipImmExact(Cursor &c, size_t bytes, const char *what, std::string &error)
     return true;
 }
 
-bool ParseImmGeometryData(Cursor &c, ImmShapeData &out, std::string &error)
+bool ParseImmGeometryData(Cursor &c, ImmShapeData &out, std::string &error, bool isNi42 = false)
 {
     out = ImmShapeData{};
     const uint16_t numVertices = c.U16();
-    const int32_t hasVertices = c.I32();
+    const int32_t hasVertices = isNi42 ? static_cast<int32_t>(c.U8()) : c.I32();
     if (!c.ok)
         return Fail(error, "truncated NetImmerse NiGeometryData header");
     if (numVertices > kMaxVertices)
@@ -4160,7 +4197,7 @@ bool ParseImmGeometryData(Cursor &c, ImmShapeData &out, std::string &error)
         if (!Finite(v))
             return Fail(error, "non-finite NetImmerse NiGeometryData vertex");
     }
-    const int32_t hasNormals = c.I32();
+    const int32_t hasNormals = isNi42 ? static_cast<int32_t>(c.U8()) : c.I32();
     if (!c.ok)
         return Fail(error, "truncated NetImmerse NiGeometryData normals flag");
     out.normals.assign(size_t(numVertices) * 3u, 0.0f);
@@ -4175,7 +4212,7 @@ bool ParseImmGeometryData(Cursor &c, ImmShapeData &out, std::string &error)
     }
     if (!c.Skip(16)) // bounding sphere: center + radius
         return Fail(error, "truncated NetImmerse NiGeometryData bounds");
-    const int32_t hasColors = c.I32();
+    const int32_t hasColors = isNi42 ? static_cast<int32_t>(c.U8()) : c.I32();
     if (!c.ok)
         return Fail(error, "truncated NetImmerse NiGeometryData colors flag");
     out.colors.assign(size_t(numVertices) * 4u, 1.0f);
@@ -4189,7 +4226,7 @@ bool ParseImmGeometryData(Cursor &c, ImmShapeData &out, std::string &error)
         }
     }
     const uint16_t dataFlags = c.U16();
-    const int32_t hasUV = c.I32();
+    const int32_t hasUV = isNi42 ? 1 : c.I32();
     if (!c.ok)
         return Fail(error, "truncated NetImmerse NiGeometryData UV flags");
     // In 4.0.0.2 dataFlags holds the UV set count; hasUV gates whether any are stored.
@@ -4216,9 +4253,9 @@ bool ParseImmGeometryData(Cursor &c, ImmShapeData &out, std::string &error)
     return true;
 }
 
-bool ParseImmTriShapeData(Cursor &c, ImmShapeData &out, std::string &error)
+bool ParseImmTriShapeData(Cursor &c, ImmShapeData &out, std::string &error, bool isNi42 = false)
 {
-    if (!ParseImmGeometryData(c, out, error))
+    if (!ParseImmGeometryData(c, out, error, isNi42))
         return false;
     const uint16_t numTriangles = c.U16();
     const uint32_t numIndices = c.U32();
@@ -4247,9 +4284,9 @@ bool ParseImmTriShapeData(Cursor &c, ImmShapeData &out, std::string &error)
     return true;
 }
 
-bool ParseImmTriStripsData(Cursor &c, ImmShapeData &out, std::string &error)
+bool ParseImmTriStripsData(Cursor &c, ImmShapeData &out, std::string &error, bool isNi42 = false)
 {
-    if (!ParseImmGeometryData(c, out, error))
+    if (!ParseImmGeometryData(c, out, error, isNi42))
         return false;
     c.U16(); // declared triangle count (recomputed from the strips)
     const uint16_t numStrips = c.U16();
@@ -4397,7 +4434,7 @@ bool ParseImmMaterialProperty(Cursor &c, std::string &error)
     return true;
 }
 
-bool SkipImmIgnoredProperty(Cursor &c, const std::string &type, std::string &error)
+bool SkipImmIgnoredProperty(Cursor &c, const std::string &type, std::string &error, bool isNi42 = false)
 {
     ImmObjectNet net;
     if (!ReadImmObjectNet(c, net, error))
@@ -4406,8 +4443,10 @@ bool SkipImmIgnoredProperty(Cursor &c, const std::string &type, std::string &err
     if (type == "NiAlphaProperty")
         tail = 3;
     else if (type == "NiDitherProperty" || type == "NiShadeProperty" || type == "NiSpecularProperty" ||
-             type == "NiWireframeProperty" || type == "NiZBufferProperty")
+             type == "NiWireframeProperty")
         tail = 2;
+    else if (type == "NiZBufferProperty")
+        tail = isNi42 ? 6 : 2;
     else if (type == "NiFogProperty")
         tail = 18;
     else if (type == "NiVertexColorProperty")
@@ -4496,7 +4535,7 @@ bool ParseImmMorphData(Cursor &c, ImmBlock &block, std::string &error)
     return true;
 }
 
-bool ReadImmNodeBody(Cursor &c, ImmBlock &block, std::string &error)
+bool ReadImmNodeBody(Cursor &c, ImmBlock &block, std::string &error, bool isNi42 = false)
 {
     ImmObjectNet net;
     if (!ReadImmObjectNet(c, net, error))
@@ -4504,7 +4543,7 @@ bool ReadImmNodeBody(Cursor &c, ImmBlock &block, std::string &error)
     block.name = net.name;
     block.extraRef = net.extraRef;
     block.controllerRef = net.controllerRef;
-    if (!ReadImmAVObject(c, block.xform, block.properties, error))
+    if (!ReadImmAVObject(c, block.xform, block.properties, error, isNi42))
         return false;
     const uint32_t childCount = c.U32();
     if (!c.ok || childCount > 100000u)
@@ -4518,7 +4557,7 @@ bool ReadImmNodeBody(Cursor &c, ImmBlock &block, std::string &error)
     return true;
 }
 
-bool ReadImmGeometryBlock(Cursor &c, ImmBlock &block, std::string &error)
+bool ReadImmGeometryBlock(Cursor &c, ImmBlock &block, std::string &error, bool isNi42 = false)
 {
     ImmObjectNet net;
     if (!ReadImmObjectNet(c, net, error))
@@ -4526,7 +4565,7 @@ bool ReadImmGeometryBlock(Cursor &c, ImmBlock &block, std::string &error)
     block.name = net.name;
     block.extraRef = net.extraRef;
     block.controllerRef = net.controllerRef;
-    if (!ReadImmAVObject(c, block.xform, block.properties, error))
+    if (!ReadImmAVObject(c, block.xform, block.properties, error, isNi42))
         return false;
     block.dataRef = c.I32();
     block.skinRef = c.I32();
@@ -5284,16 +5323,26 @@ bool ParseImmBlocks(const uint8_t *data, size_t size, std::vector<ImmBlock> &blo
     std::string line(reinterpret_cast<const char *>(data), lineEnd);
     if (!line.empty() && line.back() == '\r')
         line.pop_back();
-    if (line != "NetImmerse File Format, Version 4.0.0.2")
-        return Fail(error, "unsupported NetImmerse version line '" + line + "' (expected 4.0.0.2)");
+    uint32_t expectedVersion = 0;
+    bool isNi42 = false;
+    if (line == "NetImmerse File Format, Version 4.0.0.2") {
+        expectedVersion = kNifVersion4002;
+    } else if (line == "NetImmerse File Format, Version 4.2.1.0") {
+        expectedVersion = kNifVersion4210;
+        isNi42 = true;
+    } else if (line == "NetImmerse File Format, Version 3.3.0.13") {
+        expectedVersion = kNifVersion33013;
+    } else {
+        return Fail(error, "unsupported NetImmerse version line '" + line + "' (expected 4.0.0.2, 4.2.1.0 or 3.3.0.13)");
+    }
 
     Cursor c(data, size);
     c.pos = lineEnd + 1;
     const uint32_t version = c.U32();
     if (!c.ok)
         return Fail(error, "truncated NetImmerse header");
-    if (version != kNifVersion4002)
-        return Fail(error, "unsupported NetImmerse NIF version 0x" + std::to_string(version) + " (expected 4.0.0.2)");
+    if (version != expectedVersion)
+        return Fail(error, "unsupported NetImmerse NIF version 0x" + std::to_string(version));
     recordCount = c.U32();
     if (!c.ok || recordCount == 0 || recordCount > kMaxBlocks)
         return Fail(error, "invalid NetImmerse record count");
@@ -5313,7 +5362,7 @@ bool ParseImmBlocks(const uint8_t *data, size_t size, std::vector<ImmBlock> &blo
             block.kind = ImmBlock::Kind::Node;
             block.rootCollision = type == "RootCollisionNode";
             block.isSwitch = type == "NiSwitchNode";
-            if (!ReadImmNodeBody(c, block, error))
+            if (!ReadImmNodeBody(c, block, error, isNi42))
                 return false;
             if (block.isSwitch) {
                 block.switchIndex = c.U32();
@@ -5323,19 +5372,19 @@ bool ParseImmBlocks(const uint8_t *data, size_t size, std::vector<ImmBlock> &blo
         } else if (type == "NiTriShape" || type == "NiTriStrips") {
             block.kind = ImmBlock::Kind::Shape;
             block.strips = type == "NiTriStrips";
-            if (!ReadImmGeometryBlock(c, block, error))
+            if (!ReadImmGeometryBlock(c, block, error, isNi42))
                 return false;
         } else if (type == "NiTriShapeData") {
             block.kind = ImmBlock::Kind::ShapeData;
-            if (!ParseImmTriShapeData(c, block.data, error))
+            if (!ParseImmTriShapeData(c, block.data, error, isNi42))
                 return false;
         } else if (type == "NiTriStripsData") {
             block.kind = ImmBlock::Kind::ShapeData;
             block.strips = true;
-            if (!ParseImmTriStripsData(c, block.data, error))
+            if (!ParseImmTriStripsData(c, block.data, error, isNi42))
                 return false;
         } else if (type == "NiParticles" || type == "NiRotatingParticles" || type == "NiAutoNormalParticles") {
-            if (!ReadImmGeometryBlock(c, block, error))
+            if (!ReadImmGeometryBlock(c, block, error, isNi42))
                 return false;
         } else if (type == "NiParticlesData" || type == "NiAutoNormalParticlesData") {
             if (!SkipImmParticlesData(c, false, error))
@@ -5358,7 +5407,7 @@ bool ParseImmBlocks(const uint8_t *data, size_t size, std::vector<ImmBlock> &blo
         } else if (type == "NiAlphaProperty" || type == "NiDitherProperty" || type == "NiFogProperty" ||
                    type == "NiShadeProperty" || type == "NiSpecularProperty" || type == "NiWireframeProperty" ||
                    type == "NiZBufferProperty" || type == "NiVertexColorProperty") {
-            if (!SkipImmIgnoredProperty(c, type, error))
+            if (!SkipImmIgnoredProperty(c, type, error, isNi42))
                 return false;
         } else if (type == "NiStringExtraData") {
             block.kind = ImmBlock::Kind::StringExtra;
@@ -5512,7 +5561,7 @@ bool ParseImmBlocks(const uint8_t *data, size_t size, std::vector<ImmBlock> &blo
                 return false;
             Xform ignoredXform;
             std::vector<int32_t> ignoredProperties;
-            if (!ReadImmAVObject(c, ignoredXform, ignoredProperties, error))
+            if (!ReadImmAVObject(c, ignoredXform, ignoredProperties, error, isNi42))
                 return false;
             if (type == "NiCamera") {
                 if (!SkipImmExact(c, 52, "NiCamera", error))
@@ -5763,7 +5812,9 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
     error.clear();
     if (data != nullptr && size >= 4 && std::memcmp(data, "NNIF", 4) == 0)
         return Fail(error, "custom NNIF container rejected: only real Gamebryo 20.2.0.7 and NetImmerse 4.0.0.2 NIF files are supported");
-    if (data != nullptr && size >= 34 && std::memcmp(data, "NetImmerse File Format, Version 4.", 34) == 0)
+    if (data != nullptr && size >= 34 &&
+        (std::memcmp(data, "NetImmerse File Format, Version 4.", 34) == 0 ||
+         std::memcmp(data, "NetImmerse File Format, Version 3.", 34) == 0))
         return ParseNetImmerse4(data, size, out, error);
     Header h;
     if (!ParseHeader(data, size, h, error))
