@@ -77,12 +77,58 @@ struct HkxAnimation {
     std::vector<HkxAnimationTrack> tracks;
 };
 
+struct HkxBehaviorStateRef {
+    int32_t stateId = -1;
+    std::string stateName;
+    std::string generatorClass;
+    std::string animationName;
+    std::vector<int32_t> enterEventIds;
+    std::vector<int32_t> exitEventIds;
+};
+
+struct HkxBehaviorTransition {
+    int32_t fromStateId = -1; // -1 = wildcard transition
+    int32_t toStateId = -1;
+    int32_t eventId = -1;
+    int32_t flags = 0;
+    int32_t priority = 0;
+    float blendDuration = 0.0f;
+    std::string transitionClass;
+};
+
+struct HkxBehaviorClip {
+    std::string name;
+    std::string animationName;
+    float playbackSpeed = 1.0f;
+    uint8_t mode = 0;
+};
+
+// Skyrim SE Havok packfile behavior graph (hkbBehaviorGraph root state machine).
+struct HkxBehaviorGraph {
+    std::string sdkVersion;
+    std::string stateMachineName;
+    int32_t startStateId = -1;
+    std::vector<std::string> eventNames;
+    std::vector<std::string> variableNames;
+    std::vector<HkxBehaviorStateRef> states;
+    std::vector<HkxBehaviorTransition> transitions; // flattened from each state's transitions + wildcard
+    std::vector<HkxBehaviorClip> clips;
+};
+
+namespace anim { class AnimStateMachine; }
+
 class HkxReader {
 public:
     static HkxContainerFormat DetectFormat(const uint8_t *data, size_t size);
     static bool ParseTagfileInfo(const uint8_t *data, size_t size, HkxTagfileInfo &out, std::string *error = nullptr);
     static bool ParseSkeleton(const uint8_t *data, size_t size, HkxSkeleton &out, std::string *error = nullptr);
     static bool ParseAnimation(const uint8_t *data, size_t size, HkxAnimation &out, std::string *error = nullptr);
+    static bool ParseBehaviorGraph(const uint8_t *data, size_t size, HkxBehaviorGraph &out,
+                                   std::string *error = nullptr);
 };
+
+// Applies parsed behavior transitions (event names resolved from eventIds, state names resolved from stateIds)
+// to an AnimStateMachine using its existing event/transition/blend-duration runtime.
+size_t ApplyHkxBehaviorGraph(const HkxBehaviorGraph &graph, anim::AnimStateMachine &machine);
 
 } // namespace openck

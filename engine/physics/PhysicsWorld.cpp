@@ -28,6 +28,7 @@
 #include <Jolt/Physics/Constraints/Constraint.h>
 #include <Jolt/Physics/Constraints/FixedConstraint.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
+#include <Jolt/Physics/Constraints/SliderConstraint.h>
 #include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
@@ -738,12 +739,16 @@ ShapeCastHit PhysicsWorld::CastShape(float radius, Vec3 origin, Vec3 direction) 
 }
 
 bool PhysicsWorld::AddHinge(BodyId body1, BodyId body2, Vec3 anchor, Vec3 hingeAxis, Vec3 normalAxis, float limitsMin,
-                            float limitsMax) {
+                            float limitsMax, bool motorEnabled, float motorTargetVelocity, float motorMaxForce) {
     if (!CheckBodyPair(*mImpl, body1, body2)) {
         return false;
     }
     if (!IsNonZero(hingeAxis) || !IsNonZero(normalAxis) || !IsPerpendicular(hingeAxis, normalAxis)) {
         mImpl->lastError = "hinge axis and normal axis must be non-zero and perpendicular";
+        return false;
+    }
+    if (!std::isfinite(motorTargetVelocity) || !std::isfinite(motorMaxForce) || motorMaxForce < 0.0f) {
+        mImpl->lastError = "invalid hinge motor settings";
         return false;
     }
     JPH::HingeConstraintSettings settings;
@@ -759,6 +764,57 @@ bool PhysicsWorld::AddHinge(BodyId body1, BodyId body2, Vec3 anchor, Vec3 hingeA
     if (constraint == nullptr) {
         mImpl->lastError = "failed to create hinge constraint";
         return false;
+    }
+    if (motorEnabled) {
+        auto *hinge = static_cast<JPH::HingeConstraint *>(constraint);
+        hinge->GetMotorSettings().SetTorqueLimit(motorMaxForce);
+        hinge->SetMotorState(JPH::EMotorState::Velocity);
+        hinge->SetTargetAngularVelocity(motorTargetVelocity);
+    }
+    mImpl->constraints.emplace_back(constraint);
+    mImpl->system.AddConstraint(constraint);
+    return true;
+}
+
+bool PhysicsWorld::AddSlider(BodyId body1, BodyId body2, Vec3 anchor, Vec3 axis, Vec3 normalAxis, float limitsMin,
+                             float limitsMax, bool motorEnabled, float motorTargetVelocity, float motorMaxForce,
+                             float maxFrictionForce) {
+    if (!CheckBodyPair(*mImpl, body1, body2)) {
+        return false;
+    }
+    if (!IsNonZero(axis) || !IsNonZero(normalAxis) || !IsPerpendicular(axis, normalAxis)) {
+        mImpl->lastError = "slider axis and normal axis must be non-zero and perpendicular";
+        return false;
+    }
+    if (!std::isfinite(limitsMin) || !std::isfinite(limitsMax) || !std::isfinite(motorTargetVelocity) ||
+        !std::isfinite(motorMaxForce) || motorMaxForce < 0.0f || !std::isfinite(maxFrictionForce) ||
+        maxFrictionForce < 0.0f) {
+        mImpl->lastError = "invalid slider limits or motor settings";
+        return false;
+    }
+    if (limitsMin > limitsMax)
+        std::swap(limitsMin, limitsMax);
+    JPH::SliderConstraintSettings settings;
+    settings.mSpace = JPH::EConstraintSpace::WorldSpace;
+    settings.mAutoDetectPoint = false;
+    settings.mPoint1 = settings.mPoint2 = ToJoltR(anchor);
+    settings.mSliderAxis1 = settings.mSliderAxis2 = ToJolt(axis).Normalized();
+    settings.mNormalAxis1 = settings.mNormalAxis2 = ToJolt(normalAxis).Normalized();
+    settings.mLimitsMin = limitsMin;
+    settings.mLimitsMax = limitsMax;
+    settings.mMaxFrictionForce = maxFrictionForce;
+    JPH::BodyInterface &bodies = mImpl->system.GetBodyInterface();
+    JPH::TwoBodyConstraint *constraint =
+        bodies.CreateConstraint(&settings, JPH::BodyID(body1.value), JPH::BodyID(body2.value));
+    if (constraint == nullptr) {
+        mImpl->lastError = "failed to create slider constraint";
+        return false;
+    }
+    if (motorEnabled) {
+        auto *slider = static_cast<JPH::SliderConstraint *>(constraint);
+        slider->GetMotorSettings().SetForceLimit(motorMaxForce);
+        slider->SetMotorState(JPH::EMotorState::Velocity);
+        slider->SetTargetVelocity(motorTargetVelocity);
     }
     mImpl->constraints.emplace_back(constraint);
     mImpl->system.AddConstraint(constraint);

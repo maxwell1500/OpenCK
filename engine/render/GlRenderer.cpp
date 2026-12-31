@@ -571,12 +571,13 @@ vec3 sampleProceduralIBL(vec3 dir, float roughness, vec3 sunDir, vec3 sunCol) {
     return mix(envCol, avgEnv, clamp(roughness * roughness * 0.85, 0.0, 0.85));
 }
 
-float sampleShadowCascade0(vec3 worldPos, float ndl) {
-    vec4 clip = uLightViewProj[0] * vec4(worldPos, 1.0);
+float sampleShadowCascade0(vec3 worldPos, vec3 worldNormal, float ndl) {
+    vec3 samplePos = worldPos + worldNormal * (0.012 + 0.018 * (1.0 - ndl));
+    vec4 clip = uLightViewProj[0] * vec4(samplePos, 1.0);
     vec3 sc = clip.xyz / max(clip.w, 1e-6) * 0.5 + 0.5;
     if (sc.x <= 0.0 || sc.x >= 1.0 || sc.y <= 0.0 || sc.y >= 1.0 || sc.z <= 0.0 || sc.z >= 1.0)
         return 1.0;
-    float bias = 0.00045 + 0.0014 * (1.0 - ndl);
+    float bias = 0.00008 + 0.00030 * (1.0 - ndl);
     float occ = 0.0;
     for (int x = -1; x <= 1; ++x) {
         for (int y = -1; y <= 1; ++y) {
@@ -588,12 +589,13 @@ float sampleShadowCascade0(vec3 worldPos, float ndl) {
     return occ / 9.0;
 }
 
-float sampleShadowCascade1(vec3 worldPos, float ndl) {
-    vec4 clip = uLightViewProj[1] * vec4(worldPos, 1.0);
+float sampleShadowCascade1(vec3 worldPos, vec3 worldNormal, float ndl) {
+    vec3 samplePos = worldPos + worldNormal * (0.035 + 0.050 * (1.0 - ndl));
+    vec4 clip = uLightViewProj[1] * vec4(samplePos, 1.0);
     vec3 sc = clip.xyz / max(clip.w, 1e-6) * 0.5 + 0.5;
     if (sc.x <= 0.0 || sc.x >= 1.0 || sc.y <= 0.0 || sc.y >= 1.0 || sc.z <= 0.0 || sc.z >= 1.0)
         return 1.0;
-    float bias = 0.0012 + 0.0036 * (1.0 - ndl);
+    float bias = 0.00015 + 0.00060 * (1.0 - ndl);
     float occ = 0.0;
     for (int x = -1; x <= 1; ++x) {
         for (int y = -1; y <= 1; ++y) {
@@ -725,14 +727,14 @@ void main() {
     if (uShadowEnabled != 0 && camDist < uShadowSplits.z) {
         float blendStart = mix(uShadowSplits.x, uShadowSplits.y, 0.80);
         if (camDist < blendStart) {
-            shadow = sampleShadowCascade0(vWorldPos, ndl);
+            shadow = sampleShadowCascade0(vWorldPos, geomN, ndl);
         } else if (camDist < uShadowSplits.y) {
             float blendT = smoothstep(blendStart, uShadowSplits.y, camDist);
-            float s0 = sampleShadowCascade0(vWorldPos, ndl);
-            float s1 = sampleShadowCascade1(vWorldPos, ndl);
+            float s0 = sampleShadowCascade0(vWorldPos, geomN, ndl);
+            float s1 = sampleShadowCascade1(vWorldPos, geomN, ndl);
             shadow = mix(s0, s1, blendT);
         } else {
-            shadow = sampleShadowCascade1(vWorldPos, ndl);
+            shadow = sampleShadowCascade1(vWorldPos, geomN, ndl);
         }
         float fadeStart = mix(uShadowSplits.y, uShadowSplits.z, 0.90);
         float farFade = 1.0 - smoothstep(fadeStart, uShadowSplits.z, camDist);
@@ -1561,7 +1563,7 @@ struct GlRenderer::Impl {
     unsigned int waterProgram = 0;
     unsigned int weatherProgram = 0;
     static constexpr int kShadowCascades = 2;
-    static constexpr int kShadowSizes[2] = {2048, 2048};
+    static constexpr int kShadowSizes[2] = {4096, 4096};
     // [0] = 2-layer GL_TEXTURE_2D_ARRAY cascade maps, [1] = 2-spot 2D atlas.
     unsigned int shadowFbo[2] = {0, 0};
     unsigned int shadowDepthTex[2] = {0, 0};
@@ -3974,18 +3976,8 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
                 const Vec3 rawCenter{camera.eye.x + forward.x * sphereCenterZ,
                                      camera.eye.y + forward.y * sphereCenterZ,
                                      camera.eye.z + forward.z * sphereCenterZ};
-                const float texelWorld = (2.0f * halfExtent) / float(cascadeRes);
-                const float lx =
-                    rawCenter.x * lightRight.x + rawCenter.y * lightRight.y + rawCenter.z * lightRight.z;
-                const float ly =
-                    rawCenter.x * lightUp.x + rawCenter.y * lightUp.y + rawCenter.z * lightUp.z;
-                const float lz =
-                    rawCenter.x * lightForward.x + rawCenter.y * lightForward.y + rawCenter.z * lightForward.z;
-                const float snappedX = std::round(lx / texelWorld) * texelWorld;
-                const float snappedY = std::round(ly / texelWorld) * texelWorld;
-                const Vec3 shadowCenter{lightRight.x * snappedX + lightUp.x * snappedY + lightForward.x * lz,
-                                        lightRight.y * snappedX + lightUp.y * snappedY + lightForward.y * lz,
-                                        lightRight.z * snappedX + lightUp.z * snappedY + lightForward.z * lz};
+                const Vec3 shadowCenter =
+                    SnapShadowCascadeCenter(rawCenter, lightRight, lightUp, lightForward, halfExtent, cascadeRes);
                 const Vec3 lightEye{shadowCenter.x + sunDir.x * 160.0f, shadowCenter.y + sunDir.y * 160.0f,
                                     shadowCenter.z + sunDir.z * 160.0f};
                 const Mat4 lightView = ViewMatrix(lightEye, lightForward, lightRight, lightUp);

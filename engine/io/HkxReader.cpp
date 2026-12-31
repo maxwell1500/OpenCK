@@ -1,11 +1,15 @@
 #include "io/HkxReader.hpp"
 
+#include "anim/AnimStateMachine.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace openck {
@@ -86,7 +90,21 @@ struct Packfile {
     uint32_t dataEnd = 0;
     uint32_t dataSize = 0;
     std::unordered_map<uint32_t, uint32_t> localFixups;
+    std::unordered_map<uint32_t, uint32_t> globalFixups;
     std::vector<std::pair<uint32_t, std::string>> objects;
+
+    bool ResolveFixup(uint32_t src, uint32_t &dst) const
+    {
+        if (const auto it = localFixups.find(src); it != localFixups.end()) {
+            dst = it->second;
+            return true;
+        }
+        if (const auto it = globalFixups.find(src); it != globalFixups.end()) {
+            dst = it->second;
+            return true;
+        }
+        return false;
+    }
 
     bool FindObject(const char *className, uint32_t &outRel) const
     {
@@ -114,12 +132,10 @@ struct Packfile {
         count = c;
         if (c == 0)
             return true;
-        const auto it = localFixups.find(objectRel + fieldOff);
-        if (it == localFixups.end())
-            return Fail(error, "HKX array pointer has no local fixup");
-        if (it->second >= dataSize)
-            return Fail(error, "HKX array pointer is out of bounds");
-        contentRel = it->second;
+        uint32_t dst = 0;
+        if (!ResolveFixup(objectRel + fieldOff, dst) || dst >= dataSize)
+            return Fail(error, "HKX array pointer has no local/global fixup");
+        contentRel = dst;
         return true;
     }
 };
@@ -152,10 +168,18 @@ bool ParsePackfile(const uint8_t *data, size_t size, Packfile &pf, std::string *
 
     uint32_t cnStart = 0, dataStart = 0, dataEnd = 0;
     uint32_t localAbs = 0, globalAbs = 0, virtualAbs = 0, exportsAbs = 0;
+    uint32_t dataSectionIndex = 0;
     bool haveCn = false, haveData = false;
     for (uint32_t i = 0; i < numSections; ++i) {
         const size_t base = 0x40u + size_t(i) * 0x30u;
-        const std::string name = ReadCString(data, base + 16, base, 16);
+        // Real Skyrim SE packfiles store the 20-byte section tag at the start of the header;
+        // synthetic/older fixtures place it at +16.
+        std::string name = ReadCString(data, base + 0x20u, base, 20);
+        if (name.rfind("__", 0) != 0) {
+            const std::string alt = ReadCString(data, base + 0x20u, base + 16u, 16);
+            if (alt.rfind("__", 0) == 0)
+                name = alt;
+        }
         uint32_t absStart = 0, localOff = 0, globalOff = 0, virtualOff = 0, exportsOff = 0, endOff = 0;
         if (!ReadU32(data, size, base + 0x14, absStart, bigEndian) ||
             !ReadU32(data, size, base + 0x18, localOff, bigEndian) ||
@@ -175,6 +199,7 @@ bool ParsePackfile(const uint8_t *data, size_t size, Packfile &pf, std::string *
             virtualAbs = absStart + virtualOff;
             exportsAbs = absStart + exportsOff;
             dataEnd = absStart + endOff;
+            dataSectionIndex = i;
             haveData = true;
         }
     }
@@ -200,6 +225,16 @@ bool ParsePackfile(const uint8_t *data, size_t size, Packfile &pf, std::string *
         if (src == 0xFFFFFFFFu)
             break;
         pf.localFixups[src] = dst;
+    }
+    for (size_t pos = globalAbs; pos + 12 <= virtualAbs; pos += 12) {
+        uint32_t src = 0, sectionIndex = 0, dst = 0;
+        if (!ReadU32(data, size, pos, src, bigEndian) || !ReadU32(data, size, pos + 4, sectionIndex, bigEndian) ||
+            !ReadU32(data, size, pos + 8, dst, bigEndian))
+            return Fail(error, "HKX global fixup table is truncated");
+        if (src == 0xFFFFFFFFu)
+            break;
+        if (sectionIndex == dataSectionIndex && dst < pf.dataSize)
+            pf.globalFixups[src] = dst;
     }
     for (size_t pos = virtualAbs; pos + 12 <= exportsAbs; pos += 12) {
         uint32_t src = 0, sectionIndex = 0, nameOff = 0;
@@ -1260,8 +1295,9 @@ bool HkxReader::ParseSkeleton(const uint8_t *data, size_t size, HkxSkeleton &out
     const uint32_t bonesField = parentsField + arr;
     const uint32_t poseField = bonesField + arr;
 
-    if (const auto it = pf.localFixups.find(rel + nameField); it != pf.localFixups.end())
-        out.name = ReadCString(data, pf.dataEnd, pf.dataStart + it->second);
+    uint32_t nameDst = 0;
+    if (pf.ResolveFixup(rel + nameField, nameDst))
+        out.name = ReadCString(data, pf.dataEnd, pf.dataStart + nameDst);
 
     uint32_t contentRel = 0, count = 0;
     uint32_t outCount = 0;
@@ -1288,11 +1324,11 @@ bool HkxReader::ParseSkeleton(const uint8_t *data, size_t size, HkxSkeleton &out
         out.bones.reserve(count);
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t boneRel = contentRel + i * stride;
-            const auto it = pf.localFixups.find(boneRel);
-            if (it == pf.localFixups.end()) {
+            uint32_t boneDst = 0;
+            if (!pf.ResolveFixup(boneRel, boneDst)) {
                 out.bones.emplace_back();
             } else {
-                out.bones.push_back(ReadCString(data, pf.dataEnd, pf.dataStart + it->second));
+                out.bones.push_back(ReadCString(data, pf.dataEnd, pf.dataStart + boneDst));
             }
         }
     }
@@ -1421,6 +1457,255 @@ bool HkxReader::ParseAnimation(const uint8_t *data, size_t size, HkxAnimation &o
             out.blendHint = static_cast<int32_t>(blend);
     }
     return true;
+}
+
+bool HkxReader::ParseBehaviorGraph(const uint8_t *data, size_t size, HkxBehaviorGraph &out, std::string *error)
+{
+    out = HkxBehaviorGraph{};
+    Packfile pf;
+    if (!ParsePackfile(data, size, pf, error))
+        return false;
+    out.sdkVersion = ReadCString(data, size, 0x28, 16);
+    const size_t dataSize = pf.dataSize;
+    const uint8_t *dbase = data + pf.dataStart;
+
+    auto readU32Rel = [&](uint32_t rel, uint32_t &v) -> bool {
+        return rel <= dataSize && dataSize - rel >= 4u && ReadU32(data, pf.dataEnd, pf.dataStart + rel, v, pf.bigEndian);
+    };
+    auto readI32Rel = [&](uint32_t rel, int32_t &v) -> bool {
+        uint32_t u = 0;
+        if (!readU32Rel(rel, u)) return false;
+        v = static_cast<int32_t>(u);
+        return true;
+    };
+    auto readF32Rel = [&](uint32_t rel, float &v) -> bool {
+        return rel <= dataSize && dataSize - rel >= 4u && ReadF32(data, pf.dataEnd, pf.dataStart + rel, v, pf.bigEndian);
+    };
+    auto readU8Rel = [&](uint32_t rel, uint8_t &v) -> bool {
+        return rel < dataSize && ReadU8(data, pf.dataEnd, pf.dataStart + rel, v);
+    };
+    auto resolvePtr = [&](uint32_t src, uint32_t &dst) -> bool {
+        return pf.ResolveFixup(src, dst) && dst < dataSize;
+    };
+    auto readStringPtr = [&](uint32_t src, std::string &s) -> bool {
+        uint32_t dst = 0;
+        if (!resolvePtr(src, dst)) { s.clear(); return false; }
+        s = ReadCString(data, pf.dataEnd, pf.dataStart + dst, 256);
+        return true;
+    };
+    std::unordered_map<uint32_t, std::string> classAtRel;
+    std::vector<uint32_t> objectRels;
+    for (const auto &entry : pf.objects) {
+        classAtRel[entry.first] = entry.second;
+        objectRels.push_back(entry.first);
+    }
+    std::sort(objectRels.begin(), objectRels.end());
+    auto objectClass = [&](uint32_t rel) -> std::string {
+        const auto it = classAtRel.find(rel);
+        return it == classAtRel.end() ? std::string() : it->second;
+    };
+    auto objectEnd = [&](uint32_t rel) -> uint32_t {
+        const auto it = std::upper_bound(objectRels.begin(), objectRels.end(), rel);
+        return it == objectRels.end() ? static_cast<uint32_t>(dataSize) : *it;
+    };
+    auto readStringArray = [&](uint32_t objRel, uint32_t fieldOff, std::vector<std::string> &outStrings) -> bool {
+        uint32_t content = 0, count = 0;
+        if (!pf.ReadArray(objRel, fieldOff, content, count, error))
+            return false;
+        if (count > 100000u || uint64_t(content) + uint64_t(count) * pf.ptrSize > dataSize) {
+            Fail(error, "HKX behavior string array out of bounds");
+            return false;
+        }
+        outStrings.clear();
+        outStrings.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            std::string s;
+            if (!readStringPtr(content + i * pf.ptrSize, s))
+                s.clear();
+            outStrings.push_back(std::move(s));
+        }
+        return true;
+    };
+    auto readEventIdArray = [&](uint32_t objRel, uint32_t fieldOff, std::vector<int32_t> &ids) -> bool {
+        uint32_t content = 0, count = 0;
+        if (!pf.ReadArray(objRel, fieldOff, content, count, error))
+            return false;
+        if (count > 100000u || uint64_t(content) + uint64_t(count) * 0x10u > dataSize) {
+            Fail(error, "HKX behavior event array out of bounds");
+            return false;
+        }
+        ids.clear();
+        for (uint32_t i = 0; i < count; ++i) {
+            int32_t id = -1;
+            if (!readI32Rel(content + i * 0x10u, id)) return false;
+            ids.push_back(id);
+        }
+        return true;
+    };
+    auto parseTransitionArray = [&](uint32_t objRel, int32_t fromStateId, std::string &errOut) -> bool {
+        if (objectClass(objRel) != "hkbStateMachineTransitionInfoArray") {
+            errOut = "expected hkbStateMachineTransitionInfoArray object";
+            return false;
+        }
+        uint32_t content = 0, count = 0;
+        if (!pf.ReadArray(objRel, 0x10u, content, count, error)) return false;
+        if (count > 100000u || uint64_t(content) + uint64_t(count) * 0x48u > dataSize) {
+            Fail(error, "HKX behavior transition array out of bounds");
+            return false;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t base = content + i * 0x48u;
+            HkxBehaviorTransition tr;
+            tr.fromStateId = fromStateId;
+            if (!readI32Rel(base + 0x30u, tr.eventId) || !readI32Rel(base + 0x34u, tr.toStateId) ||
+                !readI32Rel(base + 0x40u, tr.priority) || !readI32Rel(base + 0x44u, tr.flags)) {
+                Fail(error, "HKX behavior transition entry out of bounds");
+                return false;
+            }
+            uint32_t effectRel = 0;
+            if (resolvePtr(base + 0x20u, effectRel)) {
+                tr.transitionClass = objectClass(effectRel);
+                float duration = 0.0f;
+                if (tr.transitionClass == "hkbBlendingTransitionEffect" && readF32Rel(effectRel + 0x50u, duration) &&
+                    std::isfinite(duration)) {
+                    tr.blendDuration = std::clamp(duration, 0.0f, 10.0f);
+                }
+            }
+            out.transitions.push_back(std::move(tr));
+        }
+        return true;
+    };
+
+    uint32_t graphRel = 0;
+    if (!pf.FindObject("hkbBehaviorGraph", graphRel))
+        return Fail(error, "HKX file has no hkbBehaviorGraph");
+    (void)readStringPtr(graphRel + 0x38u, out.stateMachineName); // behavior graph name (informational)
+    uint32_t dataRel = 0;
+    if (resolvePtr(graphRel + 0x88u, dataRel) && objectClass(dataRel) == "hkbBehaviorGraphData") {
+        uint32_t stringRel = 0;
+        if (resolvePtr(dataRel + 0x78u, stringRel) && objectClass(stringRel) == "hkbBehaviorGraphStringData") {
+            if (!readStringArray(stringRel, 0x10u, out.eventNames) ||
+                !readStringArray(stringRel, 0x30u, out.variableNames))
+                return false;
+        }
+    }
+
+    // Collect every clip generator in the graph (names, animation paths, playback speed, mode).
+    for (uint32_t rel : objectRels) {
+        if (objectClass(rel) != "hkbClipGenerator")
+            continue;
+        HkxBehaviorClip clip;
+        (void)readStringPtr(rel + 0x38u, clip.name);
+        (void)readStringPtr(rel + 0x48u, clip.animationName);
+        float speed = 1.0f;
+        if (readF32Rel(rel + 0x64u, speed) && std::isfinite(speed))
+            clip.playbackSpeed = speed;
+        (void)readU8Rel(rel + 0x72u, clip.mode);
+        out.clips.push_back(std::move(clip));
+    }
+
+    uint32_t rootGenRel = 0;
+    if (!resolvePtr(graphRel + 0x80u, rootGenRel))
+        return true; // no state machine root; event/clip tables still valid
+    if (objectClass(rootGenRel) != "hkbStateMachine")
+        return true;
+    std::string smName;
+    (void)readStringPtr(rootGenRel + 0x38u, smName);
+    out.stateMachineName = smName;
+    if (!readI32Rel(rootGenRel + 0x68u, out.startStateId))
+        return Fail(error, "HKX hkbStateMachine startStateId out of bounds");
+    uint32_t statesContent = 0, stateCount = 0;
+    if (!pf.ReadArray(rootGenRel, 0x90u, statesContent, stateCount, error))
+        return false;
+    if (stateCount > 10000u || uint64_t(statesContent) + uint64_t(stateCount) * pf.ptrSize > dataSize)
+        return Fail(error, "HKX hkbStateMachine states array out of bounds");
+
+    std::string transitionError;
+    for (uint32_t si = 0; si < stateCount; ++si) {
+        uint32_t stateRel = 0;
+        if (!resolvePtr(statesContent + si * pf.ptrSize, stateRel) ||
+            objectClass(stateRel) != "hkbStateMachineStateInfo")
+            return Fail(error, "HKX hkbStateMachine state reference is invalid");
+        HkxBehaviorStateRef state;
+        (void)readStringPtr(stateRel + 0x60u, state.stateName);
+        if (!readI32Rel(stateRel + 0x68u, state.stateId))
+            return Fail(error, "HKX state info stateId out of bounds");
+        uint32_t enterRel = 0, exitRel = 0, transRel = 0, genRel = 0;
+        if (resolvePtr(stateRel + 0x40u, enterRel)) {
+            if (objectClass(enterRel) != "hkbStateMachineEventPropertyArray" ||
+                !readEventIdArray(enterRel, 0x10u, state.enterEventIds))
+                return Fail(error, "HKX state enter-notify events are invalid");
+        }
+        if (resolvePtr(stateRel + 0x48u, exitRel)) {
+            if (objectClass(exitRel) != "hkbStateMachineEventPropertyArray" ||
+                !readEventIdArray(exitRel, 0x10u, state.exitEventIds))
+                return Fail(error, "HKX state exit-notify events are invalid");
+        }
+        if (resolvePtr(stateRel + 0x58u, genRel)) {
+            state.generatorClass = objectClass(genRel);
+            std::unordered_set<uint32_t> visited;
+            std::function<bool(uint32_t, int, std::string &)> findClip = [&](uint32_t gen, int depth, std::string &anim) -> bool {
+                if (depth > 12 || gen >= dataSize || !visited.insert(gen).second) return false;
+                const std::string gc = objectClass(gen);
+                if (gc == "hkbClipGenerator") {
+                    return readStringPtr(gen + 0x48u, anim) && !anim.empty();
+                }
+                if (gc != "hkbBlenderGenerator" && gc != "hkbManualSelectorGenerator" &&
+                    gc != "hkbModifierGenerator" && gc != "hkbBlenderGeneratorChild")
+                    return false;
+                const uint32_t end = objectEnd(gen);
+                for (const auto &[src, dst] : pf.globalFixups) {
+                    if (src < gen || src >= end) continue;
+                    if (findClip(dst, depth + 1, anim)) return true;
+                }
+                return false;
+            };
+            (void)findClip(genRel, 0, state.animationName);
+        }
+        if (resolvePtr(stateRel + 0x50u, transRel)) {
+            if (!parseTransitionArray(transRel, state.stateId, transitionError))
+                return Fail(error, "HKX state transition array: " + transitionError);
+        }
+        out.states.push_back(std::move(state));
+    }
+    uint32_t wildcardRel = 0;
+    if (resolvePtr(rootGenRel + 0xa0u, wildcardRel)) {
+        if (!parseTransitionArray(wildcardRel, -1, transitionError))
+            return Fail(error, "HKX wildcard transition array: " + transitionError);
+    }
+    return true;
+}
+
+size_t ApplyHkxBehaviorGraph(const HkxBehaviorGraph &graph, anim::AnimStateMachine &machine)
+{
+    auto stateName = [&](int32_t id) -> std::string {
+        if (id < 0) return {};
+        for (const HkxBehaviorStateRef &s : graph.states) {
+            if (s.stateId == id) return s.stateName;
+        }
+        return {};
+    };
+    auto eventName = [&](int32_t id) -> std::string {
+        if (id < 0 || static_cast<size_t>(id) >= graph.eventNames.size()) return {};
+        return graph.eventNames[static_cast<size_t>(id)];
+    };
+    size_t applied = 0;
+    for (const HkxBehaviorTransition &tr : graph.transitions) {
+        anim::AnimTransition at;
+        if (tr.fromStateId >= 0) {
+            at.fromState = stateName(tr.fromStateId);
+            if (at.fromState.empty()) continue;
+        }
+        at.toState = stateName(tr.toStateId);
+        if (at.toState.empty()) continue;
+        at.eventName = eventName(tr.eventId);
+        if (tr.eventId >= 0 && at.eventName.empty()) continue;
+        at.blendDuration = tr.blendDuration;
+        at.allowSelfTransition = (tr.flags & (1 << 9)) != 0 || tr.fromStateId < 0;
+        machine.AddTransition(at);
+        ++applied;
+    }
+    return applied;
 }
 
 } // namespace openck

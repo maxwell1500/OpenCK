@@ -274,6 +274,49 @@ void TestComputeCascadeSplits()
     std::printf("M45 ComputeCascadeSplits: 2-cascade bounds & edge cases ok\n");
 }
 
+void TestShadowCascadeSnap()
+{
+    const openck::Vec3 f{-0.35f, -0.80f, 0.48f};
+    const float fl = std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z);
+    const openck::Vec3 lf{f.x / fl, f.y / fl, f.z / fl};
+    openck::Vec3 right{lf.y * 0.0f - lf.z * 1.0f, lf.z * 0.0f - lf.x * 0.0f, lf.x * 1.0f - lf.y * 0.0f};
+    const float rl = std::sqrt(right.x * right.x + right.y * right.y + right.z * right.z);
+    right = {right.x / rl, right.y / rl, right.z / rl};
+    const openck::Vec3 up{right.y * lf.z - right.z * lf.y, right.z * lf.x - right.x * lf.z,
+                          right.x * lf.y - right.y * lf.x};
+    const float halfExtent = 20.0f;
+    const int res = 4096;
+    const float texel = 2.0f * halfExtent / float(res);
+    const openck::Vec3 raw{12.34f, 5.67f, -8.90f};
+    const openck::Vec3 snapped =
+        openck::SnapShadowCascadeCenter(raw, right, up, lf, halfExtent, res);
+    auto dot = [](const openck::Vec3 &a, const openck::Vec3 &b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
+    const float lx = dot(snapped, right) / texel;
+    const float ly = dot(snapped, up) / texel;
+    CHECK(std::fabs(lx - std::round(lx)) < 1e-3f);
+    CHECK(std::fabs(ly - std::round(ly)) < 1e-3f);
+    // Sub-texel camera motion keeps the snapped texel center stable (no shimmer).
+    const openck::Vec3 sub{raw.x + right.x * texel * 0.1f, raw.y + right.y * texel * 0.1f,
+                           raw.z + right.z * texel * 0.1f};
+    const openck::Vec3 snappedSub =
+        openck::SnapShadowCascadeCenter(sub, right, up, lf, halfExtent, res);
+    CHECK(std::fabs(snappedSub.x - snapped.x) < 1e-4f);
+    CHECK(std::fabs(snappedSub.y - snapped.y) < 1e-4f);
+    CHECK(std::fabs(snappedSub.z - snapped.z) < 1e-4f);
+    // Depth-axis movement only shifts depth, never the snapped XY grid coordinates.
+    const openck::Vec3 along{raw.x + lf.x * 5.0f, raw.y + lf.y * 5.0f, raw.z + lf.z * 5.0f};
+    const openck::Vec3 snappedAlong =
+        openck::SnapShadowCascadeCenter(along, right, up, lf, halfExtent, res);
+    CHECK(std::fabs(dot(snappedAlong, right) - dot(snapped, right)) < 1e-4f);
+    CHECK(std::fabs(dot(snappedAlong, up) - dot(snapped, up)) < 1e-4f);
+    CHECK(std::fabs(dot(snappedAlong, lf) - (dot(snapped, lf) + 5.0f)) < 1e-4f);
+    // Invalid inputs pass through unchanged.
+    const openck::Vec3 passthrough =
+        openck::SnapShadowCascadeCenter(raw, right, up, lf, 0.0f, 0);
+    CHECK(std::fabs(passthrough.x - raw.x) < 1e-6f);
+    std::printf("M45 shadow cascade snap: texel alignment + sub-texel stability ok (texel=%.5f m)\n", texel);
+}
+
 void TestSyntheticGoldenFrame()
 {
     constexpr int kW = 320;
@@ -593,6 +636,7 @@ int main()
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     TestAcesToneMap();
     TestComputeCascadeSplits();
+    TestShadowCascadeSnap();
     TestLightPolicy();
     TestPhase3RenderHelpers();
     TestSyntheticGoldenFrame();

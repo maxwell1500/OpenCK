@@ -1326,6 +1326,9 @@ void RecomputeCounters(GameWorld &world)
     world.collisionHknpDecoded = 0;
     world.collisionBhkDecoded = 0;
     world.visualMeshFallbackBodies = 0;
+    world.collisionNoBlockFallback = 0;
+    world.collisionDecodeFailedFallback = 0;
+    world.collisionPickupBoundsFallback = 0;
     world.terrainCells = 0;
     world.placeholderNpcs = 0;
     world.assembledNpcs = 0;
@@ -1350,6 +1353,12 @@ void RecomputeCounters(GameWorld &world)
                     ++world.collisionBhkDecoded;
             } else if (!inst.isTerrain) {
                 ++world.visualMeshFallbackBodies;
+                if (nif.hasCollision && !nif.collisionDecodeFailed && inst.dynamic)
+                    ++world.collisionPickupBoundsFallback;
+                else if (nif.hasCollision || nif.hasCollisionBlock || nif.collisionDecodeFailed)
+                    ++world.collisionDecodeFailedFallback;
+                else
+                    ++world.collisionNoBlockFallback;
             }
         }
         if (inst.isTerrain)
@@ -3346,6 +3355,9 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     world.collisionHknpDecoded = 0;
     world.collisionBhkDecoded = 0;
     world.visualMeshFallbackBodies = 0;
+    world.collisionNoBlockFallback = 0;
+    world.collisionDecodeFailedFallback = 0;
+    world.collisionPickupBoundsFallback = 0;
     world.terrainCells = 0;
     world.lodTerrainTileCount = 0;
     world.lodTerrainTiles.clear();

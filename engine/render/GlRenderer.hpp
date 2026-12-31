@@ -419,6 +419,24 @@ inline void ComputeCascadeSplits(float nearPlane, float farPlane, float outSplit
     outSplits[2] = farSplit;
 }
 
+// Snaps a cascade center onto the texel grid of its light-space orthographic projection.
+// Keeps the snapped XY origin stable while the camera moves sub-texel (prevents shadow shimmer).
+inline Vec3 SnapShadowCascadeCenter(Vec3 rawCenter, Vec3 lightRight, Vec3 lightUp, Vec3 lightForward,
+                                    float halfExtent, int cascadeRes)
+{
+    if (!(halfExtent > 0.0f) || cascadeRes <= 0 || !std::isfinite(halfExtent))
+        return rawCenter;
+    const float texelWorld = (2.0f * halfExtent) / float(cascadeRes);
+    const float lx = rawCenter.x * lightRight.x + rawCenter.y * lightRight.y + rawCenter.z * lightRight.z;
+    const float ly = rawCenter.x * lightUp.x + rawCenter.y * lightUp.y + rawCenter.z * lightUp.z;
+    const float lz = rawCenter.x * lightForward.x + rawCenter.y * lightForward.y + rawCenter.z * lightForward.z;
+    const float snappedX = std::round(lx / texelWorld) * texelWorld;
+    const float snappedY = std::round(ly / texelWorld) * texelWorld;
+    return {lightRight.x * snappedX + lightUp.x * snappedY + lightForward.x * lz,
+            lightRight.y * snappedX + lightUp.y * snappedY + lightForward.y * lz,
+            lightRight.z * snappedX + lightUp.z * snappedY + lightForward.z * lz};
+}
+
 inline int ClampLodRadius(int radius) { return std::clamp(radius, 0, 8); }
 inline float ClampViewDistanceMeters(float meters)
 {

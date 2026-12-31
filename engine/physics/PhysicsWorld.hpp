@@ -186,10 +186,15 @@ public:
     // Constraints. Axes must be non-zero; hinge normal is perpendicular to hingeAxis; swing-twist
     // planeAxis is perpendicular to twistAxis. Angles are radians.
     bool AddHinge(BodyId body1, BodyId body2, Vec3 anchor, Vec3 hingeAxis, Vec3 normalAxis, float limitsMin,
-                  float limitsMax);
+                  float limitsMax, bool motorEnabled = false, float motorTargetVelocity = 0.0f,
+                  float motorMaxForce = 0.0f);
     bool AddFixed(BodyId body1, BodyId body2, Vec3 anchor);
     bool AddSwingTwist(BodyId body1, BodyId body2, Vec3 anchor, Vec3 twistAxis, Vec3 planeAxis,
                        float swingConeAngle, float twistMin, float twistMax);
+    // Prismatic slider along axis (zero at anchor). Limits are metres; optional velocity motor in m/s and N.
+    bool AddSlider(BodyId body1, BodyId body2, Vec3 anchor, Vec3 axis, Vec3 normalAxis, float limitsMin,
+                   float limitsMax, bool motorEnabled = false, float motorTargetVelocity = 0.0f,
+                   float motorMaxForce = 0.0f, float maxFrictionForce = 0.0f);
 
     CharacterId AddCharacter(const CharacterSettings &settings = {});
     void SetCharacterInput(CharacterId character, const CharacterInput &input);

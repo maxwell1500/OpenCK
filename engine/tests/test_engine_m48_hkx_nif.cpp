@@ -8,6 +8,7 @@
 //   NiLODNode, NiBillboardNode, NiStencilProperty, NiSpecularProperty,
 //   NiMaterialProperty, NiVertexColorProperty, NiTexturingProperty, bhkCollisionObject
 #include "anim/AnimStateMachine.hpp"
+#include "io/BsaReader.hpp"
 #include "io/HkxReader.hpp"
 #include "io/NifReader.hpp"
 #include "io/StarfieldAnimReader.hpp"
@@ -1679,6 +1680,342 @@ void TestPhase4bBehaviorGraph()
     std::printf("M48 Phase4b behavior graph: agx XML transitions/events/blend durations -> state machine ok\n");
 }
 
+Bytes BuildSyntheticBehaviorPackfile()
+{
+    // Real Skyrim SE layout: 64-bit little-endian packfile, section tags at header +0.
+    Bytes cn;
+    auto addClassName = [&](const char *name) -> uint32_t {
+        const uint32_t off = static_cast<uint32_t>(cn.b.size());
+        cn.Str(name);
+        cn.U8(0);
+        return off;
+    };
+    const uint32_t cnGraph = addClassName("hkbBehaviorGraph");
+    const uint32_t cnGraphData = addClassName("hkbBehaviorGraphData");
+    const uint32_t cnStringData = addClassName("hkbBehaviorGraphStringData");
+    const uint32_t cnStateMachine = addClassName("hkbStateMachine");
+    const uint32_t cnStateInfo = addClassName("hkbStateMachineStateInfo");
+    const uint32_t cnTransArray = addClassName("hkbStateMachineTransitionInfoArray");
+    const uint32_t cnEffect = addClassName("hkbBlendingTransitionEffect");
+    const uint32_t cnClip = addClassName("hkbClipGenerator");
+    while (cn.b.size() % 16u != 0u) cn.U8(0);
+
+    const uint32_t graphRel = 0x000, smRel = 0x100, stateARel = 0x230, stateBRel = 0x2c0;
+    const uint32_t clipARel = 0x350, clipBRel = 0x450, transARel = 0x550, transDataRel = 0x590;
+    const uint32_t effectARel = 0x5d8, wildArrRel = 0x658, wildDataRel = 0x698, effectWRel = 0x6e0;
+    const uint32_t statesDataRel = 0x760, stringDataRel = 0x770, evtDataRel = 0x870, varDataRel = 0x880;
+    std::vector<uint8_t> data(0x890u, 0u);
+    std::vector<std::pair<uint32_t, uint32_t>> gfix;
+    auto addFix = [&](uint32_t src, uint32_t dst) { gfix.emplace_back(src, dst); };
+    auto putU32At = [&](uint32_t off, uint32_t v) {
+        data[off + 0] = uint8_t(v & 0xffu); data[off + 1] = uint8_t((v >> 8) & 0xffu);
+        data[off + 2] = uint8_t((v >> 16) & 0xffu); data[off + 3] = uint8_t((v >> 24) & 0xffu);
+    };
+    auto putF32At = [&](uint32_t off, float v) {
+        uint32_t bits = 0; std::memcpy(&bits, &v, 4); putU32At(off, bits);
+    };
+    auto addString = [&](const char *s) -> uint32_t {
+        const uint32_t off = static_cast<uint32_t>(data.size());
+        data.insert(data.end(), s, s + std::strlen(s) + 1u);
+        return off;
+    };
+    const uint32_t strGraph = addString("TestGraph"), strSm = addString("TestSM");
+    const uint32_t strStateA = addString("StateA"), strStateB = addString("StateB");
+    const uint32_t strClipA = addString("ClipA"), strAnimA = addString("Animations\\A.hkx");
+    const uint32_t strClipB = addString("ClipB"), strAnimB = addString("Animations\\B.hkx");
+    const uint32_t strEventA = addString("EventA"), strEventB = addString("EventB"), strVarA = addString("VarA");
+    data.resize((data.size() + 15u) & ~size_t(15u), 0u);
+    const uint32_t graphDataRel = static_cast<uint32_t>(data.size());
+    data.resize(graphDataRel + 0x80u, 0u);
+    addFix(graphDataRel + 0x78u, stringDataRel);
+
+    // hkbBehaviorGraph: name @0x38, rootGenerator @0x80, data @0x88.
+    addFix(graphRel + 0x38u, strGraph); addFix(graphRel + 0x80u, smRel); addFix(graphRel + 0x88u, graphDataRel);
+    // hkbStateMachine: name @0x38, startStateId @0x68, states array @0x90, wildcardTransitions @0xa0.
+    addFix(smRel + 0x38u, strSm); putU32At(smRel + 0x68u, 1u);
+    addFix(smRel + 0x90u, statesDataRel); putU32At(smRel + 0x98u, 2u); putU32At(smRel + 0x9cu, 0x80000002u);
+    addFix(smRel + 0xa0u, wildArrRel);
+    // StateInfos: transitions @0x50, generator @0x58, name @0x60, stateId @0x68.
+    addFix(stateARel + 0x50u, transARel); addFix(stateARel + 0x58u, clipARel); addFix(stateARel + 0x60u, strStateA);
+    putU32At(stateARel + 0x68u, 1u); putF32At(stateARel + 0x6cu, 1.0f);
+    addFix(stateBRel + 0x58u, clipBRel); addFix(stateBRel + 0x60u, strStateB);
+    putU32At(stateBRel + 0x68u, 2u); putF32At(stateBRel + 0x6cu, 1.0f);
+    // Clips: name @0x38, animationName @0x48, playbackSpeed @0x64, mode @0x72.
+    addFix(clipARel + 0x38u, strClipA); addFix(clipARel + 0x48u, strAnimA);
+    putF32At(clipARel + 0x64u, 0.75f); data[clipARel + 0x72u] = 1u;
+    addFix(clipBRel + 0x38u, strClipB); addFix(clipBRel + 0x48u, strAnimB);
+    putF32At(clipBRel + 0x64u, 1.25f); data[clipBRel + 0x72u] = 3u;
+    // Transition array object: hkArray header @0x10 (ptr, count @0x18).
+    addFix(transARel + 0x10u, transDataRel); putU32At(transARel + 0x18u, 1u); putU32At(transARel + 0x1cu, 0x80000001u);
+    addFix(transDataRel + 0x20u, effectARel); putU32At(transDataRel + 0x30u, 1u); putU32At(transDataRel + 0x34u, 2u);
+    putU32At(transDataRel + 0x40u, 3u); putU32At(transDataRel + 0x44u, 1u << 9u);
+    putF32At(effectARel + 0x50u, 0.35f);
+    addFix(wildArrRel + 0x10u, wildDataRel); putU32At(wildArrRel + 0x18u, 1u); putU32At(wildArrRel + 0x1cu, 0x80000001u);
+    addFix(wildDataRel + 0x20u, effectWRel); putU32At(wildDataRel + 0x30u, 0u); putU32At(wildDataRel + 0x34u, 1u);
+    putU32At(wildDataRel + 0x40u, 1u); putU32At(wildDataRel + 0x44u, 0u);
+    putF32At(effectWRel + 0x50u, 0.5f);
+    addFix(statesDataRel + 0u, stateARel); addFix(statesDataRel + 8u, stateBRel);
+    // String data: eventNames @0x10 (2), variableNames @0x30 (1).
+    addFix(stringDataRel + 0x10u, evtDataRel); putU32At(stringDataRel + 0x18u, 2u); putU32At(stringDataRel + 0x1cu, 0x80000002u);
+    addFix(stringDataRel + 0x30u, varDataRel); putU32At(stringDataRel + 0x38u, 1u); putU32At(stringDataRel + 0x3cu, 0x80000001u);
+    addFix(evtDataRel + 0u, strEventA); addFix(evtDataRel + 8u, strEventB);
+    addFix(varDataRel + 0u, strVarA);
+
+    struct ObjSpec { uint32_t rel; uint32_t classNameOff; };
+    const ObjSpec objects[] = {{graphRel, cnGraph}, {smRel, cnStateMachine}, {stateARel, cnStateInfo},
+                               {stateBRel, cnStateInfo}, {clipARel, cnClip}, {clipBRel, cnClip},
+                               {transARel, cnTransArray}, {effectARel, cnEffect}, {wildArrRel, cnTransArray},
+                               {effectWRel, cnEffect}, {stringDataRel, cnStringData}, {graphDataRel, cnGraphData}};
+    std::vector<uint8_t> ds = data;
+    while (ds.size() % 16u != 0u) ds.push_back(0u);
+    const uint32_t localOff = static_cast<uint32_t>(ds.size());
+    ds.insert(ds.end(), {0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0}); // empty local fixup table terminator
+    const uint32_t globalOff = static_cast<uint32_t>(ds.size());
+    auto appendBe32To = [](std::vector<uint8_t> &v, uint32_t x) {
+        v.push_back(uint8_t(x & 0xffu)); v.push_back(uint8_t((x >> 8) & 0xffu));
+        v.push_back(uint8_t((x >> 16) & 0xffu)); v.push_back(uint8_t((x >> 24) & 0xffu));
+    };
+    for (const auto &[src, dst] : gfix) { appendBe32To(ds, src); appendBe32To(ds, 2u); appendBe32To(ds, dst); }
+    appendBe32To(ds, 0xffffffffu); appendBe32To(ds, 0u); appendBe32To(ds, 0u);
+    const uint32_t virtualOff = static_cast<uint32_t>(ds.size());
+    for (const ObjSpec &o : objects) { appendBe32To(ds, o.rel); appendBe32To(ds, 2u); appendBe32To(ds, o.classNameOff); }
+    appendBe32To(ds, 0xffffffffu); appendBe32To(ds, 0u); appendBe32To(ds, 0u);
+    const uint32_t exportsOff = static_cast<uint32_t>(ds.size());
+    const uint32_t endOff = exportsOff;
+
+    Bytes file;
+    file.Zeros(0x40u + 3u * 0x30u);
+    auto putAt = [&](size_t off, uint32_t v) {
+        file.b[off] = uint8_t(v & 0xffu); file.b[off + 1] = uint8_t((v >> 8) & 0xffu);
+        file.b[off + 2] = uint8_t((v >> 16) & 0xffu); file.b[off + 3] = uint8_t((v >> 24) & 0xffu);
+    };
+    putAt(0x00u, 0x57E0E057u); putAt(0x04u, 0x10C0C010u); putAt(0x0cu, 8u);
+    file.b[0x10u] = 8u; file.b[0x11u] = 1u; file.b[0x12u] = 0u; file.b[0x13u] = 1u;
+    putAt(0x14u, 3u); putAt(0x18u, 2u); putAt(0x20u, 0u); putAt(0x24u, 0u);
+    std::memcpy(file.b.data() + 0x28u, "hk_2010.2.0-r1", 14u);
+    const uint32_t cnStart = static_cast<uint32_t>(file.b.size());
+    file.Append(cn);
+    const uint32_t cnEnd = static_cast<uint32_t>(file.b.size());
+    const uint32_t tyStart = cnEnd;
+    const uint32_t dataStart = tyStart;
+    file.Append(Bytes{ds});
+    auto writeSec = [&](size_t idx, const char *name, uint32_t absStart, uint32_t l, uint32_t g, uint32_t v,
+                        uint32_t e, uint32_t end) {
+        const size_t base = 0x40u + idx * 0x30u;
+        std::memcpy(file.b.data() + base, name, std::strlen(name));
+        putAt(base + 0x14u, absStart); putAt(base + 0x18u, l); putAt(base + 0x1cu, g);
+        putAt(base + 0x20u, v); putAt(base + 0x24u, e); putAt(base + 0x28u, e); putAt(base + 0x2cu, end);
+    };
+    writeSec(0, "__classnames__", cnStart, cnEnd - cnStart, cnEnd - cnStart, cnEnd - cnStart, cnEnd - cnStart, cnEnd - cnStart);
+    writeSec(1, "__types__", tyStart, 0, 0, 0, 0, 0);
+    writeSec(2, "__data__", dataStart, localOff, globalOff, virtualOff, exportsOff, endOff);
+    return file;
+}
+
+void TestPhase4cBehaviorHkx()
+{
+    using namespace openck;
+    using namespace openck::anim;
+    {
+        const Bytes synth = BuildSyntheticBehaviorPackfile();
+        HkxBehaviorGraph graph;
+        std::string error;
+        CHECK(HkxReader::ParseBehaviorGraph(synth.b.data(), synth.b.size(), graph, &error));
+        CHECK(error.empty());
+        CHECK(graph.stateMachineName == "TestSM");
+        CHECK(graph.startStateId == 1);
+        CHECK(graph.states.size() == 2u);
+        if (graph.states.size() == 2u) {
+            CHECK(graph.states[0].stateId == 1);
+            CHECK(graph.states[0].stateName == "StateA");
+            CHECK(graph.states[0].animationName == "Animations\\A.hkx");
+            CHECK(graph.states[1].stateId == 2);
+            CHECK(graph.states[1].stateName == "StateB");
+            CHECK(graph.states[1].animationName == "Animations\\B.hkx");
+        }
+        CHECK(graph.eventNames.size() == 2u && graph.eventNames[0] == "EventA" && graph.eventNames[1] == "EventB");
+        CHECK(graph.variableNames.size() == 1u && graph.variableNames[0] == "VarA");
+        CHECK(graph.clips.size() == 2u);
+        if (graph.clips.size() == 2u) {
+            CHECK(graph.clips[0].name == "ClipA" && graph.clips[0].animationName == "Animations\\A.hkx");
+            CHECK_NEAR(graph.clips[0].playbackSpeed, 0.75, 1e-4);
+            CHECK(graph.clips[0].mode == 1u);
+            CHECK(graph.clips[1].name == "ClipB" && graph.clips[1].animationName == "Animations\\B.hkx");
+            CHECK_NEAR(graph.clips[1].playbackSpeed, 1.25, 1e-4);
+            CHECK(graph.clips[1].mode == 3u);
+        }
+        CHECK(graph.transitions.size() == 2u);
+        bool sawStateTransition = false, sawWildcard = false;
+        for (const HkxBehaviorTransition &tr : graph.transitions) {
+            if (tr.fromStateId == 1 && tr.toStateId == 2 && tr.eventId == 1) {
+                sawStateTransition = true;
+                CHECK_NEAR(tr.blendDuration, 0.35, 1e-4);
+                CHECK(tr.priority == 3);
+                CHECK((tr.flags & (1 << 9)) != 0);
+                CHECK(tr.transitionClass == "hkbBlendingTransitionEffect");
+            }
+            if (tr.fromStateId == -1 && tr.toStateId == 1 && tr.eventId == 0) {
+                sawWildcard = true;
+                CHECK_NEAR(tr.blendDuration, 0.5, 1e-4);
+            }
+        }
+        CHECK(sawStateTransition && sawWildcard);
+        // Apply to runtime state machine: EventB blends StateA -> StateB using the 0.35s duration.
+        Skeleton skel = MakeHumanoidSkeleton();
+        AnimStateMachine sm(skel, 0.2f);
+        AnimationClip clipA; clipA.name = "StateA"; clipA.duration = 1.0f;
+        AnimationClip clipB; clipB.name = "StateB"; clipB.duration = 1.0f;
+        sm.SetClip("StateA", clipA); sm.SetClip("StateB", clipB);
+        CHECK(ApplyHkxBehaviorGraph(graph, sm) == 2u);
+        CHECK(sm.Start("StateA", 0.0f));
+        CHECK(sm.TriggerEvent("EventB"));
+        CHECK(sm.CurrentState() == "StateB");
+        CHECK(sm.IsCrossFading());
+        AnimParameters params;
+        sm.Update(0.175f, params);
+        CHECK(sm.IsCrossFading());
+        CHECK_NEAR(sm.CrossFadeAlpha(), 0.5, 0.08);
+        sm.Update(0.18f, params);
+        CHECK(!sm.IsCrossFading());
+        std::printf("M48 Phase4c synthetic HKX behavior: 2 states, 2 events, 2 transitions (0.35s/0.5s) ok\n");
+    }
+
+    // Real retail Skyrim SE behavior packfiles extracted from Skyrim - Animations.bsa.
+    const std::filesystem::path bsaPath =
+        "C:/XboxGames/The Elder Scrolls V- Skyrim Special Edition (PC)/Content/Data/Skyrim - Animations.bsa";
+    if (std::filesystem::is_regular_file(bsaPath)) {
+        BsaReader bsa;
+        std::string bsaErr;
+        CHECK(bsa.LoadFile(bsaPath.u8string(), &bsaErr));
+        std::vector<uint8_t> staggerBytes, bashBytes;
+        CHECK(bsa.Extract("meshes/actors/character/behaviors/staggerbehavior.hkx", staggerBytes, &bsaErr));
+        CHECK(bsa.Extract("meshes/actors/character/behaviors/bashbehavior.hkx", bashBytes, &bsaErr));
+        HkxBehaviorGraph stagger;
+        std::string err;
+        CHECK(HkxReader::ParseBehaviorGraph(staggerBytes.data(), staggerBytes.size(), stagger, &err));
+        CHECK(err.empty());
+        CHECK(stagger.stateMachineName == "StaggerBehaviorRoot");
+        CHECK(stagger.startStateId == 7);
+        CHECK(stagger.states.size() == 2u);
+        if (stagger.states.size() == 2u) {
+            CHECK(stagger.states[0].stateId == 4 && stagger.states[0].stateName == "WardBreak");
+            CHECK(stagger.states[1].stateId == 7 && stagger.states[1].stateName == "Stagger_State");
+            CHECK(stagger.states[1].enterEventIds.size() == 1u && stagger.states[1].enterEventIds[0] == 5);
+            CHECK(stagger.states[1].exitEventIds.size() == 1u && stagger.states[1].exitEventIds[0] == 6);
+        }
+        CHECK(stagger.eventNames.size() == 9u);
+        if (stagger.eventNames.size() == 9u) {
+            CHECK(stagger.eventNames[4] == "WardBreak");
+            CHECK(stagger.eventNames[5] == "HeadTrackingOff");
+            CHECK(stagger.eventNames[6] == "HeadTrackingOn");
+        }
+        CHECK(stagger.variableNames.size() == 9u);
+        CHECK(stagger.variableNames.size() >= 2u && stagger.variableNames[0] == "staggerMagnitude" &&
+              stagger.variableNames[1] == "IsStaggering");
+        CHECK(stagger.clips.size() == 26u);
+        bool sawStaggerClip = false;
+        for (const HkxBehaviorClip &clip : stagger.clips) {
+            if (clip.animationName == "Animations\\1HM_StaggerBackSmallest.hkx" && clip.name == "1HM_StaggerBackSmallest") {
+                sawStaggerClip = true;
+                CHECK_NEAR(clip.playbackSpeed, 1.0, 1e-4);
+                CHECK(clip.mode == 0u);
+            }
+        }
+        CHECK(sawStaggerClip);
+        CHECK(stagger.transitions.empty());
+
+        HkxBehaviorGraph bash;
+        err.clear();
+        CHECK(HkxReader::ParseBehaviorGraph(bashBytes.data(), bashBytes.size(), bash, &err));
+        CHECK(err.empty());
+        CHECK(bash.stateMachineName == "BashBehavior");
+        CHECK(bash.startStateId == 0);
+        CHECK(bash.states.size() == 3u);
+        if (bash.states.size() == 3u) {
+            CHECK(bash.states[0].stateId == 0 && bash.states[0].stateName == "Bash_State");
+            CHECK(bash.states[1].stateId == 2 && bash.states[1].stateName == "BashPower_State");
+            CHECK(bash.states[2].stateId == 1 && bash.states[2].stateName == "BlockBashIntro_State");
+        }
+        CHECK(bash.eventNames.size() == 21u);
+        if (bash.eventNames.size() >= 21u) {
+            CHECK(bash.eventNames[0] == "bashPowerStart");
+            CHECK(bash.eventNames[2] == "bashRelease");
+            CHECK(bash.eventNames[15] == "attackPowerStartLeftHand");
+        }
+        CHECK(bash.variableNames.size() == 6u);
+        CHECK(bash.clips.size() == 25u);
+        CHECK(bash.transitions.size() == 4u);
+        bool sawBashRelease = false, sawBashPower = false, sawAttackPower = false;
+        for (const HkxBehaviorTransition &tr : bash.transitions) {
+            if (tr.fromStateId == 0 && tr.toStateId == 2 && tr.eventId == 0) {
+                CHECK_NEAR(tr.blendDuration, 0.1, 1e-4);
+                sawBashPower = true;
+            }
+            if (tr.fromStateId == 1 && tr.toStateId == 0 && tr.eventId == 2) {
+                CHECK_NEAR(tr.blendDuration, 0.0, 1e-5);
+                sawBashRelease = true;
+            }
+            if (tr.fromStateId == 1 && tr.toStateId == 2 && tr.eventId == 15) {
+                CHECK_NEAR(tr.blendDuration, 0.1, 1e-4);
+                sawAttackPower = true;
+            }
+        }
+        CHECK(sawBashPower && sawBashRelease && sawAttackPower);
+        std::printf("M48 live Skyrim HKX behavior: stagger states=%zu events=%zu vars=%zu clips=%zu trans=%zu; "
+                    "bash states=%zu events=%zu trans=%zu\n",
+                    stagger.states.size(), stagger.eventNames.size(), stagger.variableNames.size(),
+                    stagger.clips.size(), stagger.transitions.size(), bash.states.size(), bash.eventNames.size(),
+                    bash.transitions.size());
+    } else {
+        std::printf("M48 live Skyrim HKX behavior skipped (Skyrim - Animations.bsa not installed)\n");
+    }
+}
+
+void TestPhase4cHknpShapes()
+{
+    using namespace openck;
+    const std::string cache = "F:/XboxGames/Starfield/Content/Data/.openck_cache/";
+    struct Case {
+        const char *rel;
+        BhkShapeKind kind;
+        size_t minPoints;
+        const char *label;
+    };
+    const Case cases[] = {
+        {"Architecture/City/Akila/Buildings/AK_Ext_North_Tower_01.nif", BhkShapeKind::Mesh, 100,
+         "compressed packed+shared"},
+        {"Architecture/Generic/Commercial/Interiors/AddOns/ComIntAddonRmSmMidCeiling01.nif", BhkShapeKind::Mesh, 4,
+         "compressed shared-only"},
+        {"Architecture/City/Buildings/BldgExt_Addon_Bolt_01.nif", BhkShapeKind::Mesh, 4, "compressed packed-only"},
+        {"Architecture/City/Akila/Animated/Doors/AK_Ext_Bld_WallA_DoorA_03/AK_Ext_Bld_WallA_DoorA_03.nif",
+         BhkShapeKind::ConvexHull, 8, "box hull"},
+        {"Architecture/City/Akila/Unique/Toys/AK_Plushy_02.nif", BhkShapeKind::Mesh, 20, "compound children"},
+        {"Architecture/City/Buildings/BldgExt_RailingA_01_01.nif", BhkShapeKind::Mesh, 20, "lod variant"},
+    };
+    size_t checked = 0;
+    for (const Case &c : cases) {
+        const std::filesystem::path path = cache + c.rel;
+        if (!std::filesystem::is_regular_file(path)) {
+            std::printf("M48 Phase4c hknp case '%s' skipped (not installed)\n", c.label);
+            continue;
+        }
+        NifModel model;
+        std::string err;
+        CHECK(NifReader::LoadFile(path.u8string(), model, err));
+        CHECK(err.empty());
+        CHECK(model.hasCollision);
+        CHECK(model.hasCollisionBlock);
+        CHECK(!model.collisionDecodeFailed);
+        CHECK(model.collision.shape.kind == c.kind);
+        CHECK(model.collision.shape.points.size() >= c.minPoints);
+        if (c.kind == BhkShapeKind::Mesh)
+            CHECK(model.collision.shape.indices.size() >= 6u);
+        ++checked;
+    }
+    if (checked > 0)
+        std::printf("M48 Phase4c Starfield hknp shapes: %zu retail NIFs decoded (compressed/lod/compound/box)\n", checked);
+}
+
 void TestPhase4AnimBlendAndRootMotion()
 {
     anim::Skeleton skel = anim::MakeHumanoidSkeleton();
@@ -1951,6 +2288,8 @@ int main()
     TestPhase4bParticleCurves();
     TestPhase4bTwistBones();
     TestPhase4bBehaviorGraph();
+    TestPhase4cBehaviorHkx();
+    TestPhase4cHknpShapes();
     TestPhase4bLiveBhkConstraints();
     TestPhase4AnimBlendAndRootMotion();
 

@@ -1363,6 +1363,8 @@ bool ParseConstraintSubtype(Reader &r, uint32_t typeCode, bool legacy, bool allo
         out.axisB = v.axisB;
         out.planeAxisA = v.planeA;
         out.planeAxisB = v.planeB;
+        if (allowMotor && r.Has(1u))
+            out.motorType = r.U8();
         return true;
     }
     case 2: { // limited hinge
@@ -1391,7 +1393,7 @@ bool ParseConstraintSubtype(Reader &r, uint32_t typeCode, bool legacy, bool allo
         if (!IsFinite(out.minAngle) || !IsFinite(out.maxAngle) || !IsFinite(out.maxFriction))
             return Fail(error, "non-finite bhkLimitedHingeConstraint limits");
         if (allowMotor && r.Has(1u))
-            (void)r.U8(); // BhkConstraintMotorCInfo type byte (motor not simulated)
+            out.motorType = r.U8(); // BhkConstraintMotorCInfo type byte
         return true;
     }
     case 6: { // prismatic
@@ -1417,7 +1419,7 @@ bool ParseConstraintSubtype(Reader &r, uint32_t typeCode, bool legacy, bool allo
         if (!r.ok || !IsFinite(out.minDistance) || !IsFinite(out.maxDistance) || !IsFinite(out.maxFriction))
             return Fail(error, "invalid bhkPrismaticConstraint limits");
         if (allowMotor && r.Has(1u))
-            (void)r.U8();
+            out.motorType = r.U8();
         return true;
     }
     case 7: { // ragdoll
@@ -1447,7 +1449,7 @@ bool ParseConstraintSubtype(Reader &r, uint32_t typeCode, bool legacy, bool allo
             !IsFinite(out.twistMinAngle) || !IsFinite(out.twistMaxAngle) || !IsFinite(out.maxFriction))
             return Fail(error, "invalid bhkRagdollConstraint limits");
         if (allowMotor && r.Has(1u))
-            (void)r.U8();
+            out.motorType = r.U8();
         return true;
     }
     case 8: { // stiff spring -> fixed point at pivot A
@@ -1636,7 +1638,8 @@ bool InstantiateBhkConstraint(PhysicsWorld &world, const BhkConstraintDesc &cons
             limMin = constraint.minAngle;
             limMax = constraint.maxAngle;
         }
-        return world.AddHinge(bodyA, bodyB, anchor, hinge, normal, limMin, limMax);
+        return world.AddHinge(bodyA, bodyB, anchor, hinge, normal, limMin, limMax, constraint.motorEnabled,
+                              constraint.motorTargetVelocity, constraint.motorMaxForce);
     }
     case BhkConstraintKind::Ragdoll: {
         Vec3 twist = Rotate(rotA, constraint.axisA);
@@ -1661,8 +1664,6 @@ bool InstantiateBhkConstraint(PhysicsWorld &world, const BhkConstraintDesc &cons
     case BhkConstraintKind::Fixed:
         return world.AddFixed(bodyA, bodyB, anchor);
     case BhkConstraintKind::Prismatic: {
-        // PhysicsWorld exposes hinge/fixed/swing-twist only; a prismatic joint is approximated by a
-        // locked hinge (rotation fixed, translation not free) until a slider bridge is added.
         Vec3 axis = Rotate(rotA, constraint.axisA);
         if (!IsNonZero(axis))
             axis = {1.0f, 0.0f, 0.0f};
@@ -1671,7 +1672,9 @@ bool InstantiateBhkConstraint(PhysicsWorld &world, const BhkConstraintDesc &cons
             error = "prismatic axis is degenerate";
             return false;
         }
-        return world.AddHinge(bodyA, bodyB, anchor, axis, normal, 0.0f, 0.0f);
+        return world.AddSlider(bodyA, bodyB, anchor, axis, normal, constraint.minDistance, constraint.maxDistance,
+                               constraint.motorEnabled, constraint.motorTargetVelocity, constraint.motorMaxForce,
+                               constraint.maxFriction);
     }
     default:
         error = "unsupported constraint kind";
@@ -1741,6 +1744,631 @@ bool TranslateBhkCollisionObject(const BhkBlockView *blocks, size_t blockCount, 
         return false;
     }
     return true;
+}
+
+uint32_t HknpItemStrideForType(const std::string &name) {
+    if (name == "hkFloat3") return 12;
+    if (name == "hkVector4" || name == "hkVector4f" || name == "hkQuaternion" || name == "hkQuaternionf") return 16;
+    if (name == "hkUint8" || name == "unsigned char" || name == "hkInt8" || name == "signed char" || name == "char") return 1;
+    if (name == "hkUint16" || name == "unsigned short" || name == "hkInt16" || name == "short") return 2;
+    if (name == "hkUint32" || name == "unsigned int" || name == "hkInt32" || name == "int" || name == "hkReal" ||
+        name == "float" || name == "hknpConvexHull::Face" || name == "hknpConvexHull::Edge" ||
+        name == "hkcdStaticMeshTree::Primitive" || name == "hkcdDefaultStaticMeshTree::PrimitiveDataRun") return 4;
+    if (name == "hkUint64" || name == "unsigned long long" || name == "hkUlong") return 8;
+    if (name == "hknpPhysicsSystemData") return 104;
+    if (name == "hknpPhysicsSystemData::bodyCinfoWithAttachment") return 192;
+    if (name == "hknpShapeInstance" || name == "hkFreeListArrayElement") return 64;
+    if (name == "hknpConvexShape" || name == "hknpCapsuleShape" || name == "hknpSphereShape" || name == "hknpTriangleShape") return 112;
+    if (name == "hknpBoxShape") return 176;
+    if (name == "hknpCylinderShape") return 144;
+    if (name == "hknpCompressedMeshShape") return 120;
+    if (name == "hknpCompressedMeshShapeData") return 272;
+    if (name == "hknpCompoundShape") return 272;
+    if (name == "hknpLodShape") return 192;
+    if (name == "hkcdStaticMeshTree::Section") return 96;
+    return 0;
+}
+
+// Havok TAG0 packed unsigned integer: 0xxxxxxx, 10xxxxxx+1B, 110xxxxx+2B, 111xx+4B, 11101+4B, 11110+8B.
+bool Tag0ReadVarInt(const uint8_t *data, size_t end, size_t &pos, uint32_t &out) {
+    if (pos >= end) return false;
+    const uint8_t b0 = data[pos++];
+    if ((b0 & 0x80u) == 0) { out = b0 & 0x7fu; return true; }
+    if (b0 == 0xc3u) {
+        if (end - pos < 2u) return false;
+        out = (uint32_t(data[pos]) << 8u) | uint32_t(data[pos + 1]);
+        pos += 2u;
+        return true;
+    }
+    const uint8_t marker = b0 >> 3u;
+    if (marker >= 0x10u && marker < 0x18u) {
+        if (end - pos < 1u) return false;
+        out = ((uint32_t(b0) << 8u) | uint32_t(data[pos])) & 0x3fffu;
+        pos += 1u;
+        return true;
+    }
+    if (marker >= 0x18u && marker < 0x1cu) {
+        if (end - pos < 2u) return false;
+        out = ((uint32_t(b0) << 16u) | (uint32_t(data[pos]) << 8u) | uint32_t(data[pos + 1])) & 0x1fffffu;
+        pos += 2u;
+        return true;
+    }
+    if (marker == 0x1cu) {
+        if (end - pos < 4u) return false;
+        out = LeU32(data + pos) & 0x7ffffffu;
+        pos += 4u;
+        return true;
+    }
+    if (marker == 0x1du) {
+        if (end - pos < 4u) return false;
+        const uint64_t v = (uint64_t(b0) << 32u) | (uint64_t(data[pos]) << 24u) |
+                           (uint64_t(data[pos + 1]) << 16u) | (uint64_t(data[pos + 2]) << 8u) | uint64_t(data[pos + 3]);
+        if ((v & 0x7ffffffffull) > 0xffffffffull) return false;
+        out = static_cast<uint32_t>(v & 0x7ffffffffull);
+        pos += 4u;
+        return true;
+    }
+    if (marker == 0x1eu) {
+        if (end - pos < 8u) return false;
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) v |= uint64_t(data[pos + i]) << (8u * i);
+        if ((v & 0x7fffffffffffffffull) > 0xffffffffull) return false;
+        out = static_cast<uint32_t>(v & 0x7fffffffffffffffull);
+        pos += 8u;
+        return true;
+    }
+    return false;
+}
+
+struct Tag0ParseChunk {
+    char tag[5] = {0, 0, 0, 0, 0};
+    size_t payload = 0;
+    size_t end = 0;
+};
+
+bool Tag0ParseChunks(const uint8_t *bytes, size_t start, size_t end, std::vector<Tag0ParseChunk> &out,
+                     std::string &error) {
+    out.clear();
+    size_t pos = start;
+    while (pos < end) {
+        if (end - pos < 8u) return Fail(error, "truncated hknp TAG0 chunk header");
+        const uint32_t size = BeU32(bytes + pos) & 0xffffffu;
+        if (size < 8u || size > end - pos) return Fail(error, "truncated hknp TAG0 chunk");
+        Tag0ParseChunk c;
+        std::memcpy(c.tag, bytes + pos + 4u, 4u);
+        c.payload = pos + 8u;
+        c.end = pos + size;
+        out.push_back(c);
+        pos += size;
+    }
+    return true;
+}
+
+struct Tag0Blob {
+    struct Item { uint32_t typeAndFlags = 0; uint32_t off = 0; uint32_t count = 0; };
+    const uint8_t *bytes = nullptr;
+    size_t size = 0;
+    uint32_t dataBase = 0;
+    uint32_t dataSize = 0;
+    std::vector<std::string> typeNames;
+    std::vector<Item> items;
+
+    uint32_t TypeIdx(uint32_t itemIdx) const {
+        if (itemIdx >= items.size()) return 0xffffffffu;
+        return items[itemIdx].typeAndFlags & 0xffffffu;
+    }
+    std::string Name(uint32_t itemIdx) const {
+        const uint32_t ti = TypeIdx(itemIdx);
+        if (ti >= typeNames.size()) return {};
+        return typeNames[ti];
+    }
+    bool GetItem(uint32_t idx, uint32_t stride, uint32_t &count, const uint8_t *&ptr) const {
+        if (idx == 0u || idx >= items.size() || stride == 0u) return false;
+        const Item &it = items[idx];
+        if (it.off > dataSize) return false;
+        const uint64_t needed = uint64_t(it.count) * uint64_t(stride);
+        if (needed > uint64_t(dataSize - it.off)) return false;
+        count = it.count;
+        ptr = needed == 0u ? nullptr : bytes + dataBase + it.off;
+        return true;
+    }
+};
+
+bool ParseTag0Blob(const uint8_t *data, size_t size, uint32_t dataLength, Tag0Blob &z, std::string &error) {
+    z = Tag0Blob{};
+    z.bytes = data;
+    z.size = size;
+    if (size < 12u || 4u + size_t(dataLength) > size) return Fail(error, "invalid bhkPhysicsSystem data length");
+    const uint32_t tag0Size = BeU32(data + 4) & 0xffffffu;
+    if (tag0Size < 12u || size_t(4u) + tag0Size > size || size_t(4u) + tag0Size > size_t(4u) + dataLength)
+        return Fail(error, "truncated bhkPhysicsSystem TAG0 chunk");
+    const size_t tag0End = size_t(4u) + tag0Size;
+    std::vector<Tag0ParseChunk> top;
+    if (!Tag0ParseChunks(data, 12u, tag0End, top, error)) return false;
+    const Tag0ParseChunk *dataChunk = nullptr, *typeChunk = nullptr, *indxChunk = nullptr;
+    for (const Tag0ParseChunk &c : top) {
+        if (std::memcmp(c.tag, "DATA", 4) == 0) dataChunk = &c;
+        else if (std::memcmp(c.tag, "TYPE", 4) == 0) typeChunk = &c;
+        else if (std::memcmp(c.tag, "INDX", 4) == 0) indxChunk = &c;
+    }
+    if (dataChunk == nullptr || typeChunk == nullptr || indxChunk == nullptr)
+        return Fail(error, "bhkPhysicsSystem TAG0 missing DATA/TYPE/INDX chunk");
+    if (dataChunk->end - dataChunk->payload > 0xffffffffu)
+        return Fail(error, "bhkPhysicsSystem DATA chunk is too large");
+    z.dataBase = static_cast<uint32_t>(dataChunk->payload);
+    z.dataSize = static_cast<uint32_t>(dataChunk->end - dataChunk->payload);
+
+    std::vector<Tag0ParseChunk> typeSections;
+    if (!Tag0ParseChunks(data, typeChunk->payload, typeChunk->end, typeSections, error)) return false;
+    const Tag0ParseChunk *tst1 = nullptr, *tna1 = nullptr;
+    for (const Tag0ParseChunk &c : typeSections) {
+        if (std::memcmp(c.tag, "TST1", 4) == 0 || std::memcmp(c.tag, "TSTR", 4) == 0) tst1 = &c;
+        else if (std::memcmp(c.tag, "TNA1", 4) == 0 || std::memcmp(c.tag, "TNAM", 4) == 0) tna1 = &c;
+    }
+    if (tst1 == nullptr || tna1 == nullptr) return Fail(error, "hknp TYPE chunk missing TST1/TNA1 type table");
+    std::vector<std::string> strings;
+    {
+        const uint8_t *s = data + tst1->payload;
+        const size_t n = tst1->end - tst1->payload;
+        size_t pos = 0;
+        while (pos < n) {
+            size_t len = 0;
+            while (pos + len < n && s[pos + len] != 0 && s[pos + len] != 0xffu) ++len;
+            if (len > 0) strings.emplace_back(reinterpret_cast<const char *>(s + pos), len);
+            pos += len + 1u;
+            while (pos < n && s[pos] == 0xffu) ++pos;
+        }
+    }
+    z.typeNames.clear();
+    z.typeNames.emplace_back("void");
+    {
+        size_t pos = tna1->payload;
+        uint32_t typeCount = 0;
+        if (!Tag0ReadVarInt(data, tna1->end, pos, typeCount) || typeCount == 0u || typeCount > 100000u)
+            return Fail(error, "invalid hknp TNA1 type count");
+        z.typeNames.reserve(typeCount);
+        for (uint32_t i = 1u; i < typeCount; ++i) {
+            uint32_t nameIdx = 0, templateCount = 0;
+            if (!Tag0ReadVarInt(data, tna1->end, pos, nameIdx) ||
+                !Tag0ReadVarInt(data, tna1->end, pos, templateCount) || templateCount > 4096u)
+                return Fail(error, "truncated hknp TNA1 type entry");
+            if (nameIdx >= strings.size()) return Fail(error, "hknp TNA1 type name index out of range");
+            z.typeNames.push_back(strings[nameIdx]);
+            for (uint32_t t = 0; t < templateCount; ++t) {
+                uint32_t a = 0, b = 0;
+                if (!Tag0ReadVarInt(data, tna1->end, pos, a) || !Tag0ReadVarInt(data, tna1->end, pos, b))
+                    return Fail(error, "truncated hknp TNA1 template");
+            }
+        }
+    }
+
+    std::vector<Tag0ParseChunk> indxSections;
+    if (!Tag0ParseChunks(data, indxChunk->payload, indxChunk->end, indxSections, error)) return false;
+    const Tag0ParseChunk *itemChunk = nullptr;
+    for (const Tag0ParseChunk &c : indxSections) {
+        if (std::memcmp(c.tag, "ITEM", 4) == 0) { itemChunk = &c; break; }
+    }
+    if (itemChunk == nullptr || (itemChunk->end - itemChunk->payload) % 12u != 0u)
+        return Fail(error, "bhkPhysicsSystem missing valid ITEM table");
+    z.items.clear();
+    for (size_t pos = itemChunk->payload; pos < itemChunk->end; pos += 12u) {
+        z.items.push_back({LeU32(data + pos), LeU32(data + pos + 4u), LeU32(data + pos + 8u)});
+    }
+    if (z.items.size() < 2u) return Fail(error, "bhkPhysicsSystem has no ITEM records");
+    for (size_t i = 1; i < z.items.size(); ++i) {
+        if (z.TypeIdx(static_cast<uint32_t>(i)) >= z.typeNames.size())
+            return Fail(error, "hknp ITEM type index out of range");
+    }
+    return true;
+}
+
+struct HknpPart {
+    BhkShapeDesc desc;
+    std::vector<Vec3> hullPoints;
+    std::vector<uint32_t> hullIndices;
+};
+
+bool HknpValidateHullPoints(const std::vector<Vec3> &points, float &extent, std::string &error) {
+    if (points.empty()) return Fail(error, "hknp convex hull has no vertices");
+    Vec3 mn{1.0e30f, 1.0e30f, 1.0e30f}, mx{-1.0e30f, -1.0e30f, -1.0e30f};
+    for (const Vec3 &p : points) {
+        if (!IsFinite(p)) return Fail(error, "hknp convex shape has a non-finite vertex");
+        if (std::fabs(p.x) > 1.0e6f || std::fabs(p.y) > 1.0e6f || std::fabs(p.z) > 1.0e6f)
+            return Fail(error, "hknp convex shape vertex magnitude out of range");
+        mn.x = std::min(mn.x, p.x); mn.y = std::min(mn.y, p.y); mn.z = std::min(mn.z, p.z);
+        mx.x = std::max(mx.x, p.x); mx.y = std::max(mx.y, p.y); mx.z = std::max(mx.z, p.z);
+    }
+    extent = std::max(mx.x - mn.x, std::max(mx.y - mn.y, mx.z - mn.z));
+    return true;
+}
+
+bool HknpDecodeHull(const Tag0Blob &z, const uint8_t *shape, const char *what, std::vector<Vec3> &points,
+                    std::vector<uint32_t> &triangles, std::string &error) {
+    points.clear();
+    triangles.clear();
+    const uint32_t vertIdx = LeU32(shape + 60u);
+    const uint32_t faceIdx = LeU32(shape + 76u);
+    const uint32_t loopIdx = LeU32(shape + 84u);
+    uint32_t vcount = 0;
+    const uint8_t *vptr = nullptr;
+    if (vertIdx == 0u || z.Name(vertIdx) != "hkFloat3" || !z.GetItem(vertIdx, 12u, vcount, vptr) ||
+        vcount < 1u || vcount > kMaxVertices) {
+        return Fail(error, std::string("invalid hknp hull vertex array in ") + what);
+    }
+    points.reserve(vcount);
+    for (uint32_t i = 0; i < vcount; ++i) {
+        const Vec3 p{LeF32(vptr + size_t(i) * 12u), LeF32(vptr + size_t(i) * 12u + 4u), LeF32(vptr + size_t(i) * 12u + 8u)};
+        if (!IsFinite(p)) return Fail(error, std::string("hknp convex shape has a non-finite vertex in ") + what);
+        points.push_back(p);
+    }
+    uint32_t fcount = 0, lcount = 0;
+    const uint8_t *fptr = nullptr, *lptr = nullptr;
+    if (faceIdx != 0u && loopIdx != 0u && z.GetItem(faceIdx, 4u, fcount, fptr) &&
+        z.GetItem(loopIdx, 1u, lcount, lptr) && fptr != nullptr && lptr != nullptr) {
+        for (uint32_t f = 0; f < fcount; ++f) {
+            const uint8_t *fp = fptr + size_t(f) * 4u;
+            const uint32_t first = LeU16(fp), nverts = fp[2];
+            if (nverts < 3u || first > lcount || nverts > lcount - first) continue;
+            const uint32_t a = lptr[first];
+            if (a >= vcount) continue;
+            for (uint32_t k = 1u; k + 1u < nverts; ++k) {
+                const uint32_t b = lptr[first + k], c = lptr[first + k + 1u];
+                if (b >= vcount || c >= vcount || b == c) continue;
+                triangles.push_back(a); triangles.push_back(b); triangles.push_back(c);
+            }
+        }
+    }
+    return true;
+}
+
+bool HknpPartToTriangles(const HknpPart &part, std::vector<Vec3> &points, std::vector<uint32_t> &indices,
+                         std::string &error) {
+    if (part.desc.kind == BhkShapeKind::Mesh && !part.desc.points.empty() && !part.desc.indices.empty()) {
+        points = part.desc.points; indices = part.desc.indices; return true;
+    }
+    if (!part.hullPoints.empty() && !part.hullIndices.empty()) {
+        points = part.hullPoints; indices = part.hullIndices; return true;
+    }
+    if (part.desc.kind == BhkShapeKind::Sphere) {
+        const float r = part.desc.radius;
+        points = {{r, 0, 0}, {-r, 0, 0}, {0, r, 0}, {0, -r, 0}, {0, 0, r}, {0, 0, -r}};
+        indices = {0, 2, 4, 2, 1, 4, 1, 3, 4, 3, 0, 4, 2, 0, 5, 1, 2, 5, 3, 1, 5, 0, 3, 5};
+        return true;
+    }
+    if (part.desc.kind == BhkShapeKind::Capsule) {
+        Vec3 axis{part.desc.pointB.x - part.desc.pointA.x, part.desc.pointB.y - part.desc.pointA.y,
+                  part.desc.pointB.z - part.desc.pointA.z};
+        const float len = std::sqrt(Dot(axis, axis));
+        if (len < 1.0e-5f) {
+            HknpPart sphere = part;
+            sphere.desc.kind = BhkShapeKind::Sphere;
+            sphere.desc.radius = std::max(part.desc.radius1 > 0.0f ? part.desc.radius1 : part.desc.radius,
+                                          part.desc.radius2 > 0.0f ? part.desc.radius2 : part.desc.radius);
+            return HknpPartToTriangles(sphere, points, indices, error);
+        }
+        axis = {axis.x / len, axis.y / len, axis.z / len};
+        const Vec3 ref = std::fabs(axis.x) < 0.9f ? Vec3{1.0f, 0.0f, 0.0f} : Vec3{0.0f, 1.0f, 0.0f};
+        Vec3 u{ref.x - axis.x * Dot(ref, axis), ref.y - axis.y * Dot(ref, axis), ref.z - axis.z * Dot(ref, axis)};
+        const float ulen = std::sqrt(Dot(u, u));
+        if (!(ulen > 1.0e-6f)) return Fail(error, "degenerate capsule axis for compound mesh conversion");
+        u = {u.x / ulen, u.y / ulen, u.z / ulen};
+        const Vec3 v = Cross(axis, u);
+        const float r = part.desc.radius;
+        points.clear(); indices.clear();
+        constexpr int kSides = 8;
+        for (int k = 0; k < kSides; ++k) {
+            const float a = 6.28318530718f * float(k) / float(kSides);
+            const Vec3 off{u.x * std::cos(a) * r + v.x * std::sin(a) * r,
+                           u.y * std::cos(a) * r + v.y * std::sin(a) * r,
+                           u.z * std::cos(a) * r + v.z * std::sin(a) * r};
+            points.push_back({part.desc.pointA.x + off.x, part.desc.pointA.y + off.y, part.desc.pointA.z + off.z});
+            points.push_back({part.desc.pointB.x + off.x, part.desc.pointB.y + off.y, part.desc.pointB.z + off.z});
+        }
+        points.push_back(part.desc.pointA); points.push_back(part.desc.pointB);
+        const uint32_t capA = uint32_t(points.size() - 2u), capB = uint32_t(points.size() - 1u);
+        for (int k = 0; k < kSides; ++k) {
+            const uint32_t a0 = uint32_t(k * 2), b0 = uint32_t(k * 2 + 1);
+            const uint32_t a1 = uint32_t(((k + 1) % kSides) * 2), b1 = uint32_t(((k + 1) % kSides) * 2 + 1);
+            indices.insert(indices.end(), {a0, b0, a1, a1, b0, b1, capA, a1, a0, capB, b0, b1});
+        }
+        return true;
+    }
+    return Fail(error, "compound child shape has no triangulable geometry");
+}
+
+bool DecodeTag0Shape(const Tag0Blob &z, uint32_t shapeIdx, int depth, HknpPart &out, std::string &error);
+
+bool HknpDecodeCompressedMesh(const Tag0Blob &z, const uint8_t *shape, HknpPart &out, std::string &error) {
+    const uint32_t dataIdx = LeU32(shape + 64u);
+    if (dataIdx == 0u || z.Name(dataIdx) != "hknpCompressedMeshShapeData")
+        return Fail(error, "hknpCompressedMeshShape missing data item");
+    uint32_t dataCount = 0;
+    const uint8_t *d = nullptr;
+    if (!z.GetItem(dataIdx, 272u, dataCount, d) || dataCount == 0u || d == nullptr)
+        return Fail(error, "hknpCompressedMeshShapeData out of range");
+    const uint32_t sectionsIdx = LeU32(d + 96u), primsIdx = LeU32(d + 112u), sharedIdxIdx = LeU32(d + 128u);
+    const uint32_t packedIdx = LeU32(d + 144u), sharedIdx = LeU32(d + 160u);
+    if (sectionsIdx == 0u || primsIdx == 0u || (packedIdx == 0u && sharedIdx == 0u))
+        return Fail(error, "hknpCompressedMeshShapeData missing arrays");
+    const bool haveShared = sharedIdxIdx != 0u || sharedIdx != 0u;
+    if ((sharedIdxIdx == 0u) != (sharedIdx == 0u))
+        return Fail(error, "hknpCompressedMeshShapeData has partial shared vertex arrays");
+    const float domMinX = LeF32(d + 48u), domMinY = LeF32(d + 52u), domMinZ = LeF32(d + 56u);
+    const float domMaxX = LeF32(d + 64u), domMaxY = LeF32(d + 68u), domMaxZ = LeF32(d + 72u);
+    const float domSpanX = domMaxX - domMinX, domSpanY = domMaxY - domMinY, domSpanZ = domMaxZ - domMinZ;
+    if (haveShared) {
+        const float domExtent = std::max(domSpanX, std::max(domSpanY, domSpanZ));
+        if (!IsFinite(domMinX) || !IsFinite(domMinY) || !IsFinite(domMinZ) || !IsFinite(domMaxX) ||
+            !IsFinite(domMaxY) || !IsFinite(domMaxZ) || domMaxX < domMinX || domMaxY < domMinY ||
+            domMaxZ < domMinZ || !(domExtent > 1.0e-4f) || domExtent > 1.0e6f)
+            return Fail(error, "hknpCompressedMeshShapeData has invalid domain");
+    }
+    uint32_t sectionCount = 0, primCount = 0, packedCount = 0, sharedVertCount = 0, sharedIdxCount = 0;
+    const uint8_t *sections = nullptr, *prims = nullptr, *packed = nullptr, *sharedVerts = nullptr, *sharedIndices = nullptr;
+    if (z.Name(sectionsIdx) != "hkcdStaticMeshTree::Section" || !z.GetItem(sectionsIdx, 96u, sectionCount, sections) ||
+        sectionCount == 0u || sectionCount > 4096u || sections == nullptr)
+        return Fail(error, "hknpCompressedMeshShapeData sections array out of range");
+    if (z.Name(primsIdx) != "hkcdStaticMeshTree::Primitive" || !z.GetItem(primsIdx, 4u, primCount, prims) ||
+        primCount == 0u || primCount > 2000000u || prims == nullptr)
+        return Fail(error, "hknpCompressedMeshShapeData primitives array out of range");
+    if (packedIdx != 0u) {
+        if (!z.GetItem(packedIdx, 4u, packedCount, packed) || (packedCount > 0u && packed == nullptr))
+            return Fail(error, "hknpCompressedMeshShapeData packed vertices out of range");
+    }
+    if (haveShared) {
+        if (!z.GetItem(sharedIdx, 8u, sharedVertCount, sharedVerts) || sharedVerts == nullptr)
+            return Fail(error, "hknpCompressedMeshShapeData shared vertices out of range");
+        if (!z.GetItem(sharedIdxIdx, 2u, sharedIdxCount, sharedIndices) ||
+            (sharedIdxCount > 0u && sharedIndices == nullptr))
+            return Fail(error, "hknpCompressedMeshShapeData shared index array out of range");
+    }
+
+    BhkShapeDesc desc;
+    desc.kind = BhkShapeKind::Mesh;
+    desc.points.reserve(size_t(packedCount) + size_t(sharedIdxCount));
+    desc.indices.reserve(size_t(primCount) * 6u);
+    constexpr float kInv21 = 1.0f / static_cast<float>((1u << 21u) - 1u);
+    constexpr float kInv22 = 1.0f / static_cast<float>((1u << 22u) - 1u);
+    for (uint32_t si = 0; si < sectionCount; ++si) {
+        const uint8_t *sec = sections + size_t(si) * 96u;
+        const float ox = LeF32(sec + 48u), oy = LeF32(sec + 52u), oz = LeF32(sec + 56u);
+        const float sx = LeF32(sec + 60u), sy = LeF32(sec + 64u), sz = LeF32(sec + 68u);
+        const uint32_t firstV = LeU32(sec + 72u), firstShared = LeU32(sec + 76u), firstPrim = LeU32(sec + 80u);
+        const uint32_t numPacked = sec[88], numPrim = sec[89];
+        // Shared-only sections leave the packed-vertex codec uninitialized (FLT_MAX / -inf).
+        if (numPacked > 0u && (!IsFinite(ox) || !IsFinite(oy) || !IsFinite(oz) || !IsFinite(sx) ||
+                               !IsFinite(sy) || !IsFinite(sz)))
+            return Fail(error, "hknpCompressedMeshShapeData section has non-finite codec");
+        if (firstV > packedCount || numPacked > packedCount - firstV || firstPrim > primCount || numPrim > primCount - firstPrim)
+            return Fail(error, "hknpCompressedMeshShapeData section counts out of range");
+        const uint32_t nextShared = (si + 1u < sectionCount) ? LeU32(sections + size_t(si + 1u) * 96u + 76u) : sharedIdxCount;
+        if (nextShared < firstShared || nextShared > sharedIdxCount)
+            return Fail(error, "hknpCompressedMeshShapeData section shared range out of range");
+        const uint32_t baseVert = static_cast<uint32_t>(desc.points.size());
+        if (size_t(baseVert) + size_t(numPacked) + size_t(nextShared - firstShared) > kMaxVertices)
+            return Fail(error, "hknpCompressedMeshShapeData vertex budget exceeded");
+        for (uint32_t k = 0; k < numPacked; ++k) {
+            const uint32_t pv = LeU32(packed + size_t(firstV + k) * 4u);
+            const uint32_t qx = pv & 0x7ffu, qy = (pv >> 11u) & 0x7ffu, qz = (pv >> 22u) & 0x3ffu;
+            const Vec3 p{ox + float(qx) * sx, oy + float(qy) * sy, oz + float(qz) * sz};
+            if (!IsFinite(p) || std::fabs(p.x) > 1.0e6f || std::fabs(p.y) > 1.0e6f || std::fabs(p.z) > 1.0e6f)
+                return Fail(error, "hknpCompressedMeshShapeData packed vertex out of range");
+            desc.points.push_back(p);
+        }
+        for (uint32_t k = firstShared; k < nextShared; ++k) {
+            const uint32_t sIdx = LeU16(sharedIndices + size_t(k) * 2u);
+            if (sIdx >= sharedVertCount)
+                return Fail(error, "hknpCompressedMeshShapeData shared vertex index out of range");
+            uint64_t pv = 0;
+            for (int b = 0; b < 8; ++b) pv |= uint64_t(sharedVerts[size_t(sIdx) * 8u + size_t(b)]) << (8u * b);
+            const uint32_t qx = static_cast<uint32_t>(pv & 0x1fffffull);
+            const uint32_t qy = static_cast<uint32_t>((pv >> 21u) & 0x1fffffull);
+            const uint32_t qz = static_cast<uint32_t>((pv >> 42u) & 0x3fffffull);
+            const Vec3 p{domMinX + float(qx) * kInv21 * domSpanX, domMinY + float(qy) * kInv21 * domSpanY,
+                         domMinZ + float(qz) * kInv22 * domSpanZ};
+            if (!IsFinite(p) || std::fabs(p.x) > 1.0e6f || std::fabs(p.y) > 1.0e6f || std::fabs(p.z) > 1.0e6f)
+                return Fail(error, "hknpCompressedMeshShapeData shared vertex out of range");
+            desc.points.push_back(p);
+        }
+        const uint32_t localCount = numPacked + (nextShared - firstShared);
+        if (desc.indices.size() + size_t(numPrim) * 6u > size_t(kMaxVertices) * 12u)
+            return Fail(error, "hknpCompressedMeshShapeData triangle budget exceeded");
+        for (uint32_t p = 0; p < numPrim; ++p) {
+            const uint8_t *pr = prims + size_t(firstPrim + p) * 4u;
+            const uint32_t i0 = pr[0], i1 = pr[1], i2 = pr[2], i3 = pr[3];
+            if (i0 >= localCount || i1 >= localCount || i2 >= localCount || i3 >= localCount) continue;
+            desc.indices.push_back(baseVert + i0); desc.indices.push_back(baseVert + i1); desc.indices.push_back(baseVert + i2);
+            if (i2 != i3) {
+                desc.indices.push_back(baseVert + i0); desc.indices.push_back(baseVert + i2); desc.indices.push_back(baseVert + i3);
+            }
+        }
+    }
+    if (desc.points.size() < 3u || desc.indices.size() < 3u)
+        return Fail(error, "hknpCompressedMeshShapeData decoded zero valid triangles");
+    out = HknpPart{};
+    out.hullPoints = desc.points;
+    out.hullIndices = desc.indices;
+    out.desc = std::move(desc);
+    return true;
+}
+
+bool DecodeTag0Shape(const Tag0Blob &z, uint32_t shapeIdx, int depth, HknpPart &out, std::string &error) {
+    out = HknpPart{};
+    if (depth > 12) return Fail(error, "hknp shape nesting is too deep");
+    if (shapeIdx == 0u || shapeIdx >= z.items.size()) return Fail(error, "hknp shape item index out of range");
+    const std::string cls = z.Name(shapeIdx);
+    const uint32_t stride = HknpItemStrideForType(cls);
+    if (stride == 0u) return Fail(error, "unsupported hknp shape class '" + cls + "'");
+    uint32_t count = 0;
+    const uint8_t *shape = nullptr;
+    if (!z.GetItem(shapeIdx, stride, count, shape) || count == 0u || shape == nullptr)
+        return Fail(error, "hknp shape '" + cls + "' item out of range");
+
+    if (cls == "hknpLodShape") {
+        std::string firstErr;
+        for (uint32_t k = 0; k < 8u; ++k) {
+            const uint32_t variant = LeU32(shape + 64u + size_t(k) * 8u);
+            if (variant == 0u || variant >= z.items.size()) continue;
+            HknpPart child;
+            std::string childErr;
+            if (DecodeTag0Shape(z, variant, depth + 1, child, childErr)) { out = std::move(child); return true; }
+            if (firstErr.empty()) firstErr = childErr;
+        }
+        return Fail(error, "hknpLodShape has no decodable variant" + (firstErr.empty() ? std::string() : ": " + firstErr));
+    }
+    if (cls == "hknpCompoundShape") {
+        const uint32_t instIdx = LeU32(shape + 64u);
+        if (instIdx == 0u || instIdx >= z.items.size()) return Fail(error, "hknpCompoundShape has no instance array");
+        const uint32_t instStride = HknpItemStrideForType(z.Name(instIdx));
+        uint32_t instCount = 0;
+        const uint8_t *instances = nullptr;
+        if (instStride != 64u || !z.GetItem(instIdx, 64u, instCount, instances) || instCount == 0u || instances == nullptr)
+            return Fail(error, "hknpCompoundShape instance array out of range");
+        BhkShapeDesc merged;
+        merged.kind = BhkShapeKind::Mesh;
+        for (uint32_t i = 0; i < instCount; ++i) {
+            const uint8_t *e = instances + size_t(i) * 64u;
+            const Quat q = NormalizeOrIdentity({LeF32(e + 0u), LeF32(e + 4u), LeF32(e + 8u), LeF32(e + 12u)});
+            const Vec3 tr{LeF32(e + 16u), LeF32(e + 20u), LeF32(e + 24u)};
+            const Vec3 sc{LeF32(e + 32u), LeF32(e + 36u), LeF32(e + 40u)};
+            const uint32_t childIdx = LeU32(e + 48u);
+            if (!IsFinite(q) || !IsFinite(tr) || !IsFinite(sc) || !(sc.x > 0.0f) || !(sc.y > 0.0f) || !(sc.z > 0.0f))
+                return Fail(error, "hknpCompoundShape instance has invalid transform");
+            if (childIdx == 0u) continue;
+            HknpPart child;
+            std::string childErr;
+            if (!DecodeTag0Shape(z, childIdx, depth + 1, child, childErr))
+                return Fail(error, "hknpCompoundShape child " + std::to_string(i) + ": " + childErr);
+            std::vector<Vec3> pts;
+            std::vector<uint32_t> idx;
+            if (!HknpPartToTriangles(child, pts, idx, childErr))
+                return Fail(error, "hknpCompoundShape child " + std::to_string(i) + ": " + childErr);
+            const uint32_t baseVert = static_cast<uint32_t>(merged.points.size());
+            if (size_t(baseVert) + pts.size() > kMaxVertices) return Fail(error, "hknpCompoundShape vertex budget exceeded");
+            for (Vec3 p : pts) {
+                const Vec3 s{p.x * sc.x, p.y * sc.y, p.z * sc.z};
+                const Vec3 r = Rotate(q, s);
+                p = {r.x + tr.x, r.y + tr.y, r.z + tr.z};
+                if (!IsFinite(p) || std::fabs(p.x) > 1.0e6f || std::fabs(p.y) > 1.0e6f || std::fabs(p.z) > 1.0e6f)
+                    return Fail(error, "hknpCompoundShape child transform produced out-of-range vertex");
+                merged.points.push_back(p);
+            }
+            for (uint32_t vi : idx) merged.indices.push_back(baseVert + vi);
+        }
+        if (merged.points.size() < 3u || merged.indices.size() < 3u)
+            return Fail(error, "hknpCompoundShape decoded zero geometry");
+        out.hullPoints = merged.points;
+        out.hullIndices = merged.indices;
+        out.desc = std::move(merged);
+        return true;
+    }
+    if (cls == "hknpCompressedMeshShape") return HknpDecodeCompressedMesh(z, shape, out, error);
+
+    if (cls == "hknpSphereShape" || cls == "hknpCapsuleShape" || cls == "hknpCylinderShape") {
+        std::vector<Vec3> pts;
+        std::vector<uint32_t> tris;
+        if (!HknpDecodeHull(z, shape, cls.c_str(), pts, tris, error)) return false;
+        const float radius = LeF32(shape + 32u);
+        if (!IsFinite(radius) || !(radius > 0.0f) || radius > 1.0e6f)
+            return Fail(error, "invalid " + cls + " radius");
+        if (cls == "hknpSphereShape") {
+            if (pts.size() != 1u) return Fail(error, "hknpSphereShape hull must have one vertex");
+            out.desc.kind = BhkShapeKind::Sphere;
+            out.desc.radius = radius;
+            out.hullPoints = std::move(pts);
+            return true;
+        }
+        if (cls == "hknpCapsuleShape") {
+            if (pts.size() != 2u) return Fail(error, "hknpCapsuleShape hull must have two vertices");
+            float extent = 0.0f;
+            if (!HknpValidateHullPoints(pts, extent, error)) return false;
+            out.desc.kind = BhkShapeKind::Capsule;
+            out.desc.radius = radius;
+            out.desc.pointA = pts[0];
+            out.desc.pointB = pts[1];
+            out.hullPoints = std::move(pts);
+            out.hullIndices = std::move(tris);
+            return true;
+        }
+        const Vec3 a{LeF32(shape + 112u), LeF32(shape + 116u), LeF32(shape + 120u)};
+        const Vec3 b{LeF32(shape + 128u), LeF32(shape + 132u), LeF32(shape + 136u)};
+        if (!IsFinite(a) || !IsFinite(b) || std::fabs(a.x) > 1.0e6f || std::fabs(a.y) > 1.0e6f || std::fabs(a.z) > 1.0e6f ||
+            std::fabs(b.x) > 1.0e6f || std::fabs(b.y) > 1.0e6f || std::fabs(b.z) > 1.0e6f)
+            return Fail(error, "hknpCylinderShape endpoints out of range");
+        out.desc.kind = BhkShapeKind::Capsule;
+        out.desc.radius = radius;
+        out.desc.pointA = a;
+        out.desc.pointB = b;
+        out.hullPoints = std::move(pts);
+        out.hullIndices = std::move(tris);
+        return true;
+    }
+
+    if (cls == "hknpConvexShape" || cls == "hknpBoxShape" || cls == "hknpTriangleShape") {
+        std::vector<Vec3> pts;
+        std::vector<uint32_t> tris;
+        if (!HknpDecodeHull(z, shape, cls.c_str(), pts, tris, error)) return false;
+        const bool triangle = cls == "hknpTriangleShape";
+        if (triangle ? pts.size() != 3u : pts.size() < 4u)
+            return Fail(error, "hknp convex shape needs at least 4 vertices");
+        float extent = 0.0f;
+        if (!HknpValidateHullPoints(pts, extent, error)) return false;
+        if (!(extent > 1.0e-4f) || extent > 1.0e6f) return Fail(error, "hknp convex shape is degenerate");
+        if (triangle) {
+            if (tris.empty()) {
+                if (pts.size() == 3u) tris = {0u, 1u, 2u};
+                else return Fail(error, "hknpTriangleShape has no triangulated hull");
+            }
+            out.desc.kind = BhkShapeKind::Mesh;
+            out.desc.points = std::move(pts);
+            out.desc.indices = std::move(tris);
+            out.hullPoints = out.desc.points;
+            out.hullIndices = out.desc.indices;
+            return true;
+        }
+        out.desc.kind = BhkShapeKind::ConvexHull;
+        out.desc.points = pts;
+        out.hullPoints = std::move(pts);
+        out.hullIndices = std::move(tris);
+        return true;
+    }
+    return Fail(error, "unsupported hknp shape class '" + cls + "'");
+}
+
+bool TranslateHknpTag0(const uint8_t *data, size_t size, uint32_t dataLength, BhkShapeDesc &out,
+                       std::string &error) {
+    Tag0Blob z;
+    if (!ParseTag0Blob(data, size, dataLength, z, error)) return false;
+    uint32_t rootIdx = 0;
+    for (uint32_t i = 1u; i < z.items.size(); ++i) {
+        if (z.Name(i) == "hknpPhysicsSystemData") { rootIdx = i; break; }
+    }
+    if (rootIdx == 0u) return Fail(error, "hknp TAG0 file has no hknpPhysicsSystemData root");
+    uint32_t rootCount = 0;
+    const uint8_t *root = nullptr;
+    if (!z.GetItem(rootIdx, 104u, rootCount, root) || rootCount == 0u || root == nullptr)
+        return Fail(error, "hknpPhysicsSystemData item out of range");
+    const uint32_t bodyArrayIdx = LeU32(root + 56u);
+    if (bodyArrayIdx == 0u || bodyArrayIdx >= z.items.size() ||
+        z.Name(bodyArrayIdx) != "hknpPhysicsSystemData::bodyCinfoWithAttachment")
+        return Fail(error, "hknpPhysicsSystemData has no bodyCinfo array");
+    uint32_t bodyCount = 0;
+    const uint8_t *bodies = nullptr;
+    if (!z.GetItem(bodyArrayIdx, 192u, bodyCount, bodies) || bodyCount == 0u || bodies == nullptr)
+        return Fail(error, "hknpPhysicsSystemData bodyCinfo array out of range");
+    std::string firstError;
+    for (uint32_t bi = 0; bi < bodyCount; ++bi) {
+        const uint32_t shapeIdx = LeU32(bodies + size_t(bi) * 192u);
+        if (shapeIdx == 0u) continue;
+        HknpPart part;
+        std::string shapeError;
+        if (DecodeTag0Shape(z, shapeIdx, 0, part, shapeError)) {
+            out = std::move(part.desc);
+            return true;
+        }
+        if (firstError.empty()) firstError = shapeError;
+    }
+    return Fail(error, "no supported hknp shape found" + (firstError.empty() ? std::string() : ": " + firstError));
 }
 
 bool TranslateHknpPhysicsSystem(const uint8_t *data, size_t size, BhkShapeDesc &out, std::string &error) {
@@ -2015,129 +2643,7 @@ bool TranslateHknpPhysicsSystem(const uint8_t *data, size_t size, BhkShapeDesc &
         }
         return Fail(error, "bhkPhysicsSystem missing TAG0 chunk");
     }
-    const uint32_t tag0Size = BeU32(data + 4) & 0xffffffu;
-    if (tag0Size < 8u || size_t(4u) + tag0Size > size || size_t(4u) + tag0Size > size_t(4u) + dataLength) {
-        return Fail(error, "truncated bhkPhysicsSystem TAG0 chunk");
-    }
-    const size_t tag0End = size_t(4u) + tag0Size;
-    bool haveData = false;
-    size_t dataOffset = 0;
-    size_t dataSize = 0;
-    bool haveIndx = false;
-    size_t indxOffset = 0;
-    size_t indxSize = 0;
-    size_t pos = 12u;
-    while (pos < tag0End) {
-        if (tag0End - pos < 8u) {
-            return Fail(error, "truncated bhkPhysicsSystem chunk header");
-        }
-        const uint32_t chunkSize = BeU32(data + pos) & 0xffffffu;
-        if (chunkSize < 8u || chunkSize > tag0End - pos) {
-            return Fail(error, "truncated bhkPhysicsSystem chunk");
-        }
-        if (std::memcmp(data + pos + 4, "DATA", 4) == 0) {
-            dataOffset = pos + 8u;
-            dataSize = chunkSize - 8u;
-            haveData = true;
-        } else if (std::memcmp(data + pos + 4, "INDX", 4) == 0) {
-            indxOffset = pos + 8u;
-            indxSize = chunkSize - 8u;
-            haveIndx = true;
-        }
-        pos += chunkSize;
-    }
-    if (!haveData) {
-        return Fail(error, "bhkPhysicsSystem missing DATA chunk");
-    }
-    if (!haveIndx) {
-        return Fail(error, "bhkPhysicsSystem missing INDX chunk");
-    }
-
-    struct Item {
-        uint32_t typeIdx;
-        uint32_t dataOff;
-        uint32_t count;
-    };
-    std::vector<Item> items;
-    const uint8_t *indx = data + indxOffset;
-    size_t indxPos = 0;
-    while (indxPos < indxSize) {
-        if (indxSize - indxPos < 8u) {
-            return Fail(error, "truncated bhkPhysicsSystem INDX chunk header");
-        }
-        const uint32_t chunkSize = BeU32(indx + indxPos) & 0xffffffu;
-        if (chunkSize < 8u || chunkSize > indxSize - indxPos) {
-            return Fail(error, "truncated bhkPhysicsSystem INDX chunk");
-        }
-        if (std::memcmp(indx + indxPos + 4, "ITEM", 4) == 0) {
-            const size_t bodySize = chunkSize - 8u;
-            if (bodySize % 12u != 0) {
-                return Fail(error, "truncated bhkPhysicsSystem ITEM record");
-            }
-            for (size_t off = indxPos + 8u; off < indxPos + chunkSize; off += 12u) {
-                items.push_back({LeU32(indx + off), LeU32(indx + off + 4), LeU32(indx + off + 8)});
-            }
-        }
-        indxPos += chunkSize;
-    }
-    if (items.empty()) {
-        return Fail(error, "bhkPhysicsSystem has no ITEM records");
-    }
-    if (dataSize < 608u) {
-        return Fail(error, "bhkPhysicsSystem DATA chunk is too short");
-    }
-    const uint8_t *dataChunk = data + dataOffset;
-    const uint32_t vertexItemIndex = LeU32(dataChunk + 556);
-    const Item *vertexItem = nullptr;
-    if (vertexItemIndex < items.size()) {
-        vertexItem = &items[vertexItemIndex];
-    } else {
-        for (const Item &item : items) {
-            if (item.typeIdx == vertexItemIndex) {
-                vertexItem = &item;
-                break;
-            }
-        }
-    }
-    if (vertexItem == nullptr) {
-        return Fail(error, "bhkPhysicsSystem vertex item not found");
-    }
-    if (vertexItem->count < 4u) {
-        return Fail(error, "hknp convex shape needs at least 4 vertices");
-    }
-    if (vertexItem->count > kMaxVertices) {
-        return Fail(error, "hknp convex shape vertex count out of range");
-    }
-    if (vertexItem->dataOff > dataSize || size_t(vertexItem->count) * 12u > dataSize - vertexItem->dataOff) {
-        return Fail(error, "hknp vertex array out of range");
-    }
-    BhkShapeDesc shape;
-    shape.kind = BhkShapeKind::ConvexHull;
-    shape.points.reserve(vertexItem->count);
-    const uint8_t *vertices = dataChunk + vertexItem->dataOff;
-    Vec3 minPt{1.0e30f, 1.0e30f, 1.0e30f}, maxPt{-1.0e30f, -1.0e30f, -1.0e30f};
-    for (uint32_t i = 0; i < vertexItem->count; ++i) {
-        const Vec3 point{LeF32(vertices + size_t(i) * 12u), LeF32(vertices + size_t(i) * 12u + 4u),
-                         LeF32(vertices + size_t(i) * 12u + 8u)};
-        if (!IsFinite(point)) {
-            return Fail(error, "hknp convex shape has a non-finite vertex");
-        }
-        // Some retail TAG0 objects use a different header layout than the convex-polytope
-        // assumption above; reject implausible coordinate magnitudes instead of spawning a
-        // garbage collision hull (caller falls back to the visual mesh).
-        if (std::fabs(point.x) > 1.0e6f || std::fabs(point.y) > 1.0e6f || std::fabs(point.z) > 1.0e6f) {
-            return Fail(error, "hknp convex shape vertex magnitude out of range");
-        }
-        minPt.x = std::min(minPt.x, point.x); minPt.y = std::min(minPt.y, point.y); minPt.z = std::min(minPt.z, point.z);
-        maxPt.x = std::max(maxPt.x, point.x); maxPt.y = std::max(maxPt.y, point.y); maxPt.z = std::max(maxPt.z, point.z);
-        shape.points.push_back(point);
-    }
-    const float extent = std::max(maxPt.x - minPt.x, std::max(maxPt.y - minPt.y, maxPt.z - minPt.z));
-    if (!(extent > 1.0e-4f) || extent > 1.0e6f) {
-        return Fail(error, "hknp convex shape is degenerate");
-    }
-    out = std::move(shape);
-    return true;
+    return TranslateHknpTag0(data, size, dataLength, out, error);
 }
 
 BodyId SpawnBhkBody(PhysicsWorld &world, const BhkBodyDesc &body, std::string &error) {

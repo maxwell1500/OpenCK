@@ -681,6 +681,86 @@ void TestMovingParentFrames() {
     CHECK(world.DetachCharacterFromParent(c));
 }
 
+void TestSliderAndMotors() {
+    using namespace openck;
+    {
+        PhysicsWorld world;
+        BodySettings anchorSettings;
+        anchorSettings.position = {0.0f, 5.5f, 0.0f};
+        const BodyId anchor = world.AddBox({0.1f, 0.1f, 0.1f}, anchorSettings);
+        BodySettings moverSettings;
+        moverSettings.dynamic = true;
+        moverSettings.position = {0.3f, 5.0f, 0.0f};
+        moverSettings.linearDamping = 0.0f;
+        moverSettings.angularDamping = 0.0f;
+        const BodyId mover = world.AddBox({0.1f, 0.1f, 0.1f}, moverSettings);
+        CHECK(anchor.IsValid());
+        CHECK(mover.IsValid());
+        CHECK(world.AddSlider(anchor, mover, {0.2f, 5.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+                              -0.5f, 1.0f));
+        // Perpendicular axes are rejected.
+        CHECK(!world.AddSlider(anchor, mover, {0.2f, 5.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f},
+                               -0.5f, 1.0f));
+        world.SetLinearVelocity(mover, {3.0f, 0.0f, 0.0f});
+        for (int i = 0; i < 180; ++i) world.StepFixed();
+        Vec3 pos = world.GetPosition(mover);
+        CHECK_NEAR(pos.x, 1.3f, 0.08f);
+        CHECK_NEAR(pos.y, 5.0f, 0.05f);
+        CHECK_NEAR(world.GetLinearVelocity(mover).x, 0.0f, 0.15f);
+        world.SetLinearVelocity(mover, {-3.0f, 0.0f, 0.0f});
+        for (int i = 0; i < 240; ++i) world.StepFixed();
+        pos = world.GetPosition(mover);
+        CHECK_NEAR(pos.x, -0.2f, 0.08f);
+        CHECK_NEAR(pos.y, 5.0f, 0.05f);
+        std::printf("slider: limits stop at x=%.3f / -0.2 (y=%.3f)\n", 1.3, pos.y);
+    }
+    {
+        PhysicsWorld world;
+        BodySettings anchorSettings;
+        anchorSettings.position = {0.0f, 5.5f, 0.0f};
+        const BodyId anchor = world.AddBox({0.1f, 0.1f, 0.1f}, anchorSettings);
+        BodySettings moverSettings;
+        moverSettings.dynamic = true;
+        moverSettings.position = {0.3f, 5.0f, 0.0f};
+        moverSettings.linearDamping = 0.0f;
+        moverSettings.angularDamping = 0.0f;
+        const BodyId mover = world.AddBox({0.1f, 0.1f, 0.1f}, moverSettings);
+        CHECK(world.AddSlider(anchor, mover, {0.2f, 5.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+                              -0.5f, 2.0f, true, 2.0f, 200.0f));
+        for (int i = 0; i < 180; ++i) world.StepFixed();
+        const Vec3 pos = world.GetPosition(mover);
+        CHECK(pos.x > 1.5f);
+        CHECK_NEAR(pos.x, 2.3f, 0.1f);
+        CHECK_NEAR(pos.y, 5.0f, 0.05f);
+        CHECK(std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z));
+        std::printf("slider motor: drove to x=%.3f (limit 2.0 m), y=%.3f\n", pos.x, pos.y);
+    }
+    {
+        PhysicsWorld world;
+        BodySettings postSettings;
+        postSettings.position = {-1.0f, 1.0f, 0.0f};
+        const BodyId post = world.AddBox({0.1f, 1.0f, 0.1f}, postSettings);
+        BodySettings doorSettings;
+        doorSettings.dynamic = true;
+        doorSettings.position = {0.5f, 1.0f, 0.0f};
+        doorSettings.linearDamping = 0.0f;
+        doorSettings.angularDamping = 0.0f;
+        const BodyId door = world.AddBox({0.5f, 1.0f, 0.1f}, doorSettings);
+        CHECK(world.AddHinge(post, door, {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, 0.0f,
+                             1.0f, true, 2.0f, 40.0f));
+        for (int i = 0; i < 180; ++i) world.StepFixed();
+        const Quat rot = world.GetRotation(door);
+        const float angle = 2.0f * std::atan2(rot.y, rot.w);
+        const Vec3 pos = world.GetPosition(door);
+        CHECK(angle > 0.6f);
+        CHECK_NEAR(angle, 1.0f, 0.08f);
+        CHECK_NEAR(world.GetAngularVelocity(door).y, 0.0f, 0.15f);
+        CHECK_NEAR(pos.y, 1.0f, 0.05f);
+        CHECK(std::isfinite(angle) && std::isfinite(pos.x));
+        std::printf("hinge motor: drove to angle=%.3f rad (limit 1.0)\n", angle);
+    }
+}
+
 void TestBhkConstraintBridge() {
     using namespace openck;
     {
@@ -751,6 +831,7 @@ int main() {
     TestQueries();
     TestHinge();
     TestFixedAndSwingTwist();
+    TestSliderAndMotors();
     TestCharacterSlope();
     TestCharacterWall();
     TestCharacterJump();

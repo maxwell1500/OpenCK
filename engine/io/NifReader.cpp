@@ -6373,6 +6373,7 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
                 return false;
             BhkShapeDesc hknpShape;
             std::string hknpError;
+            out.hasCollisionBlock = true;
             if (TranslateHknpPhysicsSystem(b.data, b.size, hknpShape, hknpError)) {
                 BhkBodyDesc body;
                 body.shape = std::move(hknpShape);
@@ -6381,16 +6382,23 @@ bool NifReader::Parse(const uint8_t *data, size_t size, NifModel &out, std::stri
                 ApplyCollisionOwnerXform(ctx.collisionXform, body);
                 out.collision = std::move(body);
                 out.hasCollision = true;
+                out.collisionDecodeFailed = false;
+                out.collisionDecodeError.clear();
                 return true;
             }
+            out.collisionDecodeFailed = true;
+            if (out.collisionDecodeError.empty())
+                out.collisionDecodeError = hknpError;
             return false;
         };
         if (physSysRef >= 0) {
             tryPhysSys(h.blocks[static_cast<size_t>(physSysRef)]);
         } else {
             for (const Block &b : h.blocks) {
-                if (tryPhysSys(b))
-                    break;
+                if (b.type == "bhkPhysicsSystem" && b.data != nullptr && b.size >= 8) {
+                    if (tryPhysSys(b))
+                        break;
+                }
             }
         }
     }

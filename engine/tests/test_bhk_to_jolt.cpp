@@ -349,40 +349,143 @@ std::vector<uint8_t> PackHknpChunk(const char *fourcc, uint8_t decorator, const 
     return out;
 }
 
+// Builds a minimal real-layout Starfield TAG0 hknp system: root -> bodyCinfo -> hknpConvexShape
+// -> inline hull vertex item. ITEM type indices follow the TNA1 type table below.
 std::vector<uint8_t> MakeHknpPayload(const std::vector<Vec3> &vertices, uint32_t declaredCount)
 {
-    std::vector<uint8_t> data(608, 0);
-    for (uint32_t k = 0; k < 6; ++k) {
-        PutLeU32(data, 556u + 8u * k, k); // hkRelArray item indices 0..5
-        PutLeU32(data, 560u + 8u * k, 0);
-    }
-    const uint32_t vertexOffset = static_cast<uint32_t>(data.size());
-    for (const Vec3 &v : vertices) {
-        F32(data, v.x);
-        F32(data, v.y);
-        F32(data, v.z);
-    }
-    std::vector<uint8_t> itemBody;
-    for (uint32_t k = 0; k < 6; ++k) {
-        U32(itemBody, 8u + k);
-        U32(itemBody, k == 0 ? vertexOffset : static_cast<uint32_t>(data.size()));
-        U32(itemBody, k == 0 ? declaredCount : 0u);
-    }
-    const std::vector<uint8_t> empty;
-    std::vector<uint8_t> sdkvBody = {'1', '.', '7', '.', '1', '2', '.', '5'};
-    std::vector<uint8_t> tag0Body;
-    auto append = [&tag0Body](const std::vector<uint8_t> &chunk) {
-        tag0Body.insert(tag0Body.end(), chunk.begin(), chunk.end());
+    const uint32_t rootOff = 0u, bodyOff = 104u, shapeOff = 296u, vertOff = 408u;
+    std::vector<uint8_t> data(vertOff + vertices.size() * 12u, 0);
+    auto putF32 = [&data](size_t off, float value) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        PutLeU32(data, off, bits);
     };
-    append(PackHknpChunk("SDKV", 0x00, sdkvBody));
-    append(PackHknpChunk("DATA", 0x40, data));
-    append(PackHknpChunk("TYPE", 0x00, std::vector<uint8_t>(16, 0)));
+    PutLeU32(data, rootOff + 56u, 2u); // bodyCinfo array item
+    PutLeU32(data, bodyOff + 0u, 3u);  // shape ref item
+    putF32(shapeOff + 32u, 0.01f);     // convexRadius at shape+32
+    // hknpConvexShape.hull inline rel-array descriptors (item, offset) at shape+60..+107.
+    PutLeU32(data, shapeOff + 60u, 4u); // vertices (hkFloat3)
+    PutLeU32(data, shapeOff + 76u, 5u); // faces (count 0)
+    PutLeU32(data, shapeOff + 84u, 6u); // indices (hkUint8 count 0)
+    for (size_t i = 0; i < vertices.size(); ++i) {
+        putF32(vertOff + uint32_t(i) * 12u, vertices[i].x);
+        putF32(vertOff + uint32_t(i) * 12u + 4u, vertices[i].y);
+        putF32(vertOff + uint32_t(i) * 12u + 8u, vertices[i].z);
+    }
+    const char tst1Raw[] = "hknpPhysicsSystemData\0hknpPhysicsSystemData::bodyCinfoWithAttachment\0"
+                           "hknpConvexShape\0hknpConvexHull::Face\0hkFloat3\0hkUint8\0";
+    const std::vector<uint8_t> tst1Body(tst1Raw, tst1Raw + sizeof(tst1Raw) - 1u);
+    // TNA1: typeCount=7; type 1..6 = (nameIdx, templateCount=0).
+    const std::vector<uint8_t> tna1Body = {7, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0};
+    std::vector<uint8_t> typeBody;
+    auto appendTo = [](std::vector<uint8_t> &dst, const std::vector<uint8_t> &chunk) {
+        dst.insert(dst.end(), chunk.begin(), chunk.end());
+    };
+    appendTo(typeBody, PackHknpChunk("TST1", 0x40, tst1Body));
+    appendTo(typeBody, PackHknpChunk("TNA1", 0x40, tna1Body));
+
+    struct ItemSpec { uint32_t type; uint32_t off; uint32_t count; };
+    const ItemSpec specs[] = {{0, 0, 0},
+                              {1, rootOff, 1},
+                              {2, bodyOff, 1},
+                              {3, shapeOff, 1},
+                              {5, vertOff, declaredCount},
+                              {4, 0, 0},
+                              {6, 0, 0}};
+    std::vector<uint8_t> itemBody;
+    for (const ItemSpec &s : specs) {
+        U32(itemBody, s.type);
+        U32(itemBody, s.off);
+        U32(itemBody, s.count);
+    }
     std::vector<uint8_t> indxBody;
-    const std::vector<uint8_t> itemChunk = PackHknpChunk("ITEM", 0x40, itemBody);
-    const std::vector<uint8_t> ptchChunk = PackHknpChunk("PTCH", 0x40, empty);
-    indxBody.insert(indxBody.end(), itemChunk.begin(), itemChunk.end());
-    indxBody.insert(indxBody.end(), ptchChunk.begin(), ptchChunk.end());
-    append(PackHknpChunk("INDX", 0x00, indxBody));
+    appendTo(indxBody, PackHknpChunk("ITEM", 0x40, itemBody));
+    appendTo(indxBody, PackHknpChunk("PTCH", 0x40, {}));
+    std::vector<uint8_t> tag0Body;
+    appendTo(tag0Body, PackHknpChunk("SDKV", 0x40, {'2', '0', '1', '9', '0', '2', '0', '0'}));
+    appendTo(tag0Body, PackHknpChunk("DATA", 0x40, data));
+    appendTo(tag0Body, PackHknpChunk("TYPE", 0x00, typeBody));
+    appendTo(tag0Body, PackHknpChunk("INDX", 0x00, indxBody));
+    const std::vector<uint8_t> tag0 = PackHknpChunk("TAG0", 0x00, tag0Body);
+    std::vector<uint8_t> block;
+    U32(block, static_cast<uint32_t>(tag0.size()));
+    block.insert(block.end(), tag0.begin(), tag0.end());
+    return block;
+}
+
+// TAG0 compound of two transformed tetrahedra: child 0 scale (2,1,1) + translate (1,0,0);
+// child 1 rotated +90 deg about Y + translate (-1,0,0). Exercises shape-instance composition.
+std::vector<uint8_t> MakeHknpCompoundPayload()
+{
+    const uint32_t rootOff = 0, bodyOff = 104, compoundOff = 296, instOff = 568;
+    const uint32_t child0Off = 696, child1Off = 808;
+    const uint32_t v0Off = 920, f0Off = 968, i0Off = 984;
+    const uint32_t v1Off = 996, f1Off = 1044, i1Off = 1060;
+    std::vector<uint8_t> data(1072u, 0u);
+    auto putF32 = [&data](size_t off, float value) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        PutLeU32(data, off, bits);
+    };
+    PutLeU32(data, rootOff + 56u, 2u);
+    PutLeU32(data, bodyOff + 0u, 3u);
+    PutLeU32(data, compoundOff + 64u, 4u);
+    PutLeU32(data, compoundOff + 84u, 2u);
+    auto writeInstance = [&](uint32_t off, Quat q, Vec3 tr, Vec3 sc, uint32_t shapeItem) {
+        putF32(off + 0u, q.x); putF32(off + 4u, q.y); putF32(off + 8u, q.z); putF32(off + 12u, q.w);
+        putF32(off + 16u, tr.x); putF32(off + 20u, tr.y); putF32(off + 24u, tr.z);
+        putF32(off + 32u, sc.x); putF32(off + 36u, sc.y); putF32(off + 40u, sc.z);
+        PutLeU32(data, off + 48u, shapeItem);
+    };
+    writeInstance(instOff, Quat{0, 0, 0, 1}, {1, 0, 0}, {2, 1, 1}, 5u);
+    const float s = 0.70710678f;
+    writeInstance(instOff + 64u, Quat{0, s, 0, s}, {-1, 0, 0}, {1, 1, 1}, 6u);
+    auto writeChild = [&](uint32_t off, uint32_t vertsItem, uint32_t facesItem, uint32_t idxItem) {
+        putF32(off + 32u, 0.01f);
+        PutLeU32(data, off + 60u, vertsItem);
+        PutLeU32(data, off + 76u, facesItem);
+        PutLeU32(data, off + 84u, idxItem);
+    };
+    writeChild(child0Off, 7u, 8u, 9u);
+    writeChild(child1Off, 10u, 11u, 12u);
+    const Vec3 tetra[4] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    auto writeHull = [&](uint32_t vOff, uint32_t fOff, uint32_t iOff) {
+        for (uint32_t i = 0; i < 4u; ++i) {
+            putF32(vOff + i * 12u, tetra[i].x); putF32(vOff + i * 12u + 4u, tetra[i].y); putF32(vOff + i * 12u + 8u, tetra[i].z);
+        }
+        const uint8_t idx[12] = {0, 1, 2, 0, 1, 3, 0, 2, 3, 1, 2, 3};
+        for (uint32_t f = 0; f < 4u; ++f) {
+            PutLeU32(data, fOff + f * 4u, uint32_t(f * 3u) | (3u << 16));
+        }
+        std::memcpy(data.data() + iOff, idx, sizeof(idx));
+    };
+    writeHull(v0Off, f0Off, i0Off);
+    writeHull(v1Off, f1Off, i1Off);
+    const char tst1Raw[] = "hknpPhysicsSystemData\0hknpPhysicsSystemData::bodyCinfoWithAttachment\0"
+                           "hknpCompoundShape\0hknpShapeInstance\0hknpConvexShape\0hkFloat3\0"
+                           "hknpConvexHull::Face\0hkUint8\0";
+    const std::vector<uint8_t> tst1Body(tst1Raw, tst1Raw + sizeof(tst1Raw) - 1u);
+    const std::vector<uint8_t> tna1Body = {9, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0};
+    std::vector<uint8_t> typeBody;
+    auto appendTo = [](std::vector<uint8_t> &dst, const std::vector<uint8_t> &chunk) {
+        dst.insert(dst.end(), chunk.begin(), chunk.end());
+    };
+    appendTo(typeBody, PackHknpChunk("TST1", 0x40, tst1Body));
+    appendTo(typeBody, PackHknpChunk("TNA1", 0x40, tna1Body));
+    struct ItemSpec { uint32_t type, off, count; };
+    const ItemSpec specs[] = {{0, 0, 0}, {1, rootOff, 1}, {2, bodyOff, 1}, {3, compoundOff, 1},
+                              {4, instOff, 2}, {5, child0Off, 1}, {5, child1Off, 1}, {6, v0Off, 4},
+                              {7, f0Off, 4}, {8, i0Off, 12}, {6, v1Off, 4}, {7, f1Off, 4}, {8, i1Off, 12}};
+    std::vector<uint8_t> itemBody;
+    for (const ItemSpec &it : specs) { U32(itemBody, it.type); U32(itemBody, it.off); U32(itemBody, it.count); }
+    std::vector<uint8_t> indxBody;
+    appendTo(indxBody, PackHknpChunk("ITEM", 0x40, itemBody));
+    appendTo(indxBody, PackHknpChunk("PTCH", 0x40, {}));
+    std::vector<uint8_t> tag0Body;
+    appendTo(tag0Body, PackHknpChunk("SDKV", 0x40, {'2', '0', '1', '9', '0', '2', '0', '0'}));
+    appendTo(tag0Body, PackHknpChunk("DATA", 0x40, data));
+    appendTo(tag0Body, PackHknpChunk("TYPE", 0x00, typeBody));
+    appendTo(tag0Body, PackHknpChunk("INDX", 0x00, indxBody));
     const std::vector<uint8_t> tag0 = PackHknpChunk("TAG0", 0x00, tag0Body);
     std::vector<uint8_t> block;
     U32(block, static_cast<uint32_t>(tag0.size()));
@@ -670,6 +773,27 @@ void TestHknpConvex()
     const std::vector<uint8_t> degeneratePayload = MakeHknpPayload(degenerate, 4);
     error.clear();
     CHECK(!TranslateHknpPhysicsSystem(degeneratePayload.data(), degeneratePayload.size(), rejected, error));
+    // TAG0 compound: instance rotation/scale/translation composed into merged child geometry.
+    {
+        const std::vector<uint8_t> compoundPayload = MakeHknpCompoundPayload();
+        BhkShapeDesc compound;
+        error.clear();
+        CHECK(TranslateHknpPhysicsSystem(compoundPayload.data(), compoundPayload.size(), compound, error));
+        CHECK(error.empty());
+        CHECK(compound.kind == BhkShapeKind::Mesh);
+        CHECK(compound.points.size() == 8u);
+        if (compound.points.size() == 8u) {
+            CHECK_NEAR(compound.points[0].x, 1.0, 1e-4); CHECK_NEAR(compound.points[1].x, 3.0, 1e-4);
+            CHECK_NEAR(compound.points[2].y, 1.0, 1e-4); CHECK_NEAR(compound.points[3].z, 1.0, 1e-4);
+            CHECK_NEAR(compound.points[4].x, -1.0, 1e-4);
+            CHECK_NEAR(compound.points[5].x, -1.0, 1e-4); CHECK_NEAR(compound.points[5].z, -1.0, 1e-4);
+            CHECK_NEAR(compound.points[6].y, 1.0, 1e-4);
+            CHECK_NEAR(compound.points[7].x, 0.0, 1e-4); CHECK_NEAR(compound.points[7].z, 0.0, 1e-4);
+        }
+        CHECK(compound.indices.size() == 24u);
+        std::printf("hknp: compound transform composition points=%zu indices=%zu ok\n", compound.points.size(),
+                    compound.indices.size());
+    }
     std::printf("hknp: convex hull ray y=%.2f, payload=%zu bytes\n", hit.point.y, payload.size());
 }
 
@@ -1526,6 +1650,104 @@ void TestPhase4ShapesAndConstraints()
     std::printf("Phase4 shapes/constraints: mopp scale, tapered capsule, 6 constraint kinds, Jolt wiring ok\n");
 }
 
+void TestBhkSliderAndMotorBridge()
+{
+    using namespace openck;
+    {
+        PhysicsWorld world;
+        BodySettings anchorSettings;
+        anchorSettings.position = {0.0f, 5.5f, 0.0f};
+        const BodyId anchor = world.AddBox({0.1f, 0.1f, 0.1f}, anchorSettings);
+        BodySettings moverSettings;
+        moverSettings.dynamic = true;
+        moverSettings.position = {0.3f, 5.0f, 0.0f};
+        moverSettings.linearDamping = 0.0f;
+        moverSettings.angularDamping = 0.0f;
+        const BodyId mover = world.AddBox({0.1f, 0.1f, 0.1f}, moverSettings);
+        BhkConstraintDesc slider;
+        slider.kind = BhkConstraintKind::Prismatic;
+        slider.pivotA = {0.2f, -0.5f, 0.0f}; // anchor world = (0.2, 5.0, 0)
+        slider.axisA = {1.0f, 0.0f, 0.0f};
+        slider.planeAxisA = {0.0f, 1.0f, 0.0f};
+        slider.minDistance = -0.5f;
+        slider.maxDistance = 1.0f;
+        std::string error;
+        CHECK(InstantiateBhkConstraint(world, slider, anchor, mover, error));
+        world.SetLinearVelocity(mover, {3.0f, 0.0f, 0.0f});
+        for (int i = 0; i < 180; ++i) world.StepFixed();
+        Vec3 pos = world.GetPosition(mover);
+        CHECK_NEAR(pos.x, 1.3f, 0.08f);
+        CHECK_NEAR(pos.y, 5.0f, 0.05f);
+        CHECK_NEAR(world.GetLinearVelocity(mover).x, 0.0f, 0.15f);
+        world.SetLinearVelocity(mover, {-3.0f, 0.0f, 0.0f});
+        for (int i = 0; i < 240; ++i) world.StepFixed();
+        pos = world.GetPosition(mover);
+        CHECK_NEAR(pos.x, -0.2f, 0.08f);
+    }
+    {
+        PhysicsWorld world;
+        BodySettings anchorSettings;
+        anchorSettings.position = {0.0f, 5.5f, 0.0f};
+        const BodyId anchor = world.AddBox({0.1f, 0.1f, 0.1f}, anchorSettings);
+        BodySettings moverSettings;
+        moverSettings.dynamic = true;
+        moverSettings.position = {0.3f, 5.0f, 0.0f};
+        moverSettings.linearDamping = 0.0f;
+        moverSettings.angularDamping = 0.0f;
+        const BodyId mover = world.AddBox({0.1f, 0.1f, 0.1f}, moverSettings);
+        BhkConstraintDesc slider;
+        slider.kind = BhkConstraintKind::Prismatic;
+        slider.pivotA = {0.2f, -0.5f, 0.0f};
+        slider.axisA = {1.0f, 0.0f, 0.0f};
+        slider.planeAxisA = {0.0f, 1.0f, 0.0f};
+        slider.minDistance = -0.5f;
+        slider.maxDistance = 2.0f;
+        slider.motorEnabled = true;
+        slider.motorTargetVelocity = 2.0f;
+        slider.motorMaxForce = 200.0f;
+        std::string error;
+        CHECK(InstantiateBhkConstraint(world, slider, anchor, mover, error));
+        for (int i = 0; i < 180; ++i) world.StepFixed();
+        const Vec3 pos = world.GetPosition(mover);
+        CHECK(pos.x > 1.5f);
+        CHECK_NEAR(pos.x, 2.3f, 0.1f);
+        CHECK_NEAR(pos.y, 5.0f, 0.05f);
+        CHECK(std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z));
+    }
+    {
+        PhysicsWorld world;
+        BodySettings anchorSettings;
+        anchorSettings.position = {-2.0f, 1.0f, 0.0f};
+        const BodyId anchor = world.AddBox({0.1f, 0.1f, 0.1f}, anchorSettings);
+        BodySettings doorSettings;
+        doorSettings.dynamic = true;
+        doorSettings.position = {0.5f, 1.0f, 0.0f};
+        doorSettings.linearDamping = 0.0f;
+        doorSettings.angularDamping = 0.0f;
+        const BodyId door = world.AddBox({0.5f, 1.0f, 0.1f}, doorSettings);
+        BhkConstraintDesc hinge;
+        hinge.kind = BhkConstraintKind::LimitedHinge;
+        hinge.pivotA = {2.0f, 0.0f, 0.0f};
+        hinge.axisA = {0.0f, 1.0f, 0.0f};
+        hinge.planeAxisA = {1.0f, 0.0f, 0.0f};
+        hinge.minAngle = 0.0f;
+        hinge.maxAngle = 0.75f;
+        hinge.motorEnabled = true;
+        hinge.motorTargetVelocity = 2.0f;
+        hinge.motorMaxForce = 40.0f;
+        std::string error;
+        CHECK(InstantiateBhkConstraint(world, hinge, anchor, door, error));
+        for (int i = 0; i < 180; ++i) world.StepFixed();
+        const Quat rot = world.GetRotation(door);
+        const float angle = 2.0f * std::atan2(rot.y, rot.w);
+        CHECK(angle > 0.55f);
+        CHECK_NEAR(angle, 0.75f, 0.1f);
+        CHECK_NEAR(world.GetPosition(door).y, 1.0f, 0.05f);
+        CHECK(std::isfinite(angle));
+    }
+    std::printf("Phase4c constraint bridge: prismatic slider limits + slider/hinge velocity motors ok\n");
+}
+
 } // namespace
 
 int main()
@@ -1541,6 +1763,7 @@ int main()
     TestMalformedAndUnsupported();
     TestM94ShapesAndDynamics();
     TestPhase4ShapesAndConstraints();
+    TestBhkSliderAndMotorBridge();
     PhysicsWorld::ShutdownJolt();
 
     if (g_failures != 0) {

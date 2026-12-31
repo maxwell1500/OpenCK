@@ -60,6 +60,12 @@ struct BhkConstraintDesc {
     float maxFriction = 0.0f;
     float minDistance = 0.0f; // prismatic
     float maxDistance = 0.0f;
+    // Runtime motor settings (classic bhk blocks only store the motor type byte; callers may
+    // configure velocity/force before InstantiateBhkConstraint).
+    int32_t motorType = 0;
+    bool motorEnabled = false;
+    float motorTargetVelocity = 0.0f; // rad/s for hinge, m/s for prismatic
+    float motorMaxForce = 0.0f;       // N*m for hinge, N for prismatic
 };
 
 struct BhkBodyDesc {
@@ -89,8 +95,8 @@ struct BhkBlockView {
 bool TranslateBhkCollisionObject(const BhkBlockView *blocks, size_t blockCount, uint32_t collisionObjectIndex,
                                  uint32_t bsVersion, BhkBodyDesc &out, std::string &error);
 
-// Decodes a Starfield bhkPhysicsSystem payload (u32 data_length + TAG0 hknp chunk stream)
-// into a convex hull descriptor.
+// Decodes a Fallout 4 hk_2014 packfile or Starfield TAG0 hknp physics system payload
+// (convex hull, box hull, sphere, capsule, cylinder, LOD, compound, compressed mesh).
 bool TranslateHknpPhysicsSystem(const uint8_t *data, size_t size, BhkShapeDesc &out, std::string &error);
 
 // Parses every bhk*Constraint block in the NIF block table (hinge, limited hinge, ragdoll,

@@ -259,6 +259,9 @@ struct GameWorld {
     size_t collisionHknpDecoded = 0; // Starfield/FO4 hknp/bhkPhysicsSystem bodies spawned
     size_t collisionBhkDecoded = 0;  // legacy bhk bodies spawned
     size_t visualMeshFallbackBodies = 0; // bodies using visual triangle-mesh fallback
+    size_t collisionNoBlockFallback = 0; // fallback instances whose NIF has no collision block
+    size_t collisionDecodeFailedFallback = 0; // fallback instances whose collision block failed to decode/spawn
+    size_t collisionPickupBoundsFallback = 0; // decoded collisions replaced by a pickup bounds box
     size_t terrainCells = 0;
     size_t lodTerrainTileCount = 0; // distant low-res LAND ring tiles (no collision bodies)
     int lodRadius = 3; // distant LOD ring radius in cells beyond the active 3x3 window (0 disables)

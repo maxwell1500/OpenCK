@@ -192,6 +192,9 @@ struct NifModel {
     std::vector<NifKfTextKey> textKeys;    // NetImmerse 4 NiTextKeyExtraData (Talk/Blink keys)
     std::vector<NifConnectPoint> connectPoints; // FO4/Starfield BSConnectPoint::Parents/Children
     bool hasCollision = false;
+    bool hasCollisionBlock = false;      // NIF contains a collision object/physics-system block
+    bool collisionDecodeFailed = false;  // collision block present but hknp/bhk translation failed
+    std::string collisionDecodeError;
     // Bhk collision from the node collision_object graph, converted to engine space.
     BhkBodyDesc collision;
     // All reachable collision bodies (multi-body ragdolls/vehicles) and their source block indices.
