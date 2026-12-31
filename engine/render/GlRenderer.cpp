@@ -1563,7 +1563,7 @@ struct GlRenderer::Impl {
     unsigned int waterProgram = 0;
     unsigned int weatherProgram = 0;
     static constexpr int kShadowCascades = 2;
-    static constexpr int kShadowSizes[2] = {4096, 4096};
+    int shadowResolution = kDefaultShadowResolution;
     // [0] = 2-layer GL_TEXTURE_2D_ARRAY cascade maps, [1] = 2-spot 2D atlas.
     unsigned int shadowFbo[2] = {0, 0};
     unsigned int shadowDepthTex[2] = {0, 0};
@@ -1735,6 +1735,49 @@ struct GlRenderer::Impl {
                 shadowDepthTex[i] = 0;
             }
         }
+    }
+
+    bool CreateCascadeShadowResources(std::string *error)
+    {
+        if (shadowFbo[0] != 0) {
+            gl.glDeleteFramebuffers(1, &shadowFbo[0]);
+            shadowFbo[0] = 0;
+        }
+        if (shadowDepthTex[0] != 0) {
+            glDeleteTextures(1, &shadowDepthTex[0]);
+            shadowDepthTex[0] = 0;
+        }
+        const int sz = shadowResolution;
+        glGenTextures(1, &shadowDepthTex[0]);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, shadowDepthTex[0]);
+        gl.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT24, sz, sz, 2, 0, GL_DEPTH_COMPONENT,
+                        GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+        gl.glGenFramebuffers(1, &shadowFbo[0]);
+        gl.glBindFramebuffer(GL_FRAMEBUFFER, shadowFbo[0]);
+        gl.glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, shadowDepthTex[0], 0, 0);
+        glDrawBuffer(GL_NONE);
+        glReadBuffer(GL_NONE);
+        const GLenum status = gl.glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
+            if (error != nullptr)
+                *error = "shadow cascade array framebuffer incomplete";
+            if (shadowFbo[0] != 0) {
+                gl.glDeleteFramebuffers(1, &shadowFbo[0]);
+                shadowFbo[0] = 0;
+            }
+            if (shadowDepthTex[0] != 0) {
+                glDeleteTextures(1, &shadowDepthTex[0]);
+                shadowDepthTex[0] = 0;
+            }
+            return false;
+        }
+        return true;
     }
 
     void DeleteHdrResources()
@@ -2504,27 +2547,11 @@ bool GlRenderer::Initialize(std::string &error)
     disablePost = (noPost != nullptr && noPost[0] != '\0' && noPost[0] != '0');
 #endif
     mImpl->postProcessEnabled = !disablePost;
-    // Directional shadow cascades: 2-layer 2048x2048 depth array (uses one texture unit).
+    // Directional shadow cascades: 2-layer depth array (uses one texture unit), resolution configurable.
     {
-        const int sz = GlRenderer::Impl::kShadowSizes[0];
-        glGenTextures(1, &mImpl->shadowDepthTex[0]);
-        glBindTexture(GL_TEXTURE_2D_ARRAY, mImpl->shadowDepthTex[0]);
-        mImpl->gl.glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT24, sz, sz, 2, 0, GL_DEPTH_COMPONENT,
-                               GL_FLOAT, nullptr);
-        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
-        mImpl->gl.glGenFramebuffers(1, &mImpl->shadowFbo[0]);
-        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->shadowFbo[0]);
-        mImpl->gl.glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, mImpl->shadowDepthTex[0], 0, 0);
-        glDrawBuffer(GL_NONE);
-        glReadBuffer(GL_NONE);
-        const GLenum status = mImpl->gl.glCheckFramebufferStatus(GL_FRAMEBUFFER);
-        mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        if (status != GL_FRAMEBUFFER_COMPLETE) {
-            error = "shadow cascade array framebuffer incomplete";
+        std::string shadowError;
+        if (!mImpl->CreateCascadeShadowResources(&shadowError)) {
+            error = shadowError;
             mImpl->DeleteShadowResources();
             mImpl->DeletePrograms();
             return false;
@@ -2811,6 +2838,31 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->initialized = true;
     return true;
 }
+
+bool GlRenderer::SetShadowResolution(int resolution, std::string *error)
+{
+    const int clamped = ClampShadowResolution(resolution);
+    if (!mImpl->initialized) {
+        mImpl->shadowResolution = clamped;
+        return true;
+    }
+    if (mImpl->shadowResolution == clamped && mImpl->shadowFbo[0] != 0)
+        return true;
+    const int previous = mImpl->shadowResolution;
+    mImpl->shadowResolution = clamped;
+    std::string err;
+    if (!mImpl->CreateCascadeShadowResources(&err)) {
+        mImpl->shadowResolution = previous;
+        std::string ignored;
+        (void)mImpl->CreateCascadeShadowResources(&ignored);
+        if (error != nullptr)
+            *error = err;
+        return false;
+    }
+    return true;
+}
+
+int GlRenderer::ShadowResolution() const { return mImpl->shadowResolution; }
 
 void GlRenderer::Shutdown()
 {
@@ -3961,7 +4013,7 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
             mImpl->gl.glBindFramebuffer(GL_FRAMEBUFFER, mImpl->shadowFbo[0]);
             glDisable(GL_SCISSOR_TEST);
             for (int cascade = 0; cascade < Impl::kShadowCascades; ++cascade) {
-                const int cascadeRes = Impl::kShadowSizes[cascade];
+                const int cascadeRes = mImpl->shadowResolution;
                 const float sliceNear = (cascade == 0) ? shadowSplits[0] : shadowSplits[1];
                 const float sliceFar = (cascade == 0) ? shadowSplits[1] : shadowSplits[2];
                 const float midZ = 0.5f * (sliceNear + sliceFar);
@@ -4037,8 +4089,8 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
     mImpl->gl.glUniform1i(mImpl->uLitShadowMaps, 1);
     mImpl->gl.glUniform1i(mImpl->uLitShadowAtlas, 3);
     mImpl->gl.glUniform1i(mImpl->uLitShadowEnabled, shadowEnabled ? 1 : 0);
-    mImpl->gl.glUniform1f(mImpl->uLitShadowTexel0, 1.0f / float(Impl::kShadowSizes[0]));
-    mImpl->gl.glUniform1f(mImpl->uLitShadowTexel1, 1.0f / float(Impl::kShadowSizes[1]));
+    mImpl->gl.glUniform1f(mImpl->uLitShadowTexel0, 1.0f / float(mImpl->shadowResolution));
+    mImpl->gl.glUniform1f(mImpl->uLitShadowTexel1, 1.0f / float(mImpl->shadowResolution));
     mImpl->gl.glUniform1i(mImpl->uLitBones, 15);
     mImpl->gl.glUniform1i(mImpl->uLitSpotShadowCount, shadowSpotCount);
     mImpl->gl.glUniform2f(mImpl->uLitSpotShadowTexel, 1.0f / float(kSpotShadowAtlasWidth),

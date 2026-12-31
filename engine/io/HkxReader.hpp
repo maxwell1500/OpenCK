@@ -77,11 +77,43 @@ struct HkxAnimation {
     std::vector<HkxAnimationTrack> tracks;
 };
 
+// Resolved Havok generator tree node: hkbClipGenerator, hkbBlenderGenerator (+ child wrappers),
+// hkbManualSelectorGenerator, hkbModifierGenerator, hkbBehaviorReferenceGenerator, nested
+// hkbStateMachine, and generic pass-through wrappers (e.g. BSBoneSwitchGenerator).
+struct HkxBehaviorGeneratorNode {
+    std::string generatorClass;
+    std::string name;
+    std::string animationName; // hkbClipGenerator
+    float playbackSpeed = 1.0f;
+    uint8_t mode = 0;
+    float blendWeight = 1.0f;          // hkbBlenderGeneratorChild weight (+0x40)
+    float worldFromModelWeight = 1.0f; // hkbBlenderGeneratorChild worldFromModelWeight (+0x44)
+    int32_t selectedIndex = -1;        // hkbManualSelectorGenerator (+0x58)
+    int32_t currentIndex = -1;         // hkbManualSelectorGenerator (+0x5c)
+    std::string modifierClass;         // hkbModifierGenerator modifier (+0x48)
+    std::string behaviorFileName;      // hkbBehaviorReferenceGenerator (+0x48)
+    std::string stateMachineName;      // nested hkbStateMachine name
+    int32_t startStateId = -1;         // nested hkbStateMachine start state (+0x68)
+    int32_t stateMachineIndex = -1;    // index into HkxBehaviorGraph::stateMachines
+    bool cyclic = false;               // recursion guard stopped a back-reference
+    bool depthLimited = false;         // max recursion depth stopped expansion
+    std::vector<HkxBehaviorGeneratorNode> children;
+};
+
+struct HkxBehaviorStateMachineRef {
+    std::string name;
+    int32_t startStateId = -1;
+    std::vector<int32_t> stateIndexes; // indexes into HkxBehaviorGraph::states
+};
+
 struct HkxBehaviorStateRef {
     int32_t stateId = -1;
+    int32_t machineIndex = 0; // index into HkxBehaviorGraph::stateMachines (0 = root)
     std::string stateName;
+    std::string statePath; // unique runtime path: bare for root, "ParentState/ChildState" for nested
     std::string generatorClass;
     std::string animationName;
+    HkxBehaviorGeneratorNode generatorTree;
     std::vector<int32_t> enterEventIds;
     std::vector<int32_t> exitEventIds;
 };
@@ -89,6 +121,7 @@ struct HkxBehaviorStateRef {
 struct HkxBehaviorTransition {
     int32_t fromStateId = -1; // -1 = wildcard transition
     int32_t toStateId = -1;
+    int32_t machineIndex = 0; // owning state machine index
     int32_t eventId = -1;
     int32_t flags = 0;
     int32_t priority = 0;
@@ -106,12 +139,14 @@ struct HkxBehaviorClip {
 // Skyrim SE Havok packfile behavior graph (hkbBehaviorGraph root state machine).
 struct HkxBehaviorGraph {
     std::string sdkVersion;
-    std::string stateMachineName;
+    std::string behaviorName;     // hkbBehaviorGraph +0x38 (e.g. "0_Master.hkb")
+    std::string stateMachineName; // root hkbStateMachine +0x38
     int32_t startStateId = -1;
     std::vector<std::string> eventNames;
     std::vector<std::string> variableNames;
-    std::vector<HkxBehaviorStateRef> states;
-    std::vector<HkxBehaviorTransition> transitions; // flattened from each state's transitions + wildcard
+    std::vector<HkxBehaviorStateMachineRef> stateMachines; // [0] = root; nested machines recursively deduped
+    std::vector<HkxBehaviorStateRef> states;               // root states first, then nested machine states
+    std::vector<HkxBehaviorTransition> transitions; // all state machines' state transitions + wildcards
     std::vector<HkxBehaviorClip> clips;
 };
 

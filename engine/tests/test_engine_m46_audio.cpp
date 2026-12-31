@@ -285,7 +285,13 @@ void TestCorruptFuzAndInvalidXwm()
     CHECK(!openck::DecodeXwm(badFmtTag.data(), badFmtTag.size(), clip, err));
     CHECK(!openck::DecodeAudioMemory(badFmtTag.data(), badFmtTag.size(), clip, err));
 
-    std::printf("M46 corrupt FUZE/XWMA rejection: ok\n");
+#if defined(_WIN32)
+    CHECK(openck::AudioEngine::SupportsXwmaDecoding());
+#else
+    CHECK(!openck::AudioEngine::SupportsXwmaDecoding());
+#endif
+    std::printf("M46 corrupt FUZE/XWMA rejection: ok (xwma_supported=%d)\n",
+                openck::AudioEngine::SupportsXwmaDecoding() ? 1 : 0);
 }
 
 void TestProceduralBuiltinSfx()

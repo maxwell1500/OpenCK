@@ -374,6 +374,21 @@ inline constexpr float kMaxFogEndScale = 2.0f;
 // ---- ACES filmic tone mapping & 2-cascade shadow map helpers (pure, unit-testable) ----
 inline constexpr float kDefaultNearCascadeMeters = 20.0f;
 inline constexpr float kDefaultFarCascadeMeters = 120.0f;
+inline constexpr int kMinShadowResolution = 1024;
+inline constexpr int kDefaultShadowResolution = 2048;
+inline constexpr int kMaxShadowResolution = 4096;
+
+// Clamps a requested CSM depth-map size to the supported power-of-two range [1024, 4096].
+inline int ClampShadowResolution(int resolution)
+{
+    if (!(resolution > 0))
+        return kDefaultShadowResolution;
+    const int clamped = std::clamp(resolution, kMinShadowResolution, kMaxShadowResolution);
+    int power = kMinShadowResolution;
+    while (power < kMaxShadowResolution && (power << 1) <= clamped)
+        power <<= 1;
+    return power;
+}
 
 // Narkowicz (2015) ACES filmic tone mapping approximation: monotonic, bounded [0, 1].
 inline float AcesToneMap(float x)
@@ -520,6 +535,9 @@ public:
 
     bool Initialize(std::string &error);
     void Shutdown();
+    // Recreates the cascade shadow depth maps at the clamped power-of-two size [1024, 4096].
+    bool SetShadowResolution(int resolution, std::string *error = nullptr);
+    int ShadowResolution() const;
 
     bool CreateModelMesh(const NifModel &model, const std::string &dataDir, RenderMesh &out, std::string &error,
                          const std::vector<BsaReader> *bsaArchives = nullptr,

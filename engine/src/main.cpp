@@ -123,6 +123,7 @@ namespace {
         std::string dataDir;
         std::string exitPoseFile;
         int lodRadius = 3;
+        int shadowResolution = openck::kDefaultShadowResolution;
         float viewDistanceMeters = openck::kDefaultViewDistanceMeters;
         float fogEndScale = 1.0f;
         bool settingsSmoke = false;
@@ -1560,6 +1561,14 @@ namespace {
             rendererInit = true;
             openck::CrashHandler::SetContext(gameJson, session.World().cell.editorId, renderer.GlRendererName());
             renderer.SetViewDistanceMeters(viewDistanceMeters);
+            {
+                std::string shadowError;
+                if (!renderer.SetShadowResolution(cli.shadowResolution, &shadowError)) {
+                    std::fprintf(stderr, "openck_engine: shadow resolution setup failed: %s\n",
+                                 shadowError.c_str());
+                    break;
+                }
+            }
 
             if (!travelBenchmarkCells.empty()) {
                 std::vector<std::string> cells;
@@ -4351,6 +4360,7 @@ namespace {
                      "  --pitch <rad>                    initial PIE pitch in radians (clamped +/-1.5)\n"
                      "  --data-dir <path>                override asset, BSA, loose-file and MAST lookup directory\n"
                      "  --lod-radius <0..8>              distant terrain LOD ring radius in cells (default 3)\n"
+                     "  --shadow-res <1024|2048|4096>    cascade shadow map resolution (default 2048)\n"
                      "  --view-distance <100..600>       camera far plane in metres (default 200)\n"
                      "  --fog-end-scale <0.25..2.0>      scale weather fog end; clamped to view distance (default 1.0)\n"
                      "  --master <path>                  master plugin for an overlay .esp (repeatable)\n"
@@ -4501,6 +4511,18 @@ int main(int argc, char **argv) {
                 return 2;
             }
             cli.lodRadius = int(value);
+        } else if (arg == "--shadow-res") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--shadow-res requires a value 1024..4096\n");
+                return 2;
+            }
+            char *end = nullptr;
+            const long value = std::strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || value <= 0 || value > 16384) {
+                std::fprintf(stderr, "invalid --shadow-res value: %s\n", argv[i]);
+                return 2;
+            }
+            cli.shadowResolution = openck::ClampShadowResolution(int(value));
         } else if (arg == "--view-distance") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "--view-distance requires a value 100..600\n");

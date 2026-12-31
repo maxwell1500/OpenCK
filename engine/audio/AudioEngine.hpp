@@ -206,6 +206,11 @@ public:
     AudioEngine(const AudioEngine &) = delete;
     AudioEngine &operator=(const AudioEngine &) = delete;
 
+    // XWMA (RIFF/XWMA with WMAv2 0x0161 or WMA Pro 0x0162 payload and dpds packet timings)
+    // decoding is only available on Windows via dynamically loaded Media Foundation; other
+    // platforms have no bundled WMA codec and DecodeXwm fails with an explicit unsupported error.
+    static bool SupportsXwmaDecoding();
+
     // Dynamically loads OpenAL32.dll (real OpenAL 1.1). Returns true even when no library or
     // device is available; check HasDevice()/BackendName()/LastError() for the actual mode.
     bool Initialize(std::string *statusOut = nullptr);

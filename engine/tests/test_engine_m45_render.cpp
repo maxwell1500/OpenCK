@@ -314,7 +314,29 @@ void TestShadowCascadeSnap()
     const openck::Vec3 passthrough =
         openck::SnapShadowCascadeCenter(raw, right, up, lf, 0.0f, 0);
     CHECK(std::fabs(passthrough.x - raw.x) < 1e-6f);
-    std::printf("M45 shadow cascade snap: texel alignment + sub-texel stability ok (texel=%.5f m)\n", texel);
+
+    // Shadow resolution clamping: power-of-two values inside [1024, 4096].
+    CHECK(openck::ClampShadowResolution(0) == 2048);
+    CHECK(openck::ClampShadowResolution(-7) == 2048);
+    CHECK(openck::ClampShadowResolution(512) == 1024);
+    CHECK(openck::ClampShadowResolution(1500) == 1024);
+    CHECK(openck::ClampShadowResolution(2048) == 2048);
+    CHECK(openck::ClampShadowResolution(4096) == 4096);
+    CHECK(openck::ClampShadowResolution(8192) == 4096);
+    // Texel-snap step scales inversely with resolution (4096 is 4x finer than 1024).
+    const float texel1024 = 2.0f * halfExtent / 1024.0f;
+    const openck::Vec3 snapped1024 =
+        openck::SnapShadowCascadeCenter(raw, right, up, lf, halfExtent, 1024);
+    CHECK(std::fabs(dot(snapped1024, right) / texel1024 - std::round(dot(snapped1024, right) / texel1024)) < 1e-3f);
+    CHECK(std::fabs(dot(snapped1024, up) / texel1024 - std::round(dot(snapped1024, up) / texel1024)) < 1e-3f);
+    CHECK(std::fabs(texel - texel1024 * 0.25f) < 1e-6f);
+    const float residual1024 = std::fabs(dot(raw, right) - dot(snapped1024, right));
+    const float residual4096 = std::fabs(dot(raw, right) - dot(snapped, right));
+    CHECK(residual1024 <= texel1024 * 0.5f + 1e-4f);
+    CHECK(residual4096 <= texel * 0.5f + 1e-4f);
+    CHECK(residual1024 >= residual4096 - 1e-4f);
+    std::printf("M45 shadow cascade snap: texel alignment + sub-texel stability + res clamp ok (texel=%.5f m, 1024=%.5f m)\n",
+                texel, texel1024);
 }
 
 void TestSyntheticGoldenFrame()
@@ -334,6 +356,15 @@ void TestSyntheticGoldenFrame()
         std::printf("M45 synthetic golden-frame: skipped (renderer init failed: %s)\n", error.c_str());
         return;
     }
+    CHECK(renderer.ShadowResolution() == openck::kDefaultShadowResolution);
+    CHECK(renderer.SetShadowResolution(4096));
+    CHECK(renderer.ShadowResolution() == 4096);
+    CHECK(renderer.SetShadowResolution(3000));
+    CHECK(renderer.ShadowResolution() == 2048);
+    CHECK(renderer.SetShadowResolution(1024));
+    CHECK(renderer.ShadowResolution() == 1024);
+    CHECK(renderer.SetShadowResolution(openck::kDefaultShadowResolution));
+    CHECK(renderer.ShadowResolution() == openck::kDefaultShadowResolution);
 
     openck::PhysicsWorld::InitializeJolt();
     {

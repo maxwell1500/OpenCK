@@ -12,6 +12,7 @@
 #include "io/HkxReader.hpp"
 #include "io/NifReader.hpp"
 #include "io/StarfieldAnimReader.hpp"
+#include "physics/BhkToJolt.hpp"
 #include "render/ParticleRuntime.hpp"
 #include <filesystem>
 #include <fstream>
@@ -1930,11 +1931,15 @@ void TestPhase4cBehaviorHkx()
         CHECK(err.empty());
         CHECK(bash.stateMachineName == "BashBehavior");
         CHECK(bash.startStateId == 0);
-        CHECK(bash.states.size() == 3u);
-        if (bash.states.size() == 3u) {
-            CHECK(bash.states[0].stateId == 0 && bash.states[0].stateName == "Bash_State");
-            CHECK(bash.states[1].stateId == 2 && bash.states[1].stateName == "BashPower_State");
-            CHECK(bash.states[2].stateId == 1 && bash.states[2].stateName == "BlockBashIntro_State");
+        CHECK(!bash.stateMachines.empty());
+        CHECK(bash.stateMachines[0].stateIndexes.size() == 3u);
+        if (bash.stateMachines[0].stateIndexes.size() == 3u) {
+            const HkxBehaviorStateRef &bs0 = bash.states[bash.stateMachines[0].stateIndexes[0]];
+            const HkxBehaviorStateRef &bs1 = bash.states[bash.stateMachines[0].stateIndexes[1]];
+            const HkxBehaviorStateRef &bs2 = bash.states[bash.stateMachines[0].stateIndexes[2]];
+            CHECK(bs0.stateId == 0 && bs0.stateName == "Bash_State");
+            CHECK(bs1.stateId == 2 && bs1.stateName == "BashPower_State");
+            CHECK(bs2.stateId == 1 && bs2.stateName == "BlockBashIntro_State");
         }
         CHECK(bash.eventNames.size() == 21u);
         if (bash.eventNames.size() >= 21u) {
@@ -1944,9 +1949,13 @@ void TestPhase4cBehaviorHkx()
         }
         CHECK(bash.variableNames.size() == 6u);
         CHECK(bash.clips.size() == 25u);
-        CHECK(bash.transitions.size() == 4u);
+        CHECK(bash.transitions.size() >= 4u);
         bool sawBashRelease = false, sawBashPower = false, sawAttackPower = false;
+        size_t bashRootTransitions = 0;
         for (const HkxBehaviorTransition &tr : bash.transitions) {
+            if (tr.machineIndex != 0)
+                continue;
+            ++bashRootTransitions;
             if (tr.fromStateId == 0 && tr.toStateId == 2 && tr.eventId == 0) {
                 CHECK_NEAR(tr.blendDuration, 0.1, 1e-4);
                 sawBashPower = true;
@@ -1960,6 +1969,7 @@ void TestPhase4cBehaviorHkx()
                 sawAttackPower = true;
             }
         }
+        CHECK(bashRootTransitions == 4u);
         CHECK(sawBashPower && sawBashRelease && sawAttackPower);
         std::printf("M48 live Skyrim HKX behavior: stagger states=%zu events=%zu vars=%zu clips=%zu trans=%zu; "
                     "bash states=%zu events=%zu trans=%zu\n",
@@ -1968,6 +1978,476 @@ void TestPhase4cBehaviorHkx()
                     bash.transitions.size());
     } else {
         std::printf("M48 live Skyrim HKX behavior skipped (Skyrim - Animations.bsa not installed)\n");
+    }
+}
+
+Bytes BuildSyntheticExtendedBehaviorPackfile()
+{
+    struct SynthBuilder {
+        Bytes cn;
+        std::vector<uint8_t> data;
+        struct ObjSpec { uint32_t rel; uint32_t cnOff; };
+        std::vector<ObjSpec> objects;
+        std::vector<std::pair<uint32_t, uint32_t>> gfix;
+        uint32_t addClassName(const char *name) {
+            const uint32_t off = static_cast<uint32_t>(cn.b.size());
+            const size_t len = std::strlen(name);
+            for (size_t i = 0; i < len; ++i) cn.b.push_back(static_cast<uint8_t>(name[i]));
+            cn.b.push_back(0);
+            return off;
+        }
+        uint32_t addRaw(size_t bytes) {
+            while (data.size() % 8u != 0u) data.push_back(0u);
+            const uint32_t rel = static_cast<uint32_t>(data.size());
+            data.resize(data.size() + bytes, 0u);
+            return rel;
+        }
+        uint32_t addString(const char *s) {
+            const uint32_t rel = addRaw(std::strlen(s) + 1u);
+            std::memcpy(data.data() + rel, s, std::strlen(s) + 1u);
+            return rel;
+        }
+        uint32_t addObject(size_t bytes, uint32_t cnOff) {
+            const uint32_t rel = addRaw(bytes);
+            objects.push_back({rel, cnOff});
+            return rel;
+        }
+        void putU32(uint32_t rel, uint32_t off, uint32_t v) {
+            data[rel + off + 0] = uint8_t(v & 0xffu); data[rel + off + 1] = uint8_t((v >> 8) & 0xffu);
+            data[rel + off + 2] = uint8_t((v >> 16) & 0xffu); data[rel + off + 3] = uint8_t((v >> 24) & 0xffu);
+        }
+        void putF32(uint32_t rel, uint32_t off, float v) {
+            uint32_t bits = 0; std::memcpy(&bits, &v, 4); putU32(rel, off, bits);
+        }
+        void fix(uint32_t src, uint32_t dst) { gfix.emplace_back(src, dst); }
+        Bytes finish() {
+            while (cn.b.size() % 16u != 0u) cn.b.push_back(0u);
+            std::vector<uint8_t> ds = data;
+            while (ds.size() % 16u != 0u) ds.push_back(0u);
+            const uint32_t localOff = static_cast<uint32_t>(ds.size());
+            ds.insert(ds.end(), {0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0});
+            const uint32_t globalOff = static_cast<uint32_t>(ds.size());
+            auto appendU32 = [](std::vector<uint8_t> &v, uint32_t x) {
+                v.push_back(uint8_t(x & 0xffu)); v.push_back(uint8_t((x >> 8) & 0xffu));
+                v.push_back(uint8_t((x >> 16) & 0xffu)); v.push_back(uint8_t((x >> 24) & 0xffu));
+            };
+            for (const auto &[src, dst] : gfix) {
+                appendU32(ds, src); appendU32(ds, 2u); appendU32(ds, dst);
+            }
+            appendU32(ds, 0xffffffffu); appendU32(ds, 0u); appendU32(ds, 0u);
+            const uint32_t virtualOff = static_cast<uint32_t>(ds.size());
+            for (const ObjSpec &o : objects) {
+                appendU32(ds, o.rel); appendU32(ds, 2u); appendU32(ds, o.cnOff);
+            }
+            appendU32(ds, 0xffffffffu); appendU32(ds, 0u); appendU32(ds, 0u);
+            const uint32_t exportsOff = static_cast<uint32_t>(ds.size());
+            const uint32_t endOff = exportsOff;
+            Bytes file;
+            file.Zeros(0x40u + 3u * 0x30u);
+            auto putAt = [&](size_t off, uint32_t v) {
+                file.b[off] = uint8_t(v & 0xffu); file.b[off + 1] = uint8_t((v >> 8) & 0xffu);
+                file.b[off + 2] = uint8_t((v >> 16) & 0xffu); file.b[off + 3] = uint8_t((v >> 24) & 0xffu);
+            };
+            putAt(0x00u, 0x57E0E057u); putAt(0x04u, 0x10C0C010u); putAt(0x0cu, 8u);
+            file.b[0x10u] = 8u; file.b[0x11u] = 1u; file.b[0x12u] = 0u; file.b[0x13u] = 1u;
+            putAt(0x14u, 3u); putAt(0x18u, 2u); putAt(0x20u, 0u); putAt(0x24u, 0u);
+            std::memcpy(file.b.data() + 0x28u, "hk_2010.2.0-r1", 14u);
+            const uint32_t cnStart = static_cast<uint32_t>(file.b.size());
+            file.Append(cn);
+            const uint32_t cnEnd = static_cast<uint32_t>(file.b.size());
+            const uint32_t tyStart = cnEnd;
+            const uint32_t dataStart = tyStart;
+            file.Append(Bytes{ds});
+            auto writeSec = [&](size_t idx, const char *name, uint32_t absStart, uint32_t l, uint32_t g,
+                                uint32_t v, uint32_t e, uint32_t end) {
+                const size_t base = 0x40u + idx * 0x30u;
+                std::memcpy(file.b.data() + base, name, std::strlen(name));
+                putAt(base + 0x14u, absStart); putAt(base + 0x18u, l); putAt(base + 0x1cu, g);
+                putAt(base + 0x20u, v); putAt(base + 0x24u, e); putAt(base + 0x28u, e); putAt(base + 0x2cu, end);
+            };
+            writeSec(0, "__classnames__", cnStart, cnEnd - cnStart, cnEnd - cnStart, cnEnd - cnStart,
+                     cnEnd - cnStart, cnEnd - cnStart);
+            writeSec(1, "__types__", tyStart, 0, 0, 0, 0, 0);
+            writeSec(2, "__data__", dataStart, localOff, globalOff, virtualOff, exportsOff, endOff);
+            return file;
+        }
+    } b;
+
+    const uint32_t cnGraph = b.addClassName("hkbBehaviorGraph");
+    const uint32_t cnGraphData = b.addClassName("hkbBehaviorGraphData");
+    const uint32_t cnStringData = b.addClassName("hkbBehaviorGraphStringData");
+    const uint32_t cnStateMachine = b.addClassName("hkbStateMachine");
+    const uint32_t cnStateInfo = b.addClassName("hkbStateMachineStateInfo");
+    const uint32_t cnTransArray = b.addClassName("hkbStateMachineTransitionInfoArray");
+    const uint32_t cnEffect = b.addClassName("hkbBlendingTransitionEffect");
+    const uint32_t cnClip = b.addClassName("hkbClipGenerator");
+    const uint32_t cnBlender = b.addClassName("hkbBlenderGenerator");
+    const uint32_t cnBlenderChild = b.addClassName("hkbBlenderGeneratorChild");
+    const uint32_t cnModifierGen = b.addClassName("hkbModifierGenerator");
+    const uint32_t cnManualSelector = b.addClassName("hkbManualSelectorGenerator");
+    const uint32_t cnBehaviorRef = b.addClassName("hkbBehaviorReferenceGenerator");
+    const uint32_t cnModifierList = b.addClassName("hkbModifierList");
+
+    const uint32_t strGraph = b.addString("ExtGraph");
+    const uint32_t strSm = b.addString("ExtSM");
+    const uint32_t strNestedSm = b.addString("NestedSM");
+    const uint32_t strBlendState = b.addString("BlendState");
+    const uint32_t strNestedState = b.addString("NestedState");
+    const uint32_t strCycleState = b.addString("CycleState");
+    const uint32_t strDepthState = b.addString("DepthState");
+    const uint32_t strNested1 = b.addString("N1");
+    const uint32_t strNested2 = b.addString("N2");
+    const uint32_t strBlendGen = b.addString("BlendGen");
+    const uint32_t strModGen = b.addString("ModGen");
+    const uint32_t strSelGen = b.addString("SelGen");
+    const uint32_t strRefGen = b.addString("RefGen");
+    const uint32_t strSubBehavior = b.addString("Behaviors\\Sub.hkx");
+    const uint32_t strClipA = b.addString("ClipA");
+    const uint32_t strAnimA = b.addString("Animations\\A.hkx");
+    const uint32_t strClipB = b.addString("ClipB");
+    const uint32_t strAnimB = b.addString("Animations\\B.hkx");
+    const uint32_t strClipC = b.addString("ClipC");
+    const uint32_t strAnimC = b.addString("Animations\\C.hkx");
+    const uint32_t strClipD = b.addString("ClipD");
+    const uint32_t strAnimD = b.addString("Animations\\D.hkx");
+    const uint32_t strClipE = b.addString("ClipE");
+    const uint32_t strAnimE = b.addString("Animations\\E.hkx");
+    const uint32_t strEvent0 = b.addString("GoNested");
+    const uint32_t strEvent1 = b.addString("Next");
+    const uint32_t strClipNested1 = b.addString("NestedClip1");
+    const uint32_t strClipNested2 = b.addString("NestedClip2");
+
+    const uint32_t graph = b.addObject(0x90u, cnGraph);
+    const uint32_t graphData = b.addObject(0x80u, cnGraphData);
+    const uint32_t stringData = b.addObject(0x40u, cnStringData);
+    const uint32_t eventData = b.addRaw(2u * 8u);
+    const uint32_t rootSm = b.addObject(0xa8u, cnStateMachine);
+    const uint32_t rootStateData = b.addRaw(4u * 8u);
+    const uint32_t stateBlend = b.addObject(0x80u, cnStateInfo);
+    const uint32_t stateNested = b.addObject(0x80u, cnStateInfo);
+    const uint32_t stateCycle = b.addObject(0x80u, cnStateInfo);
+    const uint32_t stateDepth = b.addObject(0x80u, cnStateInfo);
+    const uint32_t rootTrans = b.addObject(0x20u, cnTransArray);
+    const uint32_t rootTransData = b.addRaw(0x48u);
+    const uint32_t rootEffect = b.addObject(0x60u, cnEffect);
+    const uint32_t blendGen = b.addObject(0x70u, cnBlender);
+    const uint32_t blendChildrenData = b.addRaw(3u * 8u);
+    const uint32_t child0 = b.addObject(0x50u, cnBlenderChild);
+    const uint32_t child1 = b.addObject(0x50u, cnBlenderChild);
+    const uint32_t child2 = b.addObject(0x50u, cnBlenderChild);
+    const uint32_t clipA = b.addObject(0x80u, cnClip);
+    const uint32_t modGen = b.addObject(0x58u, cnModifierGen);
+    const uint32_t modifierList = b.addObject(0x20u, cnModifierList);
+    const uint32_t clipB = b.addObject(0x80u, cnClip);
+    const uint32_t clipC = b.addObject(0x80u, cnClip);
+    const uint32_t selectorGen = b.addObject(0x60u, cnManualSelector);
+    const uint32_t selectorData = b.addRaw(2u * 8u);
+    const uint32_t behaviorRef = b.addObject(0x50u, cnBehaviorRef);
+    const uint32_t nestedSm = b.addObject(0xa8u, cnStateMachine);
+    const uint32_t nestedStateData = b.addRaw(2u * 8u);
+    const uint32_t nestedState1 = b.addObject(0x80u, cnStateInfo);
+    const uint32_t nestedState2 = b.addObject(0x80u, cnStateInfo);
+    const uint32_t nestedTrans = b.addObject(0x20u, cnTransArray);
+    const uint32_t nestedTransData = b.addRaw(0x48u);
+    const uint32_t nestedEffect = b.addObject(0x60u, cnEffect);
+    const uint32_t clipD = b.addObject(0x80u, cnClip);
+    const uint32_t clipE = b.addObject(0x80u, cnClip);
+    const uint32_t cycleGen = b.addObject(0x58u, cnModifierGen);
+    std::vector<uint32_t> depthChain;
+    for (int i = 0; i < 30; ++i) depthChain.push_back(b.addObject(0x58u, cnModifierGen));
+
+    // Behavior graph + string tables.
+    b.fix(graph + 0x38u, strGraph); b.fix(graph + 0x80u, rootSm); b.fix(graph + 0x88u, graphData);
+    b.fix(graphData + 0x78u, stringData);
+    b.fix(stringData + 0x10u, eventData); b.putU32(stringData, 0x18u, 2u); b.putU32(stringData, 0x1cu, 0x80000002u);
+    b.fix(eventData + 0u, strEvent0); b.fix(eventData + 8u, strEvent1);
+
+    // Clips.
+    auto setupClip = [&](uint32_t clip, uint32_t name, uint32_t anim, float speed, uint8_t mode) {
+        b.fix(clip + 0x38u, name); b.fix(clip + 0x48u, anim);
+        b.putF32(clip, 0x64u, speed); b.data[clip + 0x72u] = mode;
+    };
+    setupClip(clipA, strClipA, strAnimA, 0.75f, 1u);
+    setupClip(clipB, strClipB, strAnimB, 1.0f, 0u);
+    setupClip(clipC, strClipC, strAnimC, 1.25f, 2u);
+    setupClip(clipD, strClipNested1, strAnimD, 1.0f, 0u);
+    setupClip(clipE, strClipNested2, strAnimE, 1.0f, 0u);
+
+    // Blender generator + wrapped children with blend weights.
+    b.fix(blendGen + 0x38u, strBlendGen);
+    b.fix(blendGen + 0x60u, blendChildrenData); b.putU32(blendGen, 0x68u, 3u); b.putU32(blendGen, 0x6cu, 0x80000003u);
+    b.fix(blendChildrenData + 0u, child0); b.fix(blendChildrenData + 8u, child1); b.fix(blendChildrenData + 16u, child2);
+    b.fix(child0 + 0x30u, clipA); b.putF32(child0, 0x40u, 0.25f); b.putF32(child0, 0x44u, 1.0f);
+    b.fix(child1 + 0x30u, modGen); b.putF32(child1, 0x40u, 0.75f); b.putF32(child1, 0x44u, 0.5f);
+    b.fix(child2 + 0x30u, behaviorRef); b.putF32(child2, 0x40u, 0.5f); b.putF32(child2, 0x44u, 1.0f);
+
+    // Modifier generator -> manual selector (selectedIndex=1 selects ClipC).
+    b.fix(modGen + 0x38u, strModGen); b.fix(modGen + 0x48u, modifierList); b.fix(modGen + 0x50u, selectorGen);
+    b.fix(selectorGen + 0x38u, strSelGen);
+    b.fix(selectorGen + 0x48u, selectorData); b.putU32(selectorGen, 0x50u, 2u); b.putU32(selectorGen, 0x54u, 0x80000002u);
+    b.putU32(selectorGen, 0x58u, 1u); b.putU32(selectorGen, 0x5cu, 0u);
+    b.fix(selectorData + 0u, clipB); b.fix(selectorData + 8u, clipC);
+
+    // Behavior reference generator (external sub-graph filename).
+    b.fix(behaviorRef + 0x38u, strRefGen); b.fix(behaviorRef + 0x48u, strSubBehavior);
+
+    // Root state machine: 4 states (blend, nested SM, cyclic generator, depth chain).
+    b.fix(rootSm + 0x38u, strSm); b.putU32(rootSm, 0x68u, 1u);
+    b.fix(rootSm + 0x90u, rootStateData); b.putU32(rootSm, 0x98u, 4u); b.putU32(rootSm, 0x9cu, 0x80000004u);
+    b.fix(rootStateData + 0u, stateBlend); b.fix(rootStateData + 8u, stateNested);
+    b.fix(rootStateData + 16u, stateCycle); b.fix(rootStateData + 24u, stateDepth);
+    b.fix(stateBlend + 0x50u, rootTrans); b.fix(stateBlend + 0x58u, blendGen);
+    b.fix(stateBlend + 0x60u, strBlendState); b.putU32(stateBlend, 0x68u, 1u);
+    b.fix(stateNested + 0x58u, nestedSm); b.fix(stateNested + 0x60u, strNestedState);
+    b.putU32(stateNested, 0x68u, 2u);
+    b.fix(stateCycle + 0x58u, cycleGen); b.fix(stateCycle + 0x60u, strCycleState);
+    b.putU32(stateCycle, 0x68u, 3u);
+    b.fix(stateDepth + 0x58u, depthChain[0]); b.fix(stateDepth + 0x60u, strDepthState);
+    b.putU32(stateDepth, 0x68u, 4u);
+    b.fix(rootTrans + 0x10u, rootTransData); b.putU32(rootTrans, 0x18u, 1u); b.putU32(rootTrans, 0x1cu, 0x80000001u);
+    b.fix(rootTransData + 0x20u, rootEffect); b.putU32(rootTransData, 0x30u, 0u);
+    b.putU32(rootTransData, 0x34u, 2u); b.putU32(rootTransData, 0x40u, 1u); b.putU32(rootTransData, 0x44u, 1u << 9u);
+    b.putF32(rootEffect, 0x50u, 0.4f);
+
+    // Nested state machine: N1 -> N2 on event "Next".
+    b.fix(nestedSm + 0x38u, strNestedSm); b.putU32(nestedSm, 0x68u, 0u);
+    b.fix(nestedSm + 0x90u, nestedStateData); b.putU32(nestedSm, 0x98u, 2u); b.putU32(nestedSm, 0x9cu, 0x80000002u);
+    b.fix(nestedStateData + 0u, nestedState1); b.fix(nestedStateData + 8u, nestedState2);
+    b.fix(nestedState1 + 0x50u, nestedTrans); b.fix(nestedState1 + 0x58u, clipD);
+    b.fix(nestedState1 + 0x60u, strNested1); b.putU32(nestedState1, 0x68u, 0u);
+    b.fix(nestedState2 + 0x58u, clipE); b.fix(nestedState2 + 0x60u, strNested2); b.putU32(nestedState2, 0x68u, 1u);
+    b.fix(nestedTrans + 0x10u, nestedTransData); b.putU32(nestedTrans, 0x18u, 1u); b.putU32(nestedTrans, 0x1cu, 0x80000001u);
+    b.fix(nestedTransData + 0x20u, nestedEffect); b.putU32(nestedTransData, 0x30u, 1u);
+    b.putU32(nestedTransData, 0x34u, 1u); b.putU32(nestedTransData, 0x40u, 0u); b.putU32(nestedTransData, 0x44u, 1u << 9u);
+    b.putF32(nestedEffect, 0x50u, 0.2f);
+
+    // Cyclic modifier generator (generator points back to itself).
+    b.fix(cycleGen + 0x50u, cycleGen);
+
+    // Deep modifier-generator chain (30 levels) to exercise the max recursion depth guard.
+    for (size_t i = 0; i + 1u < depthChain.size(); ++i)
+        b.fix(depthChain[i] + 0x50u, depthChain[i + 1u]);
+    b.fix(depthChain.back() + 0x50u, clipA);
+
+    return b.finish();
+}
+
+void TestPhase4dBehaviorGraphNodes()
+{
+    using namespace openck;
+    using namespace openck::anim;
+    {
+        const Bytes synth = BuildSyntheticExtendedBehaviorPackfile();
+        HkxBehaviorGraph graph;
+        std::string error;
+        CHECK(HkxReader::ParseBehaviorGraph(synth.b.data(), synth.b.size(), graph, &error));
+        CHECK(error.empty());
+        CHECK(graph.behaviorName == "ExtGraph");
+        CHECK(graph.stateMachineName == "ExtSM");
+        CHECK(graph.startStateId == 1);
+        CHECK(graph.stateMachines.size() == 2u);
+        CHECK(graph.states.size() == 6u);
+        CHECK(graph.transitions.size() == 2u);
+        if (graph.states.size() == 6u && graph.stateMachines.size() == 2u) {
+            const HkxBehaviorStateRef &blendState = graph.states[graph.stateMachines[0].stateIndexes[0]];
+            CHECK(blendState.stateName == "BlendState" && blendState.machineIndex == 0);
+            CHECK(blendState.generatorClass == "hkbBlenderGenerator");
+            CHECK(blendState.animationName == "Animations\\C.hkx"); // selectedIndex=1 + heaviest blend child
+            const HkxBehaviorGeneratorNode &blendTree = blendState.generatorTree;
+            CHECK(blendTree.name == "BlendGen" && blendTree.children.size() == 3u);
+            if (blendTree.children.size() == 3u) {
+                CHECK(blendTree.children[0].generatorClass == "hkbBlenderGeneratorChild");
+                CHECK_NEAR(blendTree.children[0].blendWeight, 0.25, 1e-5);
+                CHECK_NEAR(blendTree.children[0].worldFromModelWeight, 1.0, 1e-5);
+                CHECK(blendTree.children[0].children.size() == 1u &&
+                      blendTree.children[0].children[0].animationName == "Animations\\A.hkx");
+                CHECK_NEAR(blendTree.children[1].blendWeight, 0.75, 1e-5);
+                const HkxBehaviorGeneratorNode &modNode = blendTree.children[1].children[0];
+                CHECK(modNode.generatorClass == "hkbModifierGenerator");
+                CHECK(modNode.modifierClass == "hkbModifierList");
+                CHECK(modNode.children.size() == 1u);
+                if (modNode.children.size() == 1u) {
+                    const HkxBehaviorGeneratorNode &sel = modNode.children[0];
+                    CHECK(sel.generatorClass == "hkbManualSelectorGenerator");
+                    CHECK(sel.selectedIndex == 1 && sel.currentIndex == 0);
+                    CHECK(sel.children.size() == 2u);
+                    if (sel.children.size() == 2u)
+                        CHECK(sel.children[1].animationName == "Animations\\C.hkx");
+                }
+                const HkxBehaviorGeneratorNode &refNode = blendTree.children[2].children[0];
+                CHECK(refNode.generatorClass == "hkbBehaviorReferenceGenerator");
+                CHECK(refNode.behaviorFileName == "Behaviors\\Sub.hkx");
+            }
+
+            const HkxBehaviorStateRef &nestedState = graph.states[graph.stateMachines[0].stateIndexes[1]];
+            CHECK(nestedState.stateName == "NestedState");
+            CHECK(nestedState.generatorClass == "hkbStateMachine");
+            CHECK(nestedState.generatorTree.stateMachineName == "NestedSM");
+            CHECK(nestedState.generatorTree.stateMachineIndex == 1);
+            CHECK(nestedState.generatorTree.startStateId == 0);
+            CHECK(graph.stateMachines[1].name == "NestedSM");
+            CHECK(graph.stateMachines[1].stateIndexes.size() == 2u);
+            if (graph.stateMachines[1].stateIndexes.size() == 2u) {
+                const HkxBehaviorStateRef &n1 = graph.states[graph.stateMachines[1].stateIndexes[0]];
+                const HkxBehaviorStateRef &n2 = graph.states[graph.stateMachines[1].stateIndexes[1]];
+                CHECK(n1.stateName == "N1" && n1.statePath == "NestedState/N1" && n1.machineIndex == 1);
+                CHECK(n1.animationName == "Animations\\D.hkx");
+                CHECK(n2.stateName == "N2" && n2.statePath == "NestedState/N2");
+                CHECK(n2.animationName == "Animations\\E.hkx");
+            }
+
+            const HkxBehaviorStateRef &cycleState = graph.states[graph.stateMachines[0].stateIndexes[2]];
+            CHECK(cycleState.generatorClass == "hkbModifierGenerator");
+            CHECK(cycleState.generatorTree.children.size() == 1u);
+            if (cycleState.generatorTree.children.size() == 1u)
+                CHECK(cycleState.generatorTree.children[0].cyclic);
+
+            const HkxBehaviorStateRef &depthState = graph.states[graph.stateMachines[0].stateIndexes[3]];
+            bool sawDepthLimit = false;
+            const HkxBehaviorGeneratorNode *cursor = &depthState.generatorTree;
+            int depthSteps = 0;
+            while (cursor != nullptr && depthSteps < 40) {
+                if (cursor->depthLimited) { sawDepthLimit = true; break; }
+                cursor = cursor->children.empty() ? nullptr : &cursor->children[0];
+                ++depthSteps;
+            }
+            CHECK(sawDepthLimit);
+        }
+        bool sawRootTransition = false, sawNestedTransition = false;
+        for (const HkxBehaviorTransition &tr : graph.transitions) {
+            if (tr.machineIndex == 0 && tr.fromStateId == 1 && tr.toStateId == 2 && tr.eventId == 0) {
+                sawRootTransition = true;
+                CHECK_NEAR(tr.blendDuration, 0.4, 1e-5);
+            }
+            if (tr.machineIndex == 1 && tr.fromStateId == 0 && tr.toStateId == 1 && tr.eventId == 1) {
+                sawNestedTransition = true;
+                CHECK_NEAR(tr.blendDuration, 0.2, 1e-5);
+            }
+        }
+        CHECK(sawRootTransition && sawNestedTransition);
+
+        Skeleton skel = MakeHumanoidSkeleton();
+        AnimStateMachine sm(skel, 0.2f);
+        AnimationClip clipBlend; clipBlend.name = "BlendState"; clipBlend.duration = 1.0f;
+        AnimationClip clipNested; clipNested.name = "NestedState"; clipNested.duration = 1.0f;
+        sm.SetClip("BlendState", clipBlend); sm.SetClip("NestedState", clipNested);
+        CHECK(ApplyHkxBehaviorGraph(graph, sm) == 2u);
+        CHECK(sm.Start("BlendState", 0.0f));
+        CHECK(sm.TriggerEvent("GoNested"));
+        CHECK(sm.CurrentState() == "NestedState");
+        bool sawNestedRuntimeTransition = false;
+        for (const AnimTransition &tr : sm.Transitions()) {
+            if (tr.fromState == "NestedState/N1" && tr.toState == "NestedState/N2" && tr.eventName == "Next")
+                sawNestedRuntimeTransition = true;
+        }
+        CHECK(sawNestedRuntimeTransition);
+        std::printf("M48 Phase4d synthetic HKX generator nodes: blender/manual-selector/modifier/behavior-ref/"
+                    "nested-sm/cycle/depth ok\n");
+    }
+
+    // Real retail Skyrim SE master behavior graph (0_master.hkx in Skyrim - Animations.bsa).
+    const std::filesystem::path bsaPath =
+        "C:/XboxGames/The Elder Scrolls V- Skyrim Special Edition (PC)/Content/Data/Skyrim - Animations.bsa";
+    if (std::filesystem::is_regular_file(bsaPath)) {
+        BsaReader bsa;
+        std::string bsaErr;
+        CHECK(bsa.LoadFile(bsaPath.u8string(), &bsaErr));
+        std::vector<uint8_t> masterBytes;
+        CHECK(bsa.Extract("meshes/actors/character/behaviors/0_master.hkx", masterBytes, &bsaErr));
+        HkxBehaviorGraph master;
+        std::string err;
+        CHECK(HkxReader::ParseBehaviorGraph(masterBytes.data(), masterBytes.size(), master, &err));
+        CHECK(err.empty());
+        CHECK(master.behaviorName == "0_Master.hkb");
+        CHECK(master.stateMachineName == "Master_Behavior");
+        CHECK(master.stateMachines.size() == 112u);
+        CHECK(master.states.size() == 336u);
+        CHECK(master.transitions.size() >= 300u);
+        CHECK(!master.stateMachines.empty() && master.stateMachines[0].stateIndexes.size() == 10u);
+        bool sawBlender = false, sawSelector = false, sawModifier = false, sawBehaviorRef = false;
+        bool sawNestedStateMachine = false;
+        int blenderChildrenCounts = 0;
+        for (const HkxBehaviorStateRef &st : master.states) {
+            const HkxBehaviorGeneratorNode &rootNode = st.generatorTree;
+            if (rootNode.generatorClass == "hkbBlenderGenerator") {
+                sawBlender = true;
+                blenderChildrenCounts += static_cast<int>(rootNode.children.size());
+                for (const HkxBehaviorGeneratorNode &child : rootNode.children) {
+                    CHECK(child.generatorClass == "hkbBlenderGeneratorChild");
+                    CHECK(std::isfinite(child.blendWeight));
+                    CHECK(child.children.size() == 1u);
+                }
+            }
+            if (rootNode.generatorClass == "hkbManualSelectorGenerator") {
+                sawSelector = true;
+                CHECK(rootNode.children.size() >= 2u);
+                CHECK(rootNode.selectedIndex >= 0 &&
+                      static_cast<size_t>(rootNode.selectedIndex) < rootNode.children.size());
+            }
+            if (rootNode.generatorClass == "hkbModifierGenerator") {
+                sawModifier = true;
+                CHECK(!rootNode.modifierClass.empty());
+                CHECK(!rootNode.children.empty());
+            }
+            if (rootNode.generatorClass == "hkbBehaviorReferenceGenerator") {
+                sawBehaviorRef = true;
+                CHECK(!rootNode.behaviorFileName.empty());
+            }
+            if (rootNode.generatorClass == "hkbStateMachine") {
+                sawNestedStateMachine = true;
+                CHECK(rootNode.stateMachineIndex >= 0 &&
+                      static_cast<size_t>(rootNode.stateMachineIndex) < master.stateMachines.size());
+            }
+        }
+        CHECK(sawBlender && sawSelector && sawModifier && sawBehaviorRef && sawNestedStateMachine);
+        CHECK(blenderChildrenCounts > 0);
+        // Specific authored master-graph chains verified against retail bytes.
+        bool sawJumpBlend = false, sawRootChain = false, sawMtBehaviorRef = false;
+        for (const HkxBehaviorStateRef &st : master.states) {
+            if (st.stateName == "MT_Jump_Sprint" && st.generatorClass == "hkbBlenderGenerator") {
+                sawJumpBlend = true;
+                CHECK(st.generatorTree.name == "MT_Jump_SprintBlend");
+                CHECK(st.generatorTree.children.size() == 2u);
+                if (st.generatorTree.children.size() == 2u) {
+                    const HkxBehaviorGeneratorNode &c0 = st.generatorTree.children[0];
+                    const HkxBehaviorGeneratorNode &c1 = st.generatorTree.children[1];
+                    CHECK_NEAR(c0.blendWeight, 1.0, 1e-4);
+                    CHECK_NEAR(c0.worldFromModelWeight, 1.0, 1e-4);
+                    CHECK_NEAR(c1.blendWeight, 1.0, 1e-4);
+                    CHECK_NEAR(c1.worldFromModelWeight, 0.0, 1e-4);
+                    CHECK(c0.children.size() == 1u && c1.children.size() == 1u);
+                    if (c0.children.size() == 1u && c1.children.size() == 1u) {
+                        CHECK(c0.children[0].animationName == "Animations\\MT_Jump.hkx");
+                        CHECK(c1.children[0].animationName == "Animations\\male\\MT_SprintForward.hkx");
+                    }
+                }
+            }
+            if (st.stateName == "Root" && st.generatorClass == "hkbModifierGenerator") {
+                sawRootChain = true;
+                CHECK(st.generatorTree.name == "RootModifierGenerator");
+                CHECK(st.generatorTree.modifierClass == "hkbModifierList");
+                CHECK(st.generatorTree.children.size() == 1u);
+                if (st.generatorTree.children.size() == 1u) {
+                    const HkxBehaviorGeneratorNode &sel = st.generatorTree.children[0];
+                    CHECK(sel.generatorClass == "hkbManualSelectorGenerator");
+                    CHECK(sel.name == "RootBoneSwitch_MSG");
+                    CHECK(sel.children.size() == 13u);
+                    CHECK(sel.selectedIndex == 0);
+                }
+            }
+            if (st.stateName == "MT_H2H_State" && st.generatorClass == "hkbBehaviorReferenceGenerator") {
+                sawMtBehaviorRef = true;
+                CHECK(st.generatorTree.name == "MT_BehaviorBFR");
+                CHECK(st.generatorTree.behaviorFileName == "Behaviors\\MT_Behavior.hkx");
+            }
+        }
+        CHECK(sawJumpBlend && sawRootChain && sawMtBehaviorRef);
+        std::printf("M48 live Skyrim 0_master HKX: behavior='%s' machines=%zu states=%zu transitions=%zu "
+                    "blender/manual/modifier/ref/nested ok\n",
+                    master.behaviorName.c_str(), master.stateMachines.size(), master.states.size(),
+                    master.transitions.size());
+    } else {
+        std::printf("M48 live Skyrim 0_master HKX behavior skipped (Skyrim - Animations.bsa not installed)\n");
     }
 }
 
@@ -2149,6 +2629,131 @@ void TestPhase4bLiveBhkConstraints()
     }
 }
 
+void TestPhase4dRetailBhkStability()
+{
+    using namespace openck;
+    const std::filesystem::path wheel =
+        "C:/XboxGames/The Elder Scrolls V- Skyrim Special Edition (PC)/Content/Data/.openck_cache/Clutter/Carts/"
+        "HandCart01Wheel.nif";
+    const std::filesystem::path dead =
+        "C:/XboxGames/The Elder Scrolls V- Skyrim Special Edition (PC)/Content/Data/.openck_cache/Clutter/DeadSoldiers/"
+        "DesecratedImperial.nif";
+    if (!std::filesystem::is_regular_file(wheel) || !std::filesystem::is_regular_file(dead)) {
+        std::printf("M48 Phase4d retail BHK multi-step: skipped (retail cached NIFs not present)\n");
+        return;
+    }
+    PhysicsWorld::InitializeJolt();
+    auto runProp = [&](const std::filesystem::path &path, const char *label) {
+        NifModel model;
+        std::string error;
+        CHECK(NifReader::LoadFile(path.u8string(), model, error));
+        CHECK(model.hasCollision && model.collisionBodies.size() >= 2u);
+        CHECK(!model.constraints.empty());
+        {
+            PhysicsWorld world;
+            world.SetGravity(-9.81f);
+            std::vector<BodyId> bodies;
+            std::vector<BodyId> byBlock(model.collisionBodies.size());
+            std::vector<uint32_t> blockToBodyIndex(model.collisionBodies.size(), 0);
+            size_t dynamicCount = 0;
+            for (size_t bi = 0; bi < model.collisionBodies.size(); ++bi) {
+                BhkBodyDesc body = model.collisionBodies[bi];
+                if (!body.dynamic) {
+                    body.dynamic = true; // stress constrained prop bodies as dynamic furniture/ragdoll
+                }
+                ++dynamicCount;
+                std::string spawnError;
+                const BodyId id = SpawnBhkBody(world, body, spawnError);
+                CHECK(id.IsValid());
+                if (!id.IsValid())
+                    continue;
+                bodies.push_back(id);
+                if (bi < blockToBodyIndex.size())
+                    blockToBodyIndex[bi] = static_cast<uint32_t>(bodies.size() - 1);
+                if (bi < model.collisionBodyBlocks.size())
+                    byBlock[bi] = id;
+            }
+            auto bodyForBlock = [&](uint32_t blockIndex) -> BodyId {
+                for (size_t bi = 0; bi < model.collisionBodyBlocks.size() && bi < byBlock.size(); ++bi) {
+                    if (model.collisionBodyBlocks[bi] == blockIndex)
+                        return byBlock[bi];
+                }
+                return BodyId{};
+            };
+            size_t appliedConstraints = 0;
+            for (const BhkConstraintDesc &c : model.constraints) {
+                const BodyId a = bodyForBlock(c.entityBlockA);
+                const BodyId b = bodyForBlock(c.entityBlockB);
+                if (!a.IsValid() || !b.IsValid() || a.value == b.value)
+                    continue;
+                std::string constraintError;
+                if (InstantiateBhkConstraint(world, c, a, b, constraintError))
+                    ++appliedConstraints;
+            }
+            CHECK(appliedConstraints == model.constraints.size());
+            CHECK(dynamicCount == model.collisionBodies.size());
+
+            auto maxPairDistance = [&]() {
+                float maxDist = 0.0f;
+                for (size_t i = 0; i < bodies.size(); ++i) {
+                    const Vec3 pi = world.GetPosition(bodies[i]);
+                    for (size_t j = i + 1; j < bodies.size(); ++j) {
+                        const Vec3 pj = world.GetPosition(bodies[j]);
+                        const float dx = pi.x - pj.x, dy = pi.y - pj.y, dz = pi.z - pj.z;
+                        maxDist = std::max(maxDist, std::sqrt(dx * dx + dy * dy + dz * dz));
+                    }
+                }
+                return maxDist;
+            };
+            const float initialSpread = maxPairDistance();
+            if (!bodies.empty())
+                world.SetLinearVelocity(bodies.front(), {1.5f, 0.0f, -0.75f});
+
+            float maxLinearSpeed = 0.0f;
+            float maxAngularSpeed = 0.0f;
+            bool allFinite = true;
+            for (int step = 0; step < 180; ++step) {
+                world.StepFixed();
+                for (BodyId id : bodies) {
+                    const Vec3 p = world.GetPosition(id);
+                    const Vec3 v = world.GetLinearVelocity(id);
+                    const Vec3 w = world.GetAngularVelocity(id);
+                    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+                        !std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z) ||
+                        !std::isfinite(w.x) || !std::isfinite(w.y) || !std::isfinite(w.z)) {
+                        allFinite = false;
+                    }
+                    const float lin = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+                    const float ang = std::sqrt(w.x * w.x + w.y * w.y + w.z * w.z);
+                    if (std::isfinite(lin)) maxLinearSpeed = std::max(maxLinearSpeed, lin);
+                    if (std::isfinite(ang)) maxAngularSpeed = std::max(maxAngularSpeed, ang);
+                }
+            }
+            const float finalSpread = maxPairDistance();
+            CHECK(allFinite);
+            CHECK(maxLinearSpeed < 80.0f);
+            CHECK(maxAngularSpeed < 80.0f);
+            CHECK(std::isfinite(finalSpread));
+            CHECK(finalSpread < initialSpread + 3.0f);
+
+            // Clean unload/destroy: removing every body must also drop the attached Jolt constraints.
+            for (BodyId id : bodies)
+                world.RemoveBody(id);
+            CHECK(world.LiveBodyCount() == 0u);
+            world.StepFixed();
+            CHECK(PhysicsWorld::LeakedBodyCount() == 0u);
+            std::printf("M48 Phase4d retail BHK stability %s: bodies=%zu constraints=%zu spread=%.2f->%.2f m "
+                        "vmax=%.2f rad/s=%.2f finite=%d cleanup=ok\n",
+                        label, bodies.size(), appliedConstraints, initialSpread, finalSpread,
+                        maxLinearSpeed, maxAngularSpeed, allFinite ? 1 : 0);
+        }
+        CHECK(PhysicsWorld::LeakedBodyCount() == 0u);
+    };
+    runProp(wheel, "HandCart01Wheel");
+    runProp(dead, "DesecratedImperial");
+    PhysicsWorld::ShutdownJolt();
+}
+
 void TestBigEndianHkxPackfile()
 {
     auto pushBeU16 = [](std::vector<uint8_t> &b, uint16_t v) {
@@ -2289,7 +2894,9 @@ int main()
     TestPhase4bTwistBones();
     TestPhase4bBehaviorGraph();
     TestPhase4cBehaviorHkx();
+    TestPhase4dBehaviorGraphNodes();
     TestPhase4cHknpShapes();
+    TestPhase4dRetailBhkStability();
     TestPhase4bLiveBhkConstraints();
     TestPhase4AnimBlendAndRootMotion();
 

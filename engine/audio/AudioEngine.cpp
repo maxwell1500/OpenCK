@@ -2323,6 +2323,27 @@ struct AudioEngine::Impl {
     }
 };
 
+bool AudioEngine::SupportsXwmaDecoding()
+{
+#if defined(_WIN32)
+    // Runtime probe: Windows N editions may lack Media Foundation DLLs.
+    static const bool available = [] {
+        HMODULE mfplat = LoadLibraryA("mfplat.dll");
+        HMODULE mfreadwrite = LoadLibraryA("mfreadwrite.dll");
+        const bool ok = mfplat != nullptr && mfreadwrite != nullptr;
+        if (mfreadwrite != nullptr)
+            FreeLibrary(mfreadwrite);
+        if (mfplat != nullptr)
+            FreeLibrary(mfplat);
+        return ok;
+    }();
+    return available;
+#else
+    // No clean-room WMAv2 (0x0161) / WMA Pro (0x0162) + dpds decoder is bundled.
+    return false;
+#endif
+}
+
 AudioEngine::AudioEngine() : mImpl(std::make_unique<Impl>()) {}
 AudioEngine::~AudioEngine() { Shutdown(); }
 

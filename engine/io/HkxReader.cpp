@@ -1468,6 +1468,7 @@ bool HkxReader::ParseBehaviorGraph(const uint8_t *data, size_t size, HkxBehavior
     out.sdkVersion = ReadCString(data, size, 0x28, 16);
     const size_t dataSize = pf.dataSize;
     const uint8_t *dbase = data + pf.dataStart;
+    (void)dbase;
 
     auto readU32Rel = [&](uint32_t rel, uint32_t &v) -> bool {
         return rel <= dataSize && dataSize - rel >= 4u && ReadU32(data, pf.dataEnd, pf.dataStart + rel, v, pf.bigEndian);
@@ -1542,7 +1543,8 @@ bool HkxReader::ParseBehaviorGraph(const uint8_t *data, size_t size, HkxBehavior
         }
         return true;
     };
-    auto parseTransitionArray = [&](uint32_t objRel, int32_t fromStateId, std::string &errOut) -> bool {
+    auto parseTransitionArray = [&](uint32_t objRel, int32_t fromStateId, int32_t machineIndex,
+                                    std::string &errOut) -> bool {
         if (objectClass(objRel) != "hkbStateMachineTransitionInfoArray") {
             errOut = "expected hkbStateMachineTransitionInfoArray object";
             return false;
@@ -1557,6 +1559,7 @@ bool HkxReader::ParseBehaviorGraph(const uint8_t *data, size_t size, HkxBehavior
             const uint32_t base = content + i * 0x48u;
             HkxBehaviorTransition tr;
             tr.fromStateId = fromStateId;
+            tr.machineIndex = machineIndex;
             if (!readI32Rel(base + 0x30u, tr.eventId) || !readI32Rel(base + 0x34u, tr.toStateId) ||
                 !readI32Rel(base + 0x40u, tr.priority) || !readI32Rel(base + 0x44u, tr.flags)) {
                 Fail(error, "HKX behavior transition entry out of bounds");
@@ -1575,11 +1578,30 @@ bool HkxReader::ParseBehaviorGraph(const uint8_t *data, size_t size, HkxBehavior
         }
         return true;
     };
+    auto forEachPtrArray = [&](uint32_t objRel, uint32_t fieldOff, uint32_t maxCount,
+                               const std::function<void(uint32_t)> &fn) -> bool {
+        uint32_t count = 0;
+        if (!readU32Rel(objRel + fieldOff + pf.ptrSize, count) || count > maxCount)
+            return false;
+        if (count == 0)
+            return true;
+        uint32_t content = 0;
+        if (!resolvePtr(objRel + fieldOff, content))
+            return false;
+        if (uint64_t(content) + uint64_t(count) * pf.ptrSize > dataSize)
+            return false;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t itemRel = 0;
+            if (resolvePtr(content + i * pf.ptrSize, itemRel))
+                fn(itemRel);
+        }
+        return true;
+    };
 
     uint32_t graphRel = 0;
     if (!pf.FindObject("hkbBehaviorGraph", graphRel))
         return Fail(error, "HKX file has no hkbBehaviorGraph");
-    (void)readStringPtr(graphRel + 0x38u, out.stateMachineName); // behavior graph name (informational)
+    (void)readStringPtr(graphRel + 0x38u, out.behaviorName);
     uint32_t dataRel = 0;
     if (resolvePtr(graphRel + 0x88u, dataRel) && objectClass(dataRel) == "hkbBehaviorGraphData") {
         uint32_t stringRel = 0;
@@ -1609,79 +1631,257 @@ bool HkxReader::ParseBehaviorGraph(const uint8_t *data, size_t size, HkxBehavior
         return true; // no state machine root; event/clip tables still valid
     if (objectClass(rootGenRel) != "hkbStateMachine")
         return true;
-    std::string smName;
-    (void)readStringPtr(rootGenRel + 0x38u, smName);
-    out.stateMachineName = smName;
-    if (!readI32Rel(rootGenRel + 0x68u, out.startStateId))
-        return Fail(error, "HKX hkbStateMachine startStateId out of bounds");
-    uint32_t statesContent = 0, stateCount = 0;
-    if (!pf.ReadArray(rootGenRel, 0x90u, statesContent, stateCount, error))
-        return false;
-    if (stateCount > 10000u || uint64_t(statesContent) + uint64_t(stateCount) * pf.ptrSize > dataSize)
-        return Fail(error, "HKX hkbStateMachine states array out of bounds");
 
-    std::string transitionError;
-    for (uint32_t si = 0; si < stateCount; ++si) {
-        uint32_t stateRel = 0;
-        if (!resolvePtr(statesContent + si * pf.ptrSize, stateRel) ||
-            objectClass(stateRel) != "hkbStateMachineStateInfo")
-            return Fail(error, "HKX hkbStateMachine state reference is invalid");
-        HkxBehaviorStateRef state;
-        (void)readStringPtr(stateRel + 0x60u, state.stateName);
-        if (!readI32Rel(stateRel + 0x68u, state.stateId))
-            return Fail(error, "HKX state info stateId out of bounds");
-        uint32_t enterRel = 0, exitRel = 0, transRel = 0, genRel = 0;
-        if (resolvePtr(stateRel + 0x40u, enterRel)) {
-            if (objectClass(enterRel) != "hkbStateMachineEventPropertyArray" ||
-                !readEventIdArray(enterRel, 0x10u, state.enterEventIds))
-                return Fail(error, "HKX state enter-notify events are invalid");
+    constexpr int kMaxBehaviorDepth = 24;
+    bool parseFailed = false;
+    auto failParse = [&](const std::string &message) -> bool {
+        parseFailed = true;
+        return Fail(error, message);
+    };
+
+    std::unordered_map<uint32_t, int32_t> machineIndexByRel;
+    std::function<bool(uint32_t, const std::string &, int)> ensureMachine;
+    std::function<HkxBehaviorGeneratorNode(uint32_t, int, std::unordered_set<uint32_t> &,
+                                           const std::string &, int)> buildGeneratorNode;
+
+    buildGeneratorNode = [&](uint32_t rel, int depth, std::unordered_set<uint32_t> &active,
+                             const std::string &statePrefix, int machineNestingDepth) -> HkxBehaviorGeneratorNode {
+        HkxBehaviorGeneratorNode node;
+        if (rel >= dataSize)
+            return node;
+        node.generatorClass = objectClass(rel);
+        if (node.generatorClass.empty())
+            return node;
+        if (depth > kMaxBehaviorDepth) {
+            node.depthLimited = true;
+            return node;
         }
-        if (resolvePtr(stateRel + 0x48u, exitRel)) {
-            if (objectClass(exitRel) != "hkbStateMachineEventPropertyArray" ||
-                !readEventIdArray(exitRel, 0x10u, state.exitEventIds))
-                return Fail(error, "HKX state exit-notify events are invalid");
+        if (!active.insert(rel).second) {
+            node.cyclic = true;
+            return node;
         }
-        if (resolvePtr(stateRel + 0x58u, genRel)) {
-            state.generatorClass = objectClass(genRel);
-            std::unordered_set<uint32_t> visited;
-            std::function<bool(uint32_t, int, std::string &)> findClip = [&](uint32_t gen, int depth, std::string &anim) -> bool {
-                if (depth > 12 || gen >= dataSize || !visited.insert(gen).second) return false;
-                const std::string gc = objectClass(gen);
-                if (gc == "hkbClipGenerator") {
-                    return readStringPtr(gen + 0x48u, anim) && !anim.empty();
-                }
-                if (gc != "hkbBlenderGenerator" && gc != "hkbManualSelectorGenerator" &&
-                    gc != "hkbModifierGenerator" && gc != "hkbBlenderGeneratorChild")
+        auto addChild = [&](uint32_t childRel) {
+            if (childRel >= dataSize || objectClass(childRel).empty())
+                return;
+            node.children.push_back(
+                buildGeneratorNode(childRel, depth + 1, active, statePrefix, machineNestingDepth));
+        };
+        const std::string &gc = node.generatorClass;
+        if (gc == "hkbClipGenerator") {
+            (void)readStringPtr(rel + 0x38u, node.name);
+            (void)readStringPtr(rel + 0x48u, node.animationName);
+            float speed = 1.0f;
+            if (readF32Rel(rel + 0x64u, speed) && std::isfinite(speed))
+                node.playbackSpeed = speed;
+            (void)readU8Rel(rel + 0x72u, node.mode);
+        } else if (gc == "hkbBlenderGenerator") {
+            (void)readStringPtr(rel + 0x38u, node.name);
+            (void)forEachPtrArray(rel, 0x60u, 4096u, [&](uint32_t childRel) { addChild(childRel); });
+        } else if (gc == "hkbBlenderGeneratorChild") {
+            float weight = 1.0f, wfmWeight = 1.0f;
+            if (readF32Rel(rel + 0x40u, weight) && std::isfinite(weight))
+                node.blendWeight = weight;
+            if (readF32Rel(rel + 0x44u, wfmWeight) && std::isfinite(wfmWeight))
+                node.worldFromModelWeight = wfmWeight;
+            uint32_t genRel = 0;
+            if (resolvePtr(rel + 0x30u, genRel))
+                addChild(genRel);
+        } else if (gc == "hkbManualSelectorGenerator") {
+            (void)readStringPtr(rel + 0x38u, node.name);
+            (void)readI32Rel(rel + 0x58u, node.selectedIndex);
+            (void)readI32Rel(rel + 0x5cu, node.currentIndex);
+            (void)forEachPtrArray(rel, 0x48u, 4096u, [&](uint32_t childRel) { addChild(childRel); });
+        } else if (gc == "hkbModifierGenerator") {
+            (void)readStringPtr(rel + 0x38u, node.name);
+            uint32_t modifierRel = 0;
+            if (resolvePtr(rel + 0x48u, modifierRel))
+                node.modifierClass = objectClass(modifierRel);
+            uint32_t genRel = 0;
+            if (resolvePtr(rel + 0x50u, genRel))
+                addChild(genRel);
+        } else if (gc == "hkbBehaviorReferenceGenerator") {
+            (void)readStringPtr(rel + 0x38u, node.name);
+            (void)readStringPtr(rel + 0x48u, node.behaviorFileName);
+        } else if (gc == "hkbStateMachine") {
+            (void)readStringPtr(rel + 0x38u, node.name);
+            (void)readI32Rel(rel + 0x68u, node.startStateId);
+            node.stateMachineName = node.name;
+            if (depth >= kMaxBehaviorDepth || machineNestingDepth >= kMaxBehaviorDepth) {
+                node.depthLimited = true;
+            } else if (!ensureMachine(rel, statePrefix, machineNestingDepth + 1)) {
+                node.depthLimited = true;
+            } else {
+                const auto it = machineIndexByRel.find(rel);
+                if (it != machineIndexByRel.end())
+                    node.stateMachineIndex = it->second;
+            }
+        } else {
+            // Unsupported generator wrapper (e.g. BSBoneSwitchGenerator / BSCyclicBlendTransitionGenerator):
+            // pass through any direct generator/state-machine child references found in the object.
+            (void)readStringPtr(rel + 0x38u, node.name);
+            const uint32_t end = objectEnd(rel);
+            std::vector<std::pair<uint32_t, uint32_t>> childFixups;
+            for (const auto &[src, dst] : pf.globalFixups) {
+                if (src < rel || src >= end)
+                    continue;
+                const std::string childClass = objectClass(dst);
+                if (childClass.empty())
+                    continue;
+                const bool generatorLike =
+                    childClass == "hkbClipGenerator" || childClass == "hkbBlenderGenerator" ||
+                    childClass == "hkbBlenderGeneratorChild" || childClass == "hkbManualSelectorGenerator" ||
+                    childClass == "hkbModifierGenerator" || childClass == "hkbBehaviorReferenceGenerator" ||
+                    childClass == "hkbStateMachine" || childClass.find("Generator") != std::string::npos ||
+                    childClass.find("StateMachine") != std::string::npos;
+                if (!generatorLike)
+                    continue;
+                bool duplicate = false;
+                for (const auto &entry : childFixups)
+                    duplicate = duplicate || entry.second == dst;
+                if (!duplicate)
+                    childFixups.emplace_back(src, dst);
+            }
+            std::sort(childFixups.begin(), childFixups.end());
+            for (const auto &entry : childFixups)
+                addChild(entry.second);
+        }
+        active.erase(rel);
+        return node;
+    };
+
+    std::function<std::string(const HkxBehaviorGeneratorNode &)> findFirstAnimation =
+        [&](const HkxBehaviorGeneratorNode &node) -> std::string {
+        if (node.generatorClass == "hkbClipGenerator")
+            return node.animationName;
+        if (node.generatorClass == "hkbManualSelectorGenerator" && node.selectedIndex >= 0 &&
+            static_cast<size_t>(node.selectedIndex) < node.children.size()) {
+            std::string selected = findFirstAnimation(node.children[static_cast<size_t>(node.selectedIndex)]);
+            if (!selected.empty())
+                return selected;
+        }
+        if (node.generatorClass == "hkbBlenderGenerator") {
+            size_t bestIndex = node.children.size();
+            float bestWeight = -std::numeric_limits<float>::max();
+            for (size_t i = 0; i < node.children.size(); ++i) {
+                const HkxBehaviorGeneratorNode &child = node.children[i];
+                const float weight = child.generatorClass == "hkbBlenderGeneratorChild" ? child.blendWeight : 1.0f;
+                if (weight <= bestWeight)
+                    continue;
+                if (findFirstAnimation(child).empty())
+                    continue;
+                bestWeight = weight;
+                bestIndex = i;
+            }
+            if (bestIndex < node.children.size())
+                return findFirstAnimation(node.children[bestIndex]);
+        }
+        for (const HkxBehaviorGeneratorNode &child : node.children) {
+            std::string anim = findFirstAnimation(child);
+            if (!anim.empty())
+                return anim;
+        }
+        return {};
+    };
+
+    ensureMachine = [&](uint32_t machineRel, const std::string &prefix, int depth) -> bool {
+        if (depth > kMaxBehaviorDepth) {
+            Fail(error, "HKX behavior state machine nesting exceeds depth limit");
+            parseFailed = true;
+            return false;
+        }
+        if (machineIndexByRel.find(machineRel) != machineIndexByRel.end())
+            return true;
+        if (objectClass(machineRel) != "hkbStateMachine") {
+            Fail(error, "HKX hkbStateMachine reference is invalid");
+            parseFailed = true;
+            return false;
+        }
+        const int32_t machineIndex = static_cast<int32_t>(out.stateMachines.size());
+        machineIndexByRel.emplace(machineRel, machineIndex);
+        out.stateMachines.push_back(HkxBehaviorStateMachineRef{});
+        HkxBehaviorStateMachineRef machine;
+        (void)readStringPtr(machineRel + 0x38u, machine.name);
+        if (!readI32Rel(machineRel + 0x68u, machine.startStateId))
+            return failParse("HKX hkbStateMachine startStateId out of bounds");
+        if (machineIndex == 0) {
+            out.stateMachineName = machine.name;
+            out.startStateId = machine.startStateId;
+        }
+        uint32_t statesContent = 0, stateCount = 0;
+        if (!pf.ReadArray(machineRel, 0x90u, statesContent, stateCount, error)) {
+            parseFailed = true;
+            return false;
+        }
+        if (stateCount > 10000u || uint64_t(statesContent) + uint64_t(stateCount) * pf.ptrSize > dataSize)
+            return failParse("HKX hkbStateMachine states array out of bounds");
+        std::string transitionError;
+        for (uint32_t si = 0; si < stateCount; ++si) {
+            uint32_t stateRel = 0;
+            if (!resolvePtr(statesContent + si * pf.ptrSize, stateRel) ||
+                objectClass(stateRel) != "hkbStateMachineStateInfo")
+                return failParse("HKX hkbStateMachine state reference is invalid");
+            HkxBehaviorStateRef state;
+            state.machineIndex = machineIndex;
+            (void)readStringPtr(stateRel + 0x60u, state.stateName);
+            if (!readI32Rel(stateRel + 0x68u, state.stateId))
+                return failParse("HKX state info stateId out of bounds");
+            state.statePath = prefix.empty() ? state.stateName : prefix + "/" + state.stateName;
+            uint32_t enterRel = 0, exitRel = 0;
+            if (resolvePtr(stateRel + 0x40u, enterRel)) {
+                if (objectClass(enterRel) != "hkbStateMachineEventPropertyArray" ||
+                    !readEventIdArray(enterRel, 0x10u, state.enterEventIds))
+                    return failParse("HKX state enter-notify events are invalid");
+            }
+            if (resolvePtr(stateRel + 0x48u, exitRel)) {
+                if (objectClass(exitRel) != "hkbStateMachineEventPropertyArray" ||
+                    !readEventIdArray(exitRel, 0x10u, state.exitEventIds))
+                    return failParse("HKX state exit-notify events are invalid");
+            }
+            const int32_t stateIndex = static_cast<int32_t>(out.states.size());
+            const std::string statePath = state.statePath;
+            out.states.push_back(std::move(state));
+            machine.stateIndexes.push_back(stateIndex);
+            uint32_t genRel = 0;
+            if (resolvePtr(stateRel + 0x58u, genRel)) {
+                std::unordered_set<uint32_t> active;
+                HkxBehaviorGeneratorNode tree =
+                    buildGeneratorNode(genRel, 0, active, statePath, depth);
+                out.states[static_cast<size_t>(stateIndex)].generatorClass = tree.generatorClass;
+                out.states[static_cast<size_t>(stateIndex)].animationName = findFirstAnimation(tree);
+                out.states[static_cast<size_t>(stateIndex)].generatorTree = std::move(tree);
+                if (parseFailed)
                     return false;
-                const uint32_t end = objectEnd(gen);
-                for (const auto &[src, dst] : pf.globalFixups) {
-                    if (src < gen || src >= end) continue;
-                    if (findClip(dst, depth + 1, anim)) return true;
+            }
+            uint32_t transRel = 0;
+            if (resolvePtr(stateRel + 0x50u, transRel)) {
+                if (!parseTransitionArray(transRel, out.states[static_cast<size_t>(stateIndex)].stateId,
+                                          machineIndex, transitionError)) {
+                    parseFailed = true;
+                    return Fail(error, "HKX state transition array: " + transitionError);
                 }
-                return false;
-            };
-            (void)findClip(genRel, 0, state.animationName);
+            }
         }
-        if (resolvePtr(stateRel + 0x50u, transRel)) {
-            if (!parseTransitionArray(transRel, state.stateId, transitionError))
-                return Fail(error, "HKX state transition array: " + transitionError);
+        uint32_t wildcardRel = 0;
+        if (resolvePtr(machineRel + 0xa0u, wildcardRel)) {
+            if (!parseTransitionArray(wildcardRel, -1, machineIndex, transitionError)) {
+                parseFailed = true;
+                return Fail(error, "HKX wildcard transition array: " + transitionError);
+            }
         }
-        out.states.push_back(std::move(state));
-    }
-    uint32_t wildcardRel = 0;
-    if (resolvePtr(rootGenRel + 0xa0u, wildcardRel)) {
-        if (!parseTransitionArray(wildcardRel, -1, transitionError))
-            return Fail(error, "HKX wildcard transition array: " + transitionError);
-    }
-    return true;
+        out.stateMachines[static_cast<size_t>(machineIndex)] = std::move(machine);
+        return true;
+    };
+
+    return ensureMachine(rootGenRel, "", 0);
 }
 
 size_t ApplyHkxBehaviorGraph(const HkxBehaviorGraph &graph, anim::AnimStateMachine &machine)
 {
-    auto stateName = [&](int32_t id) -> std::string {
+    auto stateName = [&](int32_t machineIndex, int32_t id) -> std::string {
         if (id < 0) return {};
         for (const HkxBehaviorStateRef &s : graph.states) {
-            if (s.stateId == id) return s.stateName;
+            if (s.machineIndex == machineIndex && s.stateId == id)
+                return s.statePath.empty() ? s.stateName : s.statePath;
         }
         return {};
     };
@@ -1693,10 +1893,10 @@ size_t ApplyHkxBehaviorGraph(const HkxBehaviorGraph &graph, anim::AnimStateMachi
     for (const HkxBehaviorTransition &tr : graph.transitions) {
         anim::AnimTransition at;
         if (tr.fromStateId >= 0) {
-            at.fromState = stateName(tr.fromStateId);
+            at.fromState = stateName(tr.machineIndex, tr.fromStateId);
             if (at.fromState.empty()) continue;
         }
-        at.toState = stateName(tr.toStateId);
+        at.toState = stateName(tr.machineIndex, tr.toStateId);
         if (at.toState.empty()) continue;
         at.eventName = eventName(tr.eventId);
         if (tr.eventId >= 0 && at.eventName.empty()) continue;
