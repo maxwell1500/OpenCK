@@ -678,6 +678,8 @@ struct EsmSpaceshipData {
     std::vector<std::pair<uint32_t, uint32_t>> flSequence; // record-order (0=FLKW, 1=FLFM, value)
     std::vector<uint8_t> strd;       // stored traversals
     std::vector<uint8_t> nvnm;       // embedded NVNM v17 navmesh
+    uint32_t aiActor = 0;            // SAIA under BGSSpaceshipAIActor_Component
+    bool hasAiActor = false;
 };
 
 struct EsmPackInData {
@@ -685,6 +687,56 @@ struct EsmPackInData {
     uint32_t cellFormId = 0;         // PKIN CNAM
     std::string filter;              // FLTR
     std::vector<uint32_t> keywords;
+};
+
+struct EsmStarData {
+    bool present = false;
+    std::string displayName;
+    bool hasParsecLocation = false;
+    std::array<float, 3> parsecPosition{};
+    uint32_t systemId = 0;
+    uint32_t color = 0;
+    uint32_t binaryStar = 0;
+    uint32_t sunPreset = 0;
+    std::string catalogueId;
+    std::string spectralClass;
+    float magnitude = 0.0f;
+    float massSolarMasses = 0.0f;
+    float innerHabitableZone = 0.0f;
+    float outerHabitableZone = 0.0f;
+    uint32_t hip = 0;
+    uint32_t radius = 0;
+    uint32_t temperatureK = 0;
+    bool starDataValid = false;
+};
+
+struct EsmPlanetData {
+    bool present = false;
+    uint32_t flags = 0;
+    std::string starSystem;
+    float temperature = 0.0f;
+    float density = 1.0f;
+    float phase = 1.0f;
+    uint32_t resources = 0;
+    std::vector<std::vector<uint8_t>> repeatedFlagPayloads;
+};
+
+struct EsmSunPresetData {
+    bool present = false;
+    bool isDiff = false;
+    uint32_t parentFormId = 0;
+    std::array<float, 4> sunColor{1.0f, 1.0f, 1.0f, 1.0f};
+    float sunIlluminance = 1.0f;
+    std::array<float, 4> sunGlareColor{1.0f, 1.0f, 1.0f, 1.0f};
+    std::string sunDiskTexture;
+    float sunDiskScreenSizeMin = 0.0f;
+    float sunDiskScreenSizeMax = 0.0f;
+    std::array<float, 4> duskDawnColor{};
+    float transitionStartAngle = 0.0f;
+    float transitionEndAngle = 0.0f;
+    std::array<float, 4> nightColor{};
+    float nightIlluminance = 0.0f;
+    std::array<float, 4> nightGlareColor{};
 };
 
 struct EsmObject {
@@ -762,8 +814,11 @@ struct EsmObject {
     EsmVmAd vmad;                      // TES5 VMAD scripts and fragments
     EsmWeatherSettingsData weatherSettings;       // Starfield WTHS (BETH REFL/RDIF)
     EsmVolumetricLightingData volumetricLighting; // Starfield VOLI (BETH REFL)
-    EsmSpaceshipData spaceship; // Starfield GBFM (BUO4/BODM/BLUF/SHWB/PRPS/FLKW/FLFM/STRD/NVNM)
+    EsmSpaceshipData spaceship; // Starfield GBFM (BUO4/BODM/BLUF/SHWB/PRPS/FLKW/FLFM/STRD/NVNM/SAIA)
     EsmPackInData packIn;       // Starfield PKIN (CNAM cell, FLTR, KWDA)
+    EsmStarData star;           // Starfield STDT
+    EsmPlanetData planet;       // Starfield PNDT
+    EsmSunPresetData sunPreset; // Starfield SUNP
 };
 
 struct EsmBodyPart {

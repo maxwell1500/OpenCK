@@ -64,6 +64,18 @@ bool ReadString(const uint8_t *&cur, const uint8_t *end, std::string &out)
     return true;
 }
 
+bool SkipSerializedPadding(const uint8_t *&cur, const uint8_t *end, const uint8_t *start, uint32_t flags)
+{
+    const size_t declared = static_cast<size_t>(flags >> 16);
+    const size_t consumed = static_cast<size_t>(cur - start);
+    if (declared <= consumed)
+        return true;
+    if (declared > static_cast<size_t>(end - start))
+        return false;
+    cur = start + declared;
+    return true;
+}
+
 bool ReadValue(const uint8_t *&cur, const uint8_t *end, uint32_t typeOff, bool isDiff,
                const std::unordered_map<uint32_t, ClassDef> &classes, BethValue &out, int depth)
 {
@@ -164,16 +176,24 @@ bool ReadValue(const uint8_t *&cur, const uint8_t *end, uint32_t typeOff, bool i
                 return true;
             if (fidx >= cdef.fields.size())
                 return false;
+            const uint8_t *start = cur;
+            const uint32_t fieldTypeOff = cdef.fields[fidx].typeOff;
             BethValue child;
-            if (!ReadValue(cur, end, cdef.fields[fidx].typeOff, true, classes, child, depth + 1))
+            if (!ReadValue(cur, end, fieldTypeOff, true, classes, child, depth + 1))
+                return false;
+            if (classes.find(fieldTypeOff) == classes.end() &&
+                !SkipSerializedPadding(cur, end, start, cdef.fields[fidx].flags))
                 return false;
             out.fields.emplace(cdef.fields[fidx].name, std::move(child));
         }
         return false;
     }
     for (const FieldDef &fd : cdef.fields) {
+        const uint8_t *start = cur;
         BethValue child;
         if (!ReadValue(cur, end, fd.typeOff, false, classes, child, depth + 1))
+            return false;
+        if (classes.find(fd.typeOff) == classes.end() && !SkipSerializedPadding(cur, end, start, fd.flags))
             return false;
         out.fields.emplace(fd.name, std::move(child));
     }

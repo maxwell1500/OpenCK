@@ -2121,12 +2121,35 @@ struct ParsedSubrecords {
     bool hasPkinCnam = false;
     std::string pkinFltr;
     std::vector<uint32_t> pkinKwda;
+    uint32_t shipAiActor = 0;
+    bool hasShipAiActor = false;
+    // Starfield STDT / PNDT capture.
+    const uint8_t *stdtStarData = nullptr;
+    size_t stdtStarDataSize = 0;
+    std::string stdtAnam;
+    bool hasStdtBnam = false;
+    std::array<float, 3> stdtBnam{};
+    uint32_t stdtDnam = 0;
+    bool hasStdtDnam = false;
+    uint32_t stdtEnam = 0;
+    bool hasStdtEnam = false;
+    uint32_t stdtPnam = 0;
+    bool hasStdtPnam = false;
+    bool hasPndtFnam = false;
+    uint32_t pndtFlags = 0;
+    std::string pndtAnam;
+    float pndtTemp = 0.0f;
+    float pndtDens = 1.0f;
+    float pndtPhla = 1.0f;
+    uint32_t pndtRscs = 0;
+    std::vector<std::vector<uint8_t>> pndtRepeatedFnam;
 };
 
 bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::string &recordType, bool localized,
                      const EsmStringsTable *strings, ParsedSubrecords &out, std::string &error)
 {
     size_t pos = 0;
+    std::string componentName;
     while (pos + 6 <= payloadSize) {
         const char *type = reinterpret_cast<const char *>(payload + pos);
         uint32_t size = LeU16(payload + pos + 4);
@@ -2148,6 +2171,10 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
         if (pos + size > payloadSize)
             return Fail(error, "subrecord extends past record payload");
         const uint8_t *body = payload + pos;
+        if (std::memcmp(type, "BFCB", 4) == 0)
+            componentName = ZString(body, size);
+        else if (std::memcmp(type, "BFCE", 4) == 0)
+            componentName.clear();
         if (std::memcmp(type, "EDID", 4) == 0) {
             out.editorId = ZString(body, size);
         } else if (std::memcmp(type, "FULL", 4) == 0) {
@@ -2274,15 +2301,15 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
         } else if (recordType == "WATR" && std::memcmp(type, "ANAM", 4) == 0) {
             out.anamRaw = body;
             out.anamRawSize = size;
-        } else if ((recordType == "WTHS" || recordType == "IMGS" || recordType == "VOLI") &&
+        } else if ((recordType == "WTHS" || recordType == "IMGS" || recordType == "VOLI" || recordType == "SUNP") &&
                    std::memcmp(type, "REFL", 4) == 0) {
             out.refl = body;
             out.reflSize = size;
-        } else if ((recordType == "WTHS" || recordType == "IMGS" || recordType == "VOLI") &&
+        } else if ((recordType == "WTHS" || recordType == "IMGS" || recordType == "VOLI" || recordType == "SUNP") &&
                    std::memcmp(type, "RDIF", 4) == 0) {
             out.rdif = body;
             out.rdifSize = size;
-        } else if ((recordType == "WTHS" || recordType == "IMGS" || recordType == "VOLI") &&
+        } else if ((recordType == "WTHS" || recordType == "IMGS" || recordType == "VOLI" || recordType == "SUNP") &&
                    std::memcmp(type, "RFDP", 4) == 0 && size >= 4) {
             out.rfdp = LeU32(body);
         }
@@ -2322,6 +2349,10 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
                 out.shipStrd.assign(body, body + size);
             } else if (std::memcmp(type, "NVNM", 4) == 0) {
                 out.shipNvnm.assign(body, body + size);
+            } else if (std::memcmp(type, "SAIA", 4) == 0 && size >= 4 &&
+                       componentName == "BGSSpaceshipAIActor_Component") {
+                out.shipAiActor = LeU32(body);
+                out.hasShipAiActor = true;
             }
         }
         if (recordType == "PKIN") {
@@ -2333,6 +2364,45 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
             } else if (std::memcmp(type, "KWDA", 4) == 0) {
                 for (size_t p = 0; p + 4 <= size; p += 4)
                     out.pkinKwda.push_back(LeU32(body + p));
+            }
+        }
+        if (recordType == "STDT") {
+            if (std::memcmp(type, "DATA", 4) == 0 && componentName == "BGSStarDataComponent_Component") {
+                out.stdtStarData = body;
+                out.stdtStarDataSize = size;
+            } else if (componentName.empty() && std::memcmp(type, "ANAM", 4) == 0) {
+                out.stdtAnam = ZString(body, size);
+            } else if (componentName.empty() && std::memcmp(type, "BNAM", 4) == 0 && size >= 12) {
+                out.hasStdtBnam = true;
+                for (int k = 0; k < 3; ++k)
+                    std::memcpy(&out.stdtBnam[k], body + k * 4, 4);
+            } else if (componentName.empty() && std::memcmp(type, "DNAM", 4) == 0 && size >= 4) {
+                out.stdtDnam = LeU32(body);
+                out.hasStdtDnam = true;
+            } else if (componentName.empty() && std::memcmp(type, "ENAM", 4) == 0 && size >= 4) {
+                out.stdtEnam = LeU32(body);
+                out.hasStdtEnam = true;
+            } else if (componentName.empty() && std::memcmp(type, "PNAM", 4) == 0 && size >= 4) {
+                out.stdtPnam = LeU32(body);
+                out.hasStdtPnam = true;
+            }
+        }
+        if (recordType == "PNDT") {
+            if (std::memcmp(type, "FNAM", 4) == 0 && size >= 4 && !out.hasPndtFnam) {
+                out.pndtFlags = LeU32(body);
+                out.hasPndtFnam = true;
+            } else if (std::memcmp(type, "FNAM", 4) == 0) {
+                out.pndtRepeatedFnam.emplace_back(body, body + size);
+            } else if (std::memcmp(type, "ANAM", 4) == 0) {
+                out.pndtAnam = ZString(body, size);
+            } else if (std::memcmp(type, "TEMP", 4) == 0 && size >= 4) {
+                std::memcpy(&out.pndtTemp, body, 4);
+            } else if (std::memcmp(type, "DENS", 4) == 0 && size >= 4) {
+                std::memcpy(&out.pndtDens, body, 4);
+            } else if (std::memcmp(type, "PHLA", 4) == 0 && size >= 4) {
+                std::memcpy(&out.pndtPhla, body, 4);
+            } else if (std::memcmp(type, "RSCS", 4) == 0 && size >= 4) {
+                out.pndtRscs = LeU32(body);
             }
         }
         if (recordType == "NPC_") {
@@ -3418,11 +3488,114 @@ struct Parser {
             obj.spaceship.flSequence = sub.shipFlSequence;
             obj.spaceship.strd = sub.shipStrd;
             obj.spaceship.nvnm = sub.shipNvnm;
+            obj.spaceship.aiActor = sub.shipAiActor;
+            obj.spaceship.hasAiActor = sub.hasShipAiActor;
         } else if (type == "PKIN") {
             obj.packIn.present = true;
             obj.packIn.cellFormId = sub.pkinCnam;
             obj.packIn.filter = sub.pkinFltr;
             obj.packIn.keywords = sub.pkinKwda;
+        } else if (type == "STDT") {
+            EsmStarData &star = obj.star;
+            star.present = true;
+            star.displayName = (localized && !obj.fullName.empty()) ? obj.fullName : sub.stdtAnam;
+            if (sub.hasStdtBnam) {
+                star.hasParsecLocation = true;
+                star.parsecPosition = sub.stdtBnam;
+            }
+            if (sub.hasStdtDnam)
+                star.systemId = sub.stdtDnam;
+            if (sub.hasStdtEnam)
+                star.color = sub.stdtEnam;
+            if (sub.hasStdtPnam)
+                star.sunPreset = sub.stdtPnam;
+            if (sub.stdtStarData != nullptr) {
+                const uint8_t *d = sub.stdtStarData;
+                const size_t n = sub.stdtStarDataSize;
+                size_t off = 0;
+                auto readLenString = [&](std::string &dst) -> bool {
+                    if (off + 4 > n)
+                        return false;
+                    const uint32_t len = LeU32(d + off);
+                    off += 4;
+                    if (len > n - off)
+                        return false;
+                    dst.assign(reinterpret_cast<const char *>(d + off), len);
+                    off += len;
+                    return true;
+                };
+                const bool stringsOk = readLenString(star.catalogueId) && readLenString(star.spectralClass);
+                if (stringsOk && off + 28 <= n) {
+                    std::memcpy(&star.magnitude, d + off, 4);
+                    std::memcpy(&star.massSolarMasses, d + off + 4, 4);
+                    std::memcpy(&star.innerHabitableZone, d + off + 8, 4);
+                    std::memcpy(&star.outerHabitableZone, d + off + 12, 4);
+                    star.hip = LeU32(d + off + 16);
+                    star.radius = LeU32(d + off + 20);
+                    star.temperatureK = LeU32(d + off + 24);
+                    star.starDataValid = true;
+                }
+            }
+        } else if (type == "PNDT") {
+            EsmPlanetData &planet = obj.planet;
+            planet.present = true;
+            planet.flags = sub.hasPndtFnam ? sub.pndtFlags : 0;
+            planet.starSystem = sub.pndtAnam;
+            planet.temperature = sub.pndtTemp;
+            planet.density = sub.pndtDens;
+            planet.phase = sub.pndtPhla;
+            planet.resources = sub.pndtRscs;
+            planet.repeatedFlagPayloads = std::move(sub.pndtRepeatedFnam);
+        } else if (type == "SUNP") {
+            EsmSunPresetData &sp = obj.sunPreset;
+            sp.present = true;
+            sp.isDiff = (sub.refl == nullptr);
+            sp.parentFormId = sub.rfdp;
+            const uint8_t *bPtr = sub.refl != nullptr ? sub.refl : sub.rdif;
+            const size_t bSz = sub.refl != nullptr ? sub.reflSize : sub.rdifSize;
+            if (bPtr != nullptr && bSz >= 24) {
+                BethValue root;
+                if (ParseBethReflection(bPtr, bSz, root)) {
+                    auto readVec4 = [](const BethValue *owner, const char *name, std::array<float, 4> &dst) {
+                        if (owner == nullptr)
+                            return;
+                        const BethValue *v = owner->Find(name);
+                        if (v == nullptr)
+                            return;
+                        const BethValue *vx = v->Find("x");
+                        const BethValue *vy = v->Find("y");
+                        const BethValue *vz = v->Find("z");
+                        const BethValue *vw = v->Find("w");
+                        float x = 0.0f, y = 0.0f, z = 0.0f, w = 0.0f;
+                        if (vx && vy && vz && vw && vx->GetFloat(x) && vy->GetFloat(y) && vz->GetFloat(z) &&
+                            vw->GetFloat(w))
+                            dst = {x, y, z, w};
+                    };
+                    readVec4(&root, "SunColor", sp.sunColor);
+                    if (const BethValue *v = root.Find("SunIlluminance"))
+                        v->GetFloat(sp.sunIlluminance);
+                    readVec4(&root, "SunGlareColor", sp.sunGlareColor);
+                    if (const BethValue *v = root.Find("SunDiskTexture"))
+                        v->GetString(sp.sunDiskTexture);
+                    if (const BethValue *v = root.Find("SunDiskScreenSizeMin"))
+                        v->GetFloat(sp.sunDiskScreenSizeMin);
+                    if (const BethValue *v = root.Find("SunDiskScreenSizeMax"))
+                        v->GetFloat(sp.sunDiskScreenSizeMax);
+                    if (const BethValue *dd = root.Find("DuskDawnPreset")) {
+                        readVec4(dd, "DirectionalColor", sp.duskDawnColor);
+                        if (const BethValue *v = dd->Find("TransitionStartAngle"))
+                            v->GetFloat(sp.transitionStartAngle);
+                        if (const BethValue *v = dd->Find("TransitionEndAngle"))
+                            v->GetFloat(sp.transitionEndAngle);
+                    }
+                    if (const BethValue *night = root.Find("NightPreset")) {
+                        readVec4(night, "DirectionalColor", sp.nightColor);
+                        if (const BethValue *v = night->Find("DirectionalIlluminance"))
+                            v->GetFloat(sp.nightIlluminance);
+                        readVec4(night, "GlareColor", sp.nightGlareColor);
+                    }
+                }
+            }
         } else if (type == "WATR") {
             obj.water.present = true;
             if (sub.anamRaw != nullptr && sub.anamRawSize >= 1)
