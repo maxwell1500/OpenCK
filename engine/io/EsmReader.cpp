@@ -277,7 +277,7 @@ bool IsTes4ObjectType(const std::string &type)
         "FLTS", "HAZD", "IDLM", "KEYM", "LVLN", "LVLQ", "LVLI", "MACT", "MSWP", "PAPF", "RFCT",
         "SCEN", "TACT", "WRLD", "NAVI", "CLMT", "RGDL", "DOBJ", "EQUP", "MSTT", "FURN",
         "FLOR", "TREE", "SLGM", "SCRL", "PROJ", "ARMA", "HDPT", "OTFT", "PACK",
-        "QUST", "CLFM", "WTHR", "WTHS", "IMGS", "IMAD", "WATR", "LGTM", "GRAS", "SNDR",
+        "QUST", "SCPT", "CLFM", "WTHR", "WTHS", "IMGS", "IMAD", "WATR", "LGTM", "GRAS", "SNDR",
         "SNCT", "MUSC", "MUST", "FLST", "KYWD", "SHOU", "PERK", "DLBR", "DLVW",
         "MESG", "VOLI", "LENS", "GDRY", "FOGV", "ATMO", "BIOM", "PNDT", "STDT",
         "SUNP", "PDCL", "MATO", "GBFM", "PKIN", "AVIF",
@@ -1555,7 +1555,7 @@ bool IsKnownTes4Sig(uint32_t sig)
             "ACHI", "ACBS", "ARTO", "ASPC", "ASTP", "AWPM", "CUIS", "ESHP", "EXPB", "FLTS",
             "HAZD", "IDLM", "KEYM", "LVLN", "LVLQ", "LVLI", "MACT", "MSWP", "PAPF", "RFCT",
             "TACT", "NAVI", "CLMT", "RGDL", "DOBJ", "EQUP", "MSTT", "FURN", "FLOR", "TREE",
-            "SLGM", "SCRL", "PROJ", "ARMA", "HDPT", "OTFT", "PACK", "QUST", "CLFM", "WTHR",
+            "SLGM", "SCRL", "PROJ", "ARMA", "HDPT", "OTFT", "PACK", "QUST", "SCPT", "CLFM", "WTHR",
             "WTHS", "IMGS", "IMAD", "WATR", "LGTM", "GRAS", "SNDR", "SNCT", "MUSC", "MUST",
             "FLST", "KYWD", "SHOU", "PERK", "DLBR", "DLVW", "MESG", "VOLI", "LENS", "GDRY",
             "FOGV", "ATMO", "BIOM", "PNDT", "STDT", "SUNP", "PDCL", "MATO", "GBFM", "PKIN", "AVIF",
@@ -2166,6 +2166,13 @@ struct ParsedSubrecords {
     bool hasCstyCstn = false;
     float cstyCssd[3] = {};
     bool hasCstyCssd = false;
+    // TES4/FO3 ObScript + QUST capture.
+    uint32_t scriFormId = 0;
+    std::vector<EsmObScriptData> obScripts;
+    uint32_t pendingSlsdIndex = 0;
+    bool pendingSlsdIsInt = true;
+    bool hasPendingSlsd = false;
+    EsmQuestData quest;
 };
 
 bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::string &recordType, bool localized,
@@ -2684,6 +2691,93 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
             out.xespParent = LeU32(body);
             out.xespFlags = LeU32(body + 4);
         }
+        if (std::memcmp(type, "SCRI", 4) == 0 && size >= 4)
+            out.scriFormId = LeU32(body);
+        if (recordType == "QUST") {
+            if (std::memcmp(type, "DNAM", 4) == 0 && size >= 2 && out.quest.stages.empty()) {
+                out.quest.present = true;
+                out.quest.flags = body[0];
+                out.quest.priority = body[1];
+                if (size >= 8)
+                    out.quest.questDelay = LeF32(body + 4);
+            } else if (std::memcmp(type, "INDX", 4) == 0 && size >= 2) {
+                out.quest.present = true;
+                EsmQuestStage st;
+                st.index = static_cast<int16_t>(LeU16(body));
+                out.quest.stages.push_back(std::move(st));
+                out.hasPendingSlsd = false;
+            } else if (std::memcmp(type, "QSDT", 4) == 0 && size >= 1 && !out.quest.stages.empty()) {
+                out.quest.stages.back().flags = body[0];
+            } else if (std::memcmp(type, "CNAM", 4) == 0 && !out.quest.stages.empty()) {
+                out.quest.stages.back().logEntry = ZString(body, size);
+            }
+        }
+        if (recordType == "SCPT" || recordType == "INFO" || recordType == "QUST") {
+            auto targetScript = [&](bool create) -> EsmObScriptData * {
+                if (recordType == "QUST") {
+                    if (out.quest.stages.empty())
+                        return nullptr;
+                    return &out.quest.stages.back().resultScript;
+                }
+                if (create && out.obScripts.empty())
+                    out.obScripts.emplace_back();
+                return out.obScripts.empty() ? nullptr : &out.obScripts.back();
+            };
+            if (std::memcmp(type, "SCHR", 4) == 0 && size >= 20) {
+                EsmObScriptData *dst = nullptr;
+                if (recordType == "QUST") {
+                    dst = targetScript(true);
+                } else {
+                    out.obScripts.emplace_back();
+                    dst = &out.obScripts.back();
+                }
+                if (dst != nullptr) {
+                    dst->present = true;
+                    dst->refCount = LeU32(body + 4);
+                    dst->compiledSize = LeU32(body + 8);
+                    dst->variableCount = LeU32(body + 12);
+                    dst->scriptType = LeU16(body + 16);
+                    dst->flags = LeU16(body + 18);
+                }
+                out.hasPendingSlsd = false;
+            } else if (std::memcmp(type, "SCDA", 4) == 0) {
+                if (EsmObScriptData *dst = targetScript(true)) {
+                    dst->present = true;
+                    dst->compiled.assign(body, body + size);
+                }
+            } else if (std::memcmp(type, "SCTX", 4) == 0) {
+                if (EsmObScriptData *dst = targetScript(true)) {
+                    dst->present = true;
+                    dst->source.assign(reinterpret_cast<const char *>(body), size);
+                    while (!dst->source.empty() && dst->source.back() == '\0')
+                        dst->source.pop_back();
+                }
+            } else if (std::memcmp(type, "SLSD", 4) == 0 && size >= 24) {
+                out.pendingSlsdIndex = LeU32(body);
+                out.pendingSlsdIsInt = (body[16] != 0);
+                out.hasPendingSlsd = true;
+            } else if (std::memcmp(type, "SCVR", 4) == 0 && out.hasPendingSlsd) {
+                if (EsmObScriptData *dst = targetScript(true)) {
+                    dst->present = true;
+                    EsmObScriptVar var;
+                    var.index = out.pendingSlsdIndex;
+                    var.isInt = out.pendingSlsdIsInt;
+                    var.name = ZString(body, size);
+                    dst->vars.push_back(std::move(var));
+                }
+                out.hasPendingSlsd = false;
+            } else if (std::memcmp(type, "SCRO", 4) == 0 && size >= 4) {
+                if (EsmObScriptData *dst = targetScript(true)) {
+                    dst->present = true;
+                    dst->refs.push_back(EsmObScriptRef{false, LeU32(body)});
+                }
+            } else if (std::memcmp(type, "SCRV", 4) == 0 && size >= 4) {
+                if (EsmObScriptData *dst = targetScript(true)) {
+                    dst->present = true;
+                    dst->refs.push_back(EsmObScriptRef{true, LeU32(body)});
+                }
+            }
+        }
         pos += size;
     }
     if (pos != payloadSize)
@@ -3090,6 +3184,7 @@ struct Parser {
             if (sub.hasInfoSpeaker)
                 info.speakerFormId = sub.infoSpeaker;
             info.skyrimConditions = std::move(sub.ctdaConditions);
+            info.obResultScripts = std::move(sub.obScripts);
             if (sub.vmad != nullptr && !ParseVmad(sub.vmad, sub.vmadSize, "INFO", info.vmad)) {
                 if (sub.vmadSize >= 2 && LeU16(sub.vmad) >= 6)
                     info.vmad = EsmVmAd{};
@@ -3751,6 +3846,15 @@ struct Parser {
                 obj.water.deepColor = LeU32(sub.dnam + 4);
                 obj.water.reflectionColor = LeU32(sub.dnam + 8);
             }
+        }
+        obj.scriptFormId = sub.scriFormId;
+        if (type == "SCPT" && !sub.obScripts.empty())
+            obj.obScript = std::move(sub.obScripts.front());
+        if (type == "QUST") {
+            obj.quest = std::move(sub.quest);
+            obj.quest.scriptFormId = sub.scriFormId;
+            if (obj.quest.scriptFormId != 0 || !obj.quest.stages.empty())
+                obj.quest.present = true;
         }
         if (sub.vmad != nullptr && !ParseVmad(sub.vmad, sub.vmadSize, type, obj.vmad)) {
             if (sub.vmadSize >= 2 && LeU16(sub.vmad) >= 6)

@@ -1788,6 +1788,11 @@ struct GameSession::Impl {
     bool playerControlsDisabled = false;
     bool firstPersonForced = false;
     std::unique_ptr<PexVm> persistentPexVm;
+    std::map<std::string, ObScriptInstance> obScriptInstances;
+    void SeedObScriptsForLoadedWorld();
+    ObScriptHost MakeObScriptHost();
+    void TryRunRefObScript(const std::string &refEditorId, const std::string &baseEditorId,
+                           const std::string &block, const std::string &actionRef);
 
     bool HasClearLineToNpc(Vec3 origin, Vec3 target, size_t npcIndex) const;
     NpcEntry *FindNpcByAnyKey(const std::string &key);
@@ -2128,6 +2133,22 @@ bool GameSession::Impl::ApplyJournalStage(const std::string &id, int stage)
     if (journalEntries.size() >= 1024)
         journalEntries.erase(journalEntries.begin());
     journalEntries.push_back(std::move(entry));
+    if (world != nullptr && scriptDepth < 8) {
+        if (const EsmObject *qObj = world->esm.FindObjectByEditorId(id); qObj != nullptr && qObj->type == "QUST") {
+            for (const EsmQuestStage &st : qObj->quest.stages) {
+                if (static_cast<int>(st.index) == clamped) {
+                    if (st.flags & 0x01u)
+                        qs.completed = true;
+                    if (st.resultScript.present) {
+                        ++scriptDepth;
+                        ObScriptVm::Execute(st.resultScript, MakeObScriptHost(), id);
+                        --scriptDepth;
+                    }
+                    break;
+                }
+            }
+        }
+    }
     return true;
 }
 
@@ -9562,6 +9583,7 @@ bool GameSession::Initialize(const std::string &gameJsonPath, std::string *error
     mImpl->magazineSize = kDefaultMagazineSize;
     mImpl->magazineAmmo = kDefaultMagazineSize;
     mImpl->InitRpgForWorld();
+    mImpl->SeedObScriptsForLoadedWorld();
     return true;
 }
 
@@ -12057,6 +12079,13 @@ bool GameSession::SelectDialogueTopic(const std::string &topic, std::string *err
     mImpl->RunDialogueScript(script);
     if (matchedInfo != nullptr && matchedInfo->vmad.present && !matchedInfo->vmad.fragments.empty())
         mImpl->ExecuteDialogueFragment(*matchedInfo);
+    if (matchedInfo != nullptr && !matchedInfo->obResultScripts.empty()) {
+        const ObScriptHost obHost = mImpl->MakeObScriptHost();
+        for (const EsmObScriptData &rs : matchedInfo->obResultScripts) {
+            if (rs.present)
+                ObScriptVm::Execute(rs, obHost, mImpl->dialogue.npcRefEditorId);
+        }
+    }
 
     // Refresh clickable topics after journal/topic changes.
     ws = mImpl->MakeDialogueWorldState(&npc);
@@ -12587,6 +12616,22 @@ void GameSession::Update(float deltaSeconds)
     mImpl->blockCooldown = std::max(0.0f, mImpl->blockCooldown - deltaSeconds);
     if (mImpl->persistentPexVm)
         mImpl->persistentPexVm->Tick(deltaSeconds);
+    if (!mImpl->obScriptInstances.empty() && deltaSeconds > 0.0f) {
+        const ObScriptHost obHost = mImpl->MakeObScriptHost();
+        const std::string block = (mImpl->chargenMenu != ChargenMenu::None || mImpl->uiMenuOpen ||
+                                   mImpl->dialogue.active || mImpl->modalMessageOpen)
+                                      ? "MenuMode"
+                                      : "GameMode";
+        std::vector<std::string> keys;
+        keys.reserve(mImpl->obScriptInstances.size());
+        for (const auto &kv : mImpl->obScriptInstances)
+            keys.push_back(kv.first);
+        for (const std::string &k : keys) {
+            auto oit = mImpl->obScriptInstances.find(k);
+            if (oit != mImpl->obScriptInstances.end())
+                ObScriptVm::ExecuteInstance(oit->second, obHost, block);
+        }
+    }
     mImpl->sayRemaining = std::max(0.0f, mImpl->sayRemaining - deltaSeconds * (mImpl->fastScriptTimers ? 30.0f : 1.0f));
     if (mImpl->fadeAlpha != mImpl->fadeTarget) {
         const float step = mImpl->fadeRate * deltaSeconds;
@@ -13263,8 +13308,15 @@ bool GameSession::Interact()
         return CloseContainer();
     const Vec3 playerPos = PlayerPosition();
     auto isCandidate = [&](const GameInstance &inst) {
-        if (inst.collected || inst.disabled || !IsInteractableType(inst.baseType))
+        if (inst.collected || inst.disabled)
             return false;
+        if (!IsInteractableType(inst.baseType)) {
+            if (inst.baseType != "ACTI" || mImpl->world == nullptr)
+                return false;
+            const EsmObject *baseObj = mImpl->world->esm.FindObjectByEditorId(inst.baseEditorId);
+            if (baseObj == nullptr || baseObj->scriptFormId == 0)
+                return false;
+        }
         if (!mImpl->world->IsInActiveCell(inst) && inst.baseType != "NPC_")
             return false;
         if (inst.baseType == "NPC_") {
@@ -13561,6 +13613,10 @@ bool GameSession::Interact()
                        list.end());
         }
         ShowMessage("Picked up " + baseEditorId + " x" + std::to_string(count));
+        return true;
+    }
+    if (baseType == "ACTI") {
+        mImpl->TryRunRefObScript(refEditorId, baseEditorId, "OnActivate", "Player");
         return true;
     }
     return false;
@@ -17879,6 +17935,287 @@ PexHost MakeGameSessionPexHost(GameSession &session)
         return session.mImpl->DispatchPapyrusNative(scriptName, methodName, selfEval, args);
     };
     return host;
+}
+
+void GameSession::Impl::SeedObScriptsForLoadedWorld()
+{
+    if (world == nullptr)
+        return;
+    // Attach StartGameEnabled TES4/FO3 quest scripts.
+    for (const EsmObject &obj : world->esm.objects) {
+        if (obj.type != "QUST" || !obj.quest.present || (obj.quest.flags & 0x01u) == 0u)
+            continue;
+        questStates[LowerAscii(obj.editorId)].running = true;
+        if (obj.quest.scriptFormId == 0u)
+            continue;
+        const EsmObject *scpt = world->esm.FindObject(obj.quest.scriptFormId);
+        if (scpt == nullptr || scpt->type != "SCPT" || !scpt->obScript.present)
+            continue;
+        const std::string key = "quest::" + LowerAscii(obj.editorId);
+        if (obScriptInstances.find(key) == obScriptInstances.end()) {
+            ObScriptInstance inst;
+            inst.InitFromData(scpt->editorId, obj.editorId, scpt->obScript);
+            obScriptInstances.emplace(key, std::move(inst));
+        }
+        questStates[LowerAscii(obj.editorId)].running = true;
+    }
+    // Attach active cell ref scripts backed by TES4/FO3 SCPT.
+    for (const GameInstance &gi : world->cell.instances) {
+        if (gi.refEditorId.empty() || gi.baseEditorId.empty())
+            continue;
+        const EsmObject *base = world->esm.FindObjectByEditorId(gi.baseEditorId);
+        if (base == nullptr || base->scriptFormId == 0u)
+            continue;
+        const EsmObject *scpt = world->esm.FindObject(base->scriptFormId);
+        if (scpt == nullptr || scpt->type != "SCPT" || !scpt->obScript.present)
+            continue;
+        const std::string key = "ref::" + LowerAscii(gi.refEditorId);
+        if (obScriptInstances.find(key) == obScriptInstances.end()) {
+            ObScriptInstance inst;
+            inst.InitFromData(scpt->editorId, gi.refEditorId, scpt->obScript);
+            obScriptInstances.emplace(key, std::move(inst));
+        }
+    }
+}
+
+void GameSession::Impl::TryRunRefObScript(const std::string &refEditorId, const std::string &baseEditorId,
+                                          const std::string &block, const std::string &actionRef)
+{
+    if (world == nullptr || refEditorId.empty())
+        return;
+    const std::string key = "ref::" + LowerAscii(refEditorId);
+    auto it = obScriptInstances.find(key);
+    if (it == obScriptInstances.end() && !baseEditorId.empty()) {
+        const EsmObject *base = world->esm.FindObjectByEditorId(baseEditorId);
+        if (base != nullptr && base->scriptFormId != 0u) {
+            if (const EsmObject *scpt = world->esm.FindObject(base->scriptFormId);
+                scpt != nullptr && scpt->type == "SCPT" && scpt->obScript.present) {
+                ObScriptInstance inst;
+                inst.InitFromData(scpt->editorId, refEditorId, scpt->obScript);
+                it = obScriptInstances.emplace(key, std::move(inst)).first;
+            }
+        }
+    }
+    if (it != obScriptInstances.end())
+        ObScriptVm::ExecuteInstance(it->second, MakeObScriptHost(), block, actionRef);
+}
+
+ObScriptHost GameSession::Impl::MakeObScriptHost()
+{
+    ObScriptHost h;
+    h.resolveFormId = [this](uint32_t formId) -> std::string {
+        if (formId == 0x14u)
+            return "Player";
+        if (world == nullptr)
+            return {};
+        if (const EsmObject *obj = world->esm.FindObject(formId))
+            return obj->editorId;
+        if (const EsmRef *ref = world->esm.FindRef(formId))
+            return ref->editorId;
+        return {};
+    };
+    h.setStage = [this](const std::string &q, int st) {
+        if (owner != nullptr)
+            owner->SetQuestStage(q, st);
+    };
+    h.getStage = [this](const std::string &q) { return owner != nullptr ? owner->GetQuestStage(q) : 0; };
+    h.getStageDone = [this](const std::string &q, int st) {
+        return owner != nullptr && owner->IsQuestStageDone(q, st);
+    };
+    h.startQuest = [this](const std::string &q) { questStates[LowerAscii(q)].running = true; };
+    h.stopQuest = [this](const std::string &q) { questStates[LowerAscii(q)].running = false; };
+    h.completeQuest = [this](const std::string &q) {
+        auto &qs = questStates[LowerAscii(q)];
+        qs.completed = true;
+        qs.running = false;
+    };
+    h.isQuestRunning = [this](const std::string &q) { return owner != nullptr && owner->IsQuestRunning(q); };
+    h.isQuestCompleted = [this](const std::string &q) { return owner != nullptr && owner->IsQuestCompleted(q); };
+    h.setObjectiveDisplayed = [this](const std::string &q, int obj, bool d) {
+        questStates[LowerAscii(q)].objectives[obj].displayed = d;
+    };
+    h.setObjectiveCompleted = [this](const std::string &q, int obj, bool c) {
+        questStates[LowerAscii(q)].objectives[obj].completed = c;
+    };
+    h.getObjectiveDisplayed = [this](const std::string &q, int obj) {
+        return owner != nullptr && owner->IsQuestObjectiveDisplayed(q, obj);
+    };
+    h.getObjectiveCompleted = [this](const std::string &q, int obj) {
+        return owner != nullptr && owner->IsQuestObjectiveCompleted(q, obj);
+    };
+    h.addItem = [this](const std::string &target, const std::string &item, int cnt) {
+        const std::string low = LowerAscii(target);
+        if (low.empty() || low == "player" || low == "playerref")
+            return owner != nullptr && owner->AddItem(item, cnt);
+        containerContents[low][item] += std::max(0, cnt);
+        return true;
+    };
+    h.removeItem = [this](const std::string &target, const std::string &item, int cnt) {
+        const std::string low = LowerAscii(target);
+        if (low.empty() || low == "player" || low == "playerref")
+            return owner != nullptr && owner->RemoveItem(item, cnt);
+        auto &cont = containerContents[low];
+        auto it = cont.find(item);
+        if (it == cont.end() || it->second < cnt)
+            return false;
+        it->second -= cnt;
+        if (it->second <= 0)
+            cont.erase(it);
+        return true;
+    };
+    h.getItemCount = [this](const std::string &target, const std::string &item) {
+        const std::string low = LowerAscii(target);
+        if (low.empty() || low == "player" || low == "playerref")
+            return owner != nullptr ? owner->ItemCount(item) : 0;
+        const auto cit = containerContents.find(low);
+        if (cit == containerContents.end())
+            return 0;
+        const auto it = cit->second.find(item);
+        return it == cit->second.end() ? 0 : it->second;
+    };
+    h.getGlobal = [this](const std::string &name) -> double {
+        return owner != nullptr ? static_cast<double>(owner->GetGlobalValue(name)) : 0.0;
+    };
+    h.setGlobal = [this](const std::string &name, double val) {
+        if (owner != nullptr)
+            owner->SetGlobalValue(name, static_cast<float>(val));
+    };
+    h.getRefVar = [this](const std::string &ref, uint32_t varIdx) -> double {
+        const std::string low = LowerAscii(ref);
+        for (const auto &kv : obScriptInstances) {
+            if (LowerAscii(kv.second.ownerRef) == low || LowerAscii(kv.second.scriptId) == low) {
+                const auto vit = kv.second.varsByIndex.find(varIdx);
+                return vit == kv.second.varsByIndex.end() ? 0.0 : vit->second;
+            }
+        }
+        return 0.0;
+    };
+    h.setRefVar = [this](const std::string &ref, uint32_t varIdx, double val) {
+        const std::string low = LowerAscii(ref);
+        for (auto &kv : obScriptInstances) {
+            if (LowerAscii(kv.second.ownerRef) == low || LowerAscii(kv.second.scriptId) == low) {
+                kv.second.varsByIndex[varIdx] = val;
+                return;
+            }
+        }
+    };
+    h.getAv = [this](const std::string &t, const std::string &av) { return ReadActorValue(t, av, false); };
+    h.getBaseAv = [this](const std::string &t, const std::string &av) { return ReadActorValue(t, av, true); };
+    h.setAv = [this](const std::string &t, const std::string &av, float v) { WriteActorValue(t, av, v, false, true); };
+    h.modAv = [this](const std::string &t, const std::string &av, float d) { WriteActorValue(t, av, d, true, false); };
+    h.damageAv = [this](const std::string &t, const std::string &av, float d) {
+        WriteActorValue(t, av, -std::abs(d), true, false);
+    };
+    h.restoreAv = [this](const std::string &t, const std::string &av, float d) {
+        WriteActorValue(t, av, std::abs(d), true, false);
+    };
+    h.setDisabled = [this](const std::string &r, bool dis) {
+        ExecuteScriptCommand(r, r, dis ? "disable" : "enable", {});
+    };
+    h.isDisabled = [this](const std::string &r) { return owner != nullptr && owner->IsRefDisabled(r); };
+    h.setLocked = [this](const std::string &r, bool lck) {
+        if (lck) {
+            unlockedRefs.erase(r);
+            lockedRefs.insert(r);
+        } else {
+            lockedRefs.erase(r);
+            unlockedRefs.insert(r);
+        }
+    };
+    h.isLocked = [this](const std::string &r) {
+        return lockedRefs.count(r) != 0u && unlockedRefs.count(r) == 0u;
+    };
+    h.setOpen = [this](const std::string &r, bool o) { SetDoorOpen(r, o, false); };
+    h.isOpen = [this](const std::string &r) { return openedDoors.count(r) != 0u; };
+    h.kill = [this](const std::string &t) {
+        const std::string key = CanonicalActorKey(t);
+        if (key == "player") {
+            stats.health = 0.0f;
+            stats.dead = true;
+        } else if (NpcEntry *npc = FindNpcByAnyKey(t)) {
+            npc->health = 0.0f;
+            npc->alive = false;
+            SyncNpcSnapshots();
+        }
+    };
+    h.resurrect = [this](const std::string &t) {
+        const std::string key = CanonicalActorKey(t);
+        if (key == "player") {
+            stats.dead = false;
+            stats.health = stats.maxHealth;
+        } else if (NpcEntry *npc = FindNpcByAnyKey(t)) {
+            npc->alive = true;
+            npc->health = npc->maxHealth;
+            SyncNpcSnapshots();
+        }
+    };
+    h.isDead = [this](const std::string &t) {
+        if (CanonicalActorKey(t) == "player")
+            return stats.dead;
+        const NpcEntry *npc = FindNpcByAnyKey(t);
+        return npc != nullptr && !npc->alive;
+    };
+    h.addToFaction = [this](const std::string &t, const std::string &f, int rk) {
+        if (owner != nullptr)
+            return owner->AddActorToFaction(t, f, rk);
+        return false;
+    };
+    h.isInFaction = [this](const std::string &t, const std::string &f) {
+        return owner != nullptr && owner->GetActorFactionRank(t, f) >= 0;
+    };
+    h.addTopic = [this](const std::string &t) { AddKnownTopic(t); };
+    h.showMessage = [this](const std::string &msg) {
+        if (owner != nullptr)
+            owner->ShowMessage(msg);
+    };
+    h.rewardXp = [this](int xp) {
+        if (owner != nullptr)
+            owner->AddXp(xp);
+    };
+    h.getSecondsPassed = [this]() { return lastUpdateDelta; };
+    h.menuMode = [this]() {
+        return chargenMenu != ChargenMenu::None || uiMenuOpen || dialogue.active || modalMessageOpen;
+    };
+    h.executeCommand = [this](const std::string &t, const std::string &cmd, const std::vector<std::string> &args) {
+        return ExecuteScriptCommand(t, t, cmd, args);
+    };
+    return h;
+}
+
+bool GameSession::ExecuteObScript(const std::string &scriptIdOrRef, const std::string &block,
+                                  ObScriptExecResult *result, const std::string &actionRef)
+{
+    if (!IsInitialized() || mImpl->world == nullptr || scriptIdOrRef.empty()) {
+        if (result != nullptr) {
+            *result = ObScriptExecResult{};
+            result->error = "game session is not initialized";
+        }
+        return false;
+    }
+    const ObScriptHost obHost = mImpl->MakeObScriptHost();
+    const std::string low = LowerAscii(scriptIdOrRef);
+    for (auto &kv : mImpl->obScriptInstances) {
+        if (LowerAscii(kv.second.scriptId) == low || LowerAscii(kv.second.ownerRef) == low) {
+            ObScriptExecResult r = ObScriptVm::ExecuteInstance(kv.second, obHost, block, actionRef);
+            if (result != nullptr)
+                *result = r;
+            return r.ok;
+        }
+    }
+    const EsmObject *obj = mImpl->FindEsmObjectByKey(scriptIdOrRef);
+    if (obj != nullptr && obj->type == "SCPT" && obj->obScript.present) {
+        ObScriptInstance &inst = mImpl->obScriptInstances["direct::" + low];
+        inst.InitFromData(obj->editorId, scriptIdOrRef, obj->obScript);
+        ObScriptExecResult r = ObScriptVm::ExecuteInstance(inst, obHost, block, actionRef);
+        if (result != nullptr)
+            *result = r;
+        return r.ok;
+    }
+    if (result != nullptr) {
+        *result = ObScriptExecResult{};
+        result->error = "ObScript '" + scriptIdOrRef + "' not found";
+    }
+    return false;
 }
 
 } // namespace openck

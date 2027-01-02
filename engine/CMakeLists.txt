@@ -195,6 +195,7 @@ add_library(openck_world STATIC
     io/HkxReader.cpp
     io/GameManifest.cpp
     script/MwScript.cpp
+    script/ObScriptVm.cpp
     render/ImageLoader.cpp
     render/GameWorld.cpp
     render/CharacterAssembly.cpp
@@ -457,6 +458,13 @@ add_executable(test_engine_phase5_starfield_esm tests/test_engine_phase5_starfie
 target_compile_definitions(test_engine_phase5_starfield_esm PRIVATE NOMINMAX)
 target_link_libraries(test_engine_phase5_starfield_esm PRIVATE openck_world openck_game zlibstatic)
 
+add_executable(test_engine_phase6_obscript tests/test_engine_phase6_obscript.cpp)
+target_compile_definitions(test_engine_phase6_obscript PRIVATE NOMINMAX)
+target_link_libraries(test_engine_phase6_obscript PRIVATE openck_game openck_world openck_physics zlibstatic)
+if(WIN32)
+    target_link_libraries(test_engine_phase6_obscript PRIVATE psapi)
+endif()
+
 if(BUILD_TESTS)
     add_test(NAME test_engine_m0 COMMAND test_engine_m0)
     add_test(NAME test_physics_jolt COMMAND test_physics_jolt)
@@ -499,4 +507,5 @@ if(BUILD_TESTS)
     add_test(NAME test_engine_phase1 COMMAND test_engine_phase1)
     add_test(NAME test_engine_phase2_ships COMMAND test_engine_phase2_ships)
     add_test(NAME test_engine_phase5_starfield_esm COMMAND test_engine_phase5_starfield_esm)
+    add_test(NAME test_engine_phase6_obscript COMMAND test_engine_phase6_obscript)
 endif()

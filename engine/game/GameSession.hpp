@@ -6,6 +6,7 @@
 #include "game/EconomySystem.hpp"
 #include "game/RpgSystem.hpp"
 #include "render/GameWorld.hpp"
+#include "script/ObScriptVm.hpp"
 #include "script/PexVm.hpp"
 
 #include <cstdint>
@@ -310,6 +311,9 @@ public:
     bool AddActorToFaction(const std::string &actorRef, const std::string &factionId, int rank = 0);
     int GetActorFactionRank(const std::string &actorRef, const std::string &factionId) const;
     PexVm &PersistentPexVm();
+    // Phase 6c TES4/FO3 ObScript bytecode & source VM execution on SCPT/ref scripts.
+    bool ExecuteObScript(const std::string &scriptIdOrRef, const std::string &block = std::string(),
+                         ObScriptExecResult *result = nullptr, const std::string &actionRef = std::string());
     // TES3 journal: quest stage + chronological entry history (from DIAL type 4 journal INFO records).
     void SetJournalStage(const std::string &id, int stage);
     int GetJournalStage(const std::string &id) const;

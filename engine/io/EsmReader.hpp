@@ -175,6 +175,46 @@ struct EsmVmAd {
     std::vector<EsmVmAdFragment> fragments;
 };
 
+struct EsmObScriptVar {
+    uint32_t index = 1; // 1-based SLSD variable index
+    bool isInt = true;  // SLSD[16] == 1 -> int/short/long/ref; == 0 -> float
+    std::string name;   // SCVR
+};
+
+struct EsmObScriptRef {
+    bool isLocalVar = false; // false = SCRO formId, true = SCRV 1-based local variable index
+    uint32_t value = 0;
+};
+
+struct EsmObScriptData {
+    bool present = false;
+    uint32_t refCount = 0;
+    uint32_t compiledSize = 0;
+    uint32_t variableCount = 0;
+    uint16_t scriptType = 0; // 0=Object, 1=Quest, 0x100=MagicEffect
+    uint16_t flags = 0;
+    std::string source;             // SCTX
+    std::vector<uint8_t> compiled;  // SCDA
+    std::vector<EsmObScriptVar> vars;
+    std::vector<EsmObScriptRef> refs; // 1-based SCRO/SCRV table in record order
+};
+
+struct EsmQuestStage {
+    int16_t index = 0;            // INDX
+    uint8_t flags = 0;            // QSDT (bit0 = Complete Quest)
+    std::string logEntry;         // CNAM
+    EsmObScriptData resultScript; // SCHR/SCDA/SCTX/SLSD/SCVR/SCRO/SCRV
+};
+
+struct EsmQuestData {
+    bool present = false;
+    uint8_t flags = 0;         // DNAM[0]
+    uint8_t priority = 0;      // DNAM[1]
+    float questDelay = 0.0f;   // DNAM+4
+    uint32_t scriptFormId = 0; // SCRI -> SCPT
+    std::vector<EsmQuestStage> stages;
+};
+
 struct EsmDialogueInfo {
     std::string id;             // INAM
     std::string prev;           // PNAM
@@ -205,6 +245,7 @@ struct EsmDialogueInfo {
     uint32_t emotionValue = 0;
     uint8_t responseNumber = 0;
     EsmVmAd vmad;
+    std::vector<EsmObScriptData> obResultScripts;
     std::vector<EsmSkyrimCondition> skyrimConditions;
 };
 
@@ -855,6 +896,9 @@ struct EsmObject {
     EsmStarData star;           // Starfield STDT
     EsmPlanetData planet;       // Starfield PNDT
     EsmSunPresetData sunPreset; // Starfield SUNP
+    uint32_t scriptFormId = 0;  // TES4/FO3 SCRI -> SCPT
+    EsmObScriptData obScript;   // TES4/FO3 SCPT compiled/source script
+    EsmQuestData quest;         // TES4/FO3 QUST stages & flags
 };
 
 struct EsmBodyPart {
