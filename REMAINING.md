@@ -104,7 +104,7 @@ Single tracker for Phase 5; one local commit per sub-phase, strict order, no pus
 - [x] **5b — Star map**: render/select real star systems and planets from STDT/PNDT data.
 - [x] **5c — Grav jump**: star-map target selection, jump range/cost and travel.
 - [x] **5d — Ship power & damage model**: reactor/shield/hull/subsystem power allocation and damage.
-- [ ] **5e — Enemy ships & AI**: two real retail enemy `GBFM` templates, AI/combat behavior.
+- [x] **5e — Enemy ships & AI**: two real retail enemy `GBFM` templates, AI/combat behavior.
 - [ ] **5f — Docking & boarding**: docking ports, board/undock flow.
 - [ ] **5g — Landing, takeoff & gravity**: `PNDT` gravity to `PhysicsWorld::SetGravity`, landing/takeoff (boost packs/O2 hazards remain Phase 9).
 - [ ] **5h — Non-Windows XWMA backend**: runtime `dlopen` of `libavcodec`/`libavutil`, keep Windows WMF, no bundled/static codec.

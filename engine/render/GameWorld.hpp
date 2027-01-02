@@ -223,6 +223,12 @@ struct CharacterInstance {
 
 class AsyncCellStreamer;
 
+struct EnemyShipSpawnInfo {
+    AssembledSpaceship blueprint;
+    Vec3 spawnPosition{};
+    Quat spawnRotation{};
+};
+
 struct GameWorld {
     GameManifest manifest;
     EsmPlugin esm;
@@ -299,6 +305,7 @@ struct GameWorld {
     std::unique_ptr<AsyncCellStreamer> asyncStreamer; // background exterior cell preparation
     AssembledSpaceship spaceship;  // Phase 2 assembled Starfield ship (when spaceshipActive)
     bool spaceshipActive = false;
+    std::vector<EnemyShipSpawnInfo> enemyShipSpawns; // Phase 5e assembled enemy GBFM ships
     ShipRuntime shipRuntime;       // Phase 2b kinematic flight/weapons/targets runtime
     std::vector<std::string> shipFilteredHelpers; // REFR/base/model lines skipped by IsSpaceshipHelperRef
     uint64_t revision = 0; // bumped on cell/world reload/streaming changes (render cache invalidation)
@@ -319,6 +326,7 @@ struct GameWorldLoadOptions {
     std::string stringsLanguage = "en";   // .strings language code (falls back to en)
     uint32_t spaceshipTestFormId = 0;     // Phase 2: assemble a Starfield GBFM ship into the cell
     int spaceshipView = 0;                // 0 = exterior modules, 1 = interior modules
+    bool spaceshipCombatTest = false;     // Phase 5e: spawn retail enemy ships alongside Frontier
     bool playerAvatar = false;            // opt-in first-person player avatar rig/visibility (Starfield)
 };
 

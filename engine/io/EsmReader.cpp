@@ -262,7 +262,8 @@ bool IsSupportedObjectType(const std::string &type)
            type == "ACTI" || type == "CLOT" || type == "APPA" || type == "LOCK" || type == "PROB" || type == "REPA" ||
            type == "CREA" || type == "RACE" || type == "CLAS" || type == "SKIL" || type == "FACT" || type == "SPEL" ||
            type == "ENCH" || type == "MGEF" || type == "REGN" || type == "BSGN" || type == "GLOB" || type == "GMST" ||
-           type == "LEVI" || type == "LEVC" || type == "PGRD" || type == "SNDG" || type == "SOUN";
+           type == "LEVI" || type == "LEVC" || type == "PGRD" || type == "SNDG" || type == "SOUN" ||
+           type == "CSTY";
 }
 
 bool IsTes3ObjectType(const std::string &type) { return IsSupportedObjectType(type); }
@@ -2155,6 +2156,15 @@ struct ParsedSubrecords {
     float weapFireDelay = 0.0f;
     float weapFireRate = 0.0f;
     float weapShieldDamage = 0.0f;
+    // Starfield NPC_ ZNAM/AIDT & CSTY CSTN/CSSD.
+    uint32_t npcZnam = 0;
+    bool hasNpcZnam = false;
+    uint8_t npcAidt[7] = {};
+    bool hasNpcAidt = false;
+    float cstyCstn[8] = {};
+    bool hasCstyCstn = false;
+    float cstyCssd[3] = {};
+    bool hasCstyCssd = false;
 };
 
 bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::string &recordType, bool localized,
@@ -2484,6 +2494,22 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
                     out.cnto.push_back({LeU32(body + off), LeI32(body + off + 4)});
             } else if (std::memcmp(type, "PKID", 4) == 0 && size >= 4) {
                 out.pkidRefs.push_back(LeU32(body));
+            } else if (std::memcmp(type, "ZNAM", 4) == 0 && size >= 4) {
+                out.npcZnam = LeU32(body);
+                out.hasNpcZnam = true;
+            } else if (std::memcmp(type, "AIDT", 4) == 0 && size >= 7) {
+                std::memcpy(out.npcAidt, body, 7);
+                out.hasNpcAidt = true;
+            }
+        } else if (recordType == "CSTY") {
+            if (std::memcmp(type, "CSTN", 4) == 0 && size >= 32) {
+                out.hasCstyCstn = true;
+                for (int k = 0; k < 8; ++k)
+                    std::memcpy(&out.cstyCstn[k], body + k * 4, 4);
+            } else if (std::memcmp(type, "CSSD", 4) == 0 && size >= 12) {
+                out.hasCstyCssd = true;
+                for (int k = 0; k < 3; ++k)
+                    std::memcpy(&out.cstyCssd[k], body + k * 4, 4);
             }
         } else if (recordType == "RACE") {
             if (std::memcmp(type, "ANAM", 4) == 0) {
@@ -3089,13 +3115,36 @@ struct Parser {
             npc.headParts = std::move(sub.pnamValues);
             npc.items = std::move(sub.cnto);
             npc.packageFormIds = std::move(sub.pkidRefs);
+            if (sub.hasNpcZnam)
+                npc.combatStyleFormId = sub.npcZnam;
+            if (sub.hasNpcAidt) {
+                npc.starfieldAiData.present = true;
+                npc.starfieldAiData.fight = sub.npcAidt[0];
+                npc.starfieldAiData.hello = sub.npcAidt[1]; // confidence byte on Starfield AIDT
+                npc.starfieldAiData.flee = sub.npcAidt[2];  // energy byte
+                npc.starfieldAiData.alarm = sub.npcAidt[3];
+                obj.aiData = npc.starfieldAiData;
+            }
             if (sub.acbs != nullptr && sub.acbsSize >= 20) {
                 npc.acbsFlags = LeU16(sub.acbs);
                 npc.templateFlags = LeU16(sub.acbs + 18);
                 npc.female = (npc.acbsFlags & 1u) != 0;
                 obj.female = npc.female;
             }
-            npc.present = sub.acbs != nullptr || sub.hasRnam;
+            npc.present = sub.acbs != nullptr || sub.hasRnam || sub.hasNpcZnam || sub.hasNpcAidt;
+        } else if (type == "CSTY") {
+            obj.combatStyle.present = sub.hasCstyCstn || sub.hasCstyCssd;
+            if (sub.hasCstyCstn) {
+                obj.combatStyle.hasCstn = true;
+                for (int k = 0; k < 8; ++k)
+                    obj.combatStyle.cstn[k] = sub.cstyCstn[k];
+            }
+            if (sub.hasCstyCssd) {
+                obj.combatStyle.hasCssd = true;
+                obj.combatStyle.minRange = sub.cstyCssd[0];
+                obj.combatStyle.engageRange = sub.cstyCssd[1];
+                obj.combatStyle.maxRange = sub.cstyCssd[2];
+            }
         } else if (type == "RACE") {
             EsmSkyrimRace &race = obj.skyrimRace;
             if (!sub.anamStrings.empty()) {

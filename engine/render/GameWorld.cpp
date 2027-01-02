@@ -3270,15 +3270,10 @@ void EnginePositionToCellGrid(const EsmPlugin &esm, Vec3 enginePosition, int32_t
     gridY = static_cast<int32_t>(std::floor(gameY / units));
 }
 
-EsmCell BuildSpaceshipSyntheticCell(const EsmPlugin &esm, const AssembledSpaceship &ship, bool interior,
-                                    std::vector<std::string> *filteredOut)
+static void AppendShipModulesToCell(const EsmPlugin &esm, const AssembledSpaceship &ship, bool interior,
+                                      Vec3 originEngine, Quat rotEngine, const std::string &refPrefix,
+                                      EsmCell &cell, std::vector<std::string> *filteredOut)
 {
-    EsmCell cell;
-    cell.formId = 0xFEEB0001u;
-    cell.editorId = interior ? "ShipTestInterior" : "ShipTestExterior";
-    cell.fullName = cell.editorId;
-    cell.flags = 0x01u; // interior: no exterior terrain/worldspace streaming
-    cell.isWorldspacePersistent = false;
     for (const SpaceshipModuleInfo &m : ship.modules) {
         const uint32_t cid = interior ? m.interiorCell : m.exteriorCell;
         if (cid == 0u)
@@ -3286,10 +3281,14 @@ EsmCell BuildSpaceshipSyntheticCell(const EsmPlugin &esm, const AssembledSpacesh
         const EsmCell *src = esm.FindCellByFormId(cid);
         if (src == nullptr)
             continue;
-        const Vec3 modPos =
+        const Vec3 modLocal =
             GameToEnginePoint(Vec3{m.placement.position[0], m.placement.position[1], m.placement.position[2]}, 1.0f);
-        const Quat modRot = EngineQuatFromGameEuler(
+        const Quat modLocalRot = EngineQuatFromGameEuler(
             Vec3{m.placement.rotation[0], m.placement.rotation[1], m.placement.rotation[2]});
+        const Vec3 modPos{originEngine.x + Rotate(rotEngine, modLocal).x,
+                          originEngine.y + Rotate(rotEngine, modLocal).y,
+                          originEngine.z + Rotate(rotEngine, modLocal).z};
+        const Quat modRot = Multiply(rotEngine, modLocalRot);
         for (const EsmRef &r : src->refs) {
             if (IsSpaceshipHelperRef(esm, r)) {
                 if (filteredOut != nullptr) {
@@ -3304,13 +3303,12 @@ EsmCell BuildSpaceshipSyntheticCell(const EsmPlugin &esm, const AssembledSpacesh
                 continue;
             }
             EsmRef nr = r;
+            if (!refPrefix.empty())
+                nr.editorId = refPrefix + r.editorId;
             const Vec3 localE = GameToEnginePoint(r.position, 1.0f);
             const Vec3 shift = Rotate(modRot, localE);
             const Vec3 targetE{modPos.x + shift.x, modPos.y + shift.y, modPos.z + shift.z};
-            // inverse of GameToEnginePoint(p,1) = (x, z, -y) -> game = (ex, -ez, ey)
             nr.position = Vec3{targetE.x, -targetE.z, targetE.y};
-            // Quaternion composition replaces raw Euler angle addition: engine rotation =
-            // module placement rotation * reference rotation.
             const Quat composed = Multiply(modRot, EngineQuatFromGameEuler(r.rotation));
             nr.hasEngineRotation = true;
             nr.engineRotation[0] = composed.x;
@@ -3321,6 +3319,18 @@ EsmCell BuildSpaceshipSyntheticCell(const EsmPlugin &esm, const AssembledSpacesh
             cell.refs.push_back(nr);
         }
     }
+}
+
+EsmCell BuildSpaceshipSyntheticCell(const EsmPlugin &esm, const AssembledSpaceship &ship, bool interior,
+                                    std::vector<std::string> *filteredOut)
+{
+    EsmCell cell;
+    cell.formId = 0xFEEB0001u;
+    cell.editorId = interior ? "ShipTestInterior" : "ShipTestExterior";
+    cell.fullName = cell.editorId;
+    cell.flags = 0x01u; // interior: no exterior terrain/worldspace streaming
+    cell.isWorldspacePersistent = false;
+    AppendShipModulesToCell(esm, ship, interior, Vec3{}, Quat{}, "", cell, filteredOut);
     return cell;
 }
 
@@ -3436,6 +3446,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     const double esmMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tEsmStart).count();
 
     std::string shipCellOverride;
+    world.enemyShipSpawns.clear();
     const uint32_t shipTestFormId = loadOptions != nullptr ? loadOptions->spaceshipTestFormId : 0u;
     if (shipTestFormId != 0u) {
         AssembledSpaceship ship;
@@ -3447,6 +3458,32 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
         const bool interiorView = loadOptions != nullptr && loadOptions->spaceshipView != 0;
         world.shipFilteredHelpers.clear();
         EsmCell shipCell = BuildSpaceshipSyntheticCell(world.esm, ship, interiorView, &world.shipFilteredHelpers);
+        if (!interiorView && loadOptions != nullptr && loadOptions->spaceshipCombatTest) {
+            struct EnemyPlacement {
+                uint32_t formId;
+                Vec3 pos;
+                float yaw;
+            };
+            const EnemyPlacement spawns[2] = {
+                {kEnemyShipEclipticScimitar01, {-34.0f, 5.0f, -92.0f}, 2.82f},
+                {kEnemyShipCfPrototype01, {40.0f, -4.0f, -108.0f}, -2.75f},
+            };
+            for (size_t ei = 0; ei < 2; ++ei) {
+                AssembledSpaceship enemyTpl;
+                std::string enErr;
+                if (!AssembleSpaceship(world.esm, spawns[ei].formId, enemyTpl, enErr))
+                    return Fail(error, "enemy ship test: " + enErr);
+                const Quat rot = Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, spawns[ei].yaw);
+                AppendShipModulesToCell(world.esm, enemyTpl, false, spawns[ei].pos, rot,
+                                        "EnemyShip_" + std::to_string(ei) + "_", shipCell,
+                                        &world.shipFilteredHelpers);
+                EnemyShipSpawnInfo info;
+                info.blueprint = std::move(enemyTpl);
+                info.spawnPosition = spawns[ei].pos;
+                info.spawnRotation = rot;
+                world.enemyShipSpawns.push_back(std::move(info));
+            }
+        }
         world.esm.cells.push_back(std::move(shipCell));
         world.esm.cellIndex[0xFEEB0001u] = world.esm.cells.size() - 1;
         shipCellOverride = world.esm.cells.back().editorId;

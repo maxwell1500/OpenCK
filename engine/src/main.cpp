@@ -137,6 +137,7 @@ namespace {
         bool shipTest = false;
         bool starMap = false; // standalone STDT/PNDT/SUNP star map (--star-map)
         bool shipFire = false; // scripted in-flight firing capture with HUD
+        bool shipCombat = false; // Phase 5e: combat vs two real retail enemy GBFM ships
         uint32_t shipFormId = 0x0000b730u;
         int shipView = 0; // 0 exterior, 1 interior
         bool playerAvatar = false; // opt-in first-person player avatar rig/visibility
@@ -620,12 +621,62 @@ namespace {
         int aliveTargets = 0;
         for (const openck::ShipTarget &t : rt.targets)
             aliveTargets += t.alive ? 1 : 0;
-        ImGui::Text("TARGETS %d / %zu   HITS %d   DAMAGE %.0f", aliveTargets, rt.targets.size(), rt.hits,
-                    rt.damageDealt);
+        int aliveEnemies = 0;
+        for (const openck::ShipEnemy &en : rt.enemies)
+            aliveEnemies += en.alive ? 1 : 0;
+        if (!rt.enemies.empty())
+            ImGui::Text("HOSTILES %d / %zu  KILLS %d  HITS %d  DMG %.0f", aliveEnemies, rt.enemies.size(),
+                        rt.enemyKills, rt.hits, rt.damageDealt);
+        else
+            ImGui::Text("TARGETS %d / %zu   HITS %d   DAMAGE %.0f", aliveTargets, rt.targets.size(), rt.hits,
+                        rt.damageDealt);
         ImGui::Separator();
         ImGui::TextDisabled("W/S A/D SPACE/CTRL Q/E flight | 1-6 (+SHIFT) power | LMB/RMB/G weapons");
-        ImGui::TextDisabled("SHIFT boost | X damp | V cam | C seat | M map | J grav jump | E board");
+        ImGui::TextDisabled("T target  Y subsys  SHIFT boost  X damp  V cam  C seat  M map  J jump");
         ImGui::End();
+
+        if (!rt.enemies.empty()) {
+            const float winW = ImGui::GetIO().DisplaySize.x;
+            ImGui::SetNextWindowPos(ImVec2(std::max(560.0f, winW - 360.0f), 18.0f), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(342.0f, 168.0f), ImGuiCond_Always);
+            ImGui::SetNextWindowBgAlpha(0.84f);
+            ImGui::Begin("Target Lock HUD", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove |
+                             ImGuiWindowFlags_NoSavedSettings);
+            const char *subName = "HULL";
+            if (rt.targetedSubsystem == openck::kSubShield) subName = "SHIELD";
+            else if (rt.targetedSubsystem == openck::kSubEngine) subName = "ENGINE";
+            else if (rt.targetedSubsystem == openck::kSubWeapon0) subName = "WEAPONS";
+            else if (rt.targetedSubsystem == openck::kSubReactor) subName = "REACTOR";
+            if (rt.lockedEnemyIndex >= 0 && static_cast<size_t>(rt.lockedEnemyIndex) < rt.enemies.size()) {
+                const openck::ShipEnemy &en = rt.enemies[static_cast<size_t>(rt.lockedEnemyIndex)];
+                const float dx = en.flight.position.x - rt.flight.position.x;
+                const float dy = en.flight.position.y - rt.flight.position.y;
+                const float dz = en.flight.position.z - rt.flight.position.z;
+                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.36f, 0.28f, 1.0f));
+                ImGui::Text("TARGET LOCK // 0x%08x", en.blueprint.templateFormId);
+                ImGui::PopStyleColor();
+                ImGui::Text("%s", en.label.c_str());
+                ImGui::Text("DIST %.0f m   SUBSYS [Y]: %s   %s", dist, subName,
+                            en.enginesDisabled ? "ENGINES OFFLINE" : (en.alive ? "HOSTILE" : "DESTROYED"));
+                const float ehFrac = en.blueprint.stats.hullHealth > 0.0f
+                                         ? std::clamp(en.hull / en.blueprint.stats.hullHealth, 0.0f, 1.0f)
+                                         : 0.0f;
+                const float esFrac = en.blueprint.stats.shieldCapacity > 0.0f
+                                         ? std::clamp(en.shield / en.blueprint.stats.shieldCapacity, 0.0f, 1.0f)
+                                         : 0.0f;
+                std::snprintf(label, sizeof(label), "TARGET HULL %.0f / %.0f", en.hull,
+                              en.blueprint.stats.hullHealth);
+                bar(label, ehFrac, ImVec4(0.88f, 0.24f, 0.22f, 1.0f), 312.0f, 13.0f);
+                std::snprintf(label, sizeof(label), "TARGET SHD  %.0f / %.0f", en.shield,
+                              en.blueprint.stats.shieldCapacity);
+                bar(label, esFrac, ImVec4(0.26f, 0.68f, 0.96f, 1.0f), 312.0f, 13.0f);
+            } else {
+                ImGui::Text("ALL HOSTILES ELIMINATED (%d/%zu)", rt.enemyKills, rt.enemies.size());
+            }
+            ImGui::End();
+        }
     }
 
     int RunHeadlessLoad(const std::string &gameJson, const std::string &cellOverride,
@@ -891,6 +942,7 @@ namespace {
         worldOptions.stringsLanguage = cli.stringsLanguage;
         worldOptions.spaceshipTestFormId = cli.shipTest ? cli.shipFormId : 0u;
         worldOptions.spaceshipView = cli.shipView;
+        worldOptions.spaceshipCombatTest = cli.shipCombat;
         worldOptions.playerAvatar = cli.playerAvatar;
         if (!session.Initialize(gameJson, &error, cellOverride, &worldOptions)) {
             std::fprintf(stderr, "openck_engine: load failed: %s\n", error.c_str());
@@ -1953,7 +2005,36 @@ namespace {
                     }
                 }
                 openck::SyncDynamicInstances(world);
-                if (cli.shipFire && world.spaceshipActive) {
+                if (cli.shipCombat && world.spaceshipActive) {
+                    openck::ShipRuntime &rt = world.shipRuntime;
+                    rt.thirdPerson = true;
+                    rt.piloting = true;
+                    const float dt = openck::PhysicsWorld::FixedDeltaSeconds;
+                    for (int i = 0; i < 80; ++i) {
+                        openck::ShipFlightInput fly;
+                        fly.forward = 0.7f;
+                        fly.yaw = 0.14f;
+                        fly.dampeners = true;
+                        int mask = (i == 66 || i == 72 || i == 78) ? 7 : ((i > 60 && (i % 6) == 0) ? 1 : 0);
+                        openck::TickShip(world, fly, mask, dt);
+                    }
+                    std::printf("ship-combat: enemies=%zu hits=%d kills=%d damage=%.0f playerHull=%.0f/%.0f "
+                                "playerShield=%.0f/%.0f bolts=%zu\n",
+                                rt.enemies.size(), rt.hits, rt.enemyKills, rt.damageDealt, rt.hull,
+                                world.spaceship.stats.hullHealth, rt.shield,
+                                world.spaceship.stats.shieldCapacity, rt.bolts.size());
+                    for (size_t ei = 0; ei < rt.enemies.size(); ++ei) {
+                        const openck::ShipEnemy &en = rt.enemies[ei];
+                        std::printf("ship-enemy[%zu]: formId=0x%08x name=%s hull=%.0f/%.0f shield=%.0f/%.0f "
+                                    "pos=(%.1f,%.1f,%.1f) cssd=[%.0f,%.0f,%.0f] alive=%d\n",
+                                    ei, en.blueprint.templateFormId, en.label.c_str(), en.hull,
+                                    en.blueprint.stats.hullHealth, en.shield, en.blueprint.stats.shieldCapacity,
+                                    en.flight.position.x, en.flight.position.y, en.flight.position.z,
+                                    en.blueprint.aiEngageMinRange, en.blueprint.aiEngageOptRange,
+                                    en.blueprint.aiEngageMaxRange, en.alive ? 1 : 0);
+                    }
+                    std::fflush(stdout);
+                } else if (cli.shipFire && world.spaceshipActive) {
                     openck::ShipRuntime &rt = world.shipRuntime;
                     rt.thirdPerson = true;
                     rt.piloting = true;
@@ -2016,10 +2097,13 @@ namespace {
                 camera.pitch = cli.hasPitch ? cli.pitch : -0.04f;
                 if (cli.shipTest) {
                     openck::Vec3 eye{}, target{};
-                    if (world.spaceshipActive && (cli.shipFire || !cli.gravJumpTarget.empty())) {
+                    if (world.spaceshipActive && (cli.shipFire || cli.shipCombat || !cli.gravJumpTarget.empty())) {
                         const openck::ShipRuntime &rt = world.shipRuntime;
                         openck::Quat wr;
-                        if (cli.shipFire) {
+                        if (cli.shipCombat) {
+                            world.physics.LocalToWorld(rt.body, {14.0f, 14.0f, 38.0f}, openck::Quat{}, eye, wr);
+                            world.physics.LocalToWorld(rt.body, {0.0f, 2.0f, -82.0f}, openck::Quat{}, target, wr);
+                        } else if (cli.shipFire) {
                             world.physics.LocalToWorld(rt.body, {42.0f, 10.0f, -2.0f}, openck::Quat{}, eye, wr);
                             world.physics.LocalToWorld(rt.body, {0.0f, 1.0f, -18.0f}, openck::Quat{}, target, wr);
                         } else {
@@ -2140,7 +2224,7 @@ namespace {
                                              fogEndScale, viewDistanceMeters, screenshotEnvironment.fogStart,
                                              screenshotEnvironment.fogEnd);
                 std::vector<openck::RenderVfxParticle> shipVfx;
-                if (world.spaceshipActive && cli.shipFire)
+                if (world.spaceshipActive && (cli.shipFire || cli.shipCombat))
                     CollectShipVfxParticles(world.shipRuntime, shipVfx);
                 if (world.particles.EmitterCount() > 0) {
                     // Pre-warm authored emitters so the still frame shows steady-state particles.
@@ -2163,7 +2247,7 @@ namespace {
                 renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &screenshotEnvironment, 0.0f,
                                      shipVfx);
                 glFinish();
-                if (world.spaceshipActive && (cli.shipFire || !cli.gravJumpTarget.empty())) {
+                if (world.spaceshipActive && (cli.shipFire || cli.shipCombat || !cli.gravJumpTarget.empty())) {
                     if (!imguiInit) {
                         IMGUI_CHECKVERSION();
                         ImGui::CreateContext();
@@ -4673,6 +4757,7 @@ namespace {
             "  --star-map [--screenshot <ppm>]   real STDT/PNDT/SUNP star map (requires --game plugin.esm)\n"
             "  --ship-interior                   render/enter the ship's hab + cockpit interior cells\n"
             "  --ship-fire --screenshot <ppm>    scripted in-flight firing shot at target asteroids + HUD\n"
+            "  --ship-combat [--screenshot <ppm>] spawn 2 real retail enemy GBFM ships + combat AI\n"
             "  --grav-jump <sys> [--screenshot <ppm>] spool and execute a Starfield grav jump\n"
             "  --player-avatar                   opt-in player avatar rig/visibility (Starfield)\n"
                      "  --cell <editorId>                override start cell\n"
@@ -4746,6 +4831,10 @@ int main(int argc, char **argv) {
         } else if (arg == "--ship-fire") {
             cli.shipTest = true;
             cli.shipFire = true;
+            cli.shipView = 0;
+        } else if (arg == "--ship-combat") {
+            cli.shipTest = true;
+            cli.shipCombat = true;
             cli.shipView = 0;
         } else if (arg == "--grav-jump" && i + 1 < argc) {
             cli.shipTest = true;

@@ -664,6 +664,27 @@ int main() {
                         frontier.weapons[0].hullDamage, frontier.weapons[0].shieldDamage,
                         frontier.weapons[1].hullDamage, frontier.weapons[1].shieldDamage,
                         frontier.weapons[2].hullDamage);
+
+            // Phase 5e: Two real retail enemy GBFM ships + SAIA NPC_ -> CSTY AI metadata.
+            AssembledSpaceship scimitar, prototype;
+            rerr.clear();
+            CHECK(AssembleSpaceship(realPlugin, kEnemyShipEclipticScimitar01, scimitar, rerr));
+            CHECK(scimitar.modules.size() == 49u);
+            CHECK(scimitar.aiActorFormId == 0x00322c08u);
+            CHECK(scimitar.combatStyleFormId == 0x00219446u);
+            CHECK(scimitar.aiEngageOptRange >= 500.0f);
+            CHECK(scimitar.weapons[0].linkedWeaponFormId != 0u && scimitar.weapons[1].linkedWeaponFormId != 0u &&
+                  scimitar.weapons[2].linkedWeaponFormId != 0u);
+            CHECK(AssembleSpaceship(realPlugin, kEnemyShipCfPrototype01, prototype, rerr));
+            CHECK(prototype.modules.size() == 30u);
+            CHECK(prototype.aiActorFormId == 0x00214d8fu);
+            CHECK(prototype.combatStyleFormId == 0x0001ebf0u);
+            CHECK(prototype.weapons[0].linkedWeaponFormId != 0u && prototype.weapons[1].linkedWeaponFormId != 0u);
+            std::printf("Retail Enemies: Scimitar01 modules=%zu hull=%.0f shd=%.0f csty=0x%08x; "
+                        "CF Prototype01 modules=%zu hull=%.0f shd=%.0f csty=0x%08x\n",
+                        scimitar.modules.size(), scimitar.stats.hullHealth, scimitar.stats.shieldCapacity,
+                        scimitar.combatStyleFormId, prototype.modules.size(), prototype.stats.hullHealth,
+                        prototype.stats.shieldCapacity, prototype.combatStyleFormId);
         } else {
             std::printf("Retail Starfield.esm load skipped: %s\n", rerr.c_str());
         }
@@ -892,6 +913,66 @@ int main() {
         // Fatal damage marks ship destroyed.
         CHECK(ApplyShipDamage(rt, st, 1000.0f, 0.0f, -1));
         CHECK(rt.destroyed && rt.hull == 0.0f);
+    }
+
+    // Phase 5e: Synthetic enemy ship AI pursuit/orbit/firing, target lock, and subsystem targeting.
+    {
+        AssembledSpaceship bp;
+        bp.templateFormId = kEnemyShipEclipticScimitar01;
+        bp.editorId = "TestEnemyScimitar";
+        bp.fullName = "Ecliptic Scimitar";
+        bp.stats.mass = 700.0f;
+        bp.stats.hullHealth = 300.0f;
+        bp.stats.shieldCapacity = 150.0f;
+        bp.stats.engineThrust = 14000.0f;
+        bp.stats.reactorPower = 18.0f;
+        bp.stats.maxForwardSpeed = 140.0f;
+        bp.aiEngageMinRange = 500.0f;
+        bp.aiEngageOptRange = 2000.0f;
+        bp.aiEngageMaxRange = 6000.0f;
+        bp.weapons[0].moduleFormId = 0x100u;
+        bp.weapons[0].hullDamage = 15.0f;
+        bp.weapons[0].shieldDamage = 30.0f;
+        bp.weapons[0].fireRate = 4.0f;
+
+        ShipEnemy en;
+        InitializeEnemyShipState(en, bp, {0.0f, 0.0f, -200.0f}, Quat::FromAxisAngle({0.0f, 1.0f, 0.0f}, 3.14159f));
+        CHECK(en.alive && en.hull == 300.0f && en.shield == 150.0f);
+
+        ShipFlightInput aiFar;
+        int fireFar = 0;
+        ComputeEnemyShipAiInput(en, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1.0f / 60.0f, aiFar, fireFar);
+        CHECK(aiFar.forward > 0.5f && fireFar != 0); // pursues & fires when nose aimed toward player
+
+        ShipFlightInput aiClose;
+        int fireClose = 0;
+        en.flight.position = {0.0f, 0.0f, -20.0f};
+        ComputeEnemyShipAiInput(en, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1.0f / 60.0f, aiClose, fireClose);
+        CHECK(aiClose.forward < 0.0f); // breaks off inside minimum range
+
+        // Shield absorb -> hull overflow -> engine disable -> kill.
+        CHECK(!ApplyEnemyShipDamage(en, 150.0f, 150.0f, kSubEngine));
+        CHECK(en.shield == 0.0f && en.hull == 300.0f);
+        CHECK(!ApplyEnemyShipDamage(en, 160.0f, 0.0f, kSubEngine));
+        CHECK(en.enginesDisabled && en.alive);
+        CHECK(ApplyEnemyShipDamage(en, 300.0f, 0.0f, -1));
+        CHECK(!en.alive);
+
+        // Target & subsystem cycle keys.
+        ShipRuntime rt;
+        rt.piloting = true;
+        rt.enemies.push_back(en);
+        ShipEnemy en2;
+        InitializeEnemyShipState(en2, bp, {20.0f, 0.0f, -90.0f}, Quat{});
+        rt.enemies.push_back(en2);
+        rt.lockedEnemyIndex = 0;
+        int fm = 0;
+        CHECK(ClassifyShipControlKey(rt, 't', false) == ShipControlAction::CycleTarget);
+        ApplyShipControlAction(rt, ShipControlAction::CycleTarget, fm);
+        CHECK(rt.lockedEnemyIndex == 1);
+        CHECK(ClassifyShipControlKey(rt, 'y', false) == ShipControlAction::CycleSubsystem);
+        ApplyShipControlAction(rt, ShipControlAction::CycleSubsystem, fm);
+        CHECK(rt.targetedSubsystem == kSubShield);
     }
 
     PhysicsWorld::ShutdownJolt();

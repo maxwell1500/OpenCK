@@ -96,6 +96,9 @@ struct SpaceshipWeaponGroup {
     float maxPower = 0.0f;
 };
 
+constexpr uint32_t kEnemyShipEclipticScimitar01 = 0x00322c07u;
+constexpr uint32_t kEnemyShipCfPrototype01 = 0x00214d8eu;
+
 struct AssembledSpaceship {
     uint32_t templateFormId = 0;
     std::string editorId;
@@ -104,6 +107,15 @@ struct AssembledSpaceship {
     SpaceshipStats stats;
     std::array<SpaceshipWeaponGroup, 3> weapons{};
     uint32_t shwb[3] = {0, 0, 0};
+    // Phase 5e: SAIA -> NPC_ AIDT/ZNAM -> CSTY combat AI metadata.
+    uint32_t aiActorFormId = 0;
+    uint32_t combatStyleFormId = 0;
+    uint8_t aiAggression = 0;
+    uint8_t aiConfidence = 4;
+    float aiTurnRateScale = 1.0f;
+    float aiEngageMinRange = 500.0f;
+    float aiEngageOptRange = 2000.0f;
+    float aiEngageMaxRange = 6000.0f;
 };
 
 // Parses a BUO4 buffer (36-byte entries) into blueprint entries.
@@ -239,7 +251,32 @@ struct ShipBolt {
     bool beam = false;      // hitscan beam: muzzle -> position + direction * beamLength
     float beamLength = 0.0f;
     int targetIndex = -1;   // projectile: target damaged on arrival (-1 = miss)
+    int enemyIndex = -1;    // projectile targeting ShipRuntime::enemies[enemyIndex]
+    bool fromEnemy = false; // enemy projectile targeting player ship
     float damage = 0.0f;
+    float shieldDamage = 0.0f;
+};
+
+struct ShipEnemy {
+    AssembledSpaceship blueprint;
+    std::string label;
+    BodyId body;
+    ShipFlightState flight;
+    ShipWeaponState weapons;
+    ShipPowerState power;
+    ShipSubsystemHealth subsystems;
+    float hull = 0.0f;
+    float shield = 0.0f;
+    float shieldRegenDelay = 0.0f;
+    bool alive = true;
+    bool enginesDisabled = false;
+    float radius = 18.0f;
+    float strafeSign = 1.0f;
+    float aiTimer = 0.0f;
+    int fireGroupCycle = 0;
+    std::vector<size_t> instanceIndices;
+    std::vector<Vec3> localPos;
+    std::vector<Quat> localRot;
 };
 
 struct ShipImpact {
@@ -276,6 +313,11 @@ struct ShipRuntime {
     std::vector<Vec3> shipLocalPos;
     std::vector<Quat> shipLocalRot;
     std::vector<ShipTarget> targets;
+    std::vector<ShipEnemy> enemies;
+    int lockedEnemyIndex = -1;
+    int targetedSubsystem = -1; // -1 = HULL, else kSubWeapon0..kSubReactor
+    int enemyKills = 0;
+    float playerHitRadius = 15.0f;
     std::vector<ShipBolt> bolts;
     std::vector<ShipImpact> impacts;
     float muzzleLife[3] = {0.0f, 0.0f, 0.0f};
@@ -348,6 +390,12 @@ void MaintainShipCharacterAnchor(PhysicsWorld &physics, CharacterId character, B
 
 // Phase 5d: Damage application (shield absorb -> delay -> hull overflow -> subsystem damage)
 // and continuous shield regeneration / subsystem repair / effective power multipliers.
+bool ApplyShipVitalsDamage(float &hull, float &shield, float &shieldRegenDelay, ShipPowerState &power,
+                           ShipSubsystemHealth &subsystems, bool &destroyed, const SpaceshipStats &stats,
+                           float hullDamage, float shieldDamage, int targetSubsystem = -1);
+void TickShipVitals(float &hull, float &shield, float &shieldRegenDelay, ShipPowerState &power,
+                    ShipSubsystemHealth &subsystems, bool destroyed, const SpaceshipStats &stats, float dt,
+                    bool inCombat = true);
 bool ApplyShipDamage(ShipRuntime &rt, const SpaceshipStats &stats, float hullDamage, float shieldDamage,
                      int targetSubsystem = -1);
 void TickShipSystems(ShipRuntime &rt, const SpaceshipStats &stats, float dt, bool inCombat = true);
@@ -355,8 +403,23 @@ float EffectiveEngineThrustRatio(const ShipRuntime &rt);
 float EffectiveWeaponCooldownRate(const ShipRuntime &rt, int group);
 bool ClassifyShipPowerKey(char key, bool shiftHeld, int &outSlot, int &outDelta);
 
+// Phase 5e: Enemy ship runtime, CSTY-guided flight/combat AI, and targeting helpers.
+void InitializeEnemyShipState(ShipEnemy &enemy, const AssembledSpaceship &blueprint, Vec3 position, Quat rotation);
+void ComputeEnemyShipAiInput(const ShipEnemy &enemy, Vec3 targetPos, Vec3 targetVel, float dt,
+                             ShipFlightInput &outInput, int &outFireMask);
+bool ApplyEnemyShipDamage(ShipEnemy &enemy, float hullDamage, float shieldDamage, int targetSubsystem = -1);
+
 // Pure input mapping shared by the interactive loop and headless input tests.
-enum class ShipControlAction { None, ToggleCamera, ToggleSeat, ToggleDampeners, QueueMissile, GravJump };
+enum class ShipControlAction {
+    None,
+    ToggleCamera,
+    ToggleSeat,
+    ToggleDampeners,
+    QueueMissile,
+    GravJump,
+    CycleTarget,
+    CycleSubsystem
+};
 ShipControlAction ClassifyShipControlKey(const ShipRuntime &rt, char key, bool seatNear);
 void ApplyShipControlAction(ShipRuntime &rt, ShipControlAction action, int &shipFireMask);
 int ResolveShipHoldFireMask(int queuedMask, bool leftMouse, bool rightMouse, bool uiCaptureMouse);

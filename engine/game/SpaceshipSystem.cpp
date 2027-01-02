@@ -174,9 +174,34 @@ bool AssembleSpaceship(const EsmPlugin &esm, uint32_t templateFormId, AssembledS
         out.stats.maxForwardSpeed = std::max(out.stats.maxForwardSpeed, m.maxForwardSpeed);
         out.stats.boostSpeed = std::max(out.stats.boostSpeed, m.boostSpeed);
     }
-    // SHWB weapon groups index directly into the BUO4 entry list.
+    // SHWB weapon groups index directly into the BUO4 entry list. If a retail SHWB
+    // override points at a non-weapon module (e.g. Scimitar01 slot 35 Shield), fall
+    // back to an unassigned armed module so all real ship weapons remain active.
+    std::vector<bool> usedSlot(out.modules.size(), false);
     for (int w = 0; w < 3; ++w) {
-        const uint32_t slot = out.shwb[w];
+        if (out.shwb[w] < out.modules.size() && out.modules[out.shwb[w]].linkedWeaponFormId != 0u)
+            usedSlot[out.shwb[w]] = true;
+    }
+    for (int w = 0; w < 3; ++w) {
+        uint32_t slot = out.shwb[w];
+        if (slot < out.modules.size() && out.modules[slot].linkedWeaponFormId == 0u) {
+            bool hasWeaponModules = false;
+            for (const SpaceshipModuleInfo &cand : out.modules) {
+                if (cand.linkedWeaponFormId != 0u) {
+                    hasWeaponModules = true;
+                    break;
+                }
+            }
+            if (hasWeaponModules) {
+                for (size_t mi = 0; mi < out.modules.size(); ++mi) {
+                    if (!usedSlot[mi] && out.modules[mi].linkedWeaponFormId != 0u) {
+                        slot = static_cast<uint32_t>(mi);
+                        usedSlot[mi] = true;
+                        break;
+                    }
+                }
+            }
+        }
         SpaceshipWeaponGroup &wg = out.weapons[w];
         wg.weaponType = w;
         if (slot < out.modules.size()) {
@@ -216,6 +241,28 @@ bool AssembleSpaceship(const EsmPlugin &esm, uint32_t templateFormId, AssembledS
                 wg.name = mod.editorId;
             out.stats.weaponMaxPower[w] = wg.maxPower > 0.0f ? wg.maxPower : 4.0f;
             out.stats.weaponSystemHealth[w] = groupSysHp;
+        }
+    }
+    if (tpl->spaceship.hasAiActor) {
+        out.aiActorFormId = tpl->spaceship.aiActor;
+        const EsmObject *npc = esm.FindObject(out.aiActorFormId);
+        if (npc != nullptr) {
+            out.combatStyleFormId = npc->skyrimNpc.combatStyleFormId;
+            if (npc->skyrimNpc.starfieldAiData.present) {
+                out.aiAggression = npc->skyrimNpc.starfieldAiData.fight;
+                out.aiConfidence = static_cast<uint8_t>(npc->skyrimNpc.starfieldAiData.hello);
+            }
+            const EsmObject *cs =
+                out.combatStyleFormId != 0u ? esm.FindObject(out.combatStyleFormId) : nullptr;
+            if (cs != nullptr && cs->combatStyle.present) {
+                if (cs->combatStyle.hasCssd) {
+                    out.aiEngageMinRange = cs->combatStyle.minRange;
+                    out.aiEngageOptRange = cs->combatStyle.engageRange;
+                    out.aiEngageMaxRange = cs->combatStyle.maxRange;
+                }
+                if (cs->combatStyle.hasCstn && cs->combatStyle.cstn[0] > 0.0f)
+                    out.aiTurnRateScale = std::clamp(cs->combatStyle.cstn[0], 0.4f, 2.5f);
+            }
         }
     }
     return true;
@@ -660,21 +707,66 @@ bool InitializeShipRuntime(GameWorld &world, bool interiorView) {
     if (!rt.body.IsValid())
         return false;
 
+    float maxPlayerModR = 10.0f;
+    for (const SpaceshipModuleInfo &m : world.spaceship.modules)
+        maxPlayerModR = std::max(maxPlayerModR, VLen(m.enginePosition));
+    rt.playerHitRadius = std::clamp(maxPlayerModR * 0.85f, 12.0f, 32.0f);
+
+    const size_t enemyCount = world.enemyShipSpawns.size();
+    rt.enemies.resize(enemyCount);
+    for (size_t ei = 0; ei < enemyCount; ++ei) {
+        const EnemyShipSpawnInfo &sp = world.enemyShipSpawns[ei];
+        ShipEnemy &en = rt.enemies[ei];
+        InitializeEnemyShipState(en, sp.blueprint, sp.spawnPosition, sp.spawnRotation);
+        BodySettings ef;
+        ef.kinematic = true;
+        ef.position = sp.spawnPosition;
+        ef.rotation = QuatNormalizeQ(sp.spawnRotation);
+        ef.objectLayer = PhysicsWorld::kSensorObjectLayer;
+        en.body = world.physics.AddBox({0.06f, 0.06f, 0.06f}, ef);
+        if (!en.body.IsValid())
+            return false;
+    }
+
     const size_t instanceCount = world.cell.instances.size();
     rt.shipInstances.reserve(instanceCount);
     rt.shipLocalPos.reserve(instanceCount);
     rt.shipLocalRot.reserve(instanceCount);
     for (size_t i = 0; i < instanceCount; ++i) {
         GameInstance &inst = world.cell.instances[i];
-        rt.shipInstances.push_back(i);
-        rt.shipLocalPos.push_back(inst.position);
-        rt.shipLocalRot.push_back(inst.rotation);
-        if (inst.body.IsValid())
-            world.physics.AttachToParent(inst.body, rt.body, inst.position, inst.rotation);
+        int enemyIdx = -1;
+        if (inst.refEditorId.rfind("EnemyShip_", 0) == 0) {
+            const size_t us = inst.refEditorId.find('_', 10);
+            if (us != std::string::npos) {
+                const int parsed = std::atoi(inst.refEditorId.substr(10, us - 10).c_str());
+                if (parsed >= 0 && static_cast<size_t>(parsed) < enemyCount)
+                    enemyIdx = parsed;
+            }
+        }
+        if (enemyIdx >= 0) {
+            ShipEnemy &en = rt.enemies[static_cast<size_t>(enemyIdx)];
+            const EnemyShipSpawnInfo &sp = world.enemyShipSpawns[static_cast<size_t>(enemyIdx)];
+            const Quat q = QuatNormalizeQ(sp.spawnRotation);
+            const Quat invQ{-q.x, -q.y, -q.z, q.w};
+            const Vec3 localP = RotateQ(invQ, VecSub(inst.position, sp.spawnPosition));
+            const Quat localR = QuatNormalizeQ(QuatMulQ(invQ, inst.rotation));
+            en.instanceIndices.push_back(i);
+            en.localPos.push_back(localP);
+            en.localRot.push_back(localR);
+            if (inst.body.IsValid())
+                world.physics.AttachToParent(inst.body, en.body, localP, localR);
+        } else {
+            rt.shipInstances.push_back(i);
+            rt.shipLocalPos.push_back(inst.position);
+            rt.shipLocalRot.push_back(inst.rotation);
+            if (inst.body.IsValid())
+                world.physics.AttachToParent(inst.body, rt.body, inst.position, inst.rotation);
+        }
     }
+    rt.lockedEnemyIndex = rt.enemies.empty() ? -1 : 0;
 
-    // Target asteroids aligned with the three SHWB mounts' firing lines (-Z).
-    if (!interiorView) {
+    // Target asteroids aligned with the three SHWB mounts' firing lines (-Z) when no enemy ships spawned.
+    if (!interiorView && rt.enemies.empty()) {
         GameModel rock;
         rock.path = "__ship_target_rock__";
         rock.relativePath = "__ship_target_rock__";
@@ -736,6 +828,11 @@ void SyncShipRuntime(GameWorld &world) {
                 world.cell.instances[static_cast<size_t>(t.instanceIndex)].position =
                     VecSub(world.cell.instances[static_cast<size_t>(t.instanceIndex)].position, shift);
         }
+        for (ShipEnemy &en : rt.enemies) {
+            en.flight.position = VecSub(en.flight.position, shift);
+            if (en.body.IsValid())
+                world.physics.SetBodyPosition(en.body, en.flight.position);
+        }
         for (ShipBolt &b : rt.bolts)
             b.position = VecSub(b.position, shift);
         for (ShipImpact &i : rt.impacts)
@@ -752,6 +849,22 @@ void SyncShipRuntime(GameWorld &world) {
         GameInstance &inst = world.cell.instances[idx];
         inst.position = VecAdd(pos, RotateQ(rot, rt.shipLocalPos[k]));
         inst.rotation = QuatNormalizeQ(QuatMulQ(rot, rt.shipLocalRot[k]));
+    }
+    for (ShipEnemy &en : rt.enemies) {
+        if (!en.body.IsValid())
+            continue;
+        const Vec3 ep = world.physics.GetPosition(en.body);
+        const Quat er = QuatNormalizeQ(world.physics.GetRotation(en.body));
+        en.flight.position = ep;
+        en.flight.rotation = er;
+        for (size_t k = 0; k < en.instanceIndices.size(); ++k) {
+            const size_t idx = en.instanceIndices[k];
+            if (idx >= world.cell.instances.size())
+                continue;
+            GameInstance &inst = world.cell.instances[idx];
+            inst.position = VecAdd(ep, RotateQ(er, en.localPos[k]));
+            inst.rotation = QuatNormalizeQ(QuatMulQ(er, en.localRot[k]));
+        }
     }
     MaintainShipCharacterAnchor(world.physics, world.player, rt.body, rt.piloting, rt.seatLocal);
 }
@@ -790,6 +903,54 @@ void TickShip(GameWorld &world, const ShipFlightInput &input, int fireMask, floa
             static_cast<size_t>(target.instanceIndex) < world.cell.instances.size())
             world.cell.instances[static_cast<size_t>(target.instanceIndex)].disabled = true;
     };
+    auto killEnemyInstances = [&](ShipEnemy &en) {
+        for (size_t idx : en.instanceIndices) {
+            if (idx < world.cell.instances.size())
+                world.cell.instances[idx].disabled = true;
+        }
+        if (en.body.IsValid())
+            world.physics.MoveKinematic(en.body, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f});
+    };
+    auto applyPlayerShotHit = [&](int hitTargetIdx, int hitEnemyIdx, Vec3 impactPos, float hullDmg,
+                                  float shieldDmg, const ShipBolt &bolt) {
+        if (hitEnemyIdx >= 0 && static_cast<size_t>(hitEnemyIdx) < rt.enemies.size()) {
+            ShipEnemy &en = rt.enemies[static_cast<size_t>(hitEnemyIdx)];
+            if (!en.alive)
+                return;
+            const bool killed = ApplyEnemyShipDamage(en, hullDmg, shieldDmg, rt.targetedSubsystem);
+            ++rt.hits;
+            rt.damageDealt += std::max(hullDmg, shieldDmg);
+            spawnImpact(impactPos, bolt.r, bolt.g, bolt.b, 2.4f, 0.35f);
+            if (killed) {
+                ++rt.enemyKills;
+                killEnemyInstances(en);
+                spawnImpact(en.flight.position, 1.0f, 0.72f, 0.25f, 8.5f, 0.65f);
+                if (rt.lockedEnemyIndex == hitEnemyIdx) {
+                    rt.lockedEnemyIndex = -1;
+                    for (size_t k = 0; k < rt.enemies.size(); ++k) {
+                        if (rt.enemies[k].alive) {
+                            rt.lockedEnemyIndex = static_cast<int>(k);
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if (hitTargetIdx >= 0) {
+            float dealt = 0.0f;
+            const bool killed =
+                ApplyShipTargetDamage(rt.targets, hitTargetIdx, std::max(hullDmg, shieldDmg), dealt);
+            if (dealt > 0.0f) {
+                ++rt.hits;
+                rt.damageDealt += dealt;
+            }
+            spawnImpact(impactPos, bolt.r, bolt.g, bolt.b, 1.8f, 0.32f);
+            if (killed) {
+                killTargetInstance(hitTargetIdx);
+                spawnImpact(impactPos, 1.0f, 0.75f, 0.35f, 4.5f, 0.5f);
+            }
+        }
+    };
+
     for (int g = 0; g < 3; ++g) {
         if ((fireMask & (1 << g)) == 0)
             continue;
@@ -807,16 +968,31 @@ void TickShip(GameWorld &world, const ShipFlightInput &input, int fireMask, floa
         std::vector<Vec3> targetPositions;
         std::vector<float> targetRadii;
         std::vector<int> targetMap;
+        std::vector<bool> targetIsEnemy;
         for (size_t i = 0; i < rt.targets.size(); ++i) {
             if (!rt.targets[i].alive)
                 continue;
             targetPositions.push_back(rt.targets[i].position);
             targetRadii.push_back(rt.targets[i].radius);
             targetMap.push_back(static_cast<int>(i));
+            targetIsEnemy.push_back(false);
+        }
+        for (size_t i = 0; i < rt.enemies.size(); ++i) {
+            if (!rt.enemies[i].alive)
+                continue;
+            targetPositions.push_back(rt.enemies[i].flight.position);
+            targetRadii.push_back(rt.enemies[i].radius);
+            targetMap.push_back(static_cast<int>(i));
+            targetIsEnemy.push_back(true);
         }
         float tHit = 0.0f;
         const int hitLocal = TestShipProjectileHit(muzzleWorld, dirWorld, wRange, targetPositions, targetRadii, tHit);
-        const int targetIndex = hitLocal >= 0 ? targetMap[static_cast<size_t>(hitLocal)] : -1;
+        const int targetIndex =
+            (hitLocal >= 0 && !targetIsEnemy[static_cast<size_t>(hitLocal)]) ? targetMap[static_cast<size_t>(hitLocal)]
+                                                                            : -1;
+        const int enemyIndex =
+            (hitLocal >= 0 && targetIsEnemy[static_cast<size_t>(hitLocal)]) ? targetMap[static_cast<size_t>(hitLocal)]
+                                                                           : -1;
         ShipBolt bolt;
         bolt.position = muzzleWorld;
         bolt.direction = dirWorld;
@@ -829,40 +1005,119 @@ void TickShip(GameWorld &world, const ShipFlightInput &input, int fireMask, floa
         } else {
             bolt.r = 1.0f; bolt.g = 0.42f; bolt.b = 0.14f; bolt.size = 0.58f;
         }
-        const float dmgToApply = std::max(wHullDmg, wShieldDmg);
         if (ShipWeaponIsHitscan(g)) {
-            // Instant beam: damage and visible beam appear on the same tick.
             float length = wRange;
-            if (targetIndex >= 0) {
+            if (targetIndex >= 0 || enemyIndex >= 0) {
                 length = tHit;
                 const Vec3 impactPos = VecAdd(muzzleWorld, VecScale(dirWorld, tHit));
-                float dealt = 0.0f;
-                const bool killed = ApplyShipTargetDamage(rt.targets, targetIndex, dmgToApply, dealt);
-                if (dealt > 0.0f) {
-                    ++rt.hits;
-                    rt.damageDealt += dealt;
-                }
                 bolt.hasImpact = true;
                 bolt.impactPosition = impactPos;
-                spawnImpact(impactPos, bolt.r, bolt.g, bolt.b, 1.8f, 0.32f);
-                if (killed) {
-                    killTargetInstance(targetIndex);
-                    spawnImpact(impactPos, 1.0f, 0.75f, 0.35f, 4.5f, 0.5f);
-                }
+                applyPlayerShotHit(targetIndex, enemyIndex, impactPos, wHullDmg, wShieldDmg, bolt);
             }
             bolt.beam = true;
             bolt.beamLength = length;
             bolt.life = bolt.maxLife = g == 0 ? 0.12f : 0.10f;
             rt.bolts.push_back(bolt);
         } else {
-            // Missile: travels to the target and applies damage on arrival.
-            const float travel = targetIndex >= 0 ? tHit : wRange;
-            bolt.hasImpact = targetIndex >= 0;
+            const float travel = (targetIndex >= 0 || enemyIndex >= 0) ? tHit : wRange;
+            bolt.hasImpact = (targetIndex >= 0 || enemyIndex >= 0);
             bolt.impactPosition = VecAdd(muzzleWorld, VecScale(dirWorld, travel));
             bolt.targetIndex = targetIndex;
-            bolt.damage = dmgToApply;
+            bolt.enemyIndex = enemyIndex;
+            bolt.damage = wHullDmg;
+            bolt.shieldDamage = wShieldDmg;
             bolt.life = bolt.maxLife = std::max(0.02f, travel / std::max(1.0f, bolt.speed));
             rt.bolts.push_back(bolt);
+        }
+    }
+
+    // Step retail enemy ships: shield/subsystem regen, CSTY-guided 6-DOF combat AI & weapons.
+    for (size_t ei = 0; ei < rt.enemies.size(); ++ei) {
+        ShipEnemy &en = rt.enemies[ei];
+        if (!en.alive || !en.body.IsValid())
+            continue;
+        bool enDead = !en.alive;
+        TickShipVitals(en.hull, en.shield, en.shieldRegenDelay, en.power, en.subsystems, enDead,
+                       en.blueprint.stats, dt, true);
+        if (en.subsystems.maxHealth[kSubEngine] > 0.0f && en.subsystems.health[kSubEngine] <= 0.0f)
+            en.enginesDisabled = true;
+        else if (en.enginesDisabled && en.subsystems.health[kSubEngine] > en.subsystems.maxHealth[kSubEngine] * 0.2f)
+            en.enginesDisabled = false;
+
+        en.aiTimer += dt;
+        if (en.aiTimer > 3.5f) {
+            en.aiTimer = 0.0f;
+            en.strafeSign = -en.strafeSign;
+            en.fireGroupCycle = (en.fireGroupCycle + 1) % 3;
+        }
+        ShipFlightInput aiInput;
+        int aiFire = 0;
+        ComputeEnemyShipAiInput(en, shipPos, rt.flight.velocity, dt, aiInput, aiFire);
+        const float enEngScale =
+            en.enginesDisabled ? 0.0f
+                               : (en.subsystems.maxHealth[kSubEngine] > 0.0f
+                                      ? std::clamp(en.subsystems.health[kSubEngine] /
+                                                       en.subsystems.maxHealth[kSubEngine],
+                                                   0.15f, 1.0f)
+                                      : 1.0f);
+        StepShipFlight(en.flight, aiInput, en.blueprint.stats, dt, enEngScale);
+        world.physics.MoveKinematic(en.body, en.flight.velocity, en.flight.angularVelocity);
+        TickShipWeapons(en.weapons, dt, nullptr);
+
+        for (int g = 0; g < 3; ++g) {
+            if ((aiFire & (1 << g)) == 0)
+                continue;
+            float eHullDmg = 0.0f, eShieldDmg = 0.0f, eCd = 0.0f, eRange = 0.0f;
+            EffectiveShipWeaponStats(en.blueprint, g, eHullDmg, eShieldDmg, eCd, eRange);
+            Vec3 muzzleLocal{}, dirLocal{};
+            if (!FireShipWeapon(en.weapons, g, en.blueprint, muzzleLocal, dirLocal, std::max(0.45f, eCd * 2.2f)))
+                continue;
+            Vec3 muzzleWorld{}, dirWorld{};
+            const Quat enRot = QuatNormalizeQ(world.physics.GetRotation(en.body));
+            const Vec3 enPos = world.physics.GetPosition(en.body);
+            TransformShipMount(muzzleLocal, dirLocal, enPos, enRot, muzzleWorld, dirWorld);
+            // Aim directly along the vector toward Frontier within an authentic gimbal cone.
+            const Vec3 toPlayer = VecSub(shipPos, muzzleWorld);
+            const float dPlayer = VLen(toPlayer);
+            if (dPlayer > 1e-3f) {
+                const Vec3 aimDir = VecScale(toPlayer, 1.0f / dPlayer);
+                if (dirWorld.x * aimDir.x + dirWorld.y * aimDir.y + dirWorld.z * aimDir.z > 0.80f)
+                    dirWorld = aimDir;
+            }
+            const std::vector<Vec3> pTargets = {shipPos};
+            const std::vector<float> pRadii = {rt.playerHitRadius};
+            float tHit = 0.0f;
+            const int hitPlayer = TestShipProjectileHit(muzzleWorld, dirWorld, eRange, pTargets, pRadii, tHit);
+            ShipBolt eb;
+            eb.position = muzzleWorld;
+            eb.direction = dirWorld;
+            eb.speed = ShipWeaponSpeed(g);
+            eb.group = g;
+            eb.fromEnemy = true;
+            eb.r = 1.0f;
+            eb.g = (g == 0) ? 0.25f : 0.45f;
+            eb.b = 0.22f;
+            eb.size = (g == 0) ? 0.48f : 0.52f;
+            if (ShipWeaponIsHitscan(g)) {
+                float len = eRange;
+                if (hitPlayer >= 0) {
+                    len = tHit;
+                    const Vec3 impactPos = VecAdd(muzzleWorld, VecScale(dirWorld, tHit));
+                    ApplyShipDamage(rt, world.spaceship.stats, eHullDmg * 0.35f, eShieldDmg * 0.35f, kSubShield);
+                    spawnImpact(impactPos, eb.r, eb.g, eb.b, 1.6f, 0.28f);
+                }
+                eb.beam = true;
+                eb.beamLength = len;
+                eb.life = eb.maxLife = 0.11f;
+            } else {
+                const float travel = hitPlayer >= 0 ? tHit : eRange;
+                eb.hasImpact = hitPlayer >= 0;
+                eb.impactPosition = VecAdd(muzzleWorld, VecScale(dirWorld, travel));
+                eb.damage = eHullDmg * 0.4f;
+                eb.shieldDamage = eShieldDmg * 0.4f;
+                eb.life = eb.maxLife = std::max(0.02f, travel / std::max(1.0f, eb.speed));
+            }
+            rt.bolts.push_back(eb);
         }
     }
 
@@ -873,20 +1128,14 @@ void TickShip(GameWorld &world, const ShipFlightInput &input, int fireMask, floa
         }
         b.position = VecAdd(b.position, VecScale(b.direction, b.speed * dt));
         b.life -= dt;
-        if (b.life <= 0.0f && b.targetIndex >= 0 && static_cast<size_t>(b.targetIndex) < rt.targets.size() &&
-            rt.targets[static_cast<size_t>(b.targetIndex)].alive) {
-            float dealt = 0.0f;
-            const bool killed = ApplyShipTargetDamage(rt.targets, b.targetIndex, b.damage, dealt);
-            if (dealt > 0.0f) {
-                ++rt.hits;
-                rt.damageDealt += dealt;
-            }
+        if (b.life <= 0.0f && b.fromEnemy && b.hasImpact) {
+            ApplyShipDamage(rt, world.spaceship.stats, b.damage, b.shieldDamage > 0.0f ? b.shieldDamage : b.damage,
+                            kSubShield);
+            spawnImpact(b.impactPosition, b.r, b.g, b.b, 2.2f, 0.30f);
+        } else if (b.life <= 0.0f && !b.fromEnemy && (b.targetIndex >= 0 || b.enemyIndex >= 0)) {
             const Vec3 impactPos = b.hasImpact ? b.impactPosition : b.position;
-            spawnImpact(impactPos, b.r, b.g, b.b, 2.6f, 0.32f);
-            if (killed) {
-                killTargetInstance(b.targetIndex);
-                spawnImpact(impactPos, 1.0f, 0.75f, 0.35f, 4.5f, 0.5f);
-            }
+            applyPlayerShotHit(b.targetIndex, b.enemyIndex, impactPos, b.damage,
+                               b.shieldDamage > 0.0f ? b.shieldDamage : b.damage, b);
         }
     }
     rt.bolts.erase(std::remove_if(rt.bolts.begin(), rt.bolts.end(),
@@ -914,6 +1163,8 @@ ShipControlAction ClassifyShipControlKey(const ShipRuntime &rt, char key, bool s
     case 'x': return rt.piloting ? ShipControlAction::ToggleDampeners : ShipControlAction::None;
     case 'g': return rt.piloting ? ShipControlAction::QueueMissile : ShipControlAction::None;
     case 'j': return rt.piloting ? ShipControlAction::GravJump : ShipControlAction::None;
+    case 't': return rt.piloting ? ShipControlAction::CycleTarget : ShipControlAction::None;
+    case 'y': return rt.piloting ? ShipControlAction::CycleSubsystem : ShipControlAction::None;
     default: return ShipControlAction::None;
     }
 }
@@ -930,6 +1181,30 @@ void ApplyShipControlAction(ShipRuntime &rt, ShipControlAction action, int &ship
     case ShipControlAction::QueueMissile:
         if (rt.piloting) shipFireMask |= 4;
         break;
+    case ShipControlAction::CycleTarget:
+        if (!rt.enemies.empty()) {
+            const int n = static_cast<int>(rt.enemies.size());
+            for (int step = 1; step <= n; ++step) {
+                const int cand = (std::max(-1, rt.lockedEnemyIndex) + step) % n;
+                if (rt.enemies[static_cast<size_t>(cand)].alive) {
+                    rt.lockedEnemyIndex = cand;
+                    break;
+                }
+            }
+        }
+        break;
+    case ShipControlAction::CycleSubsystem: {
+        static const int kOrder[5] = {-1, kSubShield, kSubEngine, kSubWeapon0, kSubReactor};
+        int idx = 0;
+        for (int i = 0; i < 5; ++i) {
+            if (kOrder[i] == rt.targetedSubsystem) {
+                idx = i;
+                break;
+            }
+        }
+        rt.targetedSubsystem = kOrder[(idx + 1) % 5];
+        break;
+    }
     case ShipControlAction::GravJump:
     case ShipControlAction::ToggleSeat:
     case ShipControlAction::None:
@@ -1261,66 +1536,83 @@ void InitializeShipPower(const SpaceshipStats &stats, ShipPowerState &power, Shi
     }
 }
 
-bool ApplyShipDamage(ShipRuntime &rt, const SpaceshipStats &stats, float hullDamage, float shieldDamage,
-                     int targetSubsystem)
+bool ApplyShipVitalsDamage(float &hull, float &shield, float &shieldRegenDelay, ShipPowerState &power,
+                           ShipSubsystemHealth &subsystems, bool &destroyed, const SpaceshipStats &stats,
+                           float hullDamage, float shieldDamage, int targetSubsystem)
 {
     const float hDmg = std::max(0.0f, hullDamage);
     const float sDmg = std::max(0.0f, shieldDamage);
     if (hDmg <= 0.0f && sDmg <= 0.0f)
-        return rt.destroyed;
-    rt.inCombat = true;
+        return destroyed;
     float overflowHull = hDmg;
-    if (rt.shield > 0.0f) {
+    if (shield > 0.0f) {
         const float shieldHit = sDmg > 0.0f ? sDmg : hDmg;
-        const float absorbed = std::min(rt.shield, shieldHit);
-        rt.shield = std::max(0.0f, rt.shield - absorbed);
+        const float absorbed = std::min(shield, shieldHit);
+        shield = std::max(0.0f, shield - absorbed);
         const float overflowFrac = shieldHit > 1e-5f ? std::max(0.0f, (shieldHit - absorbed) / shieldHit) : 0.0f;
         overflowHull = hDmg * overflowFrac;
-        rt.shieldRegenDelay = rt.shield > 0.0f ? kShieldRegenDelayDamagedSec : kShieldRegenDelayDestroyedSec;
+        shieldRegenDelay = shield > 0.0f ? kShieldRegenDelayDamagedSec : kShieldRegenDelayDestroyedSec;
     } else {
-        rt.shieldRegenDelay = std::max(rt.shieldRegenDelay, kShieldRegenDelayDestroyedSec);
+        shieldRegenDelay = std::max(shieldRegenDelay, kShieldRegenDelayDestroyedSec);
     }
 
     if (overflowHull > 0.0f) {
-        rt.hull = std::max(0.0f, rt.hull - overflowHull);
+        hull = std::max(0.0f, hull - overflowHull);
         if (targetSubsystem >= 0 && targetSubsystem < kShipSubsystemHealthCount) {
-            rt.subsystems.health[targetSubsystem] =
-                std::max(0.0f, rt.subsystems.health[targetSubsystem] - overflowHull * 0.65f);
-            ReclaimExcessPowerPips(rt.power, rt.subsystems);
-            rt.gravPowerPips = rt.power.pips[kSubGravDrive];
+            subsystems.health[targetSubsystem] =
+                std::max(0.0f, subsystems.health[targetSubsystem] - overflowHull * 0.65f);
+            ReclaimExcessPowerPips(power, subsystems);
         }
-        if (rt.hull <= 0.0f) {
-            rt.hull = 0.0f;
-            rt.destroyed = true;
+        if (hull <= 0.0f) {
+            hull = 0.0f;
+            destroyed = true;
         }
     }
     (void)stats;
-    return rt.destroyed;
+    return destroyed;
 }
 
-void TickShipSystems(ShipRuntime &rt, const SpaceshipStats &stats, float dt, bool inCombat)
+void TickShipVitals(float &hull, float &shield, float &shieldRegenDelay, ShipPowerState &power,
+                    ShipSubsystemHealth &subsystems, bool destroyed, const SpaceshipStats &stats, float dt,
+                    bool inCombat)
 {
-    if (dt <= 0.0f || rt.destroyed)
+    if (dt <= 0.0f || destroyed || hull <= 0.0f)
         return;
-    ReclaimExcessPowerPips(rt.power, rt.subsystems);
-    rt.gravPowerPips = rt.power.pips[kSubGravDrive];
+    ReclaimExcessPowerPips(power, subsystems);
 
-    rt.shieldRegenDelay = std::max(0.0f, rt.shieldRegenDelay - dt);
-    if (rt.shieldRegenDelay <= 0.0f && stats.shieldCapacity > 0.0f && rt.shield < stats.shieldCapacity &&
-        rt.subsystems.health[kSubShield] > 0.0f && rt.power.pips[kSubShield] > 0) {
+    shieldRegenDelay = std::max(0.0f, shieldRegenDelay - dt);
+    if (shieldRegenDelay <= 0.0f && stats.shieldCapacity > 0.0f && shield < stats.shieldCapacity &&
+        subsystems.health[kSubShield] > 0.0f && power.pips[kSubShield] > 0) {
         const float rate = inCombat
                                ? (stats.shieldRegenRate > 0.0f ? stats.shieldRegenRate : 0.10f)
                                : (stats.shieldRegenRateNonCombat > 0.0f ? stats.shieldRegenRateNonCombat : 0.20f);
-        const float powerFrac =
-            float(rt.power.pips[kSubShield]) / float(std::max(1, rt.power.maxPips[kSubShield]));
-        rt.shield = std::min(stats.shieldCapacity, rt.shield + stats.shieldCapacity * rate * powerFrac * dt);
+        const float powerFrac = float(power.pips[kSubShield]) / float(std::max(1, power.maxPips[kSubShield]));
+        shield = std::min(stats.shieldCapacity, shield + stats.shieldCapacity * rate * powerFrac * dt);
     }
 
     const float repairRate = stats.repairRate > 0.0f ? stats.repairRate : 1.15f;
     for (int i = 0; i < kShipSubsystemHealthCount; ++i) {
-        if (rt.subsystems.health[i] < rt.subsystems.maxHealth[i])
-            rt.subsystems.health[i] = std::min(rt.subsystems.maxHealth[i], rt.subsystems.health[i] + repairRate * dt);
+        if (subsystems.health[i] < subsystems.maxHealth[i])
+            subsystems.health[i] = std::min(subsystems.maxHealth[i], subsystems.health[i] + repairRate * dt);
     }
+}
+
+bool ApplyShipDamage(ShipRuntime &rt, const SpaceshipStats &stats, float hullDamage, float shieldDamage,
+                     int targetSubsystem)
+{
+    if (hullDamage > 0.0f || shieldDamage > 0.0f)
+        rt.inCombat = true;
+    const bool dead = ApplyShipVitalsDamage(rt.hull, rt.shield, rt.shieldRegenDelay, rt.power, rt.subsystems,
+                                            rt.destroyed, stats, hullDamage, shieldDamage, targetSubsystem);
+    rt.gravPowerPips = rt.power.pips[kSubGravDrive];
+    return dead;
+}
+
+void TickShipSystems(ShipRuntime &rt, const SpaceshipStats &stats, float dt, bool inCombat)
+{
+    TickShipVitals(rt.hull, rt.shield, rt.shieldRegenDelay, rt.power, rt.subsystems, rt.destroyed, stats, dt,
+                   inCombat);
+    rt.gravPowerPips = rt.power.pips[kSubGravDrive];
 }
 
 float EffectiveEngineThrustRatio(const ShipRuntime &rt)
@@ -1355,6 +1647,93 @@ bool ClassifyShipPowerKey(char key, bool shiftHeld, int &outSlot, int &outDelta)
     outSlot = int(key - '1');
     outDelta = shiftHeld ? -1 : 1;
     return true;
+}
+
+void InitializeEnemyShipState(ShipEnemy &enemy, const AssembledSpaceship &blueprint, Vec3 position, Quat rotation)
+{
+    enemy = ShipEnemy{};
+    enemy.blueprint = blueprint;
+    enemy.label = !blueprint.fullName.empty() ? blueprint.fullName : blueprint.editorId;
+    if (enemy.label.empty())
+        enemy.label = "Hostile Vessel";
+    enemy.flight.position = position;
+    enemy.flight.rotation = QuatNormalizeQ(rotation);
+    enemy.hull = blueprint.stats.hullHealth > 0.0f ? blueprint.stats.hullHealth : 400.0f;
+    enemy.shield = blueprint.stats.shieldCapacity;
+    InitializeShipPower(blueprint.stats, enemy.power, enemy.subsystems);
+    float maxR = 12.0f;
+    for (const SpaceshipModuleInfo &m : blueprint.modules)
+        maxR = std::max(maxR, VLen(m.enginePosition) + 5.0f);
+    enemy.radius = std::clamp(maxR, 14.0f, 38.0f);
+    enemy.alive = true;
+}
+
+void ComputeEnemyShipAiInput(const ShipEnemy &enemy, Vec3 targetPos, Vec3 targetVel, float dt,
+                             ShipFlightInput &outInput, int &outFireMask)
+{
+    (void)dt;
+    outInput = ShipFlightInput{};
+    outInput.dampeners = true;
+    outFireMask = 0;
+    if (!enemy.alive)
+        return;
+
+    const Vec3 rawTo = VecSub(targetPos, enemy.flight.position);
+    const float rawDist = VLen(rawTo);
+    if (rawDist <= 1e-4f)
+        return;
+    const float leadT = std::clamp(rawDist / 140.0f, 0.0f, 0.45f);
+    const Vec3 aimPos = VecAdd(targetPos, VecScale(targetVel, leadT));
+    const Vec3 toAim = VecSub(aimPos, enemy.flight.position);
+    const float aimDist = std::max(1e-4f, VLen(toAim));
+    const Vec3 dir{toAim.x / aimDist, toAim.y / aimDist, toAim.z / aimDist};
+
+    const Vec3 fwd = RotateQ(enemy.flight.rotation, {0.0f, 0.0f, -1.0f});
+    const Vec3 right = RotateQ(enemy.flight.rotation, {1.0f, 0.0f, 0.0f});
+    const Vec3 up = RotateQ(enemy.flight.rotation, {0.0f, 1.0f, 0.0f});
+
+    const float dotR = dir.x * right.x + dir.y * right.y + dir.z * right.z;
+    const float dotU = dir.x * up.x + dir.y * up.y + dir.z * up.z;
+    const float dotF = dir.x * fwd.x + dir.y * fwd.y + dir.z * fwd.z;
+    const float turnGain = std::clamp(enemy.blueprint.aiTurnRateScale, 0.5f, 2.0f);
+    outInput.yaw = std::clamp(-dotR * 2.2f * turnGain, -1.0f, 1.0f);
+    outInput.pitch = std::clamp(dotU * 2.2f * turnGain, -1.0f, 1.0f);
+
+    // Map CSSD [min, opt, max] into orbital dogfight engagement distances.
+    const float minDist = std::clamp(enemy.blueprint.aiEngageMinRange * 0.10f, 45.0f, 80.0f);
+    const float optDist = std::clamp(enemy.blueprint.aiEngageOptRange * 0.055f, 75.0f, 150.0f);
+    if (rawDist > optDist) {
+        outInput.forward = 0.95f;
+        outInput.boost = rawDist > optDist * 1.45f;
+        outInput.strafe = enemy.strafeSign * 0.25f;
+    } else if (rawDist < minDist) {
+        outInput.forward = -0.55f;
+        outInput.strafe = enemy.strafeSign * 0.90f;
+    } else {
+        outInput.forward = 0.35f;
+        outInput.strafe = enemy.strafeSign * 0.75f;
+    }
+
+    if (dotF > 0.85f && rawDist < 320.0f && enemy.blueprint.aiAggression < 255u) {
+        for (int g = 0; g < 3; ++g) {
+            if (enemy.blueprint.weapons[g].moduleFormId != 0u || enemy.blueprint.weapons[g].linkedWeaponFormId != 0u) {
+                if ((enemy.fireGroupCycle == g) || g < 2)
+                    outFireMask |= (1 << g);
+            }
+        }
+    }
+}
+
+bool ApplyEnemyShipDamage(ShipEnemy &enemy, float hullDamage, float shieldDamage, int targetSubsystem)
+{
+    bool dead = !enemy.alive;
+    ApplyShipVitalsDamage(enemy.hull, enemy.shield, enemy.shieldRegenDelay, enemy.power, enemy.subsystems, dead,
+                          enemy.blueprint.stats, hullDamage, shieldDamage, targetSubsystem);
+    if (dead)
+        enemy.alive = false;
+    if (enemy.subsystems.maxHealth[kSubEngine] > 0.0f && enemy.subsystems.health[kSubEngine] <= 0.0f)
+        enemy.enginesDisabled = true;
+    return !enemy.alive;
 }
 
 } // namespace openck

@@ -390,12 +390,24 @@ struct EsmSkyrimNpc {
     uint32_t outfitFormId = 0;     // DOFT
     uint32_t faceTextureFormId = 0; // FTST -> TXST
     uint32_t hairColorFormId = 0;  // HCLF -> CLFM
+    uint32_t combatStyleFormId = 0; // ZNAM -> CSTY
+    EsmAiData starfieldAiData;     // AIDT (aggression/confidence/energy/responsibility)
     uint16_t acbsFlags = 0;        // ACBS flags (bit 0 = female)
     uint16_t templateFlags = 0;    // ACBS offset 18 (bit 0 = use template traits)
     bool female = false;
     std::vector<uint32_t> headParts; // PNAM HDPT form ids
     std::vector<std::pair<uint32_t, int32_t>> items; // CNTO item form id + count
     std::vector<uint32_t> packageFormIds; // PKID package form ids
+};
+
+struct EsmCombatStyleData {
+    bool present = false;
+    float cstn[8] = {1.0f, 1.0f, 1000.0f, 1.0f, 2.0f, 8.0f, 10.0f, 5.0f}; // CSTN flight/turn tuning
+    bool hasCstn = false;
+    float minRange = 500.0f;    // CSSD[0]
+    float engageRange = 2000.0f; // CSSD[1]
+    float maxRange = 6000.0f;    // CSSD[2]
+    bool hasCssd = false;
 };
 
 struct EsmSkyrimArmor {
@@ -823,6 +835,7 @@ struct EsmObject {
     EsmSkyrimArmature skyrimArmature;
     EsmSkyrimHeadPart skyrimHeadPart;
     EsmSkyrimPackage skyrimPackage;
+    EsmCombatStyleData combatStyle;
     std::vector<uint32_t> skyrimItems; // OTFT INAM form ids
     EsmSkyrimColor skyrimColor;        // CLFM CNAM color
     EsmVmAd vmad;                      // TES5 VMAD scripts and fragments
