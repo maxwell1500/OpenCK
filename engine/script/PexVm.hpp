@@ -149,6 +149,8 @@ struct PexHost {
     std::function<int(const std::string &)> getItemCount;
     std::function<void(const std::string &, float)> modActorValue;
     std::function<float(const std::string &)> getActorValue;
+    // Resolve external PEX script by object/script name (without .pex extension).
+    std::function<bool(const std::string &scriptName, PexScript &out)> resolveScript;
     // Optional catch-all for native calls not handled by the built-ins above.
     std::function<PexValue(const std::string &, const std::string &, const PexValue &, const std::vector<PexValue> &)>
         callNative;
@@ -158,6 +160,7 @@ struct PexExecutionResult {
     bool ok = false;
     bool watchdogTripped = false;
     bool stoppedByDebugger = false;
+    bool latentSuspended = false;
     PexValue returnValue;
     uint64_t instructionsExecuted = 0;
     uint64_t instructionLimit = 0;
@@ -193,12 +196,16 @@ public:
 
     static bool Parse(const uint8_t *data, size_t size, PexScript &out, std::string &error);
     static bool ParseFile(const std::string &path, PexScript &out, std::string &error);
-    static const char *OpcodeName(uint8_t opcode);
+    static const char *OpcodeName(uint8_t opcode, uint8_t minorVersion = 9);
     static std::string DisassembleScript(const PexScript &script);
 
     bool Load(const uint8_t *data, size_t size, std::string *error = nullptr);
     bool LoadFile(const std::string &path, std::string *error = nullptr);
     bool LoadScript(PexScript script, std::string *error = nullptr);
+    // Register an external/parent/peer script available for CALLMETHOD/CALLPARENT/CALLSTATIC/IS/CAST.
+    void RegisterScript(PexScript script);
+    // Ensure a runtime instance exists bound to className (defaults to primary loaded object).
+    bool EnsureInstance(const std::string &instanceKey, const std::string &className = std::string());
     void Clear();
     const PexScript &Script() const { return mScript; }
     PexScript &Script() { return mScript; }
@@ -211,9 +218,27 @@ public:
     PexExecutionResult Execute(const std::string &functionName = std::string("Fragment_0"),
                                const std::string &stateName = std::string(),
                                const std::vector<PexValue> &args = std::vector<PexValue>());
+    PexExecutionResult ExecuteOnInstance(const std::string &instanceKey,
+                                         const std::string &functionName = std::string("Fragment_0"),
+                                         const std::string &stateName = std::string(),
+                                         const std::vector<PexValue> &args = std::vector<PexValue>());
+    // Advance latent Utility.Wait coroutines and RegisterFor[Single]Update timers.
+    // Returns number of latent waits/timers resumed or dispatched.
+    size_t Tick(float deltaSeconds);
+    PexExecutionResult DispatchEvent(const std::string &eventName,
+                                     const std::vector<PexValue> &args = std::vector<PexValue>(),
+                                     const std::string &instanceKey = std::string());
+    size_t PendingLatentCount() const;
+    size_t ActiveTimerCount() const;
+
     void ClearState();
     void SetVariable(const std::string &name, const PexValue &value);
     PexValue GetVariable(const std::string &name) const;
+    void SetInstanceVariable(const std::string &instanceKey, const std::string &name, const PexValue &value);
+    PexValue GetInstanceVariable(const std::string &instanceKey, const std::string &name) const;
+    std::string ActiveState(const std::string &instanceKey = std::string()) const;
+    void SetActiveState(const std::string &stateName, const std::string &instanceKey = std::string());
+    bool IsGuardLocked(const std::string &guardName, const std::string &instanceKey = std::string()) const;
 
     // Live debugging hooks (zero-Qt): breakpoints, stepping, and local inspection.
     using DebugCallback = std::function<PexDebugAction(const PexDebugFrame &)>;
@@ -228,6 +253,7 @@ public:
 
 private:
     struct Impl;
+    friend struct PexExecutionContext;
     std::unique_ptr<Impl> mImpl;
     PexScript mScript;
     PexHost mHost;

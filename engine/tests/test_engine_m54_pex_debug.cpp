@@ -252,6 +252,364 @@ int main()
         std::printf("M54 PexVm struct/is/guard opcodes (3.9 + 3.12): ok\n");
     }
 
+    // 6. Phase 6a: multi-object calls, custom PROPGET/PROPSET, inheritance/CALLPARENT/CALLSTATIC,
+    //    GotoState/OnEndState/OnBeginState, persistent guards + undeclared guard check, constFlag,
+    //    object CAST/IS, latent Utility.Wait + RegisterForUpdate timers, and 3.9 vs 3.12 disassembly.
+    {
+        std::string loadErr;
+        auto makeStr = [](const std::string &s) {
+            openck::PexValue v;
+            v.type = openck::PexValue::Type::String;
+            v.stringValue = s;
+            return v;
+        };
+        auto makeObjVal = [](const std::string &s) {
+            openck::PexValue v;
+            v.type = openck::PexValue::Type::Object;
+            v.stringValue = s;
+            return v;
+        };
+        auto makeIns = [](uint8_t op, std::initializer_list<openck::PexValue> args) {
+            openck::PexInstruction ins;
+            ins.opcode = op;
+            ins.args.assign(args.begin(), args.end());
+            return ins;
+        };
+
+        // 6a-1: GrandParent -> Parent -> Child inheritance + CALLPARENT + custom PROPGET/PROPSET + resolveScript
+        openck::PexScript gpScript;
+        gpScript.magic = 0xFA57C0DEu;
+        gpScript.majorVersion = 3;
+        gpScript.minorVersion = 9;
+        openck::PexObject gpObj;
+        gpObj.name = "GrandParent";
+        openck::PexState gpDefault;
+        openck::PexFunction gpCompute;
+        gpCompute.name = "Compute";
+        gpCompute.returnType = "Int";
+        gpCompute.params = {{"n", "Int"}};
+        gpCompute.locals = {{"res", "Int"}};
+        gpCompute.instructions = {
+            makeIns(0x01, {MakeIdent("res"), MakeIdent("n"), MakeInt(100)}),
+            makeIns(0x1A, {MakeIdent("res")}),
+        };
+        gpDefault.functions.push_back(std::move(gpCompute));
+        gpObj.states.push_back(std::move(gpDefault));
+        gpScript.objects.push_back(std::move(gpObj));
+
+        openck::PexScript pScript;
+        pScript.magic = 0xFA57C0DEu;
+        pScript.majorVersion = 3;
+        pScript.minorVersion = 9;
+        openck::PexObject pObj;
+        pObj.name = "ParentClass";
+        pObj.parentClassName = "GrandParent";
+        openck::PexState pDefault;
+        openck::PexFunction pCompute;
+        pCompute.name = "Compute";
+        pCompute.returnType = "Int";
+        pCompute.params = {{"n", "Int"}};
+        pCompute.locals = {{"tmp", "Int"}};
+        pCompute.instructions = {
+            makeIns(0x18, {MakeIdent("Compute"), MakeIdent("tmp"), MakeInt(1), MakeIdent("n")}),
+            makeIns(0x01, {MakeIdent("tmp"), MakeIdent("tmp"), MakeInt(10)}),
+            makeIns(0x1A, {MakeIdent("tmp")}),
+        };
+        pDefault.functions.push_back(std::move(pCompute));
+        pObj.states.push_back(std::move(pDefault));
+        pScript.objects.push_back(std::move(pObj));
+
+        // Peer object with custom property getter/setter & user global CALLSTATIC function.
+        openck::PexScript peerScript;
+        peerScript.magic = 0xFA57C0DEu;
+        peerScript.majorVersion = 3;
+        peerScript.minorVersion = 9;
+        openck::PexObject peerObj;
+        peerObj.name = "PeerBox";
+        peerObj.variables = {{"backing", "Int", 0u, MakeInt(3), false}};
+        openck::PexProperty customProp;
+        customProp.name = "Scaled";
+        customProp.typeName = "Int";
+        customProp.flags = 0x03;
+        customProp.hasGetter = true;
+        customProp.getter.name = "get";
+        customProp.getter.locals = {{"r", "Int"}};
+        customProp.getter.instructions = {
+            makeIns(0x05, {MakeIdent("r"), MakeIdent("backing"), MakeInt(2)}),
+            makeIns(0x1A, {MakeIdent("r")}),
+        };
+        customProp.hasSetter = true;
+        customProp.setter.name = "set";
+        customProp.setter.params = {{"v", "Int"}};
+        customProp.setter.instructions = {
+            makeIns(0x01, {MakeIdent("backing"), MakeIdent("v"), MakeInt(1)}),
+            makeIns(0x1A, {openck::PexValue{}}),
+        };
+        peerObj.properties.push_back(std::move(customProp));
+        openck::PexState peerSt;
+        openck::PexFunction peerStatic;
+        peerStatic.name = "Triple";
+        peerStatic.flags = 0x01; // Global static bytecode function
+        peerStatic.params = {{"x", "Int"}};
+        peerStatic.locals = {{"out", "Int"}};
+        peerStatic.instructions = {
+            makeIns(0x05, {MakeIdent("out"), MakeIdent("x"), MakeInt(3)}),
+            makeIns(0x1A, {MakeIdent("out")}),
+        };
+        peerSt.functions.push_back(std::move(peerStatic));
+        peerObj.states.push_back(std::move(peerSt));
+        peerScript.objects.push_back(std::move(peerObj));
+
+        // Child class exercises CALLPARENT, cross-object PROPSET/PROPGET, CALLSTATIC, CAST, IS.
+        openck::PexScript childScript;
+        childScript.magic = 0xFA57C0DEu;
+        childScript.majorVersion = 3;
+        childScript.minorVersion = 9;
+        openck::PexObject cObj;
+        cObj.name = "ChildClass";
+        cObj.parentClassName = "ParentClass";
+        cObj.variables = {
+            {"selfAsGp", "GrandParent", 0u, openck::PexValue{}, false},
+            {"badCast", "PeerBox", 0u, openck::PexValue{}, false},
+            {"isGp", "Bool", 0u, openck::PexValue{}, false},
+            {"isBad", "Bool", 0u, openck::PexValue{}, false},
+            {"pOk", "Bool", 0u, openck::PexValue{}, false},
+            {"pQuest", "Bool", 0u, openck::PexValue{}, false},
+        };
+        openck::PexState cDefault;
+        openck::PexFunction cRun;
+        cRun.name = "RunHierarchy";
+        cRun.returnType = "Int";
+        cRun.locals = {{"v", "Int"}, {"pv", "Int"}, {"sv", "Int"}, {"peer", "PeerBox"}, {"total", "Int"}};
+        cRun.instructions = {
+            makeIns(0x18, {MakeIdent("Compute"), MakeIdent("v"), MakeInt(1), MakeInt(5)}), // 5+100+10 = 115
+            makeIns(0x0D, {MakeIdent("peer"), makeObjVal("PeerBox")}),
+            makeIns(0x1D, {MakeIdent("Scaled"), MakeIdent("peer"), MakeInt(9)}), // backing = 10
+            makeIns(0x1C, {MakeIdent("Scaled"), MakeIdent("peer"), MakeIdent("pv")}), // 10*2 = 20
+            makeIns(0x19, {MakeIdent("PeerBox"), MakeIdent("Triple"), MakeIdent("sv"), MakeInt(1), MakeInt(4)}), // 12
+            makeIns(0x24, {MakeIdent("isGp"), MakeIdent("self"), MakeIdent("GrandParent")}), // true
+            makeIns(0x24, {MakeIdent("isBad"), MakeIdent("self"), MakeIdent("PeerBox")}), // false
+            makeIns(0x0E, {MakeIdent("selfAsGp"), MakeIdent("self")}), // keeps Object("childclass")
+            makeIns(0x0E, {MakeIdent("badCast"), MakeIdent("self")}), // Null
+            makeIns(0x24, {MakeIdent("pOk"), makeObjVal("Player"), MakeIdent("Actor")}), // true
+            makeIns(0x24, {MakeIdent("pQuest"), makeObjVal("Player"), MakeIdent("Quest")}), // false
+            makeIns(0x01, {MakeIdent("total"), MakeIdent("v"), MakeIdent("pv")}),
+            makeIns(0x01, {MakeIdent("total"), MakeIdent("total"), MakeIdent("sv")}), // 115+20+12 = 147
+            makeIns(0x1A, {MakeIdent("total")}),
+        };
+        cDefault.functions.push_back(std::move(cRun));
+        cObj.states.push_back(std::move(cDefault));
+        childScript.objects.push_back(std::move(cObj));
+
+        openck::PexVm multiVm;
+        openck::PexHost multiHost;
+        // ParentClass provided dynamically via resolveScript; GrandParent & PeerBox via RegisterScript.
+        multiHost.resolveScript = [&](const std::string &name, openck::PexScript &out) -> bool {
+            if (name == "parentclass") {
+                out = pScript;
+                return true;
+            }
+            return false;
+        };
+        multiVm.SetHost(multiHost);
+        multiVm.RegisterScript(gpScript);
+        multiVm.RegisterScript(peerScript);
+        CHECK(multiVm.LoadScript(childScript, &loadErr));
+        const openck::PexExecutionResult mRes = multiVm.Execute("RunHierarchy");
+        CHECK(mRes.ok);
+        CHECK(mRes.returnValue.type == openck::PexValue::Type::Int && mRes.returnValue.intValue == 147);
+        CHECK(multiVm.GetInstanceVariable("PeerBox", "backing").intValue == 10);
+        CHECK(multiVm.GetVariable("isGp").boolValue);
+        CHECK(!multiVm.GetVariable("isBad").boolValue);
+        CHECK(multiVm.GetVariable("selfAsGp").type == openck::PexValue::Type::Object);
+        CHECK(multiVm.GetVariable("badCast").type == openck::PexValue::Type::Null);
+        CHECK(multiVm.GetVariable("pOk").boolValue);
+        CHECK(!multiVm.GetVariable("pQuest").boolValue);
+
+        // State switching & strict FindFunction fallback.
+        openck::PexScript stateScript;
+        stateScript.magic = 0xFA57C0DEu;
+        stateScript.majorVersion = 3;
+        stateScript.minorVersion = 9;
+        openck::PexObject stObj;
+        stObj.name = "StateTester";
+        stObj.autoStateName = "Idle";
+        stObj.variables = {{"traceLog", "String", 0u, makeStr(""), false}};
+        openck::PexState stEmpty;
+        openck::PexFunction goFn;
+        goFn.name = "Switch";
+        goFn.locals = {{"none", "Int"}, {"cur", "String"}};
+        goFn.instructions = {
+            makeIns(0x17, {MakeIdent("GotoState"), MakeIdent("self"), MakeIdent("none"), MakeInt(1), makeStr("Active")}),
+            makeIns(0x17, {MakeIdent("GetState"), MakeIdent("self"), MakeIdent("cur"), MakeInt(0)}),
+            makeIns(0x1A, {MakeIdent("cur")}),
+        };
+        stEmpty.functions.push_back(std::move(goFn));
+        openck::PexState stIdle;
+        stIdle.name = "Idle";
+        openck::PexFunction onEnd;
+        onEnd.name = "OnEndState";
+        onEnd.params = {{"nextSt", "String"}};
+        onEnd.locals = {{"cur", "String"}};
+        onEnd.instructions = {
+            makeIns(0x17, {MakeIdent("GetState"), MakeIdent("self"), MakeIdent("cur"), MakeInt(0)}),
+            makeIns(0x1B, {MakeIdent("traceLog"), MakeIdent("traceLog"), MakeIdent("cur")}),
+            makeIns(0x1B, {MakeIdent("traceLog"), MakeIdent("traceLog"), makeStr("->")}),
+            makeIns(0x1A, {openck::PexValue{}}),
+        };
+        stIdle.functions.push_back(std::move(onEnd));
+        openck::PexState stActive;
+        stActive.name = "Active";
+        openck::PexFunction onBegin;
+        onBegin.name = "OnBeginState";
+        onBegin.params = {{"oldSt", "String"}};
+        onBegin.locals = {{"cur", "String"}};
+        onBegin.instructions = {
+            makeIns(0x17, {MakeIdent("GetState"), MakeIdent("self"), MakeIdent("cur"), MakeInt(0)}),
+            makeIns(0x1B, {MakeIdent("traceLog"), MakeIdent("traceLog"), MakeIdent("cur")}),
+            makeIns(0x1A, {openck::PexValue{}}),
+        };
+        stActive.functions.push_back(std::move(onBegin));
+        openck::PexState stOther;
+        stOther.name = "OtherOnly";
+        openck::PexFunction otherFn;
+        otherFn.name = "OnlyInOther";
+        otherFn.instructions = {makeIns(0x1A, {MakeInt(7)})};
+        stOther.functions.push_back(std::move(otherFn));
+        stObj.states = {std::move(stEmpty), std::move(stIdle), std::move(stActive), std::move(stOther)};
+        stateScript.objects.push_back(std::move(stObj));
+
+        CHECK(!stateScript.objects[0].FindFunction("OnlyInOther", "Idle"));
+        openck::PexVm stVm;
+        CHECK(stVm.LoadScript(stateScript, &loadErr));
+        CHECK(stVm.ActiveState() == "Idle");
+        const openck::PexExecutionResult sRes = stVm.Execute("Switch");
+        CHECK(sRes.ok && sRes.returnValue.stringValue == "Active");
+        CHECK(stVm.ActiveState() == "Active");
+        CHECK(stVm.GetVariable("traceLog").stringValue == "Idle->Active");
+        CHECK(!stVm.Execute("OnlyInOther", "Idle").ok);
+
+        // Persistent guards across Execute() + 3.12 undeclared guard error + constFlag check.
+        openck::PexScript gScript;
+        gScript.magic = 0xFA57C0DEu;
+        gScript.majorVersion = 3;
+        gScript.minorVersion = 12;
+        openck::PexObject gObj;
+        gObj.name = "GuardConstObj";
+        gObj.guards = {"gOne"};
+        gObj.variables = {{"roVal", "Int", 0u, MakeInt(11), true}};
+        openck::PexState gSt;
+        openck::PexFunction fLock, fTry, fUnlock, fBadGuard, fMutConst;
+        fLock.name = "LockIt";
+        fLock.instructions = {makeIns(0x30, {MakeInt(1), makeStr("gOne")}), makeIns(0x1A, {openck::PexValue{}})};
+        fTry.name = "TryIt";
+        fTry.locals = {{"ok", "Bool"}};
+        fTry.instructions = {makeIns(0x32, {MakeIdent("ok"), MakeInt(1), makeStr("gOne")}), makeIns(0x1A, {MakeIdent("ok")})};
+        fUnlock.name = "UnlockIt";
+        fUnlock.instructions = {makeIns(0x31, {MakeInt(1), makeStr("gOne")}), makeIns(0x1A, {openck::PexValue{}})};
+        fBadGuard.name = "BadGuard";
+        fBadGuard.instructions = {makeIns(0x30, {MakeInt(1), makeStr("missingGuard")})};
+        fMutConst.name = "MutateConst";
+        fMutConst.instructions = {makeIns(0x0D, {MakeIdent("roVal"), MakeInt(99)})};
+        gSt.functions = {fLock, fTry, fUnlock, fBadGuard, fMutConst};
+        gObj.states.push_back(std::move(gSt));
+        gScript.objects.push_back(gObj);
+        openck::PexVm gVm;
+        CHECK(gVm.LoadScript(gScript, &loadErr));
+        CHECK(gVm.Execute("LockIt").ok && gVm.IsGuardLocked("gOne"));
+        const auto tryLocked = gVm.Execute("TryIt");
+        CHECK(tryLocked.ok && !tryLocked.returnValue.boolValue);
+        CHECK(gVm.Execute("UnlockIt").ok && !gVm.IsGuardLocked("gOne"));
+        const auto tryFree = gVm.Execute("TryIt");
+        CHECK(tryFree.ok && tryFree.returnValue.boolValue);
+        CHECK(!gVm.Execute("BadGuard").ok);
+        CHECK(!gVm.Execute("MutateConst").ok && gVm.GetVariable("roVal").intValue == 11);
+
+        // Latent Utility.Wait inside sub-call + RegisterFor[Single]Update / UnregisterForUpdate.
+        openck::PexScript latScript;
+        latScript.magic = 0xFA57C0DEu;
+        latScript.majorVersion = 3;
+        latScript.minorVersion = 9;
+        openck::PexObject lObj;
+        lObj.name = "LatentObj";
+        lObj.variables = {{"stageDone", "Int", 0u, MakeInt(0), false}, {"ticks", "Int", 0u, MakeInt(0), false}};
+        openck::PexState lSt;
+        openck::PexFunction lCaller, lWaiter, lStartTimer, lStopTimer, lOnUpdate;
+        lWaiter.name = "Waiter";
+        lWaiter.locals = {{"none", "Int"}};
+        openck::PexValue waitTime;
+        waitTime.type = openck::PexValue::Type::Float;
+        waitTime.floatValue = 0.5f;
+        lWaiter.instructions = {
+            makeIns(0x19, {MakeIdent("Utility"), MakeIdent("Wait"), MakeIdent("none"), MakeInt(1), waitTime}),
+            makeIns(0x1A, {MakeInt(42)}),
+        };
+        lCaller.name = "Caller";
+        lCaller.locals = {{"v", "Int"}};
+        lCaller.instructions = {
+            makeIns(0x17, {MakeIdent("Waiter"), MakeIdent("self"), MakeIdent("v"), MakeInt(0)}),
+            makeIns(0x0D, {MakeIdent("stageDone"), MakeIdent("v")}),
+            makeIns(0x1A, {openck::PexValue{}}),
+        };
+        openck::PexValue timerDt;
+        timerDt.type = openck::PexValue::Type::Float;
+        timerDt.floatValue = 0.2f;
+        lStartTimer.name = "StartTimer";
+        lStartTimer.locals = {{"none", "Int"}};
+        lStartTimer.instructions = {
+            makeIns(0x17, {MakeIdent("RegisterForUpdate"), MakeIdent("self"), MakeIdent("none"), MakeInt(1), timerDt}),
+            makeIns(0x1A, {openck::PexValue{}}),
+        };
+        lStopTimer.name = "StopTimer";
+        lStopTimer.locals = {{"none", "Int"}};
+        lStopTimer.instructions = {
+            makeIns(0x17, {MakeIdent("UnregisterForUpdate"), MakeIdent("self"), MakeIdent("none"), MakeInt(0)}),
+            makeIns(0x1A, {openck::PexValue{}}),
+        };
+        lOnUpdate.name = "OnUpdate";
+        lOnUpdate.instructions = {
+            makeIns(0x01, {MakeIdent("ticks"), MakeIdent("ticks"), MakeInt(1)}),
+            makeIns(0x1A, {openck::PexValue{}}),
+        };
+        lSt.functions = {lCaller, lWaiter, lStartTimer, lStopTimer, lOnUpdate};
+        lObj.states.push_back(std::move(lSt));
+        latScript.objects.push_back(std::move(lObj));
+
+        openck::PexVm lVm;
+        CHECK(lVm.LoadScript(latScript, &loadErr));
+        const openck::PexExecutionResult susp = lVm.Execute("Caller");
+        CHECK(susp.ok && susp.latentSuspended);
+        CHECK(lVm.PendingLatentCount() == 1u);
+        CHECK(lVm.GetVariable("stageDone").intValue == 0);
+        CHECK(lVm.Tick(0.25f) == 0u);
+        CHECK(lVm.GetVariable("stageDone").intValue == 0);
+        CHECK(lVm.Tick(0.30f) == 1u);
+        CHECK(lVm.PendingLatentCount() == 0u);
+        CHECK(lVm.GetVariable("stageDone").intValue == 42);
+
+        CHECK(lVm.Execute("StartTimer").ok);
+        CHECK(lVm.ActiveTimerCount() == 1u);
+        lVm.Tick(0.25f);
+        CHECK(lVm.GetVariable("ticks").intValue == 1);
+        lVm.Tick(0.25f);
+        CHECK(lVm.GetVariable("ticks").intValue == 2);
+        CHECK(lVm.Execute("StopTimer").ok);
+        CHECK(lVm.ActiveTimerCount() == 0u);
+        lVm.Tick(0.50f);
+        CHECK(lVm.GetVariable("ticks").intValue == 2);
+
+        // Version-aware 3.9 vs 3.12 opcode names & disassembly.
+        CHECK(std::string(openck::PexVm::OpcodeName(0x2F, 9)) == "LOCKGUARDS");
+        CHECK(std::string(openck::PexVm::OpcodeName(0x31, 9)) == "TRYLOCKGUARDS");
+        CHECK(std::string(openck::PexVm::OpcodeName(0x2F, 12)) == "ARRAY_GETALLMATCHINGSTRUCTS");
+        CHECK(std::string(openck::PexVm::OpcodeName(0x32, 12)) == "TRYLOCKGUARDS");
+        const std::string dis312 = openck::PexVm::DisassembleScript(gScript);
+        CHECK(dis312.find("Guard gOne") != std::string::npos);
+        CHECK(dis312.find("roVal: Int = 11 const") != std::string::npos);
+        CHECK(dis312.find("TRYLOCKGUARDS") != std::string::npos);
+        std::printf("M54 Phase 6a VM upgrades (stack/props/states/guards/const/latent/timers/disasm): ok\n");
+    }
+
     if (gFailures != 0) {
         std::fprintf(stderr, "FAIL: %d / %d checks failed\n", gFailures, gChecks);
         return 1;

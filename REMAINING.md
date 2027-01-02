@@ -109,6 +109,16 @@ Single tracker for Phase 5; one local commit per sub-phase, strict order, no pus
 - [x] **5g — Landing, takeoff & gravity**: `PNDT` gravity to `PhysicsWorld::SetGravity`, landing/takeoff (boost packs/O2 hazards remain Phase 9).
 - [x] **5h — Non-Windows XWMA backend**: runtime `dlopen` of `libavcodec`/`libavutil`, keep Windows WMF, no bundled/static codec.
 
+### Phase 6 — Full Scripting (`Papyrus VM + Natives`, `ObScript`, `MwScript`, `VMAD`/`SCEN` & `Save/Load v3`)
+
+Single tracker for Phase 6; one local commit per sub-phase, strict `6a → 6b → 6c → 6d → 6e` order, no push.
+
+- [x] **6a — Upgraded `PexVm`**: multi-object call stack, inheritance/`CALLPARENT`, state switching (`GotoState`/`OnBeginState`/`OnEndState`), `PROPGET`/`PROPSET` custom getters/setters & cross-object access, persistent `lockedGuards` + declared `guards` validation, `constFlag`, object `CAST` & multi-hop `IS`, latent `Utility.Wait` coroutine suspension + `RegisterFor[Single]Update` timers & `DispatchEvent`, PEX 3.9 vs 3.12 disassembly.
+- [ ] **6b — Papyrus Standard Native Library + `GameSession` Host Wiring**: `callNative` dispatch (`Math`, `Utility`, `Game`, `Debug`, `Form`, `ObjectReference`, full `Actor` AVs/spells/combat/factions, `Quest` per-stage bitset/objectives/aliases, `Scene`, `GlobalVariable`) + persistent actor/quest/ref script pool.
+- [ ] **6c — `ObScript` Bytecode & Source VM**: TES4/FO3 `SCPT`/`QUST`/`INFO` `SCHR`/`SCDA`/`SCTX`/`SLSD`/`SCVR`/`SCRO`/`SCRV` parsing, `ObScriptVm`, `GameSession` wiring, retail `Oblivion.esm` & `Fallout3.esm` bytecode sweep.
+- [ ] **6d — `MwScript` & `SCDT` Parity**: fix `0x10dc`/`0x1138`/`0x56`/`0x6d`/`0x72`, `evalExpr` precedence/`&&`/`||`/unary`-`, missing commands, host fallback parity.
+- [ ] **6e — `VMAD` Multi-Fragment, Full `SCEN` Playback & `Save/Load v3`**: `QUST`/`PACK`/greeting/`INFO` fragment chains + aliases, live `Dialogue`/`Package`/`Timer` `SCEN` actions + `CTDA`/`COND` + `HNAM`, and `Save/Load v3` schema.
+
 ### Active Paste-Ready Worker Prompt — Milestone `M2`
 
 When starting a fresh session or handing work to a cheaper model, paste the block

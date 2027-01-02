@@ -35,7 +35,7 @@ bool Fail(std::string &error, const std::string &message)
     return false;
 }
 
-const char *const kOpcodeNames[] = {
+const char *const kOpcodeNamesBase[] = {
     "NOP",          "IADD",           "FADD",          "ISUB",          "FSUB",          "IMUL",
     "FMUL",         "IDIV",           "FDIV",          "IMOD",          "NOT",           "INEG",
     "FNEG",         "ASSIGN",         "CAST",          "CMP_EQ",        "CMP_LT",        "CMP_LE",
@@ -44,8 +44,37 @@ const char *const kOpcodeNames[] = {
     "ARRAY_CREATE", "ARRAY_LENGTH",   "ARRAY_GETELEMENT", "ARRAY_SETELEMENT", "ARRAY_FINDELEMENT",
     "ARRAY_RFINDELEMENT", "IS",       "STRUCT_CREATE", "STRUCT_GET",    "STRUCT_SET",    "ARRAY_FINDSTRUCT",
     "ARRAY_RFINDSTRUCT", "ARRAY_ADD", "ARRAY_INSERT",  "ARRAY_REMOVELAST", "ARRAY_REMOVE", "ARRAY_CLEAR",
-    "ARRAY_GETALLMATCHINGSTRUCTS", "LOCKGUARDS", "UNLOCKGUARDS", "TRYLOCKGUARDS",
 };
+
+std::string BuiltinParentClass(const std::string &lowerName)
+{
+    if (lowerName == "player" || lowerName == "playerref")
+        return "actor";
+    if (lowerName == "actor")
+        return "objectreference";
+    if (lowerName == "key")
+        return "miscobject";
+    if (lowerName == "objectreference" || lowerName == "quest" || lowerName == "scene" ||
+        lowerName == "globalvariable" || lowerName == "spell" || lowerName == "perk" ||
+        lowerName == "weapon" || lowerName == "armor" || lowerName == "potion" ||
+        lowerName == "miscobject" || lowerName == "book" || lowerName == "location" ||
+        lowerName == "cell" || lowerName == "worldspace" || lowerName == "faction" ||
+        lowerName == "actorbase" || lowerName == "race" || lowerName == "activator" ||
+        lowerName == "container" || lowerName == "door" || lowerName == "furniture" ||
+        lowerName == "terminal")
+        return "form";
+    if (lowerName == "referencealias" || lowerName == "locationalias")
+        return "alias";
+    if (lowerName == "form" || lowerName == "alias" || lowerName == "activemagiceffect")
+        return "scriptobject";
+    return {};
+}
+
+bool IsPrimitiveType(const std::string &lowerType)
+{
+    return lowerType == "bool" || lowerType == "int" || lowerType == "float" || lowerType == "string" ||
+           lowerType == "var";
+}
 
 class ByteReader {
 public:
@@ -759,29 +788,73 @@ std::string TrimObjectName(const std::string &raw)
 
 } // namespace
 
+struct ScriptObjectRef {
+    std::shared_ptr<const PexScript> script;
+    size_t objectIndex = 0;
+
+    const PexObject *Object() const
+    {
+        return (script && objectIndex < script->objects.size()) ? &script->objects[objectIndex] : nullptr;
+    }
+};
+
+struct InstanceState {
+    std::string key;
+    std::string className;
+    std::string activeState;
+    std::unordered_map<std::string, PexValue> variables;
+    std::unordered_map<std::string, std::string> varTypes;
+    std::unordered_map<std::string, bool> constVars;
+    std::unordered_set<std::string> lockedGuards;
+};
+
+struct CallFrame {
+    std::string instanceKey;
+    std::shared_ptr<const PexScript> script;
+    const PexObject *object = nullptr;
+    const PexFunction *function = nullptr;
+    std::string functionStateName;
+    size_t pc = 0;
+    std::unordered_map<std::string, PexValue> locals;
+    std::map<std::string, std::string> varTypes;
+    std::string pendingReturnDest;
+    bool hasReturnDest = false;
+    bool discardReturn = false;
+    // Applied after this frame pops (used by GotoState to commit the new state between OnEndState and OnBeginState).
+    bool hasPendingStateChange = false;
+    std::string switchStateAfterPop;
+    std::string switchStateInstance;
+};
+
+struct LatentTask {
+    float remaining = 0.0f;
+    std::vector<CallFrame> frames;
+    uint64_t instructionsExecuted = 0;
+};
+
+struct TimerEntry {
+    std::string instanceKey;
+    std::string eventName;
+    float interval = 0.0f;
+    float remaining = 0.0f;
+    bool repeating = false;
+};
+
 struct PexVm::Impl {
-    std::unordered_map<std::string, PexValue> scriptVariables;
-    std::map<std::string, std::string> scriptVarTypes;
+    std::string primaryInstanceKey;
+    std::shared_ptr<const PexScript> primaryScript;
+    std::unordered_map<std::string, ScriptObjectRef> objectCatalog;
+    std::unordered_set<std::string> failedResolves;
+    // std::map keeps InstanceState references valid across EnsureInstance insertions.
+    std::map<std::string, InstanceState> instances;
+    std::vector<LatentTask> latentTasks;
+    std::vector<TimerEntry> timers;
 };
 
 const PexFunction *PexObject::FindFunction(const std::string &functionName, const std::string &stateName) const
 {
     const std::string wanted = LowerAscii(functionName);
     const std::string wantedState = LowerAscii(stateName);
-    const PexState *preferred = nullptr;
-    for (const PexState &state : states) {
-        if (wantedState.empty()) {
-            if (state.name.empty()) {
-                preferred = &state;
-                break;
-            }
-        } else if (LowerAscii(state.name) == wantedState) {
-            preferred = &state;
-            break;
-        }
-    }
-    if (preferred == nullptr && wantedState.empty() && !states.empty())
-        preferred = &states[0];
     auto search = [&](const PexState *state) -> const PexFunction * {
         if (state == nullptr)
             return nullptr;
@@ -791,24 +864,55 @@ const PexFunction *PexObject::FindFunction(const std::string &functionName, cons
         }
         return nullptr;
     };
+
+    const PexState *preferred = nullptr;
+    const PexState *emptyState = nullptr;
+    for (const PexState &state : states) {
+        const std::string stateLower = LowerAscii(state.name);
+        if (stateLower.empty() && emptyState == nullptr)
+            emptyState = &state;
+        if (wantedState.empty()) {
+            if (stateLower.empty()) {
+                preferred = &state;
+                break;
+            }
+        } else if (stateLower == wantedState) {
+            preferred = &state;
+        }
+    }
+    if (preferred == nullptr && wantedState.empty())
+        preferred = emptyState != nullptr ? emptyState : (states.empty() ? nullptr : &states[0]);
+
     if (const PexFunction *found = search(preferred))
         return found;
-    for (const PexState &state : states) {
-        if (&state == preferred)
-            continue;
-        for (const PexFunction &function : state.functions) {
-            if (LowerAscii(function.name) == wanted)
-                return &function;
-        }
+    // When looking inside a named state, Papyrus falls back only to the empty default state "".
+    if (!wantedState.empty() && emptyState != nullptr && emptyState != preferred) {
+        if (const PexFunction *found = search(emptyState))
+            return found;
     }
     return nullptr;
 }
 
-const char *PexVm::OpcodeName(uint8_t opcode)
+const char *PexVm::OpcodeName(uint8_t opcode, uint8_t minorVersion)
 {
-    if (opcode < sizeof(kOpcodeNames) / sizeof(kOpcodeNames[0]))
-        return kOpcodeNames[opcode];
-    return "UNKNOWN";
+    constexpr size_t kBaseCount = sizeof(kOpcodeNamesBase) / sizeof(kOpcodeNamesBase[0]);
+    if (opcode < kBaseCount)
+        return kOpcodeNamesBase[opcode];
+    if (minorVersion >= 12) {
+        switch (opcode) {
+        case 0x2F: return "ARRAY_GETALLMATCHINGSTRUCTS";
+        case 0x30: return "LOCKGUARDS";
+        case 0x31: return "UNLOCKGUARDS";
+        case 0x32: return "TRYLOCKGUARDS";
+        default: return "UNKNOWN";
+        }
+    }
+    switch (opcode) {
+    case 0x2F: return "LOCKGUARDS";
+    case 0x30: return "UNLOCKGUARDS";
+    case 0x31: return "TRYLOCKGUARDS";
+    default: return "UNKNOWN";
+    }
 }
 
 bool PexVm::Parse(const uint8_t *data, size_t size, PexScript &out, std::string &error)
@@ -936,7 +1040,7 @@ std::string PexVm::DisassembleScript(const PexScript &script)
             out << indent << "  .local " << local.second << " " << local.first << "\n";
         for (size_t i = 0; i < function.instructions.size(); ++i) {
             const PexInstruction &instruction = function.instructions[i];
-            out << indent << "  " << i << ": " << OpcodeName(instruction.opcode);
+            out << indent << "  " << i << ": " << OpcodeName(instruction.opcode, script.minorVersion);
             for (const PexValue &arg : instruction.args)
                 out << " " << FormatValue(arg);
             if (instruction.sourceLine != 0)
@@ -948,10 +1052,29 @@ std::string PexVm::DisassembleScript(const PexScript &script)
         out << "Object " << object.name;
         if (!object.parentClassName.empty())
             out << " extends " << object.parentClassName;
+        if (object.constFlag)
+            out << " const";
         out << "\n";
-        for (const PexVariable &variable : object.variables)
+        if (!object.autoStateName.empty())
+            out << "  AutoState \"" << object.autoStateName << "\"\n";
+        for (const PexStructInfo &st : object.structs) {
+            out << "  Struct " << st.name << "\n";
+            for (const PexStructMember &m : st.members) {
+                out << "    Member " << m.name << ": " << m.typeName << " = " << FormatValue(m.initialValue);
+                if (m.constFlag)
+                    out << " const";
+                out << "\n";
+            }
+        }
+        for (const std::string &guard : object.guards)
+            out << "  Guard " << guard << "\n";
+        for (const PexVariable &variable : object.variables) {
             out << "  Variable " << variable.name << ": " << variable.typeName << " = "
-                << FormatValue(variable.initialValue) << "\n";
+                << FormatValue(variable.initialValue);
+            if (variable.constFlag)
+                out << " const";
+            out << "\n";
+        }
         for (const PexProperty &property : object.properties) {
             out << "  Property " << property.name << ": " << property.typeName << " flags=0x" << std::hex
                 << int(property.flags) << std::dec;
@@ -1007,856 +1130,1688 @@ bool PexVm::LoadScript(PexScript script, std::string *error)
             *error = "PEX script has no objects";
         return false;
     }
-    mScript = std::move(script);
-    mImpl->scriptVariables.clear();
-    mImpl->scriptVarTypes.clear();
-    for (const PexVariable &variable : mScript.objects.front().variables) {
-        const std::string key = LowerAscii(variable.name);
-        mImpl->scriptVariables[key] = variable.initialValue;
-        mImpl->scriptVarTypes[key] = variable.typeName;
+    mScript = script;
+    mImpl->primaryScript = std::make_shared<PexScript>(std::move(script));
+    mImpl->primaryInstanceKey = LowerAscii(mImpl->primaryScript->objects.front().name);
+    mImpl->instances.clear();
+    mImpl->latentTasks.clear();
+    mImpl->timers.clear();
+    for (size_t i = 0; i < mImpl->primaryScript->objects.size(); ++i) {
+        const std::string key = LowerAscii(mImpl->primaryScript->objects[i].name);
+        mImpl->objectCatalog[key] = ScriptObjectRef{mImpl->primaryScript, i};
+        mImpl->failedResolves.erase(key);
     }
-    for (const PexProperty &prop : mScript.objects.front().properties) {
-        if (!prop.autoVarName.empty())
-            mImpl->scriptVarTypes[LowerAscii(prop.autoVarName)] = prop.typeName;
-    }
+    EnsureInstance(mImpl->primaryInstanceKey, mImpl->primaryScript->objects.front().name);
     if (error != nullptr)
         error->clear();
+    return true;
+}
+
+void PexVm::RegisterScript(PexScript script)
+{
+    if (script.objects.empty() || !mImpl)
+        return;
+    auto shared = std::make_shared<PexScript>(std::move(script));
+    for (size_t i = 0; i < shared->objects.size(); ++i) {
+        const std::string key = LowerAscii(shared->objects[i].name);
+        mImpl->objectCatalog[key] = ScriptObjectRef{shared, i};
+        mImpl->failedResolves.erase(key);
+    }
+}
+
+bool PexVm::EnsureInstance(const std::string &instanceKey, const std::string &className)
+{
+    if (!mImpl)
+        return false;
+    const std::string instLower = LowerAscii(instanceKey.empty() ? mImpl->primaryInstanceKey : instanceKey);
+    if (instLower.empty())
+        return false;
+    const auto existingIt = mImpl->instances.find(instLower);
+    const std::string resolvedClass = className.empty()
+                                          ? (existingIt != mImpl->instances.end() && !existingIt->second.className.empty()
+                                                 ? existingIt->second.className
+                                                 : (!mScript.objects.empty() ? mScript.objects.front().name : instLower))
+                                          : className;
+    if (existingIt != mImpl->instances.end() && LowerAscii(existingIt->second.className) == LowerAscii(resolvedClass))
+        return true;
+
+    InstanceState &inst = mImpl->instances[instLower];
+    inst.key = instLower;
+    inst.className = resolvedClass;
+
+    // Resolve inheritance chain root-first so base variables initialize before derived overrides.
+    std::vector<ScriptObjectRef> chain;
+    std::unordered_set<std::string> visited;
+    std::string cur = LowerAscii(resolvedClass);
+    while (!cur.empty() && visited.insert(cur).second && chain.size() < 32) {
+        auto catIt = mImpl->objectCatalog.find(cur);
+        if (catIt == mImpl->objectCatalog.end() && mHost.resolveScript && mImpl->failedResolves.count(cur) == 0) {
+            PexScript resolved;
+            if (mHost.resolveScript(cur, resolved) && !resolved.objects.empty()) {
+                RegisterScript(std::move(resolved));
+                catIt = mImpl->objectCatalog.find(cur);
+            } else {
+                mImpl->failedResolves.insert(cur);
+            }
+        }
+        if (catIt == mImpl->objectCatalog.end())
+            break;
+        const PexObject *obj = catIt->second.Object();
+        if (obj == nullptr)
+            break;
+        chain.push_back(catIt->second);
+        cur = LowerAscii(obj->parentClassName);
+    }
+
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        const PexObject *obj = it->Object();
+        if (!obj->autoStateName.empty())
+            inst.activeState = obj->autoStateName;
+        for (const PexVariable &variable : obj->variables) {
+            const std::string key = LowerAscii(variable.name);
+            if (inst.variables.find(key) == inst.variables.end())
+                inst.variables[key] = variable.initialValue;
+            inst.varTypes[key] = variable.typeName;
+            inst.constVars[key] = variable.constFlag || obj->constFlag;
+        }
+        for (const PexProperty &prop : obj->properties) {
+            if (!prop.autoVarName.empty()) {
+                const std::string key = LowerAscii(prop.autoVarName);
+                inst.varTypes[key] = prop.typeName;
+                if (obj->constFlag)
+                    inst.constVars[key] = true;
+            }
+        }
+    }
     return true;
 }
 
 void PexVm::Clear()
 {
     mScript = PexScript{};
-    mImpl->scriptVariables.clear();
-    mImpl->scriptVarTypes.clear();
+    mImpl->primaryInstanceKey.clear();
+    mImpl->primaryScript.reset();
+    mImpl->objectCatalog.clear();
+    mImpl->failedResolves.clear();
+    mImpl->instances.clear();
+    mImpl->latentTasks.clear();
+    mImpl->timers.clear();
 }
 
 void PexVm::ClearState()
 {
-    mImpl->scriptVariables.clear();
-    if (!mScript.objects.empty()) {
-        for (const PexVariable &variable : mScript.objects.front().variables)
-            mImpl->scriptVariables[LowerAscii(variable.name)] = variable.initialValue;
-    }
+    const std::string primary = mImpl->primaryInstanceKey;
+    mImpl->instances.clear();
+    mImpl->latentTasks.clear();
+    mImpl->timers.clear();
+    if (!mScript.objects.empty())
+        EnsureInstance(primary, mScript.objects.front().name);
 }
 
-void PexVm::SetHost(PexHost host) { mHost = std::move(host); }
+void PexVm::SetHost(PexHost host)
+{
+    mHost = std::move(host);
+    if (mImpl)
+        mImpl->failedResolves.clear();
+}
 
 void PexVm::SetInstructionLimit(uint64_t limit) { mInstructionLimit = limit; }
 
 void PexVm::SetVariable(const std::string &name, const PexValue &value)
 {
-    if (mImpl)
-        mImpl->scriptVariables[LowerAscii(name)] = value;
+    SetInstanceVariable(mImpl ? mImpl->primaryInstanceKey : std::string(), name, value);
 }
 
 PexValue PexVm::GetVariable(const std::string &name) const
 {
-    if (!mImpl)
-        return PexValue{};
-    const auto it = mImpl->scriptVariables.find(LowerAscii(name));
-    return it == mImpl->scriptVariables.end() ? PexValue{} : it->second;
+    return GetInstanceVariable(mImpl ? mImpl->primaryInstanceKey : std::string(), name);
 }
+
+void PexVm::SetInstanceVariable(const std::string &instanceKey, const std::string &name, const PexValue &value)
+{
+    if (!mImpl || name.empty())
+        return;
+    const std::string instLower = LowerAscii(instanceKey.empty() ? mImpl->primaryInstanceKey : instanceKey);
+    EnsureInstance(instLower);
+    mImpl->instances[instLower].variables[LowerAscii(name)] = value;
+}
+
+PexValue PexVm::GetInstanceVariable(const std::string &instanceKey, const std::string &name) const
+{
+    if (!mImpl || name.empty())
+        return PexValue{};
+    const std::string instLower = LowerAscii(instanceKey.empty() ? mImpl->primaryInstanceKey : instanceKey);
+    const auto instIt = mImpl->instances.find(instLower);
+    if (instIt == mImpl->instances.end())
+        return PexValue{};
+    const auto it = instIt->second.variables.find(LowerAscii(name));
+    return it == instIt->second.variables.end() ? PexValue{} : it->second;
+}
+
+std::string PexVm::ActiveState(const std::string &instanceKey) const
+{
+    if (!mImpl)
+        return {};
+    const std::string instLower = LowerAscii(instanceKey.empty() ? mImpl->primaryInstanceKey : instanceKey);
+    const auto it = mImpl->instances.find(instLower);
+    return it == mImpl->instances.end() ? std::string() : it->second.activeState;
+}
+
+void PexVm::SetActiveState(const std::string &stateName, const std::string &instanceKey)
+{
+    if (!mImpl)
+        return;
+    const std::string instLower = LowerAscii(instanceKey.empty() ? mImpl->primaryInstanceKey : instanceKey);
+    EnsureInstance(instLower);
+    auto it = mImpl->instances.find(instLower);
+    if (it != mImpl->instances.end())
+        it->second.activeState = stateName;
+}
+
+bool PexVm::IsGuardLocked(const std::string &guardName, const std::string &instanceKey) const
+{
+    if (!mImpl || guardName.empty())
+        return false;
+    const std::string instLower = LowerAscii(instanceKey.empty() ? mImpl->primaryInstanceKey : instanceKey);
+    const auto it = mImpl->instances.find(instLower);
+    if (it == mImpl->instances.end())
+        return false;
+    return it->second.lockedGuards.count(LowerAscii(guardName)) != 0u;
+}
+
+size_t PexVm::PendingLatentCount() const
+{
+    return mImpl ? mImpl->latentTasks.size() : 0u;
+}
+
+size_t PexVm::ActiveTimerCount() const
+{
+    return mImpl ? mImpl->timers.size() : 0u;
+}
+
+namespace {
+
+constexpr size_t kMaxCallDepth = 64;
+
+CallFrame MakeCallFrame(const std::string &instanceKey, const ScriptObjectRef &objRef, const PexFunction *fn,
+                        const std::string &fnStateName, const std::vector<PexValue> &args)
+{
+    CallFrame frame;
+    frame.instanceKey = instanceKey;
+    frame.script = objRef.script;
+    frame.object = objRef.Object();
+    frame.function = fn;
+    frame.functionStateName = fnStateName;
+    if (fn != nullptr) {
+        for (const auto &param : fn->params) {
+            const std::string key = LowerAscii(param.first);
+            frame.locals[key] = PexValue{};
+            frame.varTypes[key] = param.second;
+        }
+        for (const auto &local : fn->locals) {
+            const std::string key = LowerAscii(local.first);
+            frame.locals[key] = PexValue{};
+            frame.varTypes[key] = local.second;
+        }
+        for (size_t i = 0; i < fn->params.size() && i < args.size(); ++i)
+            frame.locals[LowerAscii(fn->params[i].first)] = args[i];
+    }
+    return frame;
+}
+
+} // namespace
+
+struct PexExecutionContext {
+    PexVm *vm = nullptr;
+    PexVm::Impl *impl = nullptr;
+    const PexVm::DebugCallback *debugCb = nullptr;
+    bool *stepping = nullptr;
+
+    ScriptObjectRef FindObjectRef(const std::string &className) const
+    {
+        const std::string key = LowerAscii(className);
+        if (key.empty())
+            return {};
+        auto it = impl->objectCatalog.find(key);
+        if (it != impl->objectCatalog.end())
+            return it->second;
+        const PexHost &host = vm->Host();
+        if (host.resolveScript && impl->failedResolves.count(key) == 0u) {
+            PexScript resolved;
+            if (host.resolveScript(key, resolved) && !resolved.objects.empty()) {
+                vm->RegisterScript(std::move(resolved));
+                it = impl->objectCatalog.find(key);
+                if (it != impl->objectCatalog.end())
+                    return it->second;
+            } else {
+                impl->failedResolves.insert(key);
+            }
+        }
+        return {};
+    }
+
+    std::vector<ScriptObjectRef> CollectChain(const std::string &startClass) const
+    {
+        std::vector<ScriptObjectRef> chain;
+        std::unordered_set<std::string> visited;
+        std::string cur = LowerAscii(startClass);
+        while (!cur.empty() && visited.insert(cur).second && chain.size() < 32) {
+            ScriptObjectRef ref = FindObjectRef(cur);
+            const PexObject *obj = ref.Object();
+            if (obj == nullptr)
+                break;
+            chain.push_back(ref);
+            cur = LowerAscii(obj->parentClassName);
+        }
+        return chain;
+    }
+
+    bool FindMethodInChain(const std::string &startClass, const std::string &fnName, const std::string &wantedState,
+                           ScriptObjectRef &outRef, const PexFunction *&outFn, std::string &outMatchedState,
+                           bool excludeNative) const
+    {
+        const std::vector<ScriptObjectRef> chain = CollectChain(startClass);
+        const std::string fnLower = LowerAscii(fnName);
+        const std::string stLower = LowerAscii(wantedState);
+        auto scanPass = [&](const std::string &stateKey, bool exactOnly) -> bool {
+            for (const ScriptObjectRef &ref : chain) {
+                const PexObject *obj = ref.Object();
+                if (obj == nullptr)
+                    continue;
+                for (const PexState &state : obj->states) {
+                    const std::string sLower = LowerAscii(state.name);
+                    if (exactOnly ? (sLower != stateKey) : !sLower.empty())
+                        continue;
+                    for (const PexFunction &fn : state.functions) {
+                        if (LowerAscii(fn.name) != fnLower)
+                            continue;
+                        if (excludeNative && (fn.flags & 0x02u) != 0u)
+                            return false; // Explicitly declared native in bytecode.
+                        outRef = ref;
+                        outFn = &fn;
+                        outMatchedState = state.name;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        if (!stLower.empty() && scanPass(stLower, true))
+            return true;
+        if (scanPass(std::string(), false))
+            return true;
+        if (stLower.empty()) {
+            // Synthetic fixture fallback when an object placed functions inside a non-empty default state only.
+            for (const ScriptObjectRef &ref : chain) {
+                const PexObject *obj = ref.Object();
+                if (obj != nullptr && obj->states.size() == 1 && !obj->states[0].name.empty()) {
+                    const PexFunction *fn = obj->FindFunction(fnName, obj->states[0].name);
+                    if (fn != nullptr && (!excludeNative || (fn->flags & 0x02u) == 0u)) {
+                        outRef = ref;
+                        outFn = fn;
+                        outMatchedState = obj->states[0].name;
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    const PexProperty *FindPropertyInChain(const std::string &startClass, const std::string &propName,
+                                           ScriptObjectRef &outRef) const
+    {
+        const std::string wanted = LowerAscii(propName);
+        for (const ScriptObjectRef &ref : CollectChain(startClass)) {
+            const PexObject *obj = ref.Object();
+            if (obj == nullptr)
+                continue;
+            for (const PexProperty &prop : obj->properties) {
+                if (LowerAscii(prop.name) == wanted) {
+                    outRef = ref;
+                    return &prop;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    const PexFunction *FindStaticInScript(const std::string &scriptName, const std::string &fnName,
+                                            ScriptObjectRef &outRef) const
+    {
+        ScriptObjectRef ref = FindObjectRef(scriptName);
+        const PexObject *obj = ref.Object();
+        if (obj == nullptr)
+            return nullptr;
+        const std::string wanted = LowerAscii(fnName);
+        for (const PexState &state : obj->states) {
+            if (!state.name.empty())
+                continue;
+            for (const PexFunction &fn : state.functions) {
+                if (LowerAscii(fn.name) == wanted) {
+                    if ((fn.flags & 0x02u) != 0u)
+                        return nullptr;
+                    outRef = ref;
+                    return &fn;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    bool HasConstObjectInChain(const std::string &className) const
+    {
+        for (const ScriptObjectRef &ref : CollectChain(className)) {
+            const PexObject *obj = ref.Object();
+            if (obj != nullptr && obj->constFlag)
+                return true;
+        }
+        return false;
+    }
+
+    bool ValidateGuard(const PexScript *script, const PexObject *obj, const std::string &guardLower) const
+    {
+        if (script == nullptr || script->minorVersion < 12)
+            return true;
+        std::unordered_set<std::string> declared;
+        bool unresolvedParent = false;
+        std::unordered_set<std::string> visited;
+        const PexObject *cur = obj;
+        while (cur != nullptr) {
+            for (const std::string &g : cur->guards)
+                declared.insert(LowerAscii(g));
+            if (cur->parentClassName.empty())
+                break;
+            const std::string pLower = LowerAscii(cur->parentClassName);
+            if (!visited.insert(pLower).second)
+                break;
+            ScriptObjectRef pRef = FindObjectRef(pLower);
+            if (pRef.Object() == nullptr) {
+                unresolvedParent = true;
+                break;
+            }
+            cur = pRef.Object();
+        }
+        if (!declared.empty())
+            return declared.count(guardLower) != 0u;
+        return unresolvedParent;
+    }
+
+    std::string ResolveClassForValue(const PexValue &val) const
+    {
+        if (val.type != PexValue::Type::Object)
+            return {};
+        const std::string lower = LowerAscii(val.stringValue);
+        if (lower.empty())
+            return {};
+        if (const auto it = impl->instances.find(lower); it != impl->instances.end() && !it->second.className.empty())
+            return LowerAscii(it->second.className);
+        if (FindObjectRef(lower).Object() != nullptr || !BuiltinParentClass(lower).empty())
+            return lower;
+        return {};
+    }
+
+    bool IsDerivedFrom(const std::string &childLower, const std::string &targetLower) const
+    {
+        std::unordered_set<std::string> visited;
+        std::string cur = LowerAscii(childLower);
+        const std::string target = LowerAscii(targetLower);
+        while (!cur.empty() && visited.insert(cur).second && visited.size() < 32) {
+            if (cur == target)
+                return true;
+            ScriptObjectRef ref = FindObjectRef(cur);
+            if (const PexObject *obj = ref.Object()) {
+                if (!obj->parentClassName.empty()) {
+                    cur = LowerAscii(obj->parentClassName);
+                    continue;
+                }
+            }
+            const std::string builtin = BuiltinParentClass(cur);
+            if (!builtin.empty()) {
+                cur = builtin;
+                continue;
+            }
+            break;
+        }
+        return false;
+    }
+
+    bool WriteVarOnInstance(InstanceState &targetInst, CallFrame *localFrame, const std::string &name,
+                            const PexValue &value, std::string &errorOut) const
+    {
+        if (name.empty())
+            return true;
+        const std::string key = LowerAscii(name);
+        if (localFrame != nullptr && localFrame->locals.count(key) != 0u) {
+            localFrame->locals[key] = value;
+            return true;
+        }
+        if (targetInst.variables.count(key) != 0u) {
+            if (targetInst.constVars[key] || HasConstObjectInChain(targetInst.className)) {
+                errorOut = "cannot modify const variable '" + name + "'";
+                return false;
+            }
+            targetInst.variables[key] = value;
+            return true;
+        }
+        if (localFrame != nullptr) {
+            localFrame->locals[key] = value;
+            return true;
+        }
+        if (targetInst.constVars[key] || HasConstObjectInChain(targetInst.className)) {
+            errorOut = "cannot modify const variable '" + name + "'";
+            return false;
+        }
+        targetInst.variables[key] = value;
+        return true;
+    }
+
+    PexExecutionResult RunTask(LatentTask &task) const;
+};
 
 PexExecutionResult PexVm::Execute(const std::string &functionName, const std::string &stateName,
                                   const std::vector<PexValue> &args)
 {
+    return ExecuteOnInstance(mImpl ? mImpl->primaryInstanceKey : std::string(), functionName, stateName, args);
+}
+
+PexExecutionResult PexVm::ExecuteOnInstance(const std::string &instanceKey, const std::string &functionName,
+                                            const std::string &stateName, const std::vector<PexValue> &args)
+{
     PexExecutionResult result;
     result.instructionLimit = mInstructionLimit;
     result.error.clear();
-    if (mScript.objects.empty()) {
+    if (mScript.objects.empty() || !mImpl) {
         result.error = "PEX script is not loaded";
         return result;
     }
-    const PexObject &object = mScript.objects.front();
-    const PexFunction *function = object.FindFunction(functionName, stateName);
-    if (function == nullptr) {
+
+    PexExecutionContext ctx{this, mImpl.get(), &mDebugCallback, &mStepping};
+    const std::string rootInstKey = LowerAscii(instanceKey.empty() ? mImpl->primaryInstanceKey : instanceKey);
+    EnsureInstance(rootInstKey);
+    InstanceState &rootInst = mImpl->instances[rootInstKey];
+    const std::string effectiveState = stateName.empty() ? rootInst.activeState : stateName;
+
+    ScriptObjectRef entryRef;
+    const PexFunction *entryFn = nullptr;
+    std::string matchedState;
+    if (!ctx.FindMethodInChain(rootInst.className, functionName, effectiveState, entryRef, entryFn, matchedState,
+                               false) ||
+        entryFn == nullptr) {
         result.error = "PEX function '" + functionName + "' not found";
         return result;
     }
 
-    std::unordered_map<std::string, PexValue> vars = mImpl->scriptVariables;
-    std::map<std::string, std::string> varTypes = mImpl->scriptVarTypes;
-    for (const auto &param : function->params) {
-        const std::string key = LowerAscii(param.first);
-        vars[key] = PexValue{};
-        varTypes[key] = param.second;
-    }
-    for (const auto &local : function->locals) {
-        const std::string key = LowerAscii(local.first);
-        vars[key] = PexValue{};
-        varTypes[key] = local.second;
-    }
-    for (size_t i = 0; i < function->params.size() && i < args.size(); ++i)
-        vars[LowerAscii(function->params[i].first)] = args[i];
+    LatentTask activeTask;
+    activeTask.frames.push_back(MakeCallFrame(rootInstKey, entryRef, entryFn, matchedState, args));
+    return ctx.RunTask(activeTask);
+}
 
-    auto readVar = [&](const std::string &name) -> PexValue {
-        const auto it = vars.find(LowerAscii(name));
-        return it == vars.end() ? PexValue{} : it->second;
-    };
-    auto writeVar = [&](const std::string &name, const PexValue &value) {
-        if (!name.empty())
-            vars[LowerAscii(name)] = value;
-    };
-    auto eval = [&](const PexValue &operand) -> PexValue {
-        if (operand.type == PexValue::Type::Ident)
-            return readVar(operand.stringValue);
-        return operand;
-    };
-    auto rawIdent = [](const PexValue &operand) -> std::string {
-        if (operand.type == PexValue::Type::Ident || operand.type == PexValue::Type::String)
-            return operand.stringValue;
-        return {};
-    };
-    auto objectName = [&](const PexValue &raw, const PexValue &evaluated) -> std::string {
-        if ((evaluated.type == PexValue::Type::Object || evaluated.type == PexValue::Type::String ||
-             evaluated.type == PexValue::Type::Ident) &&
-            !evaluated.stringValue.empty())
-            return evaluated.stringValue;
-        if (raw.type == PexValue::Type::Ident || raw.type == PexValue::Type::String)
-            return TrimObjectName(raw.stringValue);
-        return {};
-    };
-    auto assign = [&](const PexValue &dest, const PexValue &value) {
-        if (dest.type == PexValue::Type::Ident || dest.type == PexValue::Type::String)
-            writeVar(dest.stringValue, value);
-    };
-    auto propertyFor = [&](const std::string &name) -> const PexProperty * {
-        const std::string wanted = LowerAscii(name);
-        for (const PexProperty &prop : object.properties) {
-            if (LowerAscii(prop.name) == wanted)
-                return &prop;
+PexExecutionResult PexExecutionContext::RunTask(LatentTask &task) const
+{
+    PexExecutionResult outRes;
+    outRes.instructionLimit = vm->InstructionLimit();
+    outRes.instructionsExecuted = task.instructionsExecuted;
+    const PexHost &mHost = vm->Host();
+
+    while (!task.frames.empty()) {
+        CallFrame &frame = task.frames.back();
+        const std::vector<PexInstruction> &instructions = frame.function->instructions;
+        if (frame.pc >= instructions.size()) {
+            const PexValue retVal;
+            const bool doSwitch = frame.hasPendingStateChange;
+            const std::string newSt = frame.switchStateAfterPop;
+            const std::string swInst = frame.switchStateInstance;
+            task.frames.pop_back();
+            if (doSwitch) {
+                vm->EnsureInstance(swInst);
+                impl->instances[swInst].activeState = newSt;
+            }
+            if (task.frames.empty()) {
+                outRes.returnValue = retVal;
+                break;
+            }
+            CallFrame &caller = task.frames.back();
+            if (caller.hasReturnDest && !caller.discardReturn && !caller.pendingReturnDest.empty()) {
+                InstanceState &cInst = impl->instances[caller.instanceKey];
+                WriteVarOnInstance(cInst, &caller, caller.pendingReturnDest, retVal, outRes.error);
+            }
+            caller.hasReturnDest = false;
+            caller.discardReturn = false;
+            caller.pendingReturnDest.clear();
+            continue;
         }
-        return nullptr;
-    };
-    auto arrayOf = [&](const PexValue &operand, bool create) -> std::shared_ptr<std::vector<PexValue>> {
-        if (operand.type == PexValue::Type::Ident) {
-            const std::string key = LowerAscii(operand.stringValue);
-            auto it = vars.find(key);
-            if (it == vars.end() || it->second.type != PexValue::Type::Array || !it->second.arrayValue) {
+
+        if (outRes.instructionLimit > 0 && outRes.instructionsExecuted >= outRes.instructionLimit) {
+            outRes.watchdogTripped = true;
+            outRes.error = "Papyrus instruction limit exceeded";
+            break;
+        }
+
+        vm->EnsureInstance(frame.instanceKey);
+        InstanceState &inst = impl->instances[frame.instanceKey];
+        const PexInstruction &instruction = instructions[frame.pc];
+
+        if (*debugCb) {
+            const uint32_t srcLine =
+                instruction.sourceLine != 0
+                    ? instruction.sourceLine
+                    : (frame.pc < frame.function->lineNumbers.size() ? frame.function->lineNumbers[frame.pc] : 0u);
+            const bool bpHit = srcLine != 0 && (vm->HasBreakpoint(frame.object->name, srcLine) ||
+                                                vm->HasBreakpoint(frame.script->sourceFileName, srcLine));
+            if (*stepping || bpHit) {
+                PexDebugFrame dbg;
+                dbg.objectName = frame.object->name;
+                dbg.stateName = frame.functionStateName;
+                dbg.functionName = frame.function->name;
+                dbg.sourceLine = srcLine;
+                dbg.pc = frame.pc;
+                for (const auto &kv : inst.variables)
+                    dbg.locals[kv.first] = ToString(kv.second);
+                for (const auto &kv : frame.locals)
+                    dbg.locals[kv.first] = ToString(kv.second);
+                const PexDebugAction action = (*debugCb)(dbg);
+                if (action == PexDebugAction::Stop) {
+                    outRes.stoppedByDebugger = true;
+                    outRes.error = "Stopped by debugger";
+                    *stepping = false;
+                    break;
+                } else if (action == PexDebugAction::Step || action == PexDebugAction::StepOver) {
+                    *stepping = true;
+                } else {
+                    *stepping = false;
+                }
+            }
+        }
+
+        ++outRes.instructionsExecuted;
+        const uint8_t op = instruction.opcode;
+        const std::vector<PexValue> &a = instruction.args;
+        const size_t curPc = frame.pc;
+        size_t nextPc = curPc + 1;
+
+        auto readVar = [&](const std::string &name) -> PexValue {
+            const std::string key = LowerAscii(name);
+            if (const auto lit = frame.locals.find(key); lit != frame.locals.end())
+                return lit->second;
+            if (const auto iit = inst.variables.find(key); iit != inst.variables.end())
+                return iit->second;
+            if (key == "self")
+                return MakeObject(frame.instanceKey);
+            return PexValue{};
+        };
+        auto writeVar = [&](const std::string &name, const PexValue &value) -> bool {
+            return WriteVarOnInstance(inst, &frame, name, value, outRes.error);
+        };
+        auto eval = [&](const PexValue &operand) -> PexValue {
+            if (operand.type == PexValue::Type::Ident)
+                return readVar(operand.stringValue);
+            return operand;
+        };
+        auto rawIdent = [](const PexValue &operand) -> std::string {
+            if (operand.type == PexValue::Type::Ident || operand.type == PexValue::Type::String)
+                return operand.stringValue;
+            return {};
+        };
+        auto objectName = [&](const PexValue &raw, const PexValue &evaluated) -> std::string {
+            if ((evaluated.type == PexValue::Type::Object || evaluated.type == PexValue::Type::String ||
+                 evaluated.type == PexValue::Type::Ident) &&
+                !evaluated.stringValue.empty())
+                return evaluated.stringValue;
+            if (raw.type == PexValue::Type::Ident || raw.type == PexValue::Type::String)
+                return TrimObjectName(raw.stringValue);
+            return {};
+        };
+        auto resolveReceiverInstance = [&](const PexValue &raw, const PexValue &evaluated) -> std::string {
+            if (evaluated.type == PexValue::Type::Null)
+                return frame.instanceKey;
+            const std::string lowerRaw = raw.type == PexValue::Type::Ident ? LowerAscii(raw.stringValue) : std::string();
+            if (lowerRaw == "self")
+                return frame.instanceKey;
+            const std::string name = objectName(raw, evaluated);
+            const std::string lower = LowerAscii(name);
+            if (lower.empty() || lower == "self")
+                return frame.instanceKey;
+            if (impl->instances.find(lower) != impl->instances.end())
+                return lower;
+            if (FindObjectRef(lower).Object() != nullptr) {
+                vm->EnsureInstance(lower, lower);
+                return lower;
+            }
+            return {};
+        };
+        auto assign = [&](const PexValue &dest, const PexValue &value) -> bool {
+            if (dest.type == PexValue::Type::Ident || dest.type == PexValue::Type::String)
+                return writeVar(dest.stringValue, value);
+            return true;
+        };
+        auto arrayOf = [&](const PexValue &operand, bool create) -> std::shared_ptr<std::vector<PexValue>> {
+            if (operand.type == PexValue::Type::Ident) {
+                const std::string key = LowerAscii(operand.stringValue);
+                if (auto lit = frame.locals.find(key); lit != frame.locals.end()) {
+                    if (lit->second.type == PexValue::Type::Array && lit->second.arrayValue)
+                        return lit->second.arrayValue;
+                    if (!create)
+                        return nullptr;
+                    PexValue array;
+                    array.type = PexValue::Type::Array;
+                    array.arrayValue = std::make_shared<std::vector<PexValue>>();
+                    lit->second = array;
+                    return lit->second.arrayValue;
+                }
+                if (auto iit = inst.variables.find(key); iit != inst.variables.end()) {
+                    if (iit->second.type == PexValue::Type::Array && iit->second.arrayValue)
+                        return iit->second.arrayValue;
+                    if (!create)
+                        return nullptr;
+                    PexValue array;
+                    array.type = PexValue::Type::Array;
+                    array.arrayValue = std::make_shared<std::vector<PexValue>>();
+                    if (!writeVar(operand.stringValue, array))
+                        return nullptr;
+                    return inst.variables[key].arrayValue;
+                }
                 if (!create)
                     return nullptr;
                 PexValue array;
                 array.type = PexValue::Type::Array;
                 array.arrayValue = std::make_shared<std::vector<PexValue>>();
-                vars[key] = array;
-                return vars[key].arrayValue;
+                frame.locals[key] = array;
+                return frame.locals[key].arrayValue;
             }
-            return it->second.arrayValue;
-        }
-        return nullptr;
-    };
-    auto dispatch = [&](const std::string &scriptName, const std::string &methodName, const PexValue &selfRaw,
-                        const PexValue &selfEval, const std::vector<PexValue> &argsEval,
-                        const std::vector<PexValue> &argsRaw, PexValue &out) {
-        out = PexValue{};
-        const std::string method = LowerAscii(methodName);
-        const std::string script = LowerAscii(scriptName);
-        auto argString = [&](size_t index) -> std::string {
-            if (index >= argsEval.size())
-                return {};
-            if (argsEval[index].type == PexValue::Type::String || argsEval[index].type == PexValue::Type::Ident ||
-                argsEval[index].type == PexValue::Type::Object)
-                return argsEval[index].stringValue;
-            if (argsEval[index].type == PexValue::Type::Null && index < argsRaw.size() &&
-                (argsRaw[index].type == PexValue::Type::Ident || argsRaw[index].type == PexValue::Type::String))
-                return argsRaw[index].stringValue;
-            return ToString(argsEval[index]);
+            return nullptr;
         };
-        auto argNumber = [&](size_t index) -> float {
-            if (index >= argsEval.size())
-                return 0.0f;
-            return ToFloat(argsEval[index]);
-        };
-        auto argInt = [&](size_t index, int fallback) -> int {
-            if (index >= argsEval.size() || argsEval[index].type == PexValue::Type::Null)
-                return fallback;
-            return ToInt(argsEval[index]);
-        };
-        auto argObject = [&](size_t index) -> std::string {
-            if (index >= argsEval.size())
-                return {};
-            return objectName(index < argsRaw.size() ? argsRaw[index] : PexValue{}, argsEval[index]);
-        };
+        auto dispatch = [&](const std::string &scriptName, const std::string &methodName, const PexValue &selfRaw,
+                            const PexValue &selfEval, const std::vector<PexValue> &argsEval,
+                            const std::vector<PexValue> &argsRaw, PexValue &out) {
+            out = PexValue{};
+            const std::string method = LowerAscii(methodName);
+            const std::string script = LowerAscii(scriptName);
+            auto argString = [&](size_t index) -> std::string {
+                if (index >= argsEval.size())
+                    return {};
+                if (argsEval[index].type == PexValue::Type::String ||
+                    argsEval[index].type == PexValue::Type::Ident ||
+                    argsEval[index].type == PexValue::Type::Object)
+                    return argsEval[index].stringValue;
+                if (argsEval[index].type == PexValue::Type::Null && index < argsRaw.size() &&
+                    (argsRaw[index].type == PexValue::Type::Ident || argsRaw[index].type == PexValue::Type::String))
+                    return argsRaw[index].stringValue;
+                return ToString(argsEval[index]);
+            };
+            auto argNumber = [&](size_t index) -> float {
+                return index < argsEval.size() ? ToFloat(argsEval[index]) : 0.0f;
+            };
+            auto argInt = [&](size_t index, int fallback) -> int {
+                if (index >= argsEval.size() || argsEval[index].type == PexValue::Type::Null)
+                    return fallback;
+                return ToInt(argsEval[index]);
+            };
+            auto argObject = [&](size_t index) -> std::string {
+                if (index >= argsEval.size())
+                    return {};
+                return objectName(index < argsRaw.size() ? argsRaw[index] : PexValue{}, argsEval[index]);
+            };
 
-        if (method == "getplayer" && (script == "game" || script.empty())) {
-            out = MakeObject("Player");
-            return;
-        }
-        if (method == "setstage") {
-            if (mHost.setStage)
-                mHost.setStage(objectName(selfRaw, selfEval), argInt(0, 0));
-            return;
-        }
-        if (method == "getstage") {
-            const int stage = mHost.getStage ? mHost.getStage(objectName(selfRaw, selfEval)) : 0;
-            out = MakeInt(stage);
-            return;
-        }
-        if (method == "getstagedone") {
-            const bool done = mHost.getStageDone ? mHost.getStageDone(objectName(selfRaw, selfEval), argInt(0, 0)) : false;
-            out = MakeBool(done);
-            return;
-        }
-        if (method == "additem") {
-            const bool ok = mHost.addItem ? mHost.addItem(argObject(0), argInt(1, 1)) : false;
-            out = MakeBool(ok);
-            return;
-        }
-        if (method == "removeitem") {
-            const bool ok = mHost.removeItem ? mHost.removeItem(argObject(0), argInt(1, 1)) : false;
-            out = MakeBool(ok);
-            return;
-        }
-        if (method == "getitemcount") {
-            const int count = mHost.getItemCount ? mHost.getItemCount(argObject(0)) : 0;
-            out = MakeInt(count);
-            return;
-        }
-        if (method == "showmessage" || method == "notification" || method == "messagebox") {
-            const std::string text = argString(0);
-            result.logs.push_back(text);
-            if (mHost.showMessage)
-                mHost.showMessage(text);
-            return;
-        }
-        if (method == "trace") {
-            const std::string text = argString(0);
-            result.logs.push_back("trace: " + text);
-            if (mHost.trace)
-                mHost.trace(text);
-            return;
-        }
-        if (method == "modactorvalue") {
-            const std::string actorValue = argString(0);
-            if (mHost.modActorValue)
-                mHost.modActorValue(actorValue, argNumber(1));
-            return;
-        }
-        if (method == "getactorvalue") {
-            out = MakeFloat(mHost.getActorValue ? mHost.getActorValue(argString(0)) : 0.0f);
-            return;
-        }
-        if (mHost.callNative) {
-            out = mHost.callNative(scriptName, methodName, selfEval, argsEval);
-            return;
-        }
-        ++result.unknownNativeCalls;
-        result.logs.push_back("unknown native: " + scriptName + "." + methodName);
-    };
-
-    const std::vector<PexInstruction> &instructions = function->instructions;
-    std::unordered_set<std::string> lockedGuards;
-    size_t pc = 0;
-    bool finished = false;
-    while (pc < instructions.size()) {
-        if (mInstructionLimit > 0 && result.instructionsExecuted >= mInstructionLimit) {
-            result.watchdogTripped = true;
-            result.error = "Papyrus instruction limit exceeded";
-            break;
-        }
-        const PexInstruction &instruction = instructions[pc];
-        if (mDebugCallback) {
-            const uint32_t srcLine = instruction.sourceLine != 0
-                                         ? instruction.sourceLine
-                                         : (pc < function->lineNumbers.size() ? function->lineNumbers[pc] : 0u);
-            const bool bpHit = srcLine != 0 && (HasBreakpoint(object.name, srcLine) ||
-                                                HasBreakpoint(mScript.sourceFileName, srcLine));
-            if (mStepping || bpHit) {
-                PexDebugFrame frame;
-                frame.objectName = object.name;
-                frame.stateName = stateName;
-                frame.functionName = function->name;
-                frame.sourceLine = srcLine;
-                frame.pc = pc;
-                for (const auto &kv : vars)
-                    frame.locals[kv.first] = ToString(kv.second);
-                const PexDebugAction action = mDebugCallback(frame);
-                if (action == PexDebugAction::Stop) {
-                    result.stoppedByDebugger = true;
-                    result.error = "Stopped by debugger";
-                    mStepping = false;
-                    break;
-                } else if (action == PexDebugAction::Step || action == PexDebugAction::StepOver) {
-                    mStepping = true;
-                } else {
-                    mStepping = false;
-                }
+            if (method == "getplayer" && (script == "game" || script.empty())) {
+                out = MakeObject("Player");
+                return;
             }
-        }
-        ++result.instructionsExecuted;
-        const uint8_t op = instruction.opcode;
-        const std::vector<PexValue> &a = instruction.args;
-        size_t nextPc = pc + 1;
-        auto fail = [&](const std::string &message) {
-            result.error = message;
-            pc = instructions.size();
+            if (method == "setstage") {
+                if (mHost.setStage)
+                    mHost.setStage(objectName(selfRaw, selfEval), argInt(0, 0));
+                return;
+            }
+            if (method == "getstage") {
+                out = MakeInt(mHost.getStage ? mHost.getStage(objectName(selfRaw, selfEval)) : 0);
+                return;
+            }
+            if (method == "getstagedone") {
+                out = MakeBool(mHost.getStageDone ? mHost.getStageDone(objectName(selfRaw, selfEval), argInt(0, 0))
+                                                  : false);
+                return;
+            }
+            if (method == "additem") {
+                out = MakeBool(mHost.addItem ? mHost.addItem(argObject(0), argInt(1, 1)) : false);
+                return;
+            }
+            if (method == "removeitem") {
+                out = MakeBool(mHost.removeItem ? mHost.removeItem(argObject(0), argInt(1, 1)) : false);
+                return;
+            }
+            if (method == "getitemcount") {
+                out = MakeInt(mHost.getItemCount ? mHost.getItemCount(argObject(0)) : 0);
+                return;
+            }
+            if (method == "showmessage" || method == "notification" || method == "messagebox") {
+                const std::string text = argString(0);
+                outRes.logs.push_back(text);
+                if (mHost.showMessage)
+                    mHost.showMessage(text);
+                return;
+            }
+            if (method == "trace") {
+                const std::string text = argString(0);
+                outRes.logs.push_back("trace: " + text);
+                if (mHost.trace)
+                    mHost.trace(text);
+                return;
+            }
+            if (method == "modactorvalue") {
+                if (mHost.modActorValue)
+                    mHost.modActorValue(argString(0), argNumber(1));
+                return;
+            }
+            if (method == "getactorvalue") {
+                out = MakeFloat(mHost.getActorValue ? mHost.getActorValue(argString(0)) : 0.0f);
+                return;
+            }
+            if (mHost.callNative) {
+                out = mHost.callNative(scriptName, methodName, selfEval, argsEval);
+                return;
+            }
+            ++outRes.unknownNativeCalls;
+            outRes.logs.push_back("unknown native: " + scriptName + "." + methodName);
         };
-        auto jumpTo = [&](int32_t offset) -> bool {
-            const int64_t target = static_cast<int64_t>(pc) + static_cast<int64_t>(offset);
+        auto jumpTo = [&](int32_t offset) {
+            const int64_t target = static_cast<int64_t>(curPc) + static_cast<int64_t>(offset);
             if (target < 0) {
-                fail("PEX jump target is negative");
+                outRes.error = "PEX jump target is negative";
+                return;
+            }
+            nextPc = static_cast<uint64_t>(target) >= instructions.size() ? instructions.size()
+                                                                          : static_cast<size_t>(target);
+        };
+        auto pushSubFrame = [&](const std::string &targetInstKey, const ScriptObjectRef &targetRef,
+                                const PexFunction *targetFn, const std::string &targetState,
+                                const std::vector<PexValue> &callArgs, const std::string &retDest, bool discardRet) {
+            if (task.frames.size() >= kMaxCallDepth) {
+                outRes.error = "Papyrus call stack overflow";
                 return false;
             }
-            if (static_cast<uint64_t>(target) >= instructions.size()) {
-                nextPc = instructions.size();
-                return true;
-            }
-            nextPc = static_cast<size_t>(target);
+            vm->EnsureInstance(targetInstKey, targetRef.Object()->name);
+            frame.pc = nextPc;
+            frame.pendingReturnDest = retDest;
+            frame.hasReturnDest = !discardRet && !retDest.empty();
+            frame.discardReturn = discardRet;
+            task.frames.push_back(MakeCallFrame(targetInstKey, targetRef, targetFn, targetState, callArgs));
             return true;
         };
 
+        bool pushedOrSuspended = false;
         switch (op) {
-        case 0x00: break; // NOP
-        case 0x01:
-        case 0x02:
-        case 0x03:
-        case 0x04:
-        case 0x05:
-        case 0x06:
-        case 0x07:
-        case 0x08:
-        case 0x09: {
-            const PexValue lhs = eval(a[1]);
-            const PexValue rhs = eval(a[2]);
-            if (op == 0x01 || op == 0x03 || op == 0x05 || op == 0x07 || op == 0x09) {
-                const int64_t x = ToInt(lhs);
-                const int64_t y = ToInt(rhs);
-                int32_t value = 0;
-                if (op == 0x01) value = static_cast<int32_t>(static_cast<uint32_t>(x) + static_cast<uint32_t>(y));
-                else if (op == 0x03) value = static_cast<int32_t>(static_cast<uint32_t>(x) - static_cast<uint32_t>(y));
-                else if (op == 0x05) value = static_cast<int32_t>(static_cast<uint32_t>(x) * static_cast<uint32_t>(y));
-                else if (y == 0) {
-                    fail("integer division by zero");
-                    break;
-                } else if (op == 0x07) {
-                    value = (x == std::numeric_limits<int32_t>::min() && y == -1)
-                                ? std::numeric_limits<int32_t>::min()
-                                : static_cast<int32_t>(x / y);
+            case 0x00: break;
+            case 0x01:
+            case 0x02:
+            case 0x03:
+            case 0x04:
+            case 0x05:
+            case 0x06:
+            case 0x07:
+            case 0x08:
+            case 0x09: {
+                const PexValue lhs = eval(a[1]);
+                const PexValue rhs = eval(a[2]);
+                if (op == 0x01 || op == 0x03 || op == 0x05 || op == 0x07 || op == 0x09) {
+                    const int64_t x = ToInt(lhs);
+                    const int64_t y = ToInt(rhs);
+                    int32_t value = 0;
+                    if (op == 0x01)
+                        value = static_cast<int32_t>(static_cast<uint32_t>(x) + static_cast<uint32_t>(y));
+                    else if (op == 0x03)
+                        value = static_cast<int32_t>(static_cast<uint32_t>(x) - static_cast<uint32_t>(y));
+                    else if (op == 0x05)
+                        value = static_cast<int32_t>(static_cast<uint32_t>(x) * static_cast<uint32_t>(y));
+                    else if (y == 0) {
+                        outRes.error = "integer division by zero";
+                        break;
+                    } else if (op == 0x07) {
+                        value = (x == std::numeric_limits<int32_t>::min() && y == -1)
+                                    ? std::numeric_limits<int32_t>::min()
+                                    : static_cast<int32_t>(x / y);
+                    } else {
+                        value = (x == std::numeric_limits<int32_t>::min() && y == -1) ? 0
+                                                                                       : static_cast<int32_t>(x % y);
+                    }
+                    assign(a[0], MakeInt(value));
                 } else {
-                    value = (x == std::numeric_limits<int32_t>::min() && y == -1) ? 0 : static_cast<int32_t>(x % y);
+                    const float x = ToFloat(lhs);
+                    const float y = ToFloat(rhs);
+                    float value = 0.0f;
+                    if (op == 0x02) value = x + y;
+                    else if (op == 0x04) value = x - y;
+                    else if (op == 0x06) value = x * y;
+                    else value = x / y;
+                    assign(a[0], MakeFloat(value));
                 }
-                assign(a[0], MakeInt(value));
-            } else {
-                const float x = ToFloat(lhs);
-                const float y = ToFloat(rhs);
-                float value = 0.0f;
-                if (op == 0x02) value = x + y;
-                else if (op == 0x04) value = x - y;
-                else if (op == 0x06) value = x * y;
-                else value = x / y;
-                assign(a[0], MakeFloat(value));
+                break;
             }
-            break;
-        }
-        case 0x0A: assign(a[0], MakeBool(!Truthy(eval(a[1])))); break;
-        case 0x0B: assign(a[0], MakeInt(-ToInt(eval(a[1])))); break;
-        case 0x0C: assign(a[0], MakeFloat(-ToFloat(eval(a[1])))); break;
-        case 0x0D: assign(a[0], eval(a[1])); break;
-        case 0x0E: {
-            const std::string destName = rawIdent(a[0]);
-            const auto typeIt = varTypes.find(LowerAscii(destName));
-            const std::string typeName = typeIt == varTypes.end() ? std::string() : typeIt->second;
-            assign(a[0], ConvertValue(eval(a[1]), typeName));
-            break;
-        }
-        case 0x0F:
-        case 0x10:
-        case 0x11:
-        case 0x12:
-        case 0x13: {
-            const PexValue lhs = eval(a[1]);
-            const PexValue rhs = eval(a[2]);
-            int cmp = 0;
-            if (IsNumericType(lhs.type) && IsNumericType(rhs.type)) {
-                const double x = NumericValue(lhs);
-                const double y = NumericValue(rhs);
-                cmp = x < y ? -1 : (x > y ? 1 : 0);
-            } else if (lhs.type == PexValue::Type::Null && rhs.type == PexValue::Type::Null) {
-                cmp = 0;
-            } else {
-                const std::string x = ToString(lhs);
-                const std::string y = ToString(rhs);
-                cmp = x < y ? -1 : (x > y ? 1 : 0);
+            case 0x0A: assign(a[0], MakeBool(!Truthy(eval(a[1])))); break;
+            case 0x0B: assign(a[0], MakeInt(-ToInt(eval(a[1])))); break;
+            case 0x0C: assign(a[0], MakeFloat(-ToFloat(eval(a[1])))); break;
+            case 0x0D: assign(a[0], eval(a[1])); break;
+            case 0x0E: { // CAST [dest, src]
+                const std::string destName = rawIdent(a[0]);
+                const std::string destKey = LowerAscii(destName);
+                std::string typeName;
+                if (const auto it = frame.varTypes.find(destKey); it != frame.varTypes.end())
+                    typeName = it->second;
+                else if (const auto it2 = inst.varTypes.find(destKey); it2 != inst.varTypes.end())
+                    typeName = it2->second;
+                const std::string targetLower = LowerAscii(typeName);
+                const PexValue srcVal = eval(a[1]);
+                if (targetLower.empty() || targetLower == "var") {
+                    assign(a[0], srcVal);
+                } else if (IsPrimitiveType(targetLower)) {
+                    assign(a[0], ConvertValue(srcVal, typeName));
+                } else if (srcVal.type == PexValue::Type::Null) {
+                    assign(a[0], PexValue{});
+                } else if (srcVal.type == PexValue::Type::Struct) {
+                    assign(a[0], LowerAscii(srcVal.structTypeName) == targetLower ? srcVal : PexValue{});
+                } else if (srcVal.type == PexValue::Type::Object) {
+                    const std::string dynClass = ResolveClassForValue(srcVal);
+                    if (!dynClass.empty())
+                        assign(a[0], IsDerivedFrom(dynClass, targetLower) ? srcVal : PexValue{});
+                    else
+                        assign(a[0], srcVal);
+                } else {
+                    assign(a[0], PexValue{});
+                }
+                break;
             }
-            bool value = false;
-            if (op == 0x0F) value = cmp == 0;
-            else if (op == 0x10) value = cmp < 0;
-            else if (op == 0x11) value = cmp <= 0;
-            else if (op == 0x12) value = cmp > 0;
-            else value = cmp >= 0;
-            assign(a[0], MakeBool(value));
-            break;
-        }
-        case 0x14: {
-            const int32_t offset = ToInt(eval(a[0]));
-            jumpTo(offset);
-            break;
-        }
-        case 0x15:
-        case 0x16: {
-            const bool cond = Truthy(eval(a[0]));
-            if ((op == 0x15 && cond) || (op == 0x16 && !cond)) {
-                const int32_t offset = ToInt(eval(a[1]));
-                jumpTo(offset);
+            case 0x0F:
+            case 0x10:
+            case 0x11:
+            case 0x12:
+            case 0x13: {
+                const PexValue lhs = eval(a[1]);
+                const PexValue rhs = eval(a[2]);
+                int cmp = 0;
+                if (IsNumericType(lhs.type) && IsNumericType(rhs.type)) {
+                    const double x = NumericValue(lhs);
+                    const double y = NumericValue(rhs);
+                    cmp = x < y ? -1 : (x > y ? 1 : 0);
+                } else if (lhs.type == PexValue::Type::Null && rhs.type == PexValue::Type::Null) {
+                    cmp = 0;
+                } else {
+                    const std::string x = ToString(lhs);
+                    const std::string y = ToString(rhs);
+                    cmp = x < y ? -1 : (x > y ? 1 : 0);
+                }
+                bool value = false;
+                if (op == 0x0F) value = cmp == 0;
+                else if (op == 0x10) value = cmp < 0;
+                else if (op == 0x11) value = cmp <= 0;
+                else if (op == 0x12) value = cmp > 0;
+                else value = cmp >= 0;
+                assign(a[0], MakeBool(value));
+                break;
             }
-            break;
-        }
-        case 0x17: { // CALLMETHOD [method, self, dest, argCount, args...]
-            const std::string methodName = rawIdent(a[0]);
-            const PexValue selfEval = eval(a[1]);
-            const int count = std::max(0, a[3].intValue);
-            const size_t available = a.size() > 4 ? a.size() - 4 : 0;
-            const int argCount = std::min(count, static_cast<int>(available));
-            std::vector<PexValue> argsEval(static_cast<size_t>(argCount));
-            std::vector<PexValue> argsRaw;
-            argsRaw.reserve(static_cast<size_t>(argCount));
-            for (int i = 0; i < argCount; ++i) {
-                argsRaw.push_back(a[4 + static_cast<size_t>(i)]);
-                argsEval[static_cast<size_t>(i)] = eval(a[4 + static_cast<size_t>(i)]);
+            case 0x14: jumpTo(ToInt(eval(a[0]))); break;
+            case 0x15:
+            case 0x16: {
+                const bool cond = Truthy(eval(a[0]));
+                if ((op == 0x15 && cond) || (op == 0x16 && !cond))
+                    jumpTo(ToInt(eval(a[1])));
+                break;
             }
-            PexValue ret;
-            dispatch({}, methodName, a[1], selfEval, argsEval, argsRaw, ret);
-            assign(a[2], ret);
-            break;
-        }
-        case 0x18: { // CALLPARENT [method, dest, argCount, args...]
-            const std::string methodName = rawIdent(a[0]);
-            const int count = std::max(0, a[2].intValue);
-            const size_t available = a.size() > 3 ? a.size() - 3 : 0;
-            const int argCount = std::min(count, static_cast<int>(available));
-            std::vector<PexValue> argsEval(static_cast<size_t>(argCount));
-            std::vector<PexValue> argsRaw;
-            argsRaw.reserve(static_cast<size_t>(argCount));
-            for (int i = 0; i < argCount; ++i) {
-                argsRaw.push_back(a[3 + static_cast<size_t>(i)]);
-                argsEval[static_cast<size_t>(i)] = eval(a[3 + static_cast<size_t>(i)]);
-            }
-            PexValue ret;
-            PexValue self;
-            dispatch({}, methodName, PexValue{}, self, argsEval, argsRaw, ret);
-            assign(a[1], ret);
-            break;
-        }
-        case 0x19: { // CALLSTATIC [script, method, dest, argCount, args...]
-            const std::string scriptName = rawIdent(a[0]);
-            const std::string methodName = rawIdent(a[1]);
-            const int count = std::max(0, a[3].intValue);
-            const size_t available = a.size() > 4 ? a.size() - 4 : 0;
-            const int argCount = std::min(count, static_cast<int>(available));
-            std::vector<PexValue> argsEval(static_cast<size_t>(argCount));
-            std::vector<PexValue> argsRaw;
-            argsRaw.reserve(static_cast<size_t>(argCount));
-            for (int i = 0; i < argCount; ++i) {
-                argsRaw.push_back(a[4 + static_cast<size_t>(i)]);
-                argsEval[static_cast<size_t>(i)] = eval(a[4 + static_cast<size_t>(i)]);
-            }
-            PexValue ret;
-            dispatch(scriptName, methodName, PexValue{}, PexValue{}, argsEval, argsRaw, ret);
-            assign(a[2], ret);
-            break;
-        }
-        case 0x1A: // RETURN
-            result.returnValue = eval(a[0]);
-            finished = true;
-            pc = instructions.size();
-            continue;
-        case 0x1B:
-            assign(a[0], MakeString(ToString(eval(a[1])) + ToString(eval(a[2]))));
-            break;
-        case 0x1C: { // PROPGET [propName, receiver, dest]
-            const std::string propName = rawIdent(a[0]);
-            const PexProperty *prop = propertyFor(propName);
-            PexValue value;
-            if (prop != nullptr && !prop->autoVarName.empty())
-                value = readVar(prop->autoVarName);
-            else if (!propName.empty())
-                value = readVar("::" + propName + "_var");
-            if (value.type == PexValue::Type::Null && prop == nullptr)
-                value = readVar(propName);
-            assign(a[2], value);
-            break;
-        }
-        case 0x1D: { // PROPSET [propName, receiver, value]
-            const std::string propName = rawIdent(a[0]);
-            const PexProperty *prop = propertyFor(propName);
-            const PexValue value = eval(a[2]);
-            if (prop != nullptr && !prop->autoVarName.empty())
-                writeVar(prop->autoVarName, value);
-            else if (!propName.empty())
-                writeVar("::" + propName + "_var", value);
-            break;
-        }
-        case 0x1E: { // ARRAY_CREATE [dest, size]
-            int size = std::max(0, ToInt(eval(a[1])));
-            if (size > 1000000)
-                size = 1000000;
-            PexValue array;
-            array.type = PexValue::Type::Array;
-            array.arrayValue = std::make_shared<std::vector<PexValue>>(static_cast<size_t>(size));
-            assign(a[0], array);
-            break;
-        }
-        case 0x1F: { // ARRAY_LENGTH [dest, array]
-            const PexValue array = eval(a[1]);
-            const int32_t len = (array.type == PexValue::Type::Array && array.arrayValue)
-                                    ? static_cast<int32_t>(array.arrayValue->size())
-                                    : 0;
-            assign(a[0], MakeInt(len));
-            break;
-        }
-        case 0x20: { // ARRAY_GETELEMENT [dest, array, index]
-            const PexValue array = eval(a[1]);
-            const int index = ToInt(eval(a[2]));
-            PexValue value;
-            if (array.type == PexValue::Type::Array && array.arrayValue && index >= 0 &&
-                static_cast<size_t>(index) < array.arrayValue->size())
-                value = (*array.arrayValue)[static_cast<size_t>(index)];
-            assign(a[0], value);
-            break;
-        }
-        case 0x21: { // ARRAY_SETELEMENT [array, index, value]
-            auto array = arrayOf(a[0], true);
-            const int index = ToInt(eval(a[1]));
-            if (array && index >= 0 && static_cast<size_t>(index) < array->size())
-                (*array)[static_cast<size_t>(index)] = eval(a[2]);
-            break;
-        }
-        case 0x22:
-        case 0x23: { // ARRAY_[R]FINDELEMENT [array, dest, value, startIdx]
-            const PexValue array = eval(a[0]);
-            const PexValue needle = eval(a[2]);
-            int start = ToInt(eval(a[3]));
-            int found = -1;
-            if (array.type == PexValue::Type::Array && array.arrayValue) {
-                const int size = static_cast<int>(array.arrayValue->size());
-                if (op == 0x22) {
-                    if (start < 0)
-                        start = 0;
-                    for (int i = start; i < size; ++i) {
-                        if (ValuesEqual((*array.arrayValue)[static_cast<size_t>(i)], needle)) {
-                            found = i;
+            case 0x17: { // CALLMETHOD [method, self, dest, argCount, args...]
+                const std::string methodName = rawIdent(a[0]);
+                const std::string methodLower = LowerAscii(methodName);
+                const PexValue selfEval = eval(a[1]);
+                const int count = std::max(0, a[3].intValue);
+                const size_t available = a.size() > 4 ? a.size() - 4 : 0;
+                const int argCount = std::min(count, static_cast<int>(available));
+                std::vector<PexValue> argsEval(static_cast<size_t>(argCount));
+                std::vector<PexValue> argsRaw;
+                argsRaw.reserve(static_cast<size_t>(argCount));
+                for (int i = 0; i < argCount; ++i) {
+                    argsRaw.push_back(a[4 + static_cast<size_t>(i)]);
+                    argsEval[static_cast<size_t>(i)] = eval(a[4 + static_cast<size_t>(i)]);
+                }
+
+                const std::string targetKey = resolveReceiverInstance(a[1], selfEval);
+                if (!targetKey.empty()) {
+                    InstanceState &targetInst = impl->instances[targetKey];
+                    ScriptObjectRef targetRef;
+                    const PexFunction *targetFn = nullptr;
+                    std::string targetState;
+                    if (FindMethodInChain(targetInst.className, methodName, targetInst.activeState, targetRef,
+                                          targetFn, targetState, true) &&
+                        targetFn != nullptr) {
+                        if (!pushSubFrame(targetKey, targetRef, targetFn, targetState, argsEval, rawIdent(a[2]),
+                                          false))
+                            break;
+                        pushedOrSuspended = true;
+                        break;
+                    }
+                    if (methodLower == "getstate") {
+                        assign(a[2], MakeString(targetInst.activeState));
+                        break;
+                    }
+                    if (methodLower == "gotostate") {
+                        const std::string oldState = targetInst.activeState;
+                        const std::string newState = argsEval.empty() ? std::string() : ToString(argsEval[0]);
+                        ScriptObjectRef endRef, beginRef;
+                        const PexFunction *endFn = nullptr;
+                        const PexFunction *beginFn = nullptr;
+                        std::string endMatched, beginMatched;
+                        const bool hasEnd =
+                            !oldState.empty() &&
+                            FindMethodInChain(targetInst.className, "OnEndState", oldState, endRef, endFn, endMatched,
+                                              true) &&
+                            endFn != nullptr && LowerAscii(endMatched) == LowerAscii(oldState);
+                        const bool hasBegin =
+                            !newState.empty() &&
+                            FindMethodInChain(targetInst.className, "OnBeginState", newState, beginRef, beginFn,
+                                              beginMatched, true) &&
+                            beginFn != nullptr && LowerAscii(beginMatched) == LowerAscii(newState);
+
+                        assign(a[2], PexValue{});
+                        if (hasEnd || hasBegin) {
+                            if (task.frames.size() + (hasEnd && hasBegin ? 2u : 1u) > kMaxCallDepth) {
+                                outRes.error = "Papyrus call stack overflow";
+                                break;
+                            }
+                            frame.pc = nextPc;
+                            frame.hasReturnDest = false;
+                            frame.discardReturn = true;
+                            if (!hasEnd)
+                                targetInst.activeState = newState;
+                            if (hasBegin) {
+                                std::vector<PexValue> bArgs;
+                                if (!beginFn->params.empty())
+                                    bArgs.push_back(MakeString(oldState));
+                                task.frames.push_back(
+                                    MakeCallFrame(targetKey, beginRef, beginFn, beginMatched, bArgs));
+                                task.frames.back().discardReturn = true;
+                            }
+                            if (hasEnd) {
+                                std::vector<PexValue> eArgs;
+                                if (!endFn->params.empty())
+                                    eArgs.push_back(MakeString(newState));
+                                CallFrame endFrame = MakeCallFrame(targetKey, endRef, endFn, endMatched, eArgs);
+                                endFrame.discardReturn = true;
+                                endFrame.hasPendingStateChange = true;
+                                endFrame.switchStateAfterPop = newState;
+                                endFrame.switchStateInstance = targetKey;
+                                task.frames.push_back(std::move(endFrame));
+                            }
+                            pushedOrSuspended = true;
                             break;
                         }
+                        targetInst.activeState = newState;
+                        break;
                     }
-                } else {
-                    if (start < 0 || start >= size)
-                        start = size - 1;
-                    for (int i = start; i >= 0; --i) {
-                        if (ValuesEqual((*array.arrayValue)[static_cast<size_t>(i)], needle)) {
-                            found = i;
-                            break;
-                        }
+                    if (methodLower == "registerforsingleupdate" || methodLower == "registerforupdate" ||
+                        methodLower == "registerforsingleupdategametime" || methodLower == "registerforupdategametime") {
+                        const float interval = std::max(0.0f, argsEval.empty() ? 0.0f : ToFloat(argsEval[0]));
+                        const bool repeat =
+                            (methodLower == "registerforupdate" || methodLower == "registerforupdategametime");
+                        impl->timers.erase(
+                            std::remove_if(impl->timers.begin(), impl->timers.end(), [&](const TimerEntry &t) {
+                                return t.instanceKey == targetKey && t.eventName == "OnUpdate";
+                            }),
+                            impl->timers.end());
+                        impl->timers.push_back(TimerEntry{targetKey, "OnUpdate", interval, interval, repeat});
+                        assign(a[2], PexValue{});
+                        break;
                     }
-                }
-            }
-            assign(a[1], MakeInt(found));
-            break;
-        }
-        case 0x2A: { // ARRAY_ADD [array, value, count]
-            auto array = arrayOf(a[0], true);
-            if (array) {
-                const PexValue value = eval(a[1]);
-                int count = a.size() > 2 ? ToInt(eval(a[2])) : 1;
-                if (count < 0)
-                    count = 0;
-                if (count > 100000)
-                    count = 100000;
-                for (int i = 0; i < count; ++i)
-                    array->push_back(value);
-            }
-            break;
-        }
-        case 0x2B: { // ARRAY_INSERT [array, value, index]
-            auto array = arrayOf(a[0], true);
-            if (array) {
-                int index = ToInt(eval(a[2]));
-                if (index < 0)
-                    index = 0;
-                if (static_cast<size_t>(index) > array->size())
-                    index = static_cast<int>(array->size());
-                array->insert(array->begin() + index, eval(a[1]));
-            }
-            break;
-        }
-        case 0x2C: { // ARRAY_REMOVELAST [array]
-            auto array = arrayOf(a[0], true);
-            if (array && !array->empty())
-                array->pop_back();
-            break;
-        }
-        case 0x2D: { // ARRAY_REMOVE [array, index, count]
-            auto array = arrayOf(a[0], true);
-            if (array) {
-                const int index = ToInt(eval(a[1]));
-                int count = ToInt(eval(a[2]));
-                if (index >= 0 && static_cast<size_t>(index) < array->size() && count > 0) {
-                    const size_t start = static_cast<size_t>(index);
-                    const size_t maxCount = array->size() - start;
-                    if (static_cast<size_t>(count) > maxCount)
-                        count = static_cast<int>(maxCount);
-                    array->erase(array->begin() + static_cast<std::ptrdiff_t>(start),
-                                 array->begin() + static_cast<std::ptrdiff_t>(start + static_cast<size_t>(count)));
-                }
-            }
-            break;
-        }
-        case 0x2E: { // ARRAY_CLEAR [array]
-            auto array = arrayOf(a[0], true);
-            if (array)
-                array->clear();
-            break;
-        }
-        case 0x24: { // IS [dest, value, typeName]
-            const PexValue val = eval(a[1]);
-            const std::string targetType = LowerAscii(rawIdent(a[2]));
-            bool match = false;
-            if (targetType == "int")
-                match = (val.type == PexValue::Type::Int);
-            else if (targetType == "float")
-                match = (val.type == PexValue::Type::Float);
-            else if (targetType == "bool")
-                match = (val.type == PexValue::Type::Bool);
-            else if (targetType == "string")
-                match = (val.type == PexValue::Type::String || val.type == PexValue::Type::Ident);
-            else if (targetType == "none" || targetType == "null")
-                match = (val.type == PexValue::Type::Null);
-            else if (val.type == PexValue::Type::Struct)
-                match = (LowerAscii(val.structTypeName) == targetType);
-            else if (val.type == PexValue::Type::Object) {
-                const std::string objLower = LowerAscii(val.stringValue);
-                match = (objLower == targetType) ||
-                        (LowerAscii(object.name) == objLower && LowerAscii(object.parentClassName) == targetType);
-                if (!match && LowerAscii(object.name) == targetType)
-                    match = true;
-            }
-            assign(a[0], MakeBool(match));
-            break;
-        }
-        case 0x25: { // STRUCT_CREATE [dest]
-            PexValue st;
-            st.type = PexValue::Type::Struct;
-            st.structValue = std::make_shared<std::map<std::string, PexValue>>();
-            const std::string destName = rawIdent(a[0]);
-            if (const auto typeIt = varTypes.find(LowerAscii(destName)); typeIt != varTypes.end()) {
-                st.structTypeName = typeIt->second;
-                const std::string wanted = LowerAscii(typeIt->second);
-                for (const PexStructInfo &info : object.structs) {
-                    if (LowerAscii(info.name) == wanted) {
-                        for (const PexStructMember &member : info.members)
-                            (*st.structValue)[LowerAscii(member.name)] = member.initialValue;
+                    if (methodLower == "unregisterforupdate" || methodLower == "unregisterforupdategametime" ||
+                        methodLower == "cancelupdate") {
+                        impl->timers.erase(
+                            std::remove_if(impl->timers.begin(), impl->timers.end(), [&](const TimerEntry &t) {
+                                return t.instanceKey == targetKey && t.eventName == "OnUpdate";
+                            }),
+                            impl->timers.end());
+                        assign(a[2], PexValue{});
                         break;
                     }
                 }
+
+                PexValue ret;
+                dispatch({}, methodName, a[1], selfEval, argsEval, argsRaw, ret);
+                assign(a[2], ret);
+                break;
             }
-            assign(a[0], st);
-            break;
-        }
-        case 0x26: { // STRUCT_GET [dest, struct, memberName]
-            const PexValue st = eval(a[1]);
-            const std::string memberKey = LowerAscii(rawIdent(a[2]));
-            PexValue value;
-            if (st.type == PexValue::Type::Struct && st.structValue) {
-                const auto it = st.structValue->find(memberKey);
-                if (it != st.structValue->end())
-                    value = it->second;
-            }
-            assign(a[0], value);
-            break;
-        }
-        case 0x27: { // STRUCT_SET [struct, memberName, value]
-            const std::string memberKey = LowerAscii(rawIdent(a[1]));
-            const PexValue value = eval(a[2]);
-            if (a[0].type == PexValue::Type::Ident) {
-                const std::string key = LowerAscii(a[0].stringValue);
-                auto it = vars.find(key);
-                if (it == vars.end() || it->second.type != PexValue::Type::Struct || !it->second.structValue) {
-                    PexValue st;
-                    st.type = PexValue::Type::Struct;
-                    st.structValue = std::make_shared<std::map<std::string, PexValue>>();
-                    vars[key] = st;
-                    it = vars.find(key);
+            case 0x18: { // CALLPARENT [method, dest, argCount, args...]
+                const std::string methodName = rawIdent(a[0]);
+                const int count = std::max(0, a[2].intValue);
+                const size_t available = a.size() > 3 ? a.size() - 3 : 0;
+                const int argCount = std::min(count, static_cast<int>(available));
+                std::vector<PexValue> argsEval(static_cast<size_t>(argCount));
+                std::vector<PexValue> argsRaw;
+                argsRaw.reserve(static_cast<size_t>(argCount));
+                for (int i = 0; i < argCount; ++i) {
+                    argsRaw.push_back(a[3 + static_cast<size_t>(i)]);
+                    argsEval[static_cast<size_t>(i)] = eval(a[3 + static_cast<size_t>(i)]);
                 }
-                (*it->second.structValue)[memberKey] = value;
+                if (frame.object != nullptr && !frame.object->parentClassName.empty()) {
+                    ScriptObjectRef parentRef;
+                    const PexFunction *parentFn = nullptr;
+                    std::string parentState;
+                    if (FindMethodInChain(frame.object->parentClassName, methodName, inst.activeState, parentRef,
+                                          parentFn, parentState, true) &&
+                        parentFn != nullptr) {
+                        if (!pushSubFrame(frame.instanceKey, parentRef, parentFn, parentState, argsEval, rawIdent(a[1]),
+                                          false))
+                            break;
+                        pushedOrSuspended = true;
+                        break;
+                    }
+                }
+                PexValue ret;
+                dispatch(frame.object ? frame.object->parentClassName : std::string(), methodName, PexValue{},
+                         PexValue{}, argsEval, argsRaw, ret);
+                assign(a[1], ret);
+                break;
             }
-            break;
-        }
-        case 0x28:
-        case 0x29: { // ARRAY_[R]FINDSRUCT [array, dest, fieldName, value, startIdx]
-            const PexValue array = eval(a[0]);
-            const std::string fieldKey = LowerAscii(rawIdent(a[2]));
-            const PexValue needle = eval(a[3]);
-            int start = ToInt(eval(a[4]));
-            int found = -1;
-            if (array.type == PexValue::Type::Array && array.arrayValue) {
-                const int size = static_cast<int>(array.arrayValue->size());
-                auto matchAt = [&](int idx) -> bool {
-                    const PexValue &elem = (*array.arrayValue)[static_cast<size_t>(idx)];
-                    if (elem.type != PexValue::Type::Struct || !elem.structValue)
-                        return false;
-                    const auto it = elem.structValue->find(fieldKey);
-                    return it != elem.structValue->end() && ValuesEqual(it->second, needle);
+            case 0x19: { // CALLSTATIC [script, method, dest, argCount, args...]
+                const std::string scriptName = rawIdent(a[0]);
+                const std::string methodName = rawIdent(a[1]);
+                const int count = std::max(0, a[3].intValue);
+                const size_t available = a.size() > 4 ? a.size() - 4 : 0;
+                const int argCount = std::min(count, static_cast<int>(available));
+                std::vector<PexValue> argsEval(static_cast<size_t>(argCount));
+                std::vector<PexValue> argsRaw;
+                argsRaw.reserve(static_cast<size_t>(argCount));
+                for (int i = 0; i < argCount; ++i) {
+                    argsRaw.push_back(a[4 + static_cast<size_t>(i)]);
+                    argsEval[static_cast<size_t>(i)] = eval(a[4 + static_cast<size_t>(i)]);
+                }
+
+                ScriptObjectRef staticRef;
+                if (const PexFunction *staticFn = FindStaticInScript(scriptName, methodName, staticRef)) {
+                    const std::string staticInstKey = "__static__" + LowerAscii(scriptName);
+                    if (!pushSubFrame(staticInstKey, staticRef, staticFn, std::string(), argsEval, rawIdent(a[2]),
+                                      false))
+                        break;
+                    pushedOrSuspended = true;
+                    break;
+                }
+
+                const std::string sLower = LowerAscii(scriptName);
+                const std::string mLower = LowerAscii(methodName);
+                if (sLower == "utility" && (mLower == "wait" || mLower == "waitmenumode")) {
+                    const float secs = argsEval.empty() ? 0.0f : ToFloat(argsEval[0]);
+                    assign(a[2], PexValue{});
+                    if (secs > 0.0f) {
+                        frame.pc = nextPc;
+                        LatentTask suspended;
+                        suspended.remaining = secs;
+                        suspended.frames = std::move(task.frames);
+                        suspended.instructionsExecuted = outRes.instructionsExecuted;
+                        impl->latentTasks.push_back(std::move(suspended));
+                        outRes.latentSuspended = true;
+                        outRes.ok = true;
+                        return outRes;
+                    }
+                    break;
+                }
+
+                PexValue ret;
+                dispatch(scriptName, methodName, PexValue{}, PexValue{}, argsEval, argsRaw, ret);
+                assign(a[2], ret);
+                break;
+            }
+            case 0x1A: { // RETURN
+                const PexValue retVal = eval(a[0]);
+                const bool doSwitch = frame.hasPendingStateChange;
+                const std::string newSt = frame.switchStateAfterPop;
+                const std::string swInst = frame.switchStateInstance;
+                task.frames.pop_back();
+                if (doSwitch) {
+                    vm->EnsureInstance(swInst);
+                    impl->instances[swInst].activeState = newSt;
+                }
+                if (task.frames.empty()) {
+                    outRes.returnValue = retVal;
+                    outRes.ok = outRes.error.empty();
+                    return outRes;
+                }
+                CallFrame &caller = task.frames.back();
+                if (caller.hasReturnDest && !caller.discardReturn && !caller.pendingReturnDest.empty()) {
+                    InstanceState &cInst = impl->instances[caller.instanceKey];
+                    WriteVarOnInstance(cInst, &caller, caller.pendingReturnDest, retVal, outRes.error);
+                }
+                caller.hasReturnDest = false;
+                caller.discardReturn = false;
+                caller.pendingReturnDest.clear();
+                pushedOrSuspended = true;
+                break;
+            }
+            case 0x1B: assign(a[0], MakeString(ToString(eval(a[1])) + ToString(eval(a[2])))); break;
+            case 0x1C: { // PROPGET [propName, receiver, dest]
+                const std::string propName = rawIdent(a[0]);
+                const std::string recvKey = resolveReceiverInstance(a[1], eval(a[1]));
+                if (recvKey.empty()) {
+                    assign(a[2], PexValue{});
+                    break;
+                }
+                InstanceState &recvInst = impl->instances[recvKey];
+                ScriptObjectRef propRef;
+                const PexProperty *prop = FindPropertyInChain(recvInst.className, propName, propRef);
+                if (prop != nullptr && prop->hasGetter) {
+                    if (!pushSubFrame(recvKey, propRef, &prop->getter, std::string(), {}, rawIdent(a[2]), false))
+                        break;
+                    pushedOrSuspended = true;
+                    break;
+                }
+                auto readFromInst = [&](const std::string &varName) -> PexValue {
+                    const auto it = recvInst.variables.find(LowerAscii(varName));
+                    return it == recvInst.variables.end() ? PexValue{} : it->second;
                 };
-                if (op == 0x28) {
-                    if (start < 0)
-                        start = 0;
-                    for (int i = start; i < size; ++i) {
-                        if (matchAt(i)) {
-                            found = i;
-                            break;
+                PexValue value;
+                if (prop != nullptr && !prop->autoVarName.empty())
+                    value = readFromInst(prop->autoVarName);
+                else if (!propName.empty())
+                    value = readFromInst("::" + propName + "_var");
+                if (value.type == PexValue::Type::Null && prop == nullptr)
+                    value = readFromInst(propName);
+                assign(a[2], value);
+                break;
+            }
+            case 0x1D: { // PROPSET [propName, receiver, value]
+                const std::string propName = rawIdent(a[0]);
+                const PexValue value = eval(a[2]);
+                const std::string recvKey = resolveReceiverInstance(a[1], eval(a[1]));
+                if (recvKey.empty())
+                    break;
+                InstanceState &recvInst = impl->instances[recvKey];
+                ScriptObjectRef propRef;
+                const PexProperty *prop = FindPropertyInChain(recvInst.className, propName, propRef);
+                if (prop != nullptr && prop->hasSetter) {
+                    if (!pushSubFrame(recvKey, propRef, &prop->setter, std::string(), {value}, std::string(), true))
+                        break;
+                    pushedOrSuspended = true;
+                    break;
+                }
+                if (prop != nullptr && !prop->autoVarName.empty())
+                    WriteVarOnInstance(recvInst, nullptr, prop->autoVarName, value, outRes.error);
+                else if (prop == nullptr)
+                    WriteVarOnInstance(recvInst, nullptr, "::" + propName + "_var", value, outRes.error);
+                else
+                    outRes.error = "cannot write read-only property '" + propName + "'";
+                break;
+            }
+            case 0x1E: { // ARRAY_CREATE [dest, size]
+                int size = std::max(0, ToInt(eval(a[1])));
+                if (size > 1000000)
+                    size = 1000000;
+                PexValue array;
+                array.type = PexValue::Type::Array;
+                array.arrayValue = std::make_shared<std::vector<PexValue>>(static_cast<size_t>(size));
+                assign(a[0], array);
+                break;
+            }
+            case 0x1F: { // ARRAY_LENGTH [dest, array]
+                const PexValue array = eval(a[1]);
+                const int32_t len = (array.type == PexValue::Type::Array && array.arrayValue)
+                                        ? static_cast<int32_t>(array.arrayValue->size())
+                                        : 0;
+                assign(a[0], MakeInt(len));
+                break;
+            }
+            case 0x20: { // ARRAY_GETELEMENT [dest, array, index]
+                const PexValue array = eval(a[1]);
+                const int index = ToInt(eval(a[2]));
+                PexValue value;
+                if (array.type == PexValue::Type::Array && array.arrayValue && index >= 0 &&
+                    static_cast<size_t>(index) < array.arrayValue->size())
+                    value = (*array.arrayValue)[static_cast<size_t>(index)];
+                assign(a[0], value);
+                break;
+            }
+            case 0x21: { // ARRAY_SETELEMENT [array, index, value]
+                auto array = arrayOf(a[0], true);
+                const int index = ToInt(eval(a[1]));
+                if (array && index >= 0 && static_cast<size_t>(index) < array->size())
+                    (*array)[static_cast<size_t>(index)] = eval(a[2]);
+                break;
+            }
+            case 0x22:
+            case 0x23: { // ARRAY_[R]FINDELEMENT
+                const PexValue array = eval(a[0]);
+                const PexValue needle = eval(a[2]);
+                int start = ToInt(eval(a[3]));
+                int found = -1;
+                if (array.type == PexValue::Type::Array && array.arrayValue) {
+                    const int size = static_cast<int>(array.arrayValue->size());
+                    if (op == 0x22) {
+                        if (start < 0) start = 0;
+                        for (int i = start; i < size; ++i) {
+                            if (ValuesEqual((*array.arrayValue)[static_cast<size_t>(i)], needle)) {
+                                found = i;
+                                break;
+                            }
                         }
-                    }
-                } else {
-                    if (start < 0 || start >= size)
-                        start = size - 1;
-                    for (int i = start; i >= 0; --i) {
-                        if (matchAt(i)) {
-                            found = i;
-                            break;
+                    } else {
+                        if (start < 0 || start >= size) start = size - 1;
+                        for (int i = start; i >= 0; --i) {
+                            if (ValuesEqual((*array.arrayValue)[static_cast<size_t>(i)], needle)) {
+                                found = i;
+                                break;
+                            }
                         }
                     }
                 }
+                assign(a[1], MakeInt(found));
+                break;
             }
-            assign(a[1], MakeInt(found));
-            break;
-        }
-        case 0x2F: { // ARRAY_GETALLMATCHINGSTRUCTS (3.12) or LOCKGUARDS (3.9)
-            if (mScript.minorVersion >= 12 && a.size() >= 6) {
-                const PexValue srcArray = eval(a[1]);
-                const std::string fieldKey = LowerAscii(rawIdent(a[2]));
-                const PexValue needle = eval(a[3]);
-                int start = std::max(0, ToInt(eval(a[4])));
-                int maxCount = ToInt(eval(a[5]));
-                PexValue outArr;
-                outArr.type = PexValue::Type::Array;
-                outArr.arrayValue = std::make_shared<std::vector<PexValue>>();
-                if (srcArray.type == PexValue::Type::Array && srcArray.arrayValue) {
-                    const int size = static_cast<int>(srcArray.arrayValue->size());
-                    for (int i = start; i < size; ++i) {
-                        const PexValue &elem = (*srcArray.arrayValue)[static_cast<size_t>(i)];
-                        if (elem.type != PexValue::Type::Struct || !elem.structValue)
+            case 0x2A: { // ARRAY_ADD
+                auto array = arrayOf(a[0], true);
+                if (array) {
+                    const PexValue value = eval(a[1]);
+                    int count = a.size() > 2 ? ToInt(eval(a[2])) : 1;
+                    count = std::clamp(count, 0, 100000);
+                    for (int i = 0; i < count; ++i)
+                        array->push_back(value);
+                }
+                break;
+            }
+            case 0x2B: { // ARRAY_INSERT
+                auto array = arrayOf(a[0], true);
+                if (array) {
+                    int index = std::clamp(ToInt(eval(a[2])), 0, static_cast<int>(array->size()));
+                    array->insert(array->begin() + index, eval(a[1]));
+                }
+                break;
+            }
+            case 0x2C: { // ARRAY_REMOVELAST
+                auto array = arrayOf(a[0], true);
+                if (array && !array->empty())
+                    array->pop_back();
+                break;
+            }
+            case 0x2D: { // ARRAY_REMOVE
+                auto array = arrayOf(a[0], true);
+                if (array) {
+                    const int index = ToInt(eval(a[1]));
+                    int count = ToInt(eval(a[2]));
+                    if (index >= 0 && static_cast<size_t>(index) < array->size() && count > 0) {
+                        const size_t start = static_cast<size_t>(index);
+                        const size_t clamped = std::min(static_cast<size_t>(count), array->size() - start);
+                        array->erase(array->begin() + static_cast<std::ptrdiff_t>(start),
+                                     array->begin() + static_cast<std::ptrdiff_t>(start + clamped));
+                    }
+                }
+                break;
+            }
+            case 0x2E: { // ARRAY_CLEAR
+                auto array = arrayOf(a[0], true);
+                if (array)
+                    array->clear();
+                break;
+            }
+            case 0x24: { // IS [dest, value, typeName]
+                const PexValue val = eval(a[1]);
+                const std::string targetType = LowerAscii(rawIdent(a[2]));
+                bool match = false;
+                if (targetType == "int")
+                    match = (val.type == PexValue::Type::Int);
+                else if (targetType == "float")
+                    match = (val.type == PexValue::Type::Float);
+                else if (targetType == "bool")
+                    match = (val.type == PexValue::Type::Bool);
+                else if (targetType == "string")
+                    match = (val.type == PexValue::Type::String || val.type == PexValue::Type::Ident);
+                else if (targetType == "none" || targetType == "null")
+                    match = (val.type == PexValue::Type::Null);
+                else if (val.type == PexValue::Type::Struct)
+                    match = (LowerAscii(val.structTypeName) == targetType);
+                else if (val.type == PexValue::Type::Object) {
+                    const std::string dynClass = ResolveClassForValue(val);
+                    if (!dynClass.empty())
+                        match = IsDerivedFrom(dynClass, targetType);
+                    else {
+                        const std::string objLower = LowerAscii(val.stringValue);
+                        match = (objLower == targetType) ||
+                                IsDerivedFrom(LowerAscii(frame.object->name), targetType);
+                    }
+                }
+                assign(a[0], MakeBool(match));
+                break;
+            }
+            case 0x25: { // STRUCT_CREATE [dest]
+                PexValue st;
+                st.type = PexValue::Type::Struct;
+                st.structValue = std::make_shared<std::map<std::string, PexValue>>();
+                const std::string destKey = LowerAscii(rawIdent(a[0]));
+                std::string structType;
+                if (const auto it = frame.varTypes.find(destKey); it != frame.varTypes.end())
+                    structType = it->second;
+                else if (const auto it2 = inst.varTypes.find(destKey); it2 != inst.varTypes.end())
+                    structType = it2->second;
+                if (!structType.empty()) {
+                    st.structTypeName = structType;
+                    const std::string wanted = LowerAscii(structType);
+                    for (const ScriptObjectRef &ref : CollectChain(inst.className)) {
+                        const PexObject *obj = ref.Object();
+                        if (obj == nullptr)
                             continue;
-                        const auto it = elem.structValue->find(fieldKey);
-                        if (it != elem.structValue->end() && ValuesEqual(it->second, needle)) {
-                            outArr.arrayValue->push_back(elem);
-                            if (maxCount >= 0 && static_cast<int>(outArr.arrayValue->size()) >= maxCount)
+                        bool foundStruct = false;
+                        for (const PexStructInfo &info : obj->structs) {
+                            if (LowerAscii(info.name) == wanted) {
+                                for (const PexStructMember &member : info.members)
+                                    (*st.structValue)[LowerAscii(member.name)] = member.initialValue;
+                                foundStruct = true;
+                                break;
+                            }
+                        }
+                        if (foundStruct)
+                            break;
+                    }
+                }
+                assign(a[0], st);
+                break;
+            }
+            case 0x26: { // STRUCT_GET [dest, struct, memberName]
+                const PexValue st = eval(a[1]);
+                const std::string memberKey = LowerAscii(rawIdent(a[2]));
+                PexValue value;
+                if (st.type == PexValue::Type::Struct && st.structValue) {
+                    const auto it = st.structValue->find(memberKey);
+                    if (it != st.structValue->end())
+                        value = it->second;
+                }
+                assign(a[0], value);
+                break;
+            }
+            case 0x27: { // STRUCT_SET [struct, memberName, value]
+                const std::string memberKey = LowerAscii(rawIdent(a[1]));
+                const PexValue value = eval(a[2]);
+                if (a[0].type == PexValue::Type::Ident) {
+                    PexValue st = readVar(a[0].stringValue);
+                    if (st.type != PexValue::Type::Struct || !st.structValue) {
+                        st.type = PexValue::Type::Struct;
+                        st.structValue = std::make_shared<std::map<std::string, PexValue>>();
+                        if (!writeVar(a[0].stringValue, st))
+                            break;
+                    }
+                    bool memberConst = false;
+                    if (!st.structTypeName.empty()) {
+                        const std::string wanted = LowerAscii(st.structTypeName);
+                        for (const ScriptObjectRef &ref : CollectChain(inst.className)) {
+                            const PexObject *obj = ref.Object();
+                            if (obj == nullptr)
+                                continue;
+                            for (const PexStructInfo &info : obj->structs) {
+                                if (LowerAscii(info.name) == wanted) {
+                                    for (const PexStructMember &m : info.members) {
+                                        if (LowerAscii(m.name) == memberKey && m.constFlag) {
+                                            memberConst = true;
+                                            break;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            if (memberConst)
                                 break;
                         }
                     }
+                    if (memberConst) {
+                        outRes.error = "cannot modify const struct member '" + memberKey + "'";
+                        break;
+                    }
+                    (*st.structValue)[memberKey] = value;
                 }
-                assign(a[0], outArr);
                 break;
             }
-            const int count = std::max(0, a[0].intValue);
-            const size_t available = a.size() > 1 ? a.size() - 1 : 0;
-            const int n = std::min(count, static_cast<int>(available));
-            for (int i = 0; i < n; ++i) {
-                const std::string name = LowerAscii(rawIdent(a[1 + static_cast<size_t>(i)]));
-                if (!name.empty())
-                    lockedGuards.insert(name);
-            }
-            break;
-        }
-        case 0x30: { // LOCKGUARDS (3.12) or UNLOCKGUARDS (3.9)
-            const int count = std::max(0, a[0].intValue);
-            const size_t available = a.size() > 1 ? a.size() - 1 : 0;
-            const int n = std::min(count, static_cast<int>(available));
-            if (mScript.minorVersion >= 12) {
-                for (int i = 0; i < n; ++i) {
-                    const std::string name = LowerAscii(rawIdent(a[1 + static_cast<size_t>(i)]));
-                    if (!name.empty())
-                        lockedGuards.insert(name);
+            case 0x28:
+            case 0x29: { // ARRAY_[R]FINDSTRUCT
+                const PexValue array = eval(a[0]);
+                const std::string fieldKey = LowerAscii(rawIdent(a[2]));
+                const PexValue needle = eval(a[3]);
+                int start = ToInt(eval(a[4]));
+                int found = -1;
+                if (array.type == PexValue::Type::Array && array.arrayValue) {
+                    const int size = static_cast<int>(array.arrayValue->size());
+                    auto matchAt = [&](int idx) -> bool {
+                        const PexValue &elem = (*array.arrayValue)[static_cast<size_t>(idx)];
+                        if (elem.type != PexValue::Type::Struct || !elem.structValue)
+                            return false;
+                        const auto it = elem.structValue->find(fieldKey);
+                        return it != elem.structValue->end() && ValuesEqual(it->second, needle);
+                    };
+                    if (op == 0x28) {
+                        if (start < 0) start = 0;
+                        for (int i = start; i < size; ++i) {
+                            if (matchAt(i)) {
+                                found = i;
+                                break;
+                            }
+                        }
+                    } else {
+                        if (start < 0 || start >= size) start = size - 1;
+                        for (int i = start; i >= 0; --i) {
+                            if (matchAt(i)) {
+                                found = i;
+                                break;
+                            }
+                        }
+                    }
                 }
-            } else {
-                for (int i = 0; i < n; ++i) {
-                    const std::string name = LowerAscii(rawIdent(a[1 + static_cast<size_t>(i)]));
-                    lockedGuards.erase(name);
-                }
+                assign(a[1], MakeInt(found));
+                break;
             }
-            break;
-        }
-        case 0x31: { // UNLOCKGUARDS (3.12) or TRYLOCKGUARDS (3.9)
-            if (mScript.minorVersion >= 12) {
+            case 0x2F: { // ARRAY_GETALLMATCHINGSTRUCTS (3.12) or LOCKGUARDS (3.9)
+                if (frame.script->minorVersion >= 12 && a.size() >= 6) {
+                    const PexValue srcArray = eval(a[1]);
+                    const std::string fieldKey = LowerAscii(rawIdent(a[2]));
+                    const PexValue needle = eval(a[3]);
+                    int start = std::max(0, ToInt(eval(a[4])));
+                    int maxCount = ToInt(eval(a[5]));
+                    PexValue outArr;
+                    outArr.type = PexValue::Type::Array;
+                    outArr.arrayValue = std::make_shared<std::vector<PexValue>>();
+                    if (srcArray.type == PexValue::Type::Array && srcArray.arrayValue) {
+                        const int size = static_cast<int>(srcArray.arrayValue->size());
+                        for (int i = start; i < size; ++i) {
+                            const PexValue &elem = (*srcArray.arrayValue)[static_cast<size_t>(i)];
+                            if (elem.type != PexValue::Type::Struct || !elem.structValue)
+                                continue;
+                            const auto it = elem.structValue->find(fieldKey);
+                            if (it != elem.structValue->end() && ValuesEqual(it->second, needle)) {
+                                outArr.arrayValue->push_back(elem);
+                                if (maxCount >= 0 && static_cast<int>(outArr.arrayValue->size()) >= maxCount)
+                                    break;
+                            }
+                        }
+                    }
+                    assign(a[0], outArr);
+                    break;
+                }
                 const int count = std::max(0, a[0].intValue);
                 const size_t available = a.size() > 1 ? a.size() - 1 : 0;
                 const int n = std::min(count, static_cast<int>(available));
                 for (int i = 0; i < n; ++i) {
                     const std::string name = LowerAscii(rawIdent(a[1 + static_cast<size_t>(i)]));
-                    lockedGuards.erase(name);
+                    if (!name.empty())
+                        inst.lockedGuards.insert(name);
                 }
                 break;
             }
-            const int count = std::max(0, a[1].intValue);
-            const size_t available = a.size() > 2 ? a.size() - 2 : 0;
-            const int n = std::min(count, static_cast<int>(available));
-            bool canLock = true;
-            for (int i = 0; i < n; ++i) {
-                const std::string name = LowerAscii(rawIdent(a[2 + static_cast<size_t>(i)]));
-                if (!name.empty() && lockedGuards.count(name) != 0u) {
-                    canLock = false;
+            case 0x30: { // LOCKGUARDS (3.12) or UNLOCKGUARDS (3.9)
+                const int count = std::max(0, a[0].intValue);
+                const size_t available = a.size() > 1 ? a.size() - 1 : 0;
+                const int n = std::min(count, static_cast<int>(available));
+                if (frame.script->minorVersion >= 12) {
+                    for (int i = 0; i < n; ++i) {
+                        const std::string name = LowerAscii(rawIdent(a[1 + static_cast<size_t>(i)]));
+                        if (!name.empty()) {
+                            if (!ValidateGuard(frame.script.get(), frame.object, name)) {
+                                outRes.error = "undeclared PEX guard '" + name + "'";
+                                break;
+                            }
+                            inst.lockedGuards.insert(name);
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < n; ++i) {
+                        const std::string name = LowerAscii(rawIdent(a[1 + static_cast<size_t>(i)]));
+                        inst.lockedGuards.erase(name);
+                    }
+                }
+                break;
+            }
+            case 0x31: { // UNLOCKGUARDS (3.12) or TRYLOCKGUARDS (3.9)
+                if (frame.script->minorVersion >= 12) {
+                    const int count = std::max(0, a[0].intValue);
+                    const size_t available = a.size() > 1 ? a.size() - 1 : 0;
+                    const int n = std::min(count, static_cast<int>(available));
+                    for (int i = 0; i < n; ++i) {
+                        const std::string name = LowerAscii(rawIdent(a[1 + static_cast<size_t>(i)]));
+                        inst.lockedGuards.erase(name);
+                    }
                     break;
                 }
-            }
-            if (canLock) {
+                const int count = std::max(0, a[1].intValue);
+                const size_t available = a.size() > 2 ? a.size() - 2 : 0;
+                const int n = std::min(count, static_cast<int>(available));
+                bool canLock = true;
                 for (int i = 0; i < n; ++i) {
                     const std::string name = LowerAscii(rawIdent(a[2 + static_cast<size_t>(i)]));
-                    if (!name.empty())
-                        lockedGuards.insert(name);
+                    if (!name.empty() && inst.lockedGuards.count(name) != 0u) {
+                        canLock = false;
+                        break;
+                    }
                 }
+                if (canLock) {
+                    for (int i = 0; i < n; ++i) {
+                        const std::string name = LowerAscii(rawIdent(a[2 + static_cast<size_t>(i)]));
+                        if (!name.empty())
+                            inst.lockedGuards.insert(name);
+                    }
+                }
+                assign(a[0], MakeBool(canLock));
+                break;
             }
-            assign(a[0], MakeBool(canLock));
-            break;
-        }
-        case 0x32: { // TRYLOCKGUARDS (3.12)
-            const int count = std::max(0, a[1].intValue);
-            const size_t available = a.size() > 2 ? a.size() - 2 : 0;
-            const int n = std::min(count, static_cast<int>(available));
-            bool canLock = true;
-            for (int i = 0; i < n; ++i) {
-                const std::string name = LowerAscii(rawIdent(a[2 + static_cast<size_t>(i)]));
-                if (!name.empty() && lockedGuards.count(name) != 0u) {
-                    canLock = false;
+            case 0x32: { // TRYLOCKGUARDS (3.12)
+                const int count = std::max(0, a[1].intValue);
+                const size_t available = a.size() > 2 ? a.size() - 2 : 0;
+                const int n = std::min(count, static_cast<int>(available));
+                bool canLock = true;
+                for (int i = 0; i < n; ++i) {
+                    const std::string name = LowerAscii(rawIdent(a[2 + static_cast<size_t>(i)]));
+                    if (!name.empty()) {
+                        if (!ValidateGuard(frame.script.get(), frame.object, name)) {
+                            outRes.error = "undeclared PEX guard '" + name + "'";
+                            break;
+                        }
+                        if (inst.lockedGuards.count(name) != 0u) {
+                            canLock = false;
+                            break;
+                        }
+                    }
+                }
+                if (!outRes.error.empty())
                     break;
+                if (canLock) {
+                    for (int i = 0; i < n; ++i) {
+                        const std::string name = LowerAscii(rawIdent(a[2 + static_cast<size_t>(i)]));
+                        if (!name.empty())
+                            inst.lockedGuards.insert(name);
+                    }
                 }
+                assign(a[0], MakeBool(canLock));
+                break;
             }
-            if (canLock) {
-                for (int i = 0; i < n; ++i) {
-                    const std::string name = LowerAscii(rawIdent(a[2 + static_cast<size_t>(i)]));
-                    if (!name.empty())
-                        lockedGuards.insert(name);
-                }
+            default:
+                ++outRes.unsupportedOpcodes;
+                outRes.error = "unsupported PEX opcode 0x" + std::to_string(op) + " (" +
+                               PexVm::OpcodeName(op, frame.script->minorVersion) + ")";
+                break;
             }
-            assign(a[0], MakeBool(canLock));
-            break;
+
+            if (!outRes.error.empty())
+                break;
+            if (!pushedOrSuspended)
+                task.frames.back().pc = nextPc;
         }
-        default:
-            ++result.unsupportedOpcodes;
-            result.error = "unsupported PEX opcode 0x" + std::to_string(op) + " (" + OpcodeName(op) + ")";
-            pc = instructions.size();
-            finished = false;
-            continue;
-        }
-        if (!result.error.empty()) {
-            pc = instructions.size();
-            continue;
-        }
-        pc = nextPc;
-        if (pc >= instructions.size() && !finished && result.error.empty()) {
-            // Falling off the end returns null, like an implicit RETURN None.
-            result.returnValue = PexValue{};
-            finished = true;
+
+    outRes.ok = outRes.error.empty();
+    return outRes;
+}
+
+size_t PexVm::Tick(float deltaSeconds)
+{
+    if (!mImpl || mScript.objects.empty())
+        return 0;
+    if (!std::isfinite(deltaSeconds) || deltaSeconds < 0.0f)
+        deltaSeconds = 0.0f;
+
+    size_t resumedCount = 0;
+    std::vector<LatentTask> readyTasks;
+    for (auto it = mImpl->latentTasks.begin(); it != mImpl->latentTasks.end();) {
+        it->remaining -= deltaSeconds;
+        if (it->remaining <= 0.0f) {
+            readyTasks.push_back(std::move(*it));
+            it = mImpl->latentTasks.erase(it);
+        } else {
+            ++it;
         }
     }
 
-    // Persist script-declared object variables (auto properties/backing vars) across runs.
-    for (const auto &entry : mImpl->scriptVariables) {
-        auto it = vars.find(entry.first);
-        if (it != vars.end())
-            mImpl->scriptVariables[entry.first] = it->second;
+    PexExecutionContext ctx{this, mImpl.get(), &mDebugCallback, &mStepping};
+    for (LatentTask &task : readyTasks) {
+        if (!task.frames.empty()) {
+            ctx.RunTask(task);
+            ++resumedCount;
+        }
     }
 
-    result.ok = result.error.empty();
-    return result;
+    struct FiredTimer {
+        std::string instanceKey;
+        std::string eventName;
+    };
+    std::vector<FiredTimer> fired;
+    for (auto it = mImpl->timers.begin(); it != mImpl->timers.end();) {
+        it->remaining -= deltaSeconds;
+        if (it->remaining <= 0.0f) {
+            fired.push_back(FiredTimer{it->instanceKey, it->eventName});
+            if (it->repeating) {
+                it->remaining = std::max(0.001f, it->interval);
+                ++it;
+            } else {
+                it = mImpl->timers.erase(it);
+            }
+        } else {
+            ++it;
+        }
+    }
+    for (const FiredTimer &entry : fired) {
+        DispatchEvent(entry.eventName, {}, entry.instanceKey);
+        ++resumedCount;
+    }
+    return resumedCount;
+}
+
+PexExecutionResult PexVm::DispatchEvent(const std::string &eventName, const std::vector<PexValue> &args,
+                                        const std::string &instanceKey)
+{
+    PexExecutionResult result;
+    result.instructionLimit = mInstructionLimit;
+    if (mScript.objects.empty() || !mImpl) {
+        result.ok = true;
+        return result;
+    }
+    const std::string rootInstKey = LowerAscii(instanceKey.empty() ? mImpl->primaryInstanceKey : instanceKey);
+    EnsureInstance(rootInstKey);
+    const InstanceState &rootInst = mImpl->instances[rootInstKey];
+    PexExecutionContext ctx{this, mImpl.get(), &mDebugCallback, &mStepping};
+    ScriptObjectRef entryRef;
+    const PexFunction *entryFn = nullptr;
+    std::string matchedState;
+    if (!ctx.FindMethodInChain(rootInst.className, eventName, rootInst.activeState, entryRef, entryFn, matchedState,
+                               true) ||
+        entryFn == nullptr) {
+        result.ok = true;
+        return result;
+    }
+    LatentTask task;
+    task.frames.push_back(MakeCallFrame(rootInstKey, entryRef, entryFn, matchedState, args));
+    return ctx.RunTask(task);
 }
 
 void PexVm::SetDebugCallback(DebugCallback callback)
