@@ -1755,7 +1755,51 @@ struct GameSession::Impl {
     void SyncNpcSnapshots();
     bool DamageNpc(size_t index, float damage, Vec3 hitDirection = {});
     void SpawnNpcRagdoll(size_t index, Vec3 hitDirection);
+    struct QuestObjectiveState {
+        bool displayed = false;
+        bool completed = false;
+        bool failed = false;
+    };
+    struct QuestRuntimeState {
+        bool running = false;
+        bool completed = false;
+        bool active = false;
+        int currentStage = 0;
+        std::set<int> completedStages;
+        std::map<int, QuestObjectiveState> objectives;
+        std::map<std::string, std::string> aliases;
+    };
+    struct ActorScriptState {
+        std::map<std::string, float> customAvs;
+        std::map<std::string, float> customBaseAvs;
+        std::map<std::string, int> factions;
+        std::map<std::string, int> relationships;
+        bool ghost = false;
+        bool alerted = false;
+        bool unconscious = false;
+        bool restrained = false;
+        bool weaponDrawn = false;
+        std::string combatTarget;
+    };
+    std::map<std::string, QuestRuntimeState> questStates;
+    std::map<std::string, ActorScriptState> actorScriptStates;
+    std::map<std::string, int> gameStats;
+    bool fastTravelEnabled = true;
+    bool playerControlsDisabled = false;
+    bool firstPersonForced = false;
+    std::unique_ptr<PexVm> persistentPexVm;
+
     bool HasClearLineToNpc(Vec3 origin, Vec3 target, size_t npcIndex) const;
+    NpcEntry *FindNpcByAnyKey(const std::string &key);
+    const NpcEntry *FindNpcByAnyKey(const std::string &key) const;
+    const EsmObject *FindEsmObjectByKey(const std::string &key) const;
+    std::string CanonicalActorKey(const std::string &actorRef) const;
+    float ReadActorValue(const std::string &actorRef, const std::string &avName, bool baseOnly = false) const;
+    void WriteActorValue(const std::string &actorRef, const std::string &avName, float value, bool isMod,
+                         bool setBase = false);
+    PexVm &EnsurePersistentPexVm();
+    PexValue DispatchPapyrusNative(const std::string &scriptName, const std::string &methodName,
+                                   const PexValue &selfEval, const std::vector<PexValue> &args);
     bool FindDoorTarget(const std::string &doorRefEditorId, std::string &targetCell, Vec3 &targetPos,
                         float &targetYaw, bool &targetExterior, int32_t &targetGridX, int32_t &targetGridY,
                         std::string *error) const;
@@ -2064,6 +2108,10 @@ bool GameSession::Impl::ApplyJournalStage(const std::string &id, int stage)
     if (id.empty())
         return false;
     const int clamped = std::max(0, stage);
+    QuestRuntimeState &qs = questStates[LowerAscii(id)];
+    qs.running = true;
+    qs.currentStage = clamped;
+    qs.completedStages.insert(clamped);
     const auto it = questStages.find(id);
     if (it != questStages.end() && it->second == clamped)
         return false;
@@ -11808,6 +11856,137 @@ int GameSession::GetQuestStage(const std::string &id) const { return GetJournalS
 
 const std::map<std::string, int> &GameSession::QuestStages() const { return mImpl->questStages; }
 
+bool GameSession::IsQuestStageDone(const std::string &id, int stage) const
+{
+    if (!mImpl || id.empty())
+        return false;
+    const auto it = mImpl->questStates.find(LowerAscii(id));
+    if (it != mImpl->questStates.end())
+        return it->second.completedStages.count(stage) != 0u;
+    const auto jt = mImpl->questStages.find(id);
+    return jt != mImpl->questStages.end() && stage > 0 && jt->second == stage;
+}
+
+bool GameSession::IsQuestRunning(const std::string &id) const
+{
+    if (!mImpl || id.empty())
+        return false;
+    const auto it = mImpl->questStates.find(LowerAscii(id));
+    return it != mImpl->questStates.end() && it->second.running;
+}
+
+bool GameSession::IsQuestCompleted(const std::string &id) const
+{
+    if (!mImpl || id.empty())
+        return false;
+    const auto it = mImpl->questStates.find(LowerAscii(id));
+    return it != mImpl->questStates.end() && it->second.completed;
+}
+
+bool GameSession::IsQuestObjectiveDisplayed(const std::string &id, int objective) const
+{
+    if (!mImpl || id.empty())
+        return false;
+    const auto qit = mImpl->questStates.find(LowerAscii(id));
+    if (qit == mImpl->questStates.end())
+        return false;
+    const auto oit = qit->second.objectives.find(objective);
+    return oit != qit->second.objectives.end() && oit->second.displayed;
+}
+
+bool GameSession::IsQuestObjectiveCompleted(const std::string &id, int objective) const
+{
+    if (!mImpl || id.empty())
+        return false;
+    const auto qit = mImpl->questStates.find(LowerAscii(id));
+    if (qit == mImpl->questStates.end())
+        return false;
+    const auto oit = qit->second.objectives.find(objective);
+    return oit != qit->second.objectives.end() && oit->second.completed;
+}
+
+float GameSession::GetGlobalValue(const std::string &id) const
+{
+    if (!mImpl || id.empty())
+        return 0.0f;
+    const std::string lower = LowerAscii(id);
+    if (lower == "gamehour")
+        return mImpl->gameHour;
+    if (lower == "timescale")
+        return mImpl->timeScale;
+    if (const auto rt = mImpl->runtimeGlobals.find(lower); rt != mImpl->runtimeGlobals.end())
+        return static_cast<float>(rt->second);
+    if (mImpl->world != nullptr) {
+        if (const EsmObject *obj = mImpl->FindEsmObjectByKey(id)) {
+            if (obj->type == "GLOB" && obj->global.present) {
+                return (obj->global.type == 's' || obj->global.type == 'l')
+                           ? static_cast<float>(obj->global.intValue)
+                           : obj->global.floatValue;
+            }
+        }
+    }
+    return 0.0f;
+}
+
+void GameSession::SetGlobalValue(const std::string &id, float value)
+{
+    if (!mImpl || id.empty())
+        return;
+    const std::string lower = LowerAscii(id);
+    if (lower == "gamehour") {
+        SetGameHour(value);
+        return;
+    }
+    if (lower == "timescale") {
+        mImpl->timeScale = std::max(0.0f, value);
+        return;
+    }
+    std::string key = lower;
+    if (const EsmObject *obj = mImpl->FindEsmObjectByKey(id); obj != nullptr && !obj->editorId.empty())
+        key = LowerAscii(obj->editorId);
+    mImpl->runtimeGlobals[key] = static_cast<double>(value);
+}
+
+float GameSession::GetActorValue(const std::string &actorRef, const std::string &avName) const
+{
+    return mImpl ? mImpl->ReadActorValue(actorRef, avName, false) : 0.0f;
+}
+
+void GameSession::SetActorValue(const std::string &actorRef, const std::string &avName, float value)
+{
+    if (mImpl)
+        mImpl->WriteActorValue(actorRef, avName, value, false, false);
+}
+
+void GameSession::ModActorValue(const std::string &actorRef, const std::string &avName, float delta)
+{
+    if (mImpl)
+        mImpl->WriteActorValue(actorRef, avName, delta, true, false);
+}
+
+bool GameSession::AddActorToFaction(const std::string &actorRef, const std::string &factionId, int rank)
+{
+    if (!mImpl || factionId.empty())
+        return false;
+    const std::string key = mImpl->CanonicalActorKey(actorRef);
+    mImpl->actorScriptStates[key].factions[LowerAscii(factionId)] = rank;
+    return true;
+}
+
+int GameSession::GetActorFactionRank(const std::string &actorRef, const std::string &factionId) const
+{
+    if (!mImpl || factionId.empty())
+        return -1;
+    const std::string key = mImpl->CanonicalActorKey(actorRef);
+    const auto ait = mImpl->actorScriptStates.find(key);
+    if (ait == mImpl->actorScriptStates.end())
+        return -1;
+    const auto fit = ait->second.factions.find(LowerAscii(factionId));
+    return fit == ait->second.factions.end() ? -1 : fit->second;
+}
+
+PexVm &GameSession::PersistentPexVm() { return mImpl->EnsurePersistentPexVm(); }
+
 const std::vector<JournalEntry> &GameSession::JournalEntries() const { return mImpl->journalEntries; }
 
 const std::vector<std::string> &GameSession::KnownTopics() const { return mImpl->knownTopics; }
@@ -12406,6 +12585,8 @@ void GameSession::Update(float deltaSeconds)
     }
     mImpl->blockTimer = std::max(0.0f, mImpl->blockTimer - deltaSeconds);
     mImpl->blockCooldown = std::max(0.0f, mImpl->blockCooldown - deltaSeconds);
+    if (mImpl->persistentPexVm)
+        mImpl->persistentPexVm->Tick(deltaSeconds);
     mImpl->sayRemaining = std::max(0.0f, mImpl->sayRemaining - deltaSeconds * (mImpl->fastScriptTimers ? 30.0f : 1.0f));
     if (mImpl->fadeAlpha != mImpl->fadeTarget) {
         const float step = mImpl->fadeRate * deltaSeconds;
@@ -16728,6 +16909,976 @@ bool GameSession::IsPickupCollected(const std::string &refEditorId) const
 bool GameSession::IsContainerOpened(const std::string &refEditorId) const
 {
     return mImpl->openedContainers.count(refEditorId) != 0;
+}
+
+namespace {
+
+bool TryParseHexFormId(const std::string &text, uint32_t &outFormId)
+{
+    if (text.empty())
+        return false;
+    const char *p = text.c_str();
+    if (text.size() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
+        p += 2;
+    else {
+        // Accept plain decimal or 8-hex-digit strings; prefer decimal when digits only and no hex letters?
+        // Only treat 0x... or hex strings with A-F as FormID, OR exact 8-digit hex.
+        bool hasHexAlpha = false;
+        for (char c : text) {
+            if ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
+                hasHexAlpha = true;
+            else if (!std::isdigit(static_cast<unsigned char>(c)))
+                return false;
+        }
+        if (!hasHexAlpha && text.size() != 8)
+            return false;
+    }
+    char *end = nullptr;
+    const unsigned long v = std::strtoul(p, &end, 16);
+    if (end == p || *end != '\0' || v == 0)
+        return false;
+    outFormId = static_cast<uint32_t>(v);
+    return true;
+}
+
+int ResolveSkillSlotByAvName(const std::string &avLower)
+{
+    if (avLower == "block") return RpgSkillBlock;
+    if (avLower == "heavyarmor") return RpgSkillHeavyArmor;
+    if (avLower == "lightarmor") return RpgSkillLightArmor;
+    if (avLower == "marksman" || avLower == "archery") return RpgSkillMarksman;
+    if (avLower == "sneak") return RpgSkillSneak;
+    if (avLower == "alchemy") return RpgSkillAlchemy;
+    if (avLower == "speechcraft" || avLower == "speech") return RpgSkillSpeechcraft;
+    if (avLower == "alteration") return RpgSkillAlteration;
+    if (avLower == "conjuration") return RpgSkillConjuration;
+    if (avLower == "destruction") return RpgSkillDestruction;
+    if (avLower == "illusion") return RpgSkillIllusion;
+    if (avLower == "restoration") return RpgSkillRestoration;
+    if (avLower == "enchanting" || avLower == "enchant") return RpgSkillEnchant;
+    if (avLower == "smithing" || avLower == "armorer") return RpgSkillArmorer;
+    if (avLower == "onehanded" || avLower == "longblade") return RpgSkillLongBlade;
+    if (avLower == "twohanded" || avLower == "axe") return RpgSkillAxe;
+    if (avLower == "lockpicking" || avLower == "security") return RpgSkillSecurity;
+    return -1;
+}
+
+PexValue MakePexNull() { return PexValue{}; }
+PexValue MakePexInt(int32_t v)
+{
+    PexValue p;
+    p.type = PexValue::Type::Int;
+    p.intValue = v;
+    return p;
+}
+PexValue MakePexFloat(float v)
+{
+    PexValue p;
+    p.type = PexValue::Type::Float;
+    p.floatValue = v;
+    return p;
+}
+PexValue MakePexBool(bool v)
+{
+    PexValue p;
+    p.type = PexValue::Type::Bool;
+    p.boolValue = v;
+    return p;
+}
+PexValue MakePexStr(const std::string &v)
+{
+    PexValue p;
+    p.type = PexValue::Type::String;
+    p.stringValue = v;
+    return p;
+}
+PexValue MakePexObj(const std::string &v)
+{
+    PexValue p;
+    p.type = PexValue::Type::Object;
+    p.stringValue = v;
+    return p;
+}
+
+std::string PexAsKey(const PexValue &v)
+{
+    if (v.type == PexValue::Type::Object || v.type == PexValue::Type::String || v.type == PexValue::Type::Ident)
+        return v.stringValue;
+    if (v.type == PexValue::Type::Int && v.intValue != 0)
+        return std::to_string(v.intValue);
+    return {};
+}
+
+int PexAsInt(const PexValue &v, int fallback = 0)
+{
+    switch (v.type) {
+    case PexValue::Type::Int: return v.intValue;
+    case PexValue::Type::Float: return static_cast<int>(v.floatValue);
+    case PexValue::Type::Bool: return v.boolValue ? 1 : 0;
+    case PexValue::Type::String:
+    case PexValue::Type::Ident: return static_cast<int>(std::strtol(v.stringValue.c_str(), nullptr, 10));
+    default: return fallback;
+    }
+}
+
+float PexAsFloat(const PexValue &v, float fallback = 0.0f)
+{
+    switch (v.type) {
+    case PexValue::Type::Float: return v.floatValue;
+    case PexValue::Type::Int: return static_cast<float>(v.intValue);
+    case PexValue::Type::Bool: return v.boolValue ? 1.0f : 0.0f;
+    case PexValue::Type::String:
+    case PexValue::Type::Ident: return static_cast<float>(std::strtod(v.stringValue.c_str(), nullptr));
+    default: return fallback;
+    }
+}
+
+bool PexAsBool(const PexValue &v)
+{
+    switch (v.type) {
+    case PexValue::Type::Bool: return v.boolValue;
+    case PexValue::Type::Int: return v.intValue != 0;
+    case PexValue::Type::Float: return v.floatValue != 0.0f;
+    case PexValue::Type::Object:
+    case PexValue::Type::String:
+    case PexValue::Type::Ident: return !v.stringValue.empty();
+    default: return false;
+    }
+}
+
+} // namespace
+
+std::string GameSession::Impl::CanonicalActorKey(const std::string &actorRef) const
+{
+    const std::string lower = LowerAscii(actorRef);
+    if (lower.empty() || lower == "player" || lower == "playerref" || lower == "0x00000014" || lower == "0x14")
+        return "player";
+    if (const NpcEntry *npc = FindNpcByAnyKey(actorRef))
+        return LowerAscii(!npc->refEditorId.empty() ? npc->refEditorId : npc->baseEditorId);
+    return lower;
+}
+
+const EsmObject *GameSession::Impl::FindEsmObjectByKey(const std::string &key) const
+{
+    if (world == nullptr || key.empty())
+        return nullptr;
+    if (const EsmObject *byId = world->esm.FindObjectByEditorId(key))
+        return byId;
+    uint32_t formId = 0;
+    if (TryParseHexFormId(key, formId))
+        return world->esm.FindObject(formId);
+    return nullptr;
+}
+
+NpcEntry *GameSession::Impl::FindNpcByAnyKey(const std::string &key)
+{
+    if (key.empty())
+        return nullptr;
+    const std::string lower = LowerAscii(key);
+    for (NpcEntry &npc : npcs) {
+        if (LowerAscii(npc.refEditorId) == lower || LowerAscii(npc.baseEditorId) == lower ||
+            LowerAscii(npc.name) == lower)
+            return &npc;
+    }
+    uint32_t formId = 0;
+    if (world != nullptr && TryParseHexFormId(key, formId)) {
+        if (const EsmRef *ref = world->esm.FindRef(formId)) {
+            const std::string rLower = LowerAscii(ref->editorId);
+            for (NpcEntry &npc : npcs) {
+                if (LowerAscii(npc.refEditorId) == rLower)
+                    return &npc;
+            }
+        }
+    }
+    return nullptr;
+}
+
+const NpcEntry *GameSession::Impl::FindNpcByAnyKey(const std::string &key) const
+{
+    return const_cast<GameSession::Impl *>(this)->FindNpcByAnyKey(key);
+}
+
+float GameSession::Impl::ReadActorValue(const std::string &actorRef, const std::string &avName, bool baseOnly) const
+{
+    const std::string key = CanonicalActorKey(actorRef);
+    const std::string av = LowerAscii(avName);
+    if (key == "player") {
+        if (av == "health") return baseOnly ? stats.maxHealth : stats.health;
+        if (av == "magicka") return baseOnly ? stats.maxMagicka : stats.magicka;
+        if (av == "stamina" || av == "fatigue") return baseOnly ? stats.maxStamina : stats.stamina;
+        if (av == "carryweight") {
+            const auto it = actorScriptStates.find(key);
+            if (it != actorScriptStates.end()) {
+                const auto fit = it->second.customAvs.find("carryweight");
+                if (fit != it->second.customAvs.end())
+                    return fit->second;
+            }
+            return owner != nullptr ? owner->MaxEncumbrance() : 300.0f;
+        }
+        if (av == "inventoryweight") return owner != nullptr ? owner->CurrentWeight() : 0.0f;
+        if (const int skill = ResolveSkillSlotByAvName(av); skill >= 0 && skill < kRpgSkillCount)
+            return rpgRules ? (baseOnly ? rpg.skills[skill] : RpgSystem::EffectiveSkill(rpg, skill)) : 25.0f;
+        if (av == "magicresist" || av == "resistmagic") return rpg.baseEffectMagnitude[RpgEffect::ResistMagicka];
+        if (av == "fireresist" || av == "resistfire") return rpg.baseEffectMagnitude[RpgEffect::ResistFire];
+        if (av == "frostresist" || av == "resistfrost") return rpg.baseEffectMagnitude[RpgEffect::ResistFrost];
+        if (av == "poisonresist" || av == "resistpoison") return rpg.baseEffectMagnitude[RpgEffect::ResistPoison];
+        if (av == "shockresist" || av == "resistshock") return rpg.baseEffectMagnitude[RpgEffect::ResistShock];
+    } else if (const NpcEntry *npc = FindNpcByAnyKey(actorRef)) {
+        if (av == "health") return baseOnly ? npc->maxHealth : npc->health;
+        if (av == "magicka") return baseOnly ? npc->maxMagicka : npc->magicka;
+        if (av == "stamina" || av == "fatigue") return baseOnly ? npc->maxFatigue : npc->fatigue;
+        if (av == "damageresist") return npc->armorRating;
+        if (av == "magicresist") return npc->resist.magicka;
+        if (av == "fireresist") return npc->resist.fire;
+        if (av == "frostresist") return npc->resist.frost;
+        if (av == "poisonresist") return npc->resist.poison;
+    }
+
+    const auto ait = actorScriptStates.find(key);
+    if (ait != actorScriptStates.end()) {
+        const auto &m = baseOnly ? ait->second.customBaseAvs : ait->second.customAvs;
+        if (const auto vit = m.find(av); vit != m.end())
+            return vit->second;
+    }
+    if (av == "speedmult") return 100.0f;
+    if (av == "attackdamagemult") return 1.0f;
+    return 0.0f;
+}
+
+void GameSession::Impl::WriteActorValue(const std::string &actorRef, const std::string &avName, float value, bool isMod,
+                                        bool setBase)
+{
+    const std::string key = CanonicalActorKey(actorRef);
+    const std::string av = LowerAscii(avName);
+    if (key == "player") {
+        if (av == "health") {
+            if (setBase)
+                stats.maxHealth = std::max(1.0f, value);
+            if (isMod && owner != nullptr)
+                owner->ModifyHealth(value);
+            else if (!isMod) {
+                stats.health = std::clamp(value, 0.0f, stats.maxHealth);
+                if (stats.health <= 0.0f)
+                    stats.dead = true;
+            }
+            return;
+        }
+        if (av == "magicka") {
+            if (setBase)
+                stats.maxMagicka = std::max(0.0f, value);
+            stats.magicka = std::clamp(isMod ? stats.magicka + value : value, 0.0f, stats.maxMagicka);
+            return;
+        }
+        if (av == "stamina" || av == "fatigue") {
+            if (setBase)
+                stats.maxStamina = std::max(0.0f, value);
+            stats.stamina = std::clamp(isMod ? stats.stamina + value : value, 0.0f, stats.maxStamina);
+            return;
+        }
+        if (const int skill = ResolveSkillSlotByAvName(av); skill >= 0 && skill < kRpgSkillCount) {
+            rpg.skills[skill] = std::clamp(isMod ? rpg.skills[skill] + value : value, 0.0f, 100.0f);
+            return;
+        }
+    } else if (NpcEntry *npc = FindNpcByAnyKey(actorRef)) {
+        if (av == "health") {
+            if (setBase)
+                npc->maxHealth = std::max(1.0f, value);
+            const float next = isMod ? npc->health + value : value;
+            if (isMod && value < 0.0f) {
+                for (size_t idx = 0; idx < npcs.size(); ++idx) {
+                    if (&npcs[idx] == npc) {
+                        DamageNpc(idx, -value, Vec3{});
+                        return;
+                    }
+                }
+            }
+            npc->health = std::clamp(next, 0.0f, npc->maxHealth);
+            if (npc->health <= 0.0f)
+                npc->alive = false;
+            SyncNpcSnapshots();
+            return;
+        }
+        if (av == "magicka") {
+            if (setBase)
+                npc->maxMagicka = std::max(0.0f, value);
+            npc->magicka = std::clamp(isMod ? npc->magicka + value : value, 0.0f, std::max(npc->maxMagicka, value));
+            return;
+        }
+        if (av == "stamina" || av == "fatigue") {
+            if (setBase)
+                npc->maxFatigue = std::max(0.0f, value);
+            npc->fatigue = std::clamp(isMod ? npc->fatigue + value : value, 0.0f, std::max(npc->maxFatigue, value));
+            return;
+        }
+        if (av == "damageresist") {
+            npc->armorRating = isMod ? npc->armorRating + value : value;
+            return;
+        }
+    }
+
+    ActorScriptState &st = actorScriptStates[key];
+    const float baseDefault = (av == "speedmult") ? 100.0f : (av == "attackdamagemult" ? 1.0f : 0.0f);
+    if (setBase) {
+        st.customBaseAvs[av] = value;
+        st.customAvs[av] = value;
+    } else if (isMod) {
+        const float cur = st.customAvs.count(av) ? st.customAvs[av] : baseDefault;
+        st.customAvs[av] = cur + value;
+    } else {
+        st.customAvs[av] = value;
+        if (st.customBaseAvs.find(av) == st.customBaseAvs.end())
+            st.customBaseAvs[av] = value;
+    }
+}
+
+PexVm &GameSession::Impl::EnsurePersistentPexVm()
+{
+    if (!persistentPexVm) {
+        persistentPexVm = std::make_unique<PexVm>();
+        if (owner != nullptr)
+            persistentPexVm->SetHost(MakeGameSessionPexHost(*owner));
+    }
+    return *persistentPexVm;
+}
+
+PexValue GameSession::Impl::DispatchPapyrusNative(const std::string &scriptName, const std::string &methodName,
+                                                  const PexValue &selfEval, const std::vector<PexValue> &args)
+{
+    const std::string s = LowerAscii(scriptName);
+    const std::string m = LowerAscii(methodName);
+    const std::string selfKey = PexAsKey(selfEval);
+    const std::string selfLower = LowerAscii(selfKey);
+    const bool selfIsPlayer =
+        selfLower.empty() || selfLower == "player" || selfLower == "playerref" || selfLower == "0x00000014";
+    auto argK = [&](size_t i) -> std::string { return i < args.size() ? PexAsKey(args[i]) : std::string(); };
+    auto argI = [&](size_t i, int fb = 0) -> int { return i < args.size() ? PexAsInt(args[i], fb) : fb; };
+    auto argF = [&](size_t i, float fb = 0.0f) -> float { return i < args.size() ? PexAsFloat(args[i], fb) : fb; };
+    auto argB = [&](size_t i) -> bool { return i < args.size() && PexAsBool(args[i]); };
+
+    // 1. Utility world/time natives (pure helpers already handled in PexVm::cpp).
+    if (s == "utility") {
+        if (m == "isinmenumode")
+            return MakePexBool(chargenMenu != ChargenMenu::None || uiMenuOpen || dialogue.active || modalMessageOpen);
+        if (m == "getcurrentgametime")
+            return MakePexFloat(static_cast<float>(gameDay) + gameHour / 24.0f);
+        if (m == "getcurrentrealtime")
+            return MakePexFloat(static_cast<float>(scriptSecondsPassed));
+        if (m == "waitgametime") {
+            if (owner != nullptr)
+                owner->AdvanceGameHours(std::max(0.0f, argF(0)));
+            return MakePexNull();
+        }
+        if (m == "gametimetostring") {
+            const float dayFrac = std::clamp(argF(0), 0.0f, 10000.0f);
+            const int totalMins = static_cast<int>(dayFrac * 24.0f * 60.0f);
+            const int hh = (totalMins / 60) % 24;
+            const int mm = totalMins % 60;
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%02d:%02d", hh, mm);
+            return MakePexStr(buf);
+        }
+    }
+
+    // 2. Game global natives.
+    if (s == "game") {
+        if (m == "getplayer")
+            return MakePexObj("Player");
+        if (m == "getform" || m == "getformfromfile") {
+            const uint32_t formId = static_cast<uint32_t>(argI(0));
+            if (formId == 0x14u)
+                return MakePexObj("Player");
+            if (world != nullptr) {
+                if (const EsmObject *obj = world->esm.FindObject(formId))
+                    return MakePexObj(!obj->editorId.empty() ? obj->editorId : argK(0));
+            }
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "0x%08x", formId);
+            return MakePexObj(formId != 0 ? std::string(buf) : std::string());
+        }
+        if (m == "getgamesettingfloat" || m == "getgamesettingint" || m == "getgamesettingstring") {
+            if (world != nullptr) {
+                if (const EsmObject *gmst = world->esm.FindObjectByEditorId(argK(0))) {
+                    if (m == "getgamesettingfloat")
+                        return MakePexFloat(gmst->gameSetting.floatValue);
+                    if (m == "getgamesettingint")
+                        return MakePexInt(gmst->gameSetting.intValue);
+                    return MakePexStr(gmst->gameSetting.stringValue);
+                }
+            }
+            return m == "getgamesettingstring" ? MakePexStr("") : MakePexInt(0);
+        }
+        if (m == "incrementstat") {
+            const std::string stat = LowerAscii(argK(0));
+            const int delta = argI(1, 1);
+            if (!stat.empty())
+                gameStats[stat] += delta;
+            return MakePexNull();
+        }
+        if (m == "querystat")
+            return MakePexInt(gameStats[LowerAscii(argK(0))]);
+        if (m == "enablefasttravel") { fastTravelEnabled = args.empty() || argB(0); return MakePexNull(); }
+        if (m == "isfasttravelenabled") return MakePexBool(fastTravelEnabled);
+        if (m == "forcefirstperson") { firstPersonForced = true; return MakePexNull(); }
+        if (m == "forcethirdperson") { firstPersonForced = false; return MakePexNull(); }
+        if (m == "disableplayercontrols") { playerControlsDisabled = true; return MakePexNull(); }
+        if (m == "enableplayercontrols") { playerControlsDisabled = false; return MakePexNull(); }
+        if (m == "isplayercontrolsdisabled") return MakePexBool(playerControlsDisabled);
+        if (m == "getrealhourspassed") return MakePexFloat(static_cast<float>(scriptSecondsPassed / 3600.0));
+        if (m == "advanceskill" && owner != nullptr) {
+            owner->AddXp(static_cast<int>(std::max(1.0f, argF(1, 10.0f))));
+            return MakePexNull();
+        }
+        if ((m == "rewardplayerxp" || m == "addachievement" || m == "shakecamera" || m == "fadeoutgame") &&
+            owner != nullptr) {
+            if (m == "rewardplayerxp")
+                owner->AddXp(argI(0, 0));
+            return MakePexNull();
+        }
+    }
+
+    // 3. GlobalVariable.
+    if (s == "globalvariable" || m == "getvalue" || m == "setvalue" || m == "getvalueint" || m == "setvalueint" ||
+        m == "mod") {
+        if (m == "getvalue") return MakePexFloat(owner != nullptr ? owner->GetGlobalValue(selfKey) : 0.0f);
+        if (m == "getvalueint") return MakePexInt(owner != nullptr ? static_cast<int>(owner->GetGlobalValue(selfKey)) : 0);
+        if (m == "setvalue" || m == "setvalueint") {
+            if (owner != nullptr)
+                owner->SetGlobalValue(selfKey, argF(0));
+            return MakePexNull();
+        }
+        if (m == "mod" && owner != nullptr) {
+            const float next = owner->GetGlobalValue(selfKey) + argF(0);
+            owner->SetGlobalValue(selfKey, next);
+            return MakePexFloat(next);
+        }
+    }
+
+    // 4. Quest methods (works regardless of whether scriptName is Quest or empty).
+    if (s == "quest" || m == "setstage" || m == "setcurrentstageid" || m == "getstage" || m == "getcurrentstageid" ||
+        m == "getstagedone" || m == "completequest" || m == "setobjectivedisplayed" || m == "isobjectivedisplayed" ||
+        m == "setobjectivecompleted" || m == "isobjectivecompleted" || m == "setobjectivefailed" ||
+        m == "isobjectivefailed" || m == "completeallobjectives" || m == "isrunning" || m == "iscompleted" ||
+        m == "isstarting" || m == "isstopping" || m == "isstopped" || m == "isactive" || m == "setactive" ||
+        m == "getalias" || m == "getaliasbyname" || m == "start" || m == "stop" || m == "reset") {
+        if (s == "scene") {
+            if ((m == "start" || m == "forcestart") && owner != nullptr)
+                return MakePexBool(owner->StartScene(selfKey));
+            if (m == "stop" && owner != nullptr)
+                return MakePexBool(owner->StopScene(selfKey));
+        } else {
+            QuestRuntimeState &qs = questStates[selfLower];
+            if (m == "setstage" || m == "setcurrentstageid") {
+                const int st = argI(0, 0);
+                if (owner != nullptr)
+                    owner->SetQuestStage(selfKey, st);
+                return MakePexBool(true);
+            }
+            if (m == "getstage" || m == "getcurrentstageid")
+                return MakePexInt(owner != nullptr ? owner->GetQuestStage(selfKey) : qs.currentStage);
+            if (m == "getstagedone")
+                return MakePexBool(owner != nullptr ? owner->IsQuestStageDone(selfKey, argI(0, 0))
+                                                    : (qs.completedStages.count(argI(0, 0)) != 0u));
+            if (m == "start") { qs.running = true; return MakePexBool(true); }
+            if (m == "stop") { qs.running = false; return MakePexNull(); }
+            if (m == "reset") {
+                qs.currentStage = 0;
+                qs.completed = false;
+                qs.completedStages.clear();
+                qs.objectives.clear();
+                return MakePexNull();
+            }
+            if (m == "completequest") { qs.completed = true; qs.running = false; return MakePexNull(); }
+            if (m == "isrunning") return MakePexBool(qs.running);
+            if (m == "isstopped") return MakePexBool(!qs.running);
+            if (m == "isstarting" || m == "isstopping") return MakePexBool(false);
+            if (m == "iscompleted") return MakePexBool(qs.completed);
+            if (m == "isactive") return MakePexBool(qs.active);
+            if (m == "setactive") { qs.active = args.empty() || argB(0); return MakePexNull(); }
+            if (m == "setobjectivedisplayed") {
+                qs.objectives[argI(0, 0)].displayed = args.size() < 2 || argB(1);
+                return MakePexNull();
+            }
+            if (m == "isobjectivedisplayed") return MakePexBool(qs.objectives[argI(0, 0)].displayed);
+            if (m == "setobjectivecompleted") {
+                qs.objectives[argI(0, 0)].completed = args.size() < 2 || argB(1);
+                return MakePexNull();
+            }
+            if (m == "isobjectivecompleted") return MakePexBool(qs.objectives[argI(0, 0)].completed);
+            if (m == "setobjectivefailed") {
+                qs.objectives[argI(0, 0)].failed = args.size() < 2 || argB(1);
+                return MakePexNull();
+            }
+            if (m == "isobjectivefailed") return MakePexBool(qs.objectives[argI(0, 0)].failed);
+            if (m == "completeallobjectives") {
+                for (auto &kv : qs.objectives)
+                    kv.second.completed = true;
+                return MakePexNull();
+            }
+            if (m == "getalias" || m == "getaliasbyname") {
+                return MakePexObj(selfKey + "::alias::" + argK(0));
+            }
+        }
+    }
+
+    // 5. ReferenceAlias / Alias methods (`questKey::alias::aliasId` or standalone alias ref).
+    if (s == "referencealias" || s == "alias" || m == "getreference" || m == "getactorreference" || m == "forcerefto" ||
+        m == "clear") {
+        auto sep = selfLower.find("::alias::");
+        std::string qKey = sep != std::string::npos ? selfLower.substr(0, sep) : std::string("_global");
+        std::string aKey = sep != std::string::npos ? selfLower.substr(sep + 9) : selfLower;
+        QuestRuntimeState &qs = questStates[qKey];
+        if (m == "getreference" || m == "getactorreference") {
+            const auto it = qs.aliases.find(aKey);
+            return it != qs.aliases.end() ? MakePexObj(it->second) : MakePexNull();
+        }
+        if (m == "forcerefto") {
+            qs.aliases[aKey] = argK(0);
+            return MakePexNull();
+        }
+        if (m == "clear") {
+            qs.aliases.erase(aKey);
+            return MakePexNull();
+        }
+    }
+
+    // 6. Scene methods.
+    if (s == "scene" || m == "isplaying") {
+        if (m == "start" || m == "forcestart")
+            return MakePexBool(owner != nullptr && owner->StartScene(selfKey));
+        if (m == "stop")
+            return MakePexBool(owner != nullptr && owner->StopScene(selfKey));
+        if (m == "isplaying")
+            return MakePexBool(activeScene.active &&
+                               (selfLower.empty() || LowerAscii(activeScene.scene.editorId) == selfLower));
+    }
+
+    // 7. Form methods.
+    if (s == "form" || m == "getformid" || m == "getname" || m == "getgoldvalue" || m == "getweight" ||
+        m == "haskeyword" || m == "haskeywordstring" || m == "isplayable") {
+        const EsmObject *obj = FindEsmObjectByKey(selfKey);
+        if (m == "getformid") {
+            if (selfIsPlayer) return MakePexInt(0x14);
+            if (obj != nullptr) return MakePexInt(static_cast<int32_t>(obj->formId));
+            uint32_t fid = 0;
+            return MakePexInt(TryParseHexFormId(selfKey, fid) ? static_cast<int32_t>(fid) : 0);
+        }
+        if (m == "getname") {
+            if (selfIsPlayer) return MakePexStr("Player");
+            if (obj != nullptr) return MakePexStr(!obj->fullName.empty() ? obj->fullName : obj->editorId);
+            if (const NpcEntry *npc = FindNpcByAnyKey(selfKey))
+                return MakePexStr(!npc->name.empty() ? npc->name : npc->refEditorId);
+            return MakePexStr(selfKey);
+        }
+        if (m == "getgoldvalue") return MakePexInt(obj != nullptr ? obj->item.value : 0);
+        if (m == "getweight") return MakePexFloat(obj != nullptr ? obj->item.weight : 0.0f);
+        if (m == "isplayable") return MakePexBool(obj != nullptr);
+        if (m == "haskeyword" || m == "haskeywordstring") {
+            if (obj != nullptr && world != nullptr) {
+                const std::string needle = LowerAscii(argK(0));
+                auto matchKw = [&](uint32_t kwFid) -> bool {
+                    if (const EsmObject *kw = world->esm.FindObject(kwFid))
+                        return LowerAscii(kw->editorId) == needle || LowerAscii(kw->fullName) == needle;
+                    return false;
+                };
+                for (uint32_t kwFid : obj->packIn.keywords)
+                    if (matchKw(kwFid)) return MakePexBool(true);
+                for (uint32_t kwFid : obj->spaceship.flkw)
+                    if (matchKw(kwFid)) return MakePexBool(true);
+            }
+            return MakePexBool(false);
+        }
+    }
+
+    // 8. Actor methods (AVs, spells, equip, combat, factions).
+    if (s == "actor" || m == "getactorvalue" || m == "getav" || m == "getbaseactorvalue" || m == "getbaseav" ||
+        m == "getactorvaluepercentage" || m == "getavpercentage" || m == "modactorvalue" || m == "modav" ||
+        m == "setactorvalue" || m == "setav" || m == "damageactorvalue" || m == "damageav" ||
+        m == "restoreactorvalue" || m == "restoreav" || m == "forceactorvalue" || m == "forceav" ||
+        m == "addspell" || m == "removespell" || m == "hasspell" || m == "equipitem" || m == "unequipitem" ||
+        m == "unequipall" || m == "isequipped" || m == "kill" || m == "resurrect" || m == "isdead" ||
+        m == "isunconscious" || m == "isincombat" || m == "startcombat" || m == "stopcombat" || m == "setalert" ||
+        m == "isalerted" || m == "issneaking" || m == "setghost" || m == "isghost" || m == "getlevel" ||
+        m == "addtofaction" || m == "removefromfaction" || m == "isinfaction" || m == "getfactionrank" ||
+        m == "setfactionrank" || m == "setrelationshiprank" || m == "getrelationshiprank" || m == "setrestrained" ||
+        m == "isweapondrawn" || m == "drawweapon") {
+        const std::string actorKey = CanonicalActorKey(selfKey);
+        if (m == "getactorvalue" || m == "getav")
+            return MakePexFloat(ReadActorValue(selfKey, argK(0), false));
+        if (m == "getbaseactorvalue" || m == "getbaseav")
+            return MakePexFloat(ReadActorValue(selfKey, argK(0), true));
+        if (m == "getactorvaluepercentage" || m == "getavpercentage") {
+            const float cur = ReadActorValue(selfKey, argK(0), false);
+            const float base = std::max(1e-5f, ReadActorValue(selfKey, argK(0), true));
+            return MakePexFloat(std::clamp(cur / base, 0.0f, 1.0f));
+        }
+        if (m == "modactorvalue" || m == "modav") {
+            WriteActorValue(selfKey, argK(0), argF(1), true, false);
+            return MakePexNull();
+        }
+        if (m == "setactorvalue" || m == "setav") {
+            WriteActorValue(selfKey, argK(0), argF(1), false, true);
+            return MakePexNull();
+        }
+        if (m == "forceactorvalue" || m == "forceav") {
+            WriteActorValue(selfKey, argK(0), argF(1), false, false);
+            return MakePexNull();
+        }
+        if (m == "damageactorvalue" || m == "damageav") {
+            WriteActorValue(selfKey, argK(0), -std::abs(argF(1)), true, false);
+            return MakePexNull();
+        }
+        if (m == "restoreactorvalue" || m == "restoreav") {
+            WriteActorValue(selfKey, argK(0), std::abs(argF(1)), true, false);
+            return MakePexNull();
+        }
+        if (m == "addspell") {
+            if (selfIsPlayer && owner != nullptr)
+                return MakePexBool(owner->LearnSpell(argK(0)));
+            if (NpcEntry *npc = FindNpcByAnyKey(selfKey)) {
+                npc->attackSpells.push_back(argK(0));
+                return MakePexBool(true);
+            }
+            return MakePexBool(false);
+        }
+        if (m == "removespell") {
+            const std::string spLower = LowerAscii(argK(0));
+            if (selfIsPlayer) {
+                auto it = std::find_if(learnedSpells.begin(), learnedSpells.end(),
+                                       [&](const std::string &x) { return LowerAscii(x) == spLower; });
+                if (it != learnedSpells.end()) {
+                    learnedSpells.erase(it);
+                    return MakePexBool(true);
+                }
+            } else if (NpcEntry *npc = FindNpcByAnyKey(selfKey)) {
+                auto it = std::find_if(npc->attackSpells.begin(), npc->attackSpells.end(),
+                                       [&](const std::string &x) { return LowerAscii(x) == spLower; });
+                if (it != npc->attackSpells.end()) {
+                    npc->attackSpells.erase(it);
+                    return MakePexBool(true);
+                }
+            }
+            return MakePexBool(false);
+        }
+        if (m == "hasspell") {
+            const std::string spLower = LowerAscii(argK(0));
+            if (selfIsPlayer) {
+                for (const std::string &x : learnedSpells)
+                    if (LowerAscii(x) == spLower) return MakePexBool(true);
+                return MakePexBool(false);
+            }
+            if (const NpcEntry *npc = FindNpcByAnyKey(selfKey)) {
+                for (const std::string &x : npc->attackSpells)
+                    if (LowerAscii(x) == spLower) return MakePexBool(true);
+            }
+            return MakePexBool(false);
+        }
+        if (m == "equipitem" && selfIsPlayer && owner != nullptr) {
+            return MakePexBool(owner->Equip(argK(0)));
+        }
+        if (m == "unequipitem" && selfIsPlayer && owner != nullptr) {
+            const std::string slot = owner->EquipSlotForItem(argK(0));
+            return MakePexBool(!slot.empty() && owner->Unequip(slot));
+        }
+        if (m == "unequipall" && selfIsPlayer && owner != nullptr) {
+            equipment.clear();
+            return MakePexNull();
+        }
+        if (m == "isequipped" && selfIsPlayer) {
+            const std::string needle = LowerAscii(argK(0));
+            for (const auto &kv : equipment)
+                if (LowerAscii(kv.second) == needle) return MakePexBool(true);
+            return MakePexBool(false);
+        }
+        if (m == "kill") {
+            if (selfIsPlayer) {
+                stats.health = 0.0f;
+                stats.dead = true;
+            } else if (NpcEntry *npc = FindNpcByAnyKey(selfKey)) {
+                npc->health = 0.0f;
+                npc->alive = false;
+                if (!npc->refEditorId.empty())
+                    defeatedNpcs.insert(npc->refEditorId);
+                SyncNpcSnapshots();
+            }
+            return MakePexNull();
+        }
+        if (m == "resurrect") {
+            if (selfIsPlayer) {
+                stats.dead = false;
+                stats.health = stats.maxHealth;
+            } else if (NpcEntry *npc = FindNpcByAnyKey(selfKey)) {
+                npc->alive = true;
+                npc->health = npc->maxHealth;
+                defeatedNpcs.erase(npc->refEditorId);
+                SyncNpcSnapshots();
+            }
+            return MakePexNull();
+        }
+        if (m == "isdead") {
+            if (selfIsPlayer) return MakePexBool(stats.dead);
+            if (const NpcEntry *npc = FindNpcByAnyKey(selfKey)) return MakePexBool(!npc->alive);
+            return MakePexBool(false);
+        }
+        if (m == "startcombat") {
+            if (NpcEntry *npc = FindNpcByAnyKey(selfKey)) {
+                npc->hostile = true;
+                SyncNpcSnapshots();
+            }
+            actorScriptStates[actorKey].combatTarget = argK(0);
+            return MakePexNull();
+        }
+        if (m == "stopcombat") {
+            if (NpcEntry *npc = FindNpcByAnyKey(selfKey)) {
+                npc->hostile = false;
+                SyncNpcSnapshots();
+            }
+            actorScriptStates[actorKey].combatTarget.clear();
+            return MakePexNull();
+        }
+        if (m == "isincombat") {
+            if (const NpcEntry *npc = FindNpcByAnyKey(selfKey))
+                return MakePexBool(npc->hostile || !actorScriptStates[actorKey].combatTarget.empty());
+            return MakePexBool(!actorScriptStates[actorKey].combatTarget.empty());
+        }
+        if (m == "issneaking") return MakePexBool(selfIsPlayer ? sneaking : false);
+        if (m == "setalert") { actorScriptStates[actorKey].alerted = args.empty() || argB(0); return MakePexNull(); }
+        if (m == "isalerted") return MakePexBool(actorScriptStates[actorKey].alerted);
+        if (m == "setghost") { actorScriptStates[actorKey].ghost = args.empty() || argB(0); return MakePexNull(); }
+        if (m == "isghost") return MakePexBool(actorScriptStates[actorKey].ghost);
+        if (m == "isunconscious") return MakePexBool(actorScriptStates[actorKey].unconscious);
+        if (m == "setrestrained") { actorScriptStates[actorKey].restrained = args.empty() || argB(0); return MakePexNull(); }
+        if (m == "isweapondrawn") return MakePexBool(actorScriptStates[actorKey].weaponDrawn);
+        if (m == "drawweapon") { actorScriptStates[actorKey].weaponDrawn = true; return MakePexNull(); }
+        if (m == "getlevel") {
+            if (selfIsPlayer) return MakePexInt(stats.level);
+            if (const NpcEntry *npc = FindNpcByAnyKey(selfKey)) return MakePexInt(npc->level);
+            return MakePexInt(1);
+        }
+        if (m == "addtofaction") {
+            actorScriptStates[actorKey].factions[LowerAscii(argK(0))] = 0;
+            return MakePexBool(true);
+        }
+        if (m == "removefromfaction") {
+            actorScriptStates[actorKey].factions.erase(LowerAscii(argK(0)));
+            return MakePexNull();
+        }
+        if (m == "isinfaction")
+            return MakePexBool(actorScriptStates[actorKey].factions.count(LowerAscii(argK(0))) != 0u);
+        if (m == "getfactionrank") {
+            const auto &f = actorScriptStates[actorKey].factions;
+            const auto fit = f.find(LowerAscii(argK(0)));
+            return MakePexInt(fit == f.end() ? -1 : fit->second);
+        }
+        if (m == "setfactionrank") {
+            actorScriptStates[actorKey].factions[LowerAscii(argK(0))] = argI(1, 0);
+            return MakePexNull();
+        }
+        if (m == "setrelationshiprank") {
+            actorScriptStates[actorKey].relationships[LowerAscii(argK(0))] = argI(1, 0);
+            return MakePexNull();
+        }
+        if (m == "getrelationshiprank") {
+            const auto &r = actorScriptStates[actorKey].relationships;
+            const auto rit = r.find(LowerAscii(argK(0)));
+            return MakePexInt(rit == r.end() ? 0 : rit->second);
+        }
+    }
+
+    // 9. ObjectReference methods (inventory, enable/disable, lock/unlock, open, move, transform).
+    if (s == "objectreference" || m == "additem" || m == "removeitem" || m == "getitemcount" || m == "enable" ||
+        m == "disable" || m == "isenabled" || m == "isdisabled" || m == "lock" || m == "unlock" || m == "islocked" ||
+        m == "setopen" || m == "isopen" || m == "activate" || m == "moveto" || m == "setposition" ||
+        m == "getpositionx" || m == "getpositiony" || m == "getpositionz" || m == "getdistance" || m == "setscale" ||
+        m == "getscale" || m == "getparentcell" || m == "isinitinterior" || m == "isininterior" || m == "placeatme") {
+        if (m == "additem") {
+            const std::string item = argK(0);
+            const int cnt = argI(1, 1);
+            if (selfIsPlayer && owner != nullptr)
+                return MakePexBool(owner->AddItem(item, cnt));
+            containerContents[selfLower][item] += std::max(0, cnt);
+            return MakePexBool(true);
+        }
+        if (m == "removeitem") {
+            const std::string item = argK(0);
+            const int cnt = argI(1, 1);
+            if (selfIsPlayer && owner != nullptr)
+                return MakePexBool(owner->RemoveItem(item, cnt));
+            auto &cont = containerContents[selfLower];
+            auto it = cont.find(item);
+            if (it == cont.end() || it->second < cnt)
+                return MakePexBool(false);
+            it->second -= cnt;
+            if (it->second <= 0)
+                cont.erase(it);
+            return MakePexBool(true);
+        }
+        if (m == "getitemcount") {
+            const std::string item = argK(0);
+            if (selfIsPlayer && owner != nullptr)
+                return MakePexInt(owner->ItemCount(item));
+            const auto cit = containerContents.find(selfLower);
+            if (cit == containerContents.end())
+                return MakePexInt(0);
+            const auto it = cit->second.find(item);
+            return MakePexInt(it == cit->second.end() ? 0 : it->second);
+        }
+        if (m == "enable") {
+            disabledRefs.erase(selfKey);
+            ExecuteScriptCommand(selfKey, selfKey, "enable", {});
+            return MakePexNull();
+        }
+        if (m == "disable") {
+            disabledRefs.insert(selfKey);
+            ExecuteScriptCommand(selfKey, selfKey, "disable", {});
+            return MakePexNull();
+        }
+        if (m == "isdisabled") return MakePexBool(owner != nullptr && owner->IsRefDisabled(selfKey));
+        if (m == "isenabled") return MakePexBool(owner == nullptr || !owner->IsRefDisabled(selfKey));
+        if (m == "lock") {
+            unlockedRefs.erase(selfKey);
+            lockedRefs.insert(selfKey);
+            return MakePexNull();
+        }
+        if (m == "unlock") {
+            lockedRefs.erase(selfKey);
+            unlockedRefs.insert(selfKey);
+            return MakePexNull();
+        }
+        if (m == "islocked") return MakePexBool(lockedRefs.count(selfKey) != 0u && unlockedRefs.count(selfKey) == 0u);
+        if (m == "setopen") {
+            SetDoorOpen(selfKey, args.empty() || argB(0), false);
+            return MakePexNull();
+        }
+        if (m == "isopen") return MakePexBool(openedDoors.count(selfKey) != 0u);
+        auto resolveRefPos = [&](const std::string &refKey, Vec3 &outPos) -> bool {
+            const std::string low = LowerAscii(refKey);
+            if (low.empty() || low == "player" || low == "playerref" || low == "0x00000014") {
+                if (owner != nullptr) {
+                    outPos = owner->PlayerPosition();
+                    return true;
+                }
+                return false;
+            }
+            if (const NpcEntry *npc = FindNpcByAnyKey(refKey)) {
+                outPos = NpcPosition(*npc);
+                return true;
+            }
+            if (world != nullptr) {
+                for (const GameInstance &inst : world->cell.instances) {
+                    if (LowerAscii(inst.refEditorId) == low) {
+                        outPos = inst.position;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        auto applyRefPos = [&](const std::string &refKey, const Vec3 &pos) {
+            const std::string low = LowerAscii(refKey);
+            if (low.empty() || low == "player" || low == "playerref" || low == "0x00000014") {
+                if (owner != nullptr)
+                    owner->SetPlayerPosition(pos);
+                return;
+            }
+            if (NpcEntry *npc = FindNpcByAnyKey(refKey)) {
+                if (world != nullptr && npc->instanceIndex < world->cell.instances.size())
+                    world->cell.instances[npc->instanceIndex].position = pos;
+                SyncNpcSnapshots();
+                return;
+            }
+            if (world != nullptr) {
+                for (GameInstance &inst : world->cell.instances) {
+                    if (LowerAscii(inst.refEditorId) == low) {
+                        inst.position = pos;
+                        break;
+                    }
+                }
+            }
+        };
+        if (m == "moveto" && !args.empty()) {
+            Vec3 dst{};
+            if (resolveRefPos(argK(0), dst)) {
+                dst.x += argF(1, 0.0f) * kNifGameUnitToMeters;
+                dst.y += argF(3, 0.0f) * kNifGameUnitToMeters;
+                dst.z -= argF(2, 0.0f) * kNifGameUnitToMeters;
+                applyRefPos(selfKey, dst);
+            }
+            return MakePexNull();
+        }
+        if (m == "getdistance") {
+            Vec3 a{}, b{};
+            if (resolveRefPos(selfKey, a) && resolveRefPos(argK(0), b))
+                return MakePexFloat(Length(Sub(a, b)) / kNifGameUnitToMeters);
+            return MakePexFloat(0.0f);
+        }
+        if (m == "activate") {
+            if (owner != nullptr)
+                owner->Interact();
+            return MakePexBool(true);
+        }
+        if (m == "setposition" && args.size() >= 3) {
+            const Vec3 pos{argF(0) * kNifGameUnitToMeters, argF(2) * kNifGameUnitToMeters,
+                           -argF(1) * kNifGameUnitToMeters};
+            applyRefPos(selfKey, pos);
+            return MakePexNull();
+        }
+        if (m == "getpositionx" || m == "getpositiony" || m == "getpositionz") {
+            Vec3 pos{};
+            (void)resolveRefPos(selfKey, pos);
+            // Engine Y-up meters -> Bethesda Z-up units (~100u/m): gx=x*100, gy=-z*100, gz=y*100.
+            if (m == "getpositionx") return MakePexFloat(pos.x / kNifGameUnitToMeters);
+            if (m == "getpositiony") return MakePexFloat(-pos.z / kNifGameUnitToMeters);
+            return MakePexFloat(pos.y / kNifGameUnitToMeters);
+        }
+        if (m == "getparentcell") return MakePexObj(cellEditorId);
+        if (m == "isininterior") return MakePexBool(world != nullptr && !world->cell.exterior);
+        if (m == "setscale") {
+            ExecuteScriptCommand(selfKey, selfKey, "setscale", {std::to_string(argF(0, 1.0f))});
+            return MakePexNull();
+        }
+        if (m == "getscale") {
+            if (selfIsPlayer) return MakePexFloat(playerScale);
+            if (world != nullptr) {
+                for (const GameInstance &inst : world->cell.instances)
+                    if (LowerAscii(inst.refEditorId) == selfLower) return MakePexFloat(inst.scale);
+            }
+            return MakePexFloat(1.0f);
+        }
+        if (m == "placeatme") {
+            ExecuteScriptCommand(selfKey, selfKey, "placeatme",
+                                 {argK(0), std::to_string(std::max(1, argI(1, 1))), "128", "0"});
+            return MakePexObj(argK(0));
+        }
+    }
+
+    return MakePexNull();
+}
+
+PexHost MakeGameSessionPexHost(GameSession &session)
+{
+    PexHost host;
+    host.showMessage = [&session](const std::string &message) { session.ShowMessage(message); };
+    host.trace = [](const std::string &) {};
+    host.resolveScript = [&session](const std::string &name, PexScript &out) {
+        return session.LoadPexScript(name, out, nullptr);
+    };
+    host.setStage = [&session](const std::string &id, int stage) { session.SetQuestStage(id, stage); };
+    host.getStage = [&session](const std::string &id) { return session.GetQuestStage(id); };
+    host.getStageDone = [&session](const std::string &id, int stage) { return session.IsQuestStageDone(id, stage); };
+    host.addItem = [&session](const std::string &id, int count) { return session.AddItem(id, count); };
+    host.removeItem = [&session](const std::string &id, int count) { return session.RemoveItem(id, count); };
+    host.getItemCount = [&session](const std::string &id) { return session.ItemCount(id); };
+    host.modActorValue = [&session](const std::string &actorValue, float delta) {
+        session.ModActorValue("Player", actorValue, delta);
+    };
+    host.getActorValue = [&session](const std::string &actorValue) -> float {
+        return session.GetActorValue("Player", actorValue);
+    };
+    host.callNative = [&session](const std::string &scriptName, const std::string &methodName,
+                                 const PexValue &selfEval, const std::vector<PexValue> &args) -> PexValue {
+        return session.mImpl->DispatchPapyrusNative(scriptName, methodName, selfEval, args);
+    };
+    return host;
 }
 
 } // namespace openck

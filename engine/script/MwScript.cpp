@@ -396,6 +396,19 @@ bool TryCallHostFunction(MwScriptHost &host, const std::string &name, const std:
         out = Value::Num(host.getSecondsPassed ? host.getSecondsPassed() : 0.0);
         return host.getSecondsPassed != nullptr;
     }
+    if (host.evaluateFunction || host.evaluateStringFunction) {
+        const std::vector<std::string> stringArgs = StringifyHostArgs(args);
+        double number = 0.0;
+        if (host.evaluateFunction && host.evaluateFunction(lower, stringArgs, number)) {
+            out = Value::Num(number);
+            return true;
+        }
+        std::string text;
+        if (host.evaluateStringFunction && host.evaluateStringFunction(lower, stringArgs, text)) {
+            out = Value::Str(text);
+            return true;
+        }
+    }
     if (lower == "getsquareroot") {
         const double v = !args.empty() ? args[0].asNumber() : 0.0;
         out = Value::Num(v > 0.0 ? std::sqrt(v) : 0.0);
@@ -410,19 +423,6 @@ bool TryCallHostFunction(MwScriptHost &host, const std::string &name, const std:
         const int r = host.getRandom100 ? host.getRandom100() : 50;
         out = Value::Num(static_cast<double>(std::abs(r) % bound));
         return true;
-    }
-    if (host.evaluateFunction || host.evaluateStringFunction) {
-        const std::vector<std::string> stringArgs = StringifyHostArgs(args);
-        double number = 0.0;
-        if (host.evaluateFunction && host.evaluateFunction(lower, stringArgs, number)) {
-            out = Value::Num(number);
-            return true;
-        }
-        std::string text;
-        if (host.evaluateStringFunction && host.evaluateStringFunction(lower, stringArgs, text)) {
-            out = Value::Str(text);
-            return true;
-        }
     }
     return false;
 }

@@ -297,6 +297,19 @@ public:
     void SetQuestStage(const std::string &id, int stage);
     int GetQuestStage(const std::string &id) const;
     const std::map<std::string, int> &QuestStages() const;
+    bool IsQuestStageDone(const std::string &id, int stage) const;
+    bool IsQuestRunning(const std::string &id) const;
+    bool IsQuestCompleted(const std::string &id) const;
+    bool IsQuestObjectiveDisplayed(const std::string &id, int objective) const;
+    bool IsQuestObjectiveCompleted(const std::string &id, int objective) const;
+    float GetGlobalValue(const std::string &id) const;
+    void SetGlobalValue(const std::string &id, float value);
+    float GetActorValue(const std::string &actorRef, const std::string &avName) const;
+    void SetActorValue(const std::string &actorRef, const std::string &avName, float value);
+    void ModActorValue(const std::string &actorRef, const std::string &avName, float delta);
+    bool AddActorToFaction(const std::string &actorRef, const std::string &factionId, int rank = 0);
+    int GetActorFactionRank(const std::string &actorRef, const std::string &factionId) const;
+    PexVm &PersistentPexVm();
     // TES3 journal: quest stage + chronological entry history (from DIAL type 4 journal INFO records).
     void SetJournalStage(const std::string &id, int stage);
     int GetJournalStage(const std::string &id) const;
@@ -456,6 +469,7 @@ public:
     struct Impl;
 
 private:
+    friend PexHost MakeGameSessionPexHost(GameSession &session);
     std::unique_ptr<Impl> mImpl;
 };
 

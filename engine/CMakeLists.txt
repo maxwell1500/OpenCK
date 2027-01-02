@@ -434,7 +434,7 @@ target_compile_definitions(test_engine_m51_scene PRIVATE NOMINMAX)
 target_link_libraries(test_engine_m51_scene PRIVATE openck_game openck_world openck_physics openck_audio openck_script openck_lua openck_anim openck_ai)
 
 add_executable(test_engine_m54_pex_debug tests/test_engine_m54_pex_debug.cpp)
-target_include_directories(test_engine_m54_pex_debug PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/script)
+target_include_directories(test_engine_m54_pex_debug PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/script)
 target_compile_definitions(test_engine_m54_pex_debug PRIVATE NOMINMAX)
 target_link_libraries(test_engine_m54_pex_debug PRIVATE openck_game openck_world openck_physics openck_audio openck_script openck_lua openck_anim openck_ai)
 

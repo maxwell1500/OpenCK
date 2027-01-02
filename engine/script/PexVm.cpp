@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -1857,6 +1858,197 @@ PexExecutionResult PexExecutionContext::RunTask(LatentTask &task) const
                 out = MakeObject("Player");
                 return;
             }
+            if (script == "math") {
+                constexpr double kPi = 3.14159265358979323846;
+                constexpr double kDegToRad = kPi / 180.0;
+                constexpr double kRadToDeg = 180.0 / kPi;
+                if (method == "abs") {
+                    if (!argsEval.empty() && argsEval[0].type == PexValue::Type::Int)
+                        out = MakeInt(std::abs(argsEval[0].intValue));
+                    else
+                        out = MakeFloat(std::fabs(argNumber(0)));
+                    return;
+                }
+                if (method == "sin") { out = MakeFloat(static_cast<float>(std::sin(argNumber(0) * kDegToRad))); return; }
+                if (method == "cos") { out = MakeFloat(static_cast<float>(std::cos(argNumber(0) * kDegToRad))); return; }
+                if (method == "tan") { out = MakeFloat(static_cast<float>(std::tan(argNumber(0) * kDegToRad))); return; }
+                if (method == "asin") {
+                    const double v = std::clamp(static_cast<double>(argNumber(0)), -1.0, 1.0);
+                    out = MakeFloat(static_cast<float>(std::asin(v) * kRadToDeg));
+                    return;
+                }
+                if (method == "acos") {
+                    const double v = std::clamp(static_cast<double>(argNumber(0)), -1.0, 1.0);
+                    out = MakeFloat(static_cast<float>(std::acos(v) * kRadToDeg));
+                    return;
+                }
+                if (method == "atan") { out = MakeFloat(static_cast<float>(std::atan(argNumber(0)) * kRadToDeg)); return; }
+                if (method == "ceiling") { out = MakeInt(static_cast<int32_t>(std::ceil(argNumber(0)))); return; }
+                if (method == "floor") { out = MakeInt(static_cast<int32_t>(std::floor(argNumber(0)))); return; }
+                if (method == "sqrt") {
+                    const float x = argNumber(0);
+                    out = MakeFloat(x >= 0.0f ? std::sqrt(x) : 0.0f);
+                    return;
+                }
+                if (method == "log") {
+                    const float x = argNumber(0);
+                    out = MakeFloat(x > 0.0f ? std::log(x) : 0.0f);
+                    return;
+                }
+                if (method == "pow") { out = MakeFloat(std::pow(argNumber(0), argNumber(1))); return; }
+                if (method == "max" || method == "min") {
+                    const bool bothInt = argsEval.size() >= 2 && argsEval[0].type == PexValue::Type::Int &&
+                                         argsEval[1].type == PexValue::Type::Int;
+                    if (bothInt) {
+                        const int32_t a0 = argsEval[0].intValue;
+                        const int32_t a1 = argsEval[1].intValue;
+                        out = MakeInt(method == "max" ? std::max(a0, a1) : std::min(a0, a1));
+                    } else {
+                        const float a0 = argNumber(0);
+                        const float a1 = argNumber(1);
+                        out = MakeFloat(method == "max" ? std::max(a0, a1) : std::min(a0, a1));
+                    }
+                    return;
+                }
+                if (method == "degreestoradians") { out = MakeFloat(static_cast<float>(argNumber(0) * kDegToRad)); return; }
+                if (method == "radianstodegrees") { out = MakeFloat(static_cast<float>(argNumber(0) * kRadToDeg)); return; }
+            }
+            if (script == "stringutil") {
+                const std::string s = argString(0);
+                if (method == "getlength") { out = MakeInt(static_cast<int32_t>(s.size())); return; }
+                if (method == "getnthchar") {
+                    const int idx = argInt(1, 0);
+                    out = MakeString((idx >= 0 && static_cast<size_t>(idx) < s.size()) ? s.substr(idx, 1) : std::string());
+                    return;
+                }
+                if (method == "find") {
+                    const std::string needle = argString(1);
+                    const size_t start = static_cast<size_t>(std::max(0, argInt(2, 0)));
+                    if (start > s.size() || needle.empty()) {
+                        out = MakeInt(-1);
+                        return;
+                    }
+                    const size_t pos = s.find(needle, start);
+                    out = MakeInt(pos == std::string::npos ? -1 : static_cast<int32_t>(pos));
+                    return;
+                }
+                if (method == "substring") {
+                    const int start = argInt(1, 0);
+                    const int len = argInt(2, 0);
+                    if (start < 0 || static_cast<size_t>(start) >= s.size()) {
+                        out = MakeString("");
+                    } else if (len <= 0) {
+                        out = MakeString(s.substr(static_cast<size_t>(start)));
+                    } else {
+                        out = MakeString(s.substr(static_cast<size_t>(start), static_cast<size_t>(len)));
+                    }
+                    return;
+                }
+                if (method == "isletter" || method == "isdigit" || method == "ispunctuation" || method == "iswhitespace") {
+                    const unsigned char ch = s.empty() ? 0 : static_cast<unsigned char>(s[0]);
+                    bool r = false;
+                    if (method == "isletter") r = std::isalpha(ch) != 0;
+                    else if (method == "isdigit") r = std::isdigit(ch) != 0;
+                    else if (method == "ispunctuation") r = std::ispunct(ch) != 0;
+                    else r = std::isspace(ch) != 0;
+                    out = MakeBool(r);
+                    return;
+                }
+                if (method == "asord") {
+                    out = MakeInt(s.empty() ? 0 : static_cast<int32_t>(static_cast<unsigned char>(s[0])));
+                    return;
+                }
+                if (method == "aschar") {
+                    const int code = argInt(0, 0);
+                    out = MakeString(code > 0 && code <= 255 ? std::string(1, static_cast<char>(code)) : std::string());
+                    return;
+                }
+                if (method == "split") {
+                    const std::string delim = argString(1).empty() ? std::string(",") : argString(1);
+                    PexValue arr;
+                    arr.type = PexValue::Type::Array;
+                    arr.arrayValue = std::make_shared<std::vector<PexValue>>();
+                    size_t pos = 0;
+                    while (pos <= s.size()) {
+                        const size_t hit = s.find(delim, pos);
+                        if (hit == std::string::npos) {
+                            arr.arrayValue->push_back(MakeString(s.substr(pos)));
+                            break;
+                        }
+                        arr.arrayValue->push_back(MakeString(s.substr(pos, hit - pos)));
+                        pos = hit + delim.size();
+                    }
+                    out = std::move(arr);
+                    return;
+                }
+            }
+            if (script == "utility") {
+                static std::mt19937 rng(0x5EED1234u);
+                if (method == "randomint") {
+                    int lo = argInt(0, 0);
+                    int hi = argInt(1, 100);
+                    if (lo > hi) std::swap(lo, hi);
+                    std::uniform_int_distribution<int> dist(lo, hi);
+                    out = MakeInt(dist(rng));
+                    return;
+                }
+                if (method == "randomfloat") {
+                    float lo = argNumber(0);
+                    float hi = argsEval.size() > 1 ? argNumber(1) : 1.0f;
+                    if (lo > hi) std::swap(lo, hi);
+                    std::uniform_real_distribution<float> dist(lo, hi);
+                    out = MakeFloat(dist(rng));
+                    return;
+                }
+                if (method == "createintarray" || method == "createfloatarray" || method == "createboolarray" ||
+                    method == "createstringarray") {
+                    const int count = std::clamp(argInt(0, 0), 0, 1000000);
+                    PexValue fill;
+                    if (method == "createintarray") fill = MakeInt(argInt(1, 0));
+                    else if (method == "createfloatarray") fill = MakeFloat(argNumber(1));
+                    else if (method == "createboolarray") fill = MakeBool(argsEval.size() > 1 && Truthy(argsEval[1]));
+                    else fill = MakeString(argString(1));
+                    PexValue arr;
+                    arr.type = PexValue::Type::Array;
+                    arr.arrayValue = std::make_shared<std::vector<PexValue>>(static_cast<size_t>(count), fill);
+                    out = std::move(arr);
+                    return;
+                }
+            }
+            if (method == "showmessage" || method == "notification" || method == "messagebox") {
+                const std::string text = argString(0);
+                outRes.logs.push_back(text);
+                if (mHost.showMessage)
+                    mHost.showMessage(text);
+                return;
+            }
+            if (method == "trace" || method == "traceuser" || method == "tracestack") {
+                const std::string text = (method == "traceuser" && argsEval.size() >= 2) ? argString(1) : argString(0);
+                outRes.logs.push_back("trace: " + text);
+                if (mHost.trace)
+                    mHost.trace(text);
+                return;
+            }
+            if (script == "debug" && (method == "openuserlog" || method == "closeuserlog" ||
+                                      method == "startstackprofiling" || method == "stopstackprofiling")) {
+                out = MakeBool(true);
+                return;
+            }
+            if (mHost.callNative) {
+                const PexValue resolvedSelf =
+                    (selfEval.type == PexValue::Type::Null) ? MakeObject(objectName(selfRaw, selfEval)) : selfEval;
+                std::vector<PexValue> callArgs = argsEval;
+                for (size_t i = 0; i < callArgs.size() && i < argsRaw.size(); ++i) {
+                    if (callArgs[i].type == PexValue::Type::Null && argsRaw[i].type == PexValue::Type::Ident &&
+                        !argsRaw[i].stringValue.empty()) {
+                        const std::string trimmed = TrimObjectName(argsRaw[i].stringValue);
+                        if (trimmed != argsRaw[i].stringValue && !trimmed.empty())
+                            callArgs[i] = MakeObject(trimmed);
+                    }
+                }
+                out = mHost.callNative(scriptName, methodName, resolvedSelf, callArgs);
+                return;
+            }
             if (method == "setstage") {
                 if (mHost.setStage)
                     mHost.setStage(objectName(selfRaw, selfEval), argInt(0, 0));
@@ -1883,20 +2075,6 @@ PexExecutionResult PexExecutionContext::RunTask(LatentTask &task) const
                 out = MakeInt(mHost.getItemCount ? mHost.getItemCount(argObject(0)) : 0);
                 return;
             }
-            if (method == "showmessage" || method == "notification" || method == "messagebox") {
-                const std::string text = argString(0);
-                outRes.logs.push_back(text);
-                if (mHost.showMessage)
-                    mHost.showMessage(text);
-                return;
-            }
-            if (method == "trace") {
-                const std::string text = argString(0);
-                outRes.logs.push_back("trace: " + text);
-                if (mHost.trace)
-                    mHost.trace(text);
-                return;
-            }
             if (method == "modactorvalue") {
                 if (mHost.modActorValue)
                     mHost.modActorValue(argString(0), argNumber(1));
@@ -1904,10 +2082,6 @@ PexExecutionResult PexExecutionContext::RunTask(LatentTask &task) const
             }
             if (method == "getactorvalue") {
                 out = MakeFloat(mHost.getActorValue ? mHost.getActorValue(argString(0)) : 0.0f);
-                return;
-            }
-            if (mHost.callNative) {
-                out = mHost.callNative(scriptName, methodName, selfEval, argsEval);
                 return;
             }
             ++outRes.unknownNativeCalls;
@@ -2859,46 +3033,6 @@ bool PexVm::HasBreakpoint(const std::string &scriptName, uint32_t line) const
 void PexVm::RequestStep()
 {
     mStepping = true;
-}
-
-PexHost MakeGameSessionPexHost(GameSession &session)
-{
-    PexHost host;
-    host.showMessage = [&session](const std::string &message) { session.ShowMessage(message); };
-    host.trace = [](const std::string &) {};
-    host.setStage = [&session](const std::string &id, int stage) { session.SetQuestStage(id, stage); };
-    host.getStage = [&session](const std::string &id) { return session.GetQuestStage(id); };
-    host.getStageDone = [&session](const std::string &id, int stage) {
-        if (stage <= 0)
-            return false;
-        return session.GetQuestStage(id) >= stage;
-    };
-    host.addItem = [&session](const std::string &id, int count) { return session.AddItem(id, count); };
-    host.removeItem = [&session](const std::string &id, int count) { return session.RemoveItem(id, count); };
-    host.getItemCount = [&session](const std::string &id) { return session.ItemCount(id); };
-    host.modActorValue = [&session](const std::string &actorValue, float delta) {
-        const std::string lower = LowerAscii(actorValue);
-        PlayerStats &stats = session.Stats();
-        if (lower == "health") {
-            session.ModifyHealth(delta);
-        } else if (lower == "magicka") {
-            stats.magicka = std::clamp(stats.magicka + delta, 0.0f, stats.maxMagicka);
-        } else if (lower == "stamina" || lower == "fatigue") {
-            stats.stamina = std::clamp(stats.stamina + delta, 0.0f, stats.maxStamina);
-        }
-    };
-    host.getActorValue = [&session](const std::string &actorValue) -> float {
-        const std::string lower = LowerAscii(actorValue);
-        const PlayerStats &stats = session.Stats();
-        if (lower == "health")
-            return stats.health;
-        if (lower == "magicka")
-            return stats.magicka;
-        if (lower == "stamina" || lower == "fatigue")
-            return stats.stamina;
-        return 0.0f;
-    };
-    return host;
 }
 
 } // namespace openck
