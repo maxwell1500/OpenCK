@@ -2172,6 +2172,7 @@ struct ParsedSubrecords {
     uint32_t pendingSlsdIndex = 0;
     bool pendingSlsdIsInt = true;
     bool hasPendingSlsd = false;
+    bool inQuestAlias = false;
     EsmQuestData quest;
 };
 
@@ -2670,6 +2671,13 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
             out.trdtEmotionType = LeU32(body);
             out.trdtEmotionValue = LeU32(body + 4);
             out.trdtResponseNumber = body[12];
+        } else if (recordType == "INFO" && std::memcmp(type, "NAM1", 4) == 0) {
+            out.nam1Data = body;
+            out.nam1Size = size;
+            if (size >= 4) {
+                out.nam1 = LeU32(body);
+                out.hasNam1 = true;
+            }
         }
         if (std::memcmp(type, "CTDA", 4) == 0) {
             out.hasCtda = true;
@@ -2702,10 +2710,23 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
                     out.quest.questDelay = LeF32(body + 4);
             } else if (std::memcmp(type, "INDX", 4) == 0 && size >= 2) {
                 out.quest.present = true;
+                out.inQuestAlias = false;
                 EsmQuestStage st;
                 st.index = static_cast<int16_t>(LeU16(body));
                 out.quest.stages.push_back(std::move(st));
                 out.hasPendingSlsd = false;
+            } else if ((std::memcmp(type, "ALST", 4) == 0 || std::memcmp(type, "ALLS", 4) == 0) && size >= 4) {
+                out.quest.present = true;
+                out.inQuestAlias = true;
+                EsmQuestAlias alias;
+                alias.aliasId = LeU32(body);
+                out.quest.aliases.push_back(std::move(alias));
+            } else if (out.inQuestAlias && !out.quest.aliases.empty() && std::memcmp(type, "ALID", 4) == 0) {
+                out.quest.aliases.back().name = ZString(body, size);
+            } else if (out.inQuestAlias && !out.quest.aliases.empty() && std::memcmp(type, "ALFR", 4) == 0 && size >= 4) {
+                out.quest.aliases.back().forcedRefFormId = LeU32(body);
+            } else if (out.inQuestAlias && !out.quest.aliases.empty() && std::memcmp(type, "ALUA", 4) == 0 && size >= 4) {
+                out.quest.aliases.back().uniqueActorFormId = LeU32(body);
             } else if (std::memcmp(type, "QSDT", 4) == 0 && size >= 1 && !out.quest.stages.empty()) {
                 out.quest.stages.back().flags = body[0];
             } else if (std::memcmp(type, "CNAM", 4) == 0 && !out.quest.stages.empty()) {
@@ -2864,6 +2885,13 @@ struct Parser {
                     scene.editorId = ZString(subs[i].data, subs[i].size);
                 else if (isTag(subs[i], "FNAM") && subs[i].size == 4)
                     scene.flags = LeU32(subs[i].data);
+                else if (isTag(subs[i], "CTDA")) {
+                    EsmSkyrimCondition cond;
+                    if (ParseSkyrimCtda(subs[i].data, subs[i].size, cond))
+                        scene.conditions.push_back(cond);
+                } else if (isTag(subs[i], "VMAD")) {
+                    (void)ParseVmad(subs[i].data, subs[i].size, "SCEN", scene.vmad);
+                }
                 ++i;
             }
             while (i < n && isTag(subs[i], "HNAM") && subs[i].size == 0) {
@@ -2874,6 +2902,11 @@ struct Parser {
                         phase.name = ZString(subs[i].data, subs[i].size);
                     else if (isTag(subs[i], "WNAM") && subs[i].size == 4)
                         phase.width = LeU32(subs[i].data);
+                    else if (isTag(subs[i], "CTDA")) {
+                        EsmSkyrimCondition cond;
+                        if (ParseSkyrimCtda(subs[i].data, subs[i].size, cond))
+                            phase.conditions.push_back(cond);
+                    }
                     ++i;
                 }
                 if (i < n && isTag(subs[i], "HNAM"))
@@ -2923,6 +2956,11 @@ struct Parser {
                         action.emotion = LeU32(sr.data);
                     else if (isTag(sr, "DEVA") && sr.size == 4)
                         action.emotionValue = LeU32(sr.data);
+                    else if (isTag(sr, "CTDA")) {
+                        EsmSkyrimCondition cond;
+                        if (ParseSkyrimCtda(sr.data, sr.size, cond))
+                            action.conditions.push_back(cond);
+                    }
                 }
                 if (i < n && isTag(subs[i], "ANAM"))
                     ++i;
@@ -2933,6 +2971,11 @@ struct Parser {
                     scene.questFormId = LeU32(subs[i].data);
                 else if (isTag(subs[i], "INAM") && subs[i].size == 4)
                     scene.lastActionIndex = LeU32(subs[i].data);
+                else if (isTag(subs[i], "CTDA")) {
+                    EsmSkyrimCondition cond;
+                    if (ParseSkyrimCtda(subs[i].data, subs[i].size, cond))
+                        scene.conditions.push_back(cond);
+                }
                 ++i;
             }
             const size_t sidx = out.scenes.size();
@@ -3240,7 +3283,8 @@ struct Parser {
                 npc.female = (npc.acbsFlags & 1u) != 0;
                 obj.female = npc.female;
             }
-            npc.present = sub.acbs != nullptr || sub.hasRnam || sub.hasNpcZnam || sub.hasNpcAidt;
+            npc.present = sub.acbs != nullptr || sub.hasRnam || sub.hasNpcZnam || sub.hasNpcAidt ||
+                          !npc.packageFormIds.empty();
         } else if (type == "CSTY") {
             obj.combatStyle.present = sub.hasCstyCstn || sub.hasCstyCssd;
             if (sub.hasCstyCstn) {
@@ -3853,7 +3897,7 @@ struct Parser {
         if (type == "QUST") {
             obj.quest = std::move(sub.quest);
             obj.quest.scriptFormId = sub.scriFormId;
-            if (obj.quest.scriptFormId != 0 || !obj.quest.stages.empty())
+            if (obj.quest.scriptFormId != 0 || !obj.quest.stages.empty() || !obj.quest.aliases.empty())
                 obj.quest.present = true;
         }
         if (sub.vmad != nullptr && !ParseVmad(sub.vmad, sub.vmadSize, type, obj.vmad)) {
@@ -4154,8 +4198,7 @@ class DiskParser {
                     out.sceneRefFormIndex[formId] = out.sceneRefs.size();
                     out.sceneRefs.push_back(ref);
                 }
-                pos = payloadOffset + dataSize;
-                continue;
+                // Fall through so eager scene lists/indexes stay populated across Parse() and LoadFile().
             }
             if (!IsKnownTes4Sig(sig)) {
                 ++out.unknownRecordCount;

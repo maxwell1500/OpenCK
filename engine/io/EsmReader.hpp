@@ -199,6 +199,13 @@ struct EsmObScriptData {
     std::vector<EsmObScriptRef> refs; // 1-based SCRO/SCRV table in record order
 };
 
+struct EsmQuestAlias {
+    uint32_t aliasId = 0;         // ALST / ALLS
+    std::string name;             // ALID
+    uint32_t forcedRefFormId = 0; // ALFR
+    uint32_t uniqueActorFormId = 0; // ALUA
+};
+
 struct EsmQuestStage {
     int16_t index = 0;            // INDX
     uint8_t flags = 0;            // QSDT (bit0 = Complete Quest)
@@ -213,6 +220,7 @@ struct EsmQuestData {
     float questDelay = 0.0f;   // DNAM+4
     uint32_t scriptFormId = 0; // SCRI -> SCPT
     std::vector<EsmQuestStage> stages;
+    std::vector<EsmQuestAlias> aliases;
 };
 
 struct EsmDialogueInfo {
@@ -1039,6 +1047,7 @@ struct EsmLandRef {
 struct EsmScenePhase {
     std::string name;
     uint32_t width = 200; // WNAM
+    std::vector<EsmSkyrimCondition> conditions; // CTDA
 };
 
 struct EsmSceneActor {
@@ -1067,6 +1076,7 @@ struct EsmSceneAction {
     float dmin = 1.0f;             // DMIN
     uint32_t emotion = 0;          // DEMO
     uint32_t emotionValue = 0;     // DEVA
+    std::vector<EsmSkyrimCondition> conditions; // CTDA
 };
 
 struct EsmScene {
@@ -1078,6 +1088,8 @@ struct EsmScene {
     std::vector<EsmScenePhase> phases;
     std::vector<EsmSceneActor> actors;
     std::vector<EsmSceneAction> actions;
+    std::vector<EsmSkyrimCondition> conditions; // CTDA
+    EsmVmAd vmad;                  // VMAD
 };
 
 struct EsmSceneRef {

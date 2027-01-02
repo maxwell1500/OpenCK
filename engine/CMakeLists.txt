@@ -152,6 +152,9 @@ endif()
 add_library(openck_game STATIC game/GameSession.cpp game/DialogueSystem.cpp game/RpgSystem.cpp game/EconomySystem.cpp game/StarMap.cpp script/PexVm.cpp)
 target_include_directories(openck_game PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(openck_game PRIVATE NOMINMAX)
+if(MSVC)
+    target_compile_options(openck_game PRIVATE /bigobj)
+endif()
 target_link_libraries(openck_game PUBLIC openck_world openck_ai openck_physics)
 
 # Pure C++17 (zero Qt) sandboxed Lua 5.4 host wired to GameSession.

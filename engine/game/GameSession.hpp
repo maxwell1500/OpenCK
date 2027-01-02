@@ -144,7 +144,7 @@ public:
     static constexpr int kNpcXpReward = 120;
     static constexpr float kBreathSeconds = 10.0f;
     static constexpr int kRestockDays = 3;
-    static constexpr int kCurrentSaveSchemaVersion = 2;
+    static constexpr int kCurrentSaveSchemaVersion = 3;
 
     GameSession();
     ~GameSession();
@@ -446,6 +446,8 @@ public:
     bool StartScene(const std::string &editorIdOrFormId);
     bool StopScene(const std::string &editorIdOrFormId = std::string());
     bool IsSceneActive() const;
+    bool IsSceneActive(const std::string &editorIdOrFormId) const;
+    size_t ActiveSceneCount() const;
     std::string ActiveSceneId() const;
     uint32_t ActiveScenePhase() const;
     size_t SceneActionsCompleted() const;

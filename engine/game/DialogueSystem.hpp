@@ -110,7 +110,7 @@ public:
     // First INFO matching in any Greeting DIAL (type 2), greetings in topic-id order.
     std::string FindGreeting(const DialogueActor &actor, const DialogueWorldState &world,
                              std::string *greetingTopic = nullptr, std::string *resultScriptOut = nullptr,
-                             std::string *soundOut = nullptr);
+                             std::string *soundOut = nullptr, const EsmDialogueInfo **matchedInfoOut = nullptr);
     // First matching INFO for a topic (type 0) or other DIAL record.
     bool FindResponse(const std::string &topic, const DialogueActor &actor, const DialogueWorldState &world,
                       std::string &textOut, std::string &resultScriptOut, std::string *infoIdOut = nullptr,

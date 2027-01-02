@@ -448,7 +448,7 @@ const EsmDialogue *DialogueSystem::FindDialogue(const std::string &editorId) con
 
 std::string DialogueSystem::FindGreeting(const DialogueActor &actor, const DialogueWorldState &world,
                                          std::string *greetingTopic, std::string *resultScriptOut,
-                                         std::string *soundOut)
+                                         std::string *soundOut, const EsmDialogueInfo **matchedInfoOut)
 {
     if (greetingTopic != nullptr)
         greetingTopic->clear();
@@ -456,6 +456,8 @@ std::string DialogueSystem::FindGreeting(const DialogueActor &actor, const Dialo
         resultScriptOut->clear();
     if (soundOut != nullptr)
         soundOut->clear();
+    if (matchedInfoOut != nullptr)
+        *matchedInfoOut = nullptr;
     if (mEsm == nullptr || !EnsureLoaded(nullptr))
         return std::string();
     for (size_t i = 0; i < mEsm->dialogues.size(); ++i) {
@@ -469,6 +471,8 @@ std::string DialogueSystem::FindGreeting(const DialogueActor &actor, const Dialo
                     *resultScriptOut = info.resultScript;
                 if (soundOut != nullptr)
                     *soundOut = info.sound;
+                if (matchedInfoOut != nullptr)
+                    *matchedInfoOut = &info;
                 return FormatText(info.responseText, actor, world);
             }
         }

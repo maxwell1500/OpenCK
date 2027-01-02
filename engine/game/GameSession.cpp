@@ -859,6 +859,20 @@ void MigrateSaveJson(int sourceVersion, JsonValue &root)
                 EnsureJsonObject(parityIt->second.object, key);
         }
     }
+    if (sourceVersion < 3) {
+        JsonValue schemaVal;
+        schemaVal.type = JsonValue::Type::Number;
+        schemaVal.number = static_cast<double>(GameSession::kCurrentSaveSchemaVersion);
+        root.object["saveSchemaVersion"] = std::move(schemaVal);
+
+        EnsureJsonArray(root.object, "questStates");
+        EnsureJsonArray(root.object, "activeScenes");
+        EnsureJsonArray(root.object, "sceneLog");
+        EnsureJsonArray(root.object, "obScripts");
+        EnsureJsonArray(root.object, "dynamicTransforms");
+        EnsureJsonObject(root.object, "pexVm");
+        EnsureJsonObject(root.object, "spaceship");
+    }
 }
 
 } // namespace
@@ -1584,6 +1598,9 @@ struct GameSession::Impl {
         bool started = false;
         bool completed = false;
         float remainingSeconds = 0.0f;
+        float packageElapsed = 0.0f;
+        bool waitForPackageDone = false;
+        std::string resolvedActorRef;
     };
     struct ActiveSceneState {
         bool active = false;
@@ -1593,7 +1610,17 @@ struct GameSession::Impl {
         std::vector<ActiveSceneActionState> actionStates;
         std::vector<std::string> log;
     };
-    ActiveSceneState activeScene;
+    std::vector<ActiveSceneState> activeScenes;
+    std::vector<std::string> sceneHistoryLog;
+    ActiveSceneState *PrimaryScene(bool preferActive = true);
+    const ActiveSceneState *PrimaryScene(bool preferActive = true) const;
+    void SeedQuestAliases(const EsmObject &questObj);
+    std::string ResolveSceneActorRef(const ActiveSceneState &sc, uint32_t aliasId) const;
+    bool ExecuteVmadChain(const EsmVmAd &vmad, const std::string &questKey, const std::string &fallbackLabel,
+                          int stageFilter = -1, const std::string &speakerRef = std::string(),
+                          std::string *errorOut = nullptr);
+    void DispatchSceneAction(ActiveSceneState &sc, size_t actionIndex);
+    bool TickSceneAction(ActiveSceneState &sc, size_t actionIndex, float deltaSeconds);
     bool swimming = false;
 
     void RefreshItemTypes();
@@ -2093,6 +2120,15 @@ SkyrimConditionContext GameSession::Impl::MakeSkyrimConditionContext(const NpcEn
         ctx.activeCellEditorId = cell->editorId;
         ctx.activeLocationFormId = cell->locationFormId;
     }
+    for (const ActiveSceneState &sc : activeScenes) {
+        if (!sc.active)
+            continue;
+        ctx.scenePlaying = true;
+        if (ctx.sceneFormId == 0)
+            ctx.sceneFormId = sc.scene.formId;
+        if (sc.scene.formId != 0)
+            ctx.activeSceneFormIds.insert(sc.scene.formId);
+    }
     return ctx;
 }
 
@@ -2144,6 +2180,7 @@ bool GameSession::Impl::ApplyJournalStage(const std::string &id, int stage)
     journalEntries.push_back(std::move(entry));
     if (world != nullptr && scriptDepth < 8) {
         if (const EsmObject *qObj = world->esm.FindObjectByEditorId(id); qObj != nullptr && qObj->type == "QUST") {
+            SeedQuestAliases(*qObj);
             for (const EsmQuestStage &st : qObj->quest.stages) {
                 if (static_cast<int>(st.index) == clamped) {
                     if (st.flags & 0x01u)
@@ -2155,6 +2192,11 @@ bool GameSession::Impl::ApplyJournalStage(const std::string &id, int stage)
                     }
                     break;
                 }
+            }
+            if (qObj->vmad.present && !qObj->vmad.fragments.empty()) {
+                ++scriptDepth;
+                (void)ExecuteVmadChain(qObj->vmad, LowerAscii(id), qObj->editorId, clamped);
+                --scriptDepth;
             }
         }
     }
@@ -2250,51 +2292,153 @@ void GameSession::Impl::RunDialogueScript(const std::string &script)
     FlushPendingCellTravel();
 }
 
-bool GameSession::Impl::ExecuteDialogueFragment(const EsmDialogueInfo &info)
+GameSession::Impl::ActiveSceneState *GameSession::Impl::PrimaryScene(bool preferActive)
 {
-    if (info.vmad.fragments.empty()) {
-        ++dialogueFragmentFailures;
-        lastDialogueFragmentError = "INFO VMAD has no fragment entries";
-        return false;
+    if (preferActive) {
+        for (ActiveSceneState &sc : activeScenes) {
+            if (sc.active)
+                return &sc;
+        }
     }
-    const EsmVmAdFragment &fragment = info.vmad.fragments.front();
-    std::string scriptName = info.vmad.fragmentFile.empty() ? fragment.scriptName : info.vmad.fragmentFile;
-    if (scriptName.empty())
-        scriptName = fragment.scriptName;
-    if (scriptName.empty() || fragment.functionName.empty()) {
-        ++dialogueFragmentFailures;
-        lastDialogueFragmentError = "INFO VMAD fragment is missing script or function name";
-        return false;
-    }
-    PexScript script;
-    std::string error;
-    if (owner == nullptr || !owner->LoadPexScript(scriptName, script, &error)) {
-        ++dialogueFragmentFailures;
-        lastDialogueFragmentError = error.empty() ? ("PEX script '" + scriptName + "' not loaded") : error;
-        return false;
-    }
-    PexVm vm;
-    if (!vm.LoadScript(std::move(script), &error)) {
-        ++dialogueFragmentFailures;
-        lastDialogueFragmentError = error.empty() ? "PEX script load failed" : error;
-        return false;
-    }
-    vm.SetHost(MakeGameSessionPexHost(*owner));
+    return activeScenes.empty() ? nullptr : &activeScenes.back();
+}
 
-    const PexObject *pexObject = vm.Script().objects.empty() ? nullptr : &vm.Script().objects.front();
+const GameSession::Impl::ActiveSceneState *GameSession::Impl::PrimaryScene(bool preferActive) const
+{
+    if (preferActive) {
+        for (const ActiveSceneState &sc : activeScenes) {
+            if (sc.active)
+                return &sc;
+        }
+    }
+    return activeScenes.empty() ? nullptr : &activeScenes.back();
+}
+
+void GameSession::Impl::SeedQuestAliases(const EsmObject &questObj)
+{
+    if (questObj.editorId.empty() || !questObj.quest.present)
+        return;
+    QuestRuntimeState &qs = questStates[LowerAscii(questObj.editorId)];
+    auto resolveFormTarget = [&](uint32_t formId) -> std::string {
+        if (formId == 0 || world == nullptr)
+            return {};
+        if (formId == 0x14u)
+            return "Player";
+        if (const EsmRef *ref = world->esm.FindRef(formId)) {
+            if (!ref->editorId.empty())
+                return ref->editorId;
+            if (const EsmObject *base = world->esm.FindObject(ref->baseFormId); base != nullptr && !base->editorId.empty())
+                return base->editorId;
+        }
+        if (const EsmObject *obj = world->esm.FindObject(formId); obj != nullptr && !obj->editorId.empty())
+            return obj->editorId;
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "0x%08x", formId);
+        return buf;
+    };
+    for (const EsmQuestAlias &al : questObj.quest.aliases) {
+        std::string resolved = resolveFormTarget(al.forcedRefFormId);
+        if (resolved.empty())
+            resolved = resolveFormTarget(al.uniqueActorFormId);
+        if (resolved.empty())
+            continue;
+        const std::string idKey = std::to_string(al.aliasId);
+        if (qs.aliases.find(idKey) == qs.aliases.end() || qs.aliases[idKey].empty())
+            qs.aliases[idKey] = resolved;
+        if (!al.name.empty()) {
+            const std::string nameKey = LowerAscii(al.name);
+            if (qs.aliases.find(nameKey) == qs.aliases.end() || qs.aliases[nameKey].empty())
+                qs.aliases[nameKey] = resolved;
+        }
+    }
+}
+
+std::string GameSession::Impl::ResolveSceneActorRef(const ActiveSceneState &sc, uint32_t aliasId) const
+{
+    if (world != nullptr && sc.scene.questFormId != 0) {
+        if (const EsmObject *qObj = world->esm.FindObject(sc.scene.questFormId);
+            qObj != nullptr && qObj->type == "QUST") {
+            const std::string qKey = LowerAscii(qObj->editorId);
+            if (const auto qIt = questStates.find(qKey); qIt != questStates.end()) {
+                if (const auto aIt = qIt->second.aliases.find(std::to_string(aliasId));
+                    aIt != qIt->second.aliases.end() && !aIt->second.empty())
+                    return aIt->second;
+            }
+            for (const EsmQuestAlias &al : qObj->quest.aliases) {
+                if (al.aliasId != aliasId)
+                    continue;
+                if (const auto qIt = questStates.find(qKey); qIt != questStates.end() && !al.name.empty()) {
+                    if (const auto nIt = qIt->second.aliases.find(LowerAscii(al.name));
+                        nIt != qIt->second.aliases.end() && !nIt->second.empty())
+                        return nIt->second;
+                }
+                const uint32_t formId = al.forcedRefFormId != 0 ? al.forcedRefFormId : al.uniqueActorFormId;
+                if (formId == 0x14u)
+                    return "Player";
+                if (const EsmRef *ref = world->esm.FindRef(formId)) {
+                    if (!ref->editorId.empty())
+                        return ref->editorId;
+                }
+                if (const EsmObject *obj = world->esm.FindObject(formId)) {
+                    if (!obj->editorId.empty())
+                        return obj->editorId;
+                }
+            }
+        }
+    }
+    return {};
+}
+
+bool GameSession::Impl::ExecuteVmadChain(const EsmVmAd &vmad, const std::string &questKey,
+                                         const std::string &fallbackLabel, int stageFilter,
+                                         const std::string &speakerRef, std::string *errorOut)
+{
+    if (!vmad.present || owner == nullptr) {
+        if (errorOut != nullptr)
+            *errorOut = "VMAD not present";
+        return false;
+    }
+    PexVm &vm = EnsurePersistentPexVm();
+
+    auto resolveAliasValue = [&](int16_t aliasId) -> std::string {
+        if (aliasId < 0)
+            return {};
+        const std::string keyStr = std::to_string(aliasId);
+        if (!questKey.empty()) {
+            const auto qIt = questStates.find(LowerAscii(questKey));
+            if (qIt != questStates.end()) {
+                if (const auto aIt = qIt->second.aliases.find(keyStr);
+                    aIt != qIt->second.aliases.end() && !aIt->second.empty())
+                    return aIt->second;
+            }
+        }
+        for (const auto &qEntry : questStates) {
+            if (const auto aIt = qEntry.second.aliases.find(keyStr);
+                aIt != qEntry.second.aliases.end() && !aIt->second.empty())
+                return aIt->second;
+        }
+        return "alias:" + keyStr;
+    };
+
     auto makeValue = [&](const EsmVmAdProperty &prop) {
         PexValue value;
         if (prop.typeName == "Object") {
             value.type = PexValue::Type::Object;
-            const EsmObject *obj = world != nullptr ? world->esm.FindObject(prop.objectFormId) : nullptr;
-            if (obj != nullptr && !obj->editorId.empty()) {
-                value.stringValue = obj->editorId;
-            } else if (prop.objectFormId != 0) {
-                char buf[16];
-                std::snprintf(buf, sizeof(buf), "0x%08x", prop.objectFormId);
-                value.stringValue = buf;
+            if (prop.alias >= 0) {
+                value.stringValue = resolveAliasValue(prop.alias);
             } else {
-                value.stringValue = prop.name;
+                const EsmObject *obj = world != nullptr ? world->esm.FindObject(prop.objectFormId) : nullptr;
+                if (obj != nullptr && !obj->editorId.empty()) {
+                    value.stringValue = obj->editorId;
+                } else if (prop.objectFormId == 0x14u) {
+                    value.stringValue = "Player";
+                } else if (prop.objectFormId != 0) {
+                    char buf[16];
+                    std::snprintf(buf, sizeof(buf), "0x%08x", prop.objectFormId);
+                    value.stringValue = buf;
+                } else {
+                    value.stringValue = prop.name;
+                }
             }
         } else if (prop.typeName == "String") {
             value.type = PexValue::Type::String;
@@ -2311,7 +2455,9 @@ bool GameSession::Impl::ExecuteDialogueFragment(const EsmDialogueInfo &info)
         }
         return value;
     };
-    auto bindScript = [&](const EsmVmAdScript &vmadScript) {
+
+    auto bindPropertiesToInstance = [&](const std::string &instanceKey, const PexObject *pexObject,
+                                        const EsmVmAdScript &vmadScript) {
         for (const EsmVmAdProperty &prop : vmadScript.properties) {
             const PexValue value = makeValue(prop);
             std::string autoVar;
@@ -2325,30 +2471,125 @@ bool GameSession::Impl::ExecuteDialogueFragment(const EsmDialogueInfo &info)
             }
             if (autoVar.empty())
                 autoVar = "::" + prop.name + "_var";
-            vm.SetVariable(autoVar, value);
-            vm.SetVariable(prop.name, value);
+            vm.SetInstanceVariable(instanceKey, autoVar, value);
+            vm.SetInstanceVariable(instanceKey, prop.name, value);
         }
     };
-    bool boundMatching = false;
-    for (const EsmVmAdScript &vmadScript : info.vmad.scripts) {
-        if (LowerAscii(vmadScript.name) != LowerAscii(fragment.scriptName))
+
+    std::vector<const EsmVmAdFragment *> pendingFrags;
+    for (const EsmVmAdFragment &frag : vmad.fragments) {
+        if (stageFilter >= 0 && static_cast<int>(frag.stageIndex) != stageFilter)
             continue;
-        bindScript(vmadScript);
-        boundMatching = true;
-    }
-    if (!boundMatching) {
-        for (const EsmVmAdScript &vmadScript : info.vmad.scripts)
-            bindScript(vmadScript);
+        pendingFrags.push_back(&frag);
     }
 
-    PexValue speakerArg;
-    speakerArg.type = PexValue::Type::Object;
-    speakerArg.stringValue = dialogue.npcRefEditorId;
-    std::vector<PexValue> args{speakerArg};
-    PexExecutionResult execution = vm.Execute(fragment.functionName, std::string(), args);
-    if (!execution.ok) {
+    if (pendingFrags.empty()) {
+        if (stageFilter >= 0 || vmad.scripts.empty()) {
+            if (errorOut != nullptr)
+                *errorOut = fallbackLabel + " VMAD has no matching fragment entries";
+            return false;
+        }
+        // Attached script(s) without fragment list: register and trigger OnInit/Fragment_0 if present.
+        for (const EsmVmAdScript &vmadScript : vmad.scripts) {
+            PexScript script;
+            std::string err;
+            if (!owner->LoadPexScript(vmadScript.name, script, &err))
+                continue;
+            const std::string className =
+                script.objects.empty() ? vmadScript.name : script.objects.front().name;
+            const PexObject pexObjCopy = script.objects.empty() ? PexObject{} : script.objects.front();
+            const PexObject *pexObjPtr = script.objects.empty() ? nullptr : &pexObjCopy;
+            const std::string instKey =
+                (!questKey.empty() ? (questKey + ":") : std::string()) + LowerAscii(vmadScript.name);
+            if (vm.Script().objects.empty()) {
+                if (!vm.LoadScript(std::move(script), &err))
+                    continue;
+            } else {
+                vm.RegisterScript(std::move(script));
+            }
+            vm.EnsureInstance(instKey, className);
+            for (const EsmVmAdScript &s : vmad.scripts) {
+                if (LowerAscii(s.name) == LowerAscii(vmadScript.name))
+                    bindPropertiesToInstance(instKey, pexObjPtr, s);
+            }
+            vm.DispatchEvent("OnInit", {}, instKey);
+        }
+        return true;
+    }
+
+    for (const EsmVmAdFragment *frag : pendingFrags) {
+        std::string scriptName = !vmad.fragmentFile.empty() ? vmad.fragmentFile : frag->scriptName;
+        if (scriptName.empty())
+            scriptName = frag->scriptName;
+        if (scriptName.empty() || frag->functionName.empty()) {
+            if (errorOut != nullptr)
+                *errorOut = fallbackLabel + " VMAD fragment is missing script or function name";
+            return false;
+        }
+        PexScript script;
+        std::string err;
+        if (!owner->LoadPexScript(scriptName, script, &err)) {
+            if (errorOut != nullptr)
+                *errorOut = err.empty() ? ("PEX script '" + scriptName + "' not loaded") : err;
+            return false;
+        }
+        const std::string className = script.objects.empty() ? scriptName : script.objects.front().name;
+        const PexObject pexObjCopy = script.objects.empty() ? PexObject{} : script.objects.front();
+        const PexObject *pexObjPtr = script.objects.empty() ? nullptr : &pexObjCopy;
+        const std::string instKey =
+            (!questKey.empty() ? (questKey + ":") : std::string()) + LowerAscii(scriptName);
+        if (vm.Script().objects.empty()) {
+            if (!vm.LoadScript(script, &err)) {
+                if (errorOut != nullptr)
+                    *errorOut = err.empty() ? "PEX script load failed" : err;
+                return false;
+            }
+        } else {
+            vm.RegisterScript(std::move(script));
+        }
+        vm.EnsureInstance(instKey, className);
+
+        bool boundMatching = false;
+        for (const EsmVmAdScript &vmadScript : vmad.scripts) {
+            if (LowerAscii(vmadScript.name) != LowerAscii(frag->scriptName) &&
+                LowerAscii(vmadScript.name) != LowerAscii(scriptName))
+                continue;
+            bindPropertiesToInstance(instKey, pexObjPtr, vmadScript);
+            boundMatching = true;
+        }
+        if (!boundMatching) {
+            for (const EsmVmAdScript &vmadScript : vmad.scripts)
+                bindPropertiesToInstance(instKey, pexObjPtr, vmadScript);
+        }
+
+        std::vector<PexValue> args;
+        if (!speakerRef.empty()) {
+            PexValue speakerArg;
+            speakerArg.type = PexValue::Type::Object;
+            speakerArg.stringValue = speakerRef;
+            args.push_back(speakerArg);
+        }
+        PexExecutionResult execution = vm.ExecuteOnInstance(instKey, frag->functionName, std::string(), args);
+        if (!execution.ok) {
+            if (errorOut != nullptr)
+                *errorOut = execution.error.empty() ? "PEX fragment execution failed" : execution.error;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool GameSession::Impl::ExecuteDialogueFragment(const EsmDialogueInfo &info)
+{
+    if (info.vmad.fragments.empty()) {
         ++dialogueFragmentFailures;
-        lastDialogueFragmentError = execution.error.empty() ? "PEX fragment execution failed" : execution.error;
+        lastDialogueFragmentError = "INFO VMAD has no fragment entries";
+        return false;
+    }
+    std::string err;
+    if (!ExecuteVmadChain(info.vmad, std::string(), "INFO", -1, dialogue.npcRefEditorId, &err)) {
+        ++dialogueFragmentFailures;
+        lastDialogueFragmentError = err;
         return false;
     }
     ++dialogueFragmentExecutions;
@@ -7418,14 +7659,17 @@ bool GameSession::Impl::ExecuteScriptCommand(const std::string &selfRef, const s
         std::string greetingTopic;
         std::string greetingScript;
         std::string greetingSound;
-        std::string greeting =
-            dialogueSystem.FindGreeting(actor, ws, &greetingTopic, &greetingScript, &greetingSound);
+        const EsmDialogueInfo *matchedGreeting = nullptr;
+        std::string greeting = dialogueSystem.FindGreeting(actor, ws, &greetingTopic, &greetingScript,
+                                                           &greetingSound, &matchedGreeting);
         dialogue.text = greeting.empty() ? "Greeting" : greeting;
         dialogue.topic = greetingTopic.empty() ? "Greeting" : greetingTopic;
         dialogue.goodbye = false;
         QueueVoiceSound(greetingSound);
         targetNpc.talkedToPlayer = true;
         RunDialogueScript(greetingScript);
+        if (matchedGreeting != nullptr && matchedGreeting->vmad.present && !matchedGreeting->vmad.fragments.empty())
+            ExecuteDialogueFragment(*matchedGreeting);
         const DialogueWorldState after = MakeDialogueWorldState(&targetNpc);
         dialogue.topics = dialogueSystem.AvailableTopics(actor, after, dialogue.text, 64, &knownTopics);
         return true;
@@ -8076,32 +8320,83 @@ bool GameSession::Impl::ExecuteScriptCommand(const std::string &selfRef, const s
         if (id.empty() || world == nullptr)
             return false;
         const EsmScene *found = world->esm.FindScene(id);
+        EsmScene lazyLoaded;
         if (found == nullptr) {
             char *end = nullptr;
             const unsigned long fid = std::strtoul(id.c_str(), &end, 16);
-            if (end != id.c_str() && *end == '\0' && fid != 0)
-                found = world->esm.FindSceneByFormId(static_cast<uint32_t>(fid));
+            if (end != id.c_str() && *end == '\0' && fid != 0) {
+                const uint32_t formId = static_cast<uint32_t>(fid);
+                found = world->esm.FindSceneByFormId(formId);
+                if (found == nullptr && EsmReader::LoadScene(world->esm, formId, lazyLoaded, nullptr))
+                    found = &lazyLoaded;
+            }
         }
         if (found == nullptr)
             return false;
-        activeScene = ActiveSceneState{};
-        activeScene.active = true;
-        activeScene.scene = *found;
-        activeScene.actionStates.resize(found->actions.size());
+        if (found->questFormId != 0) {
+            if (const EsmObject *qObj = world->esm.FindObject(found->questFormId);
+                qObj != nullptr && qObj->type == "QUST") {
+                SeedQuestAliases(*qObj);
+            }
+        }
+        if (!found->conditions.empty()) {
+            const SkyrimConditionContext ctx = MakeSkyrimConditionContext(nullptr);
+            if (!SkyrimConditionsPass(found->conditions, ctx))
+                return false;
+        }
+        // Replace existing slot if restarting the same scene; otherwise allow concurrent scenes.
+        ActiveSceneState *slot = nullptr;
+        for (ActiveSceneState &existing : activeScenes) {
+            if ((found->formId != 0 && existing.scene.formId == found->formId) ||
+                (!found->editorId.empty() && LowerAscii(existing.scene.editorId) == LowerAscii(found->editorId))) {
+                slot = &existing;
+                break;
+            }
+        }
+        if (slot == nullptr) {
+            activeScenes.emplace_back();
+            slot = &activeScenes.back();
+        }
+        *slot = ActiveSceneState{};
+        slot->active = true;
+        slot->scene = *found;
+        slot->actionStates.resize(found->actions.size());
         for (size_t i = 0; i < found->actions.size(); ++i)
-            activeScene.actionStates[i].actionIndex = i;
-        activeScene.log.push_back("[SCEN:" + found->editorId + "] Scene started");
+            slot->actionStates[i].actionIndex = i;
+        const std::string startMsg = "[SCEN:" + found->editorId + "] Scene started";
+        slot->log.push_back(startMsg);
+        sceneHistoryLog.push_back(startMsg);
+        if (found->vmad.present) {
+            std::string qKey;
+            if (found->questFormId != 0) {
+                if (const EsmObject *qObj = world->esm.FindObject(found->questFormId))
+                    qKey = LowerAscii(qObj->editorId);
+            }
+            (void)ExecuteVmadChain(found->vmad, qKey, "SCEN:" + found->editorId);
+        }
         return true;
     }
     if (command == "stopscene") {
-        if (!activeScene.active)
-            return false;
         const std::string id = argStr(0);
-        if (!id.empty() && LowerAscii(id) != LowerAscii(activeScene.scene.editorId))
-            return false;
-        activeScene.log.push_back("[SCEN:" + activeScene.scene.editorId + "] Scene stopped");
-        activeScene.active = false;
-        return true;
+        const std::string lowerId = LowerAscii(id);
+        char *end = nullptr;
+        const unsigned long fid = !id.empty() ? std::strtoul(id.c_str(), &end, 16) : 0ul;
+        const uint32_t matchFid = (end != id.c_str() && *end == '\0') ? static_cast<uint32_t>(fid) : 0u;
+        bool stoppedAny = false;
+        for (ActiveSceneState &sc : activeScenes) {
+            if (!sc.active)
+                continue;
+            if (!id.empty() && LowerAscii(sc.scene.editorId) != lowerId &&
+                (matchFid == 0 || sc.scene.formId != matchFid)) {
+                continue;
+            }
+            const std::string stopMsg = "[SCEN:" + sc.scene.editorId + "] Scene stopped";
+            sc.log.push_back(stopMsg);
+            sceneHistoryLog.push_back(stopMsg);
+            sc.active = false;
+            stoppedAny = true;
+        }
+        return stoppedAny;
     }
     if (command == "face") {
         if (npc != nullptr && world != nullptr && npc->instanceIndex < world->cell.instances.size()) {
@@ -9223,6 +9518,11 @@ void GameSession::Impl::UpdateSkyrimNpcPackageSchedule(NpcEntry &npc)
             const std::string displayName = templateObj != nullptr ? templateObj->editorId : runtimePackage.editorId;
             const SkyrimPackageActivity activity = ClassifySkyrimPackage(LowerAscii(displayName));
             applyPackage(static_cast<int>(i), displayName, activity, location.anchor, location.radius);
+            if (const EsmObject *packObj = world->esm.FindObjectByEditorId(runtimePackage.editorId);
+                packObj != nullptr && packObj->vmad.present) {
+                (void)ExecuteVmadChain(packObj->vmad, std::string(), "PACK:" + packObj->editorId, -1,
+                                       npc.refEditorId);
+            }
             return;
         }
         if (!resolved)
@@ -9233,6 +9533,11 @@ void GameSession::Impl::UpdateSkyrimNpcPackageSchedule(NpcEntry &npc)
         if (npc.skyrimPackageApplied && npc.skyrimPackageIndex == static_cast<int>(i))
             return;
         applyPackage(static_cast<int>(i), displayName, activity, location.anchor, location.radius);
+        if (const EsmObject *packObj = world->esm.FindObjectByEditorId(runtimePackage.editorId);
+            packObj != nullptr && packObj->vmad.present) {
+            (void)ExecuteVmadChain(packObj->vmad, std::string(), "PACK:" + packObj->editorId, -1,
+                                   npc.refEditorId);
+        }
         return;
     }
 
@@ -12832,10 +13137,26 @@ void GameSession::Update(float deltaSeconds)
     mImpl->recoilOffset = std::max(0.0f, mImpl->recoilOffset - 0.18f * deltaSeconds);
     mImpl->hitMarkerTimer = std::max(0.0f, mImpl->hitMarkerTimer - deltaSeconds);
     mImpl->meleeCooldown = std::max(0.0f, mImpl->meleeCooldown - deltaSeconds);
-    if (mImpl->activeScene.active) {
-        auto &sc = mImpl->activeScene;
+    auto appendSceneLog = [&](Impl::ActiveSceneState &sc, const std::string &line) {
+        sc.log.push_back(line);
+        mImpl->sceneHistoryLog.push_back(line);
+    };
+    for (Impl::ActiveSceneState &sc : mImpl->activeScenes) {
+        if (!sc.active)
+            continue;
         const uint32_t totalPhases =
             sc.scene.phases.empty() ? 1u : static_cast<uint32_t>(sc.scene.phases.size());
+        if (sc.currentPhase < sc.scene.phases.size() && !sc.scene.phases[sc.currentPhase].conditions.empty()) {
+            const SkyrimConditionContext ctx = mImpl->MakeSkyrimConditionContext(nullptr);
+            if (!SkyrimConditionsPass(sc.scene.phases[sc.currentPhase].conditions, ctx)) {
+                ++sc.currentPhase;
+                if (sc.currentPhase >= totalPhases) {
+                    appendSceneLog(sc, "[SCEN:" + sc.scene.editorId + "] Scene completed");
+                    sc.active = false;
+                }
+                continue;
+            }
+        }
         bool phaseComplete = true;
         for (size_t i = 0; i < sc.scene.actions.size() && i < sc.actionStates.size(); ++i) {
             const EsmSceneAction &act = sc.scene.actions[i];
@@ -12846,23 +13167,114 @@ void GameSession::Update(float deltaSeconds)
                                  (act.startPhase == 0 && act.endPhase == 0 && sc.currentPhase == 0);
             if (!inPhase)
                 continue;
+            if (!st.started && !act.conditions.empty()) {
+                const std::string actorKey = mImpl->ResolveSceneActorRef(sc, act.actorAliasId);
+                const NpcEntry *actorNpc = !actorKey.empty() ? mImpl->FindNpcByAnyKey(actorKey) : nullptr;
+                const SkyrimConditionContext ctx = mImpl->MakeSkyrimConditionContext(actorNpc);
+                if (!SkyrimConditionsPass(act.conditions, ctx)) {
+                    st.started = true;
+                    st.completed = true;
+                    ++sc.actionsCompleted;
+                    continue;
+                }
+            }
             if (!st.started) {
                 st.started = true;
+                st.resolvedActorRef = mImpl->ResolveSceneActorRef(sc, act.actorAliasId);
+                NpcEntry *actorNpc =
+                    !st.resolvedActorRef.empty() ? mImpl->FindNpcByAnyKey(st.resolvedActorRef) : nullptr;
                 if (act.type == EsmSceneAction::Timer) {
                     st.remainingSeconds = std::max(0.0f, act.timerSeconds);
-                    sc.log.push_back("[SCEN:" + sc.scene.editorId + "] Timer '" + act.name + "' started");
+                    appendSceneLog(sc, "[SCEN:" + sc.scene.editorId + "] Timer '" + act.name + "' started");
                 } else if (act.type == EsmSceneAction::Dialogue) {
-                    sc.log.push_back("[SCEN:" + sc.scene.editorId + "] Dialogue '" + act.name +
-                                     "' actor=" + std::to_string(act.actorAliasId));
+                    std::string spokenText;
+                    if (mImpl->world != nullptr && act.topicFormId != 0) {
+                        const EsmDialogue *topicDial = nullptr;
+                        for (const EsmDialogue &d : mImpl->world->esm.dialogues) {
+                            if (d.formId == act.topicFormId) {
+                                topicDial = &d;
+                                break;
+                            }
+                        }
+                        if (topicDial != nullptr) {
+                            DialogueActor dActor;
+                            if (actorNpc != nullptr) {
+                                dActor = mImpl->MakeDialogueActor(*actorNpc);
+                            } else {
+                                dActor.refEditorId = st.resolvedActorRef;
+                                dActor.name = st.resolvedActorRef;
+                            }
+                            const DialogueWorldState ws = mImpl->MakeDialogueWorldState(actorNpc);
+                            std::string scriptText;
+                            std::string soundPath;
+                            const EsmDialogueInfo *matchedInfo = nullptr;
+                            if (mImpl->dialogueSystem.FindResponse(topicDial->editorId, dActor, ws, spokenText,
+                                                                   scriptText, nullptr, &soundPath, &matchedInfo)) {
+                                mImpl->QueueVoiceSound(soundPath);
+                                mImpl->RunDialogueScript(scriptText);
+                                if (matchedInfo != nullptr && matchedInfo->vmad.present &&
+                                    !matchedInfo->vmad.fragments.empty()) {
+                                    (void)mImpl->ExecuteVmadChain(matchedInfo->vmad, std::string(),
+                                                                  "SCEN:INFO:" + topicDial->editorId, -1,
+                                                                  st.resolvedActorRef);
+                                }
+                            }
+                        }
+                    }
+                    std::string entry = "[SCEN:" + sc.scene.editorId + "] Dialogue '" + act.name +
+                                        "' actor=" + std::to_string(act.actorAliasId);
+                    if (!spokenText.empty())
+                        entry += " line=\"" + spokenText + "\"";
+                    appendSceneLog(sc, entry);
                     st.completed = true;
                     ++sc.actionsCompleted;
                     continue;
                 } else if (act.type == EsmSceneAction::Package) {
-                    sc.log.push_back("[SCEN:" + sc.scene.editorId + "] Package '" + act.name +
-                                     "' actor=" + std::to_string(act.actorAliasId));
-                    st.completed = true;
-                    ++sc.actionsCompleted;
-                    continue;
+                    const EsmObject *packObj =
+                        (mImpl->world != nullptr && act.packageFormId != 0)
+                            ? mImpl->world->esm.FindObject(act.packageFormId)
+                            : nullptr;
+                    if (actorNpc != nullptr && packObj != nullptr) {
+                        actorNpc->aiPackage = packObj->editorId.empty() ? "Package" : packObj->editorId;
+                        actorNpc->aiPackageDone = false;
+                        if (packObj->vmad.present) {
+                            (void)mImpl->ExecuteVmadChain(packObj->vmad, std::string(),
+                                                          "SCEN:PACK:" + packObj->editorId, -1,
+                                                          actorNpc->refEditorId);
+                        }
+                        if (packObj->skyrimPackage.present && actorNpc->hasAgent && mImpl->navMesh.IsBaked()) {
+                            for (const EsmSkyrimPackageLocation &loc : packObj->skyrimPackage.locations) {
+                                if (loc.type == 0 && loc.formId != 0) {
+                                    if (const EsmRef *ref = mImpl->world->esm.FindRef(loc.formId)) {
+                                        const Vec3 goal = GameToEnginePoint(ref->position);
+                                        Vec3 snapped{};
+                                        if (mImpl->navMesh.FindNearestPoint(goal, snapped, 2.0f)) {
+                                            actorNpc->aiPackage = "Travel";
+                                            actorNpc->packageGoal = snapped;
+                                            actorNpc->hasPackageGoal = true;
+                                            actorNpc->agent.SetPatrolPoints({snapped});
+                                            st.waitForPackageDone = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if (packObj != nullptr && packObj->vmad.present) {
+                        (void)mImpl->ExecuteVmadChain(packObj->vmad, std::string(),
+                                                      "SCEN:PACK:" + packObj->editorId, -1,
+                                                      st.resolvedActorRef);
+                    }
+                    std::string entry = "[SCEN:" + sc.scene.editorId + "] Package '" + act.name +
+                                        "' actor=" + std::to_string(act.actorAliasId);
+                    if (packObj != nullptr && !packObj->editorId.empty())
+                        entry += " pkg=" + packObj->editorId;
+                    appendSceneLog(sc, entry);
+                    if (!st.waitForPackageDone) {
+                        st.completed = true;
+                        ++sc.actionsCompleted;
+                        continue;
+                    }
                 }
             }
             if (act.type == EsmSceneAction::Timer) {
@@ -12871,7 +13283,17 @@ void GameSession::Update(float deltaSeconds)
                     st.remainingSeconds = 0.0f;
                     st.completed = true;
                     ++sc.actionsCompleted;
-                    sc.log.push_back("[SCEN:" + sc.scene.editorId + "] Timer '" + act.name + "' finished");
+                    appendSceneLog(sc, "[SCEN:" + sc.scene.editorId + "] Timer '" + act.name + "' finished");
+                } else {
+                    phaseComplete = false;
+                }
+            } else if (act.type == EsmSceneAction::Package && st.waitForPackageDone) {
+                st.packageElapsed += deltaSeconds;
+                NpcEntry *actorNpc =
+                    !st.resolvedActorRef.empty() ? mImpl->FindNpcByAnyKey(st.resolvedActorRef) : nullptr;
+                if (actorNpc == nullptr || actorNpc->aiPackageDone || st.packageElapsed >= 5.0f) {
+                    st.completed = true;
+                    ++sc.actionsCompleted;
                 } else {
                     phaseComplete = false;
                 }
@@ -12880,7 +13302,7 @@ void GameSession::Update(float deltaSeconds)
         if (phaseComplete) {
             ++sc.currentPhase;
             if (sc.currentPhase >= totalPhases) {
-                sc.log.push_back("[SCEN:" + sc.scene.editorId + "] Scene completed");
+                appendSceneLog(sc, "[SCEN:" + sc.scene.editorId + "] Scene completed");
                 sc.active = false;
             }
         }
@@ -13747,8 +14169,9 @@ bool GameSession::Interact()
         std::string greetingTopic;
         std::string greetingScript;
         std::string greetingSound;
-        std::string greeting =
-            mImpl->dialogueSystem.FindGreeting(actor, ws, &greetingTopic, &greetingScript, &greetingSound);
+        const EsmDialogueInfo *matchedGreeting = nullptr;
+        std::string greeting = mImpl->dialogueSystem.FindGreeting(actor, ws, &greetingTopic, &greetingScript,
+                                                                  &greetingSound, &matchedGreeting);
         if (greeting.empty())
             greeting = "Greeting";
         mImpl->dialogue.text = greeting;
@@ -13757,6 +14180,8 @@ bool GameSession::Interact()
         mImpl->QueueVoiceSound(greetingSound);
         npc.talkedToPlayer = true;
         mImpl->RunDialogueScript(greetingScript);
+        if (matchedGreeting != nullptr && matchedGreeting->vmad.present && !matchedGreeting->vmad.fragments.empty())
+            mImpl->ExecuteDialogueFragment(*matchedGreeting);
         ws = mImpl->MakeDialogueWorldState(&npc);
         mImpl->dialogue.topics = mImpl->dialogueSystem.AvailableTopics(actor, ws, greeting, 64, &mImpl->knownTopics);
         ShowMessage("Talking to " + npc.name);
@@ -15837,7 +16262,238 @@ bool GameSession::Save(const std::string &path, std::string *error)
     writeIntMap("containerOpenDay", mImpl->containerOpenDay, false);
     writeIntMap("enchantedItemTypes", mImpl->enchantedItemTypes, false);
     writeMapSection("merchantInitialStocks", mImpl->merchantInitialStocks, true);
-    out << "  }\n";
+    out << "  },\n";
+    out << "  \"waterLevel\": " << (mImpl->world ? mImpl->world->waterLevel : 0.0f) << ",\n";
+    out << "  \"hasWaterLevel\": " << ((mImpl->world && mImpl->world->hasWater) ? "true" : "false") << ",\n";
+    out << "  \"questStates\": [";
+    {
+        bool firstQs = true;
+        for (const auto &qEntry : mImpl->questStates) {
+            if (!firstQs)
+                out << ", ";
+            firstQs = false;
+            const Impl::QuestRuntimeState &qs = qEntry.second;
+            out << "{\"id\": \"" << JsonEscape(qEntry.first) << "\", \"running\": "
+                << (qs.running ? "true" : "false") << ", \"completed\": " << (qs.completed ? "true" : "false")
+                << ", \"active\": " << (qs.active ? "true" : "false") << ", \"currentStage\": " << qs.currentStage
+                << ", \"completedStages\": [";
+            bool firstSt = true;
+            for (int st : qs.completedStages) {
+                if (!firstSt)
+                    out << ", ";
+                firstSt = false;
+                out << st;
+            }
+            out << "], \"objectives\": [";
+            bool firstObj = true;
+            for (const auto &objEntry : qs.objectives) {
+                if (!firstObj)
+                    out << ", ";
+                firstObj = false;
+                out << "{\"id\": " << objEntry.first << ", \"displayed\": "
+                    << (objEntry.second.displayed ? "true" : "false") << ", \"completed\": "
+                    << (objEntry.second.completed ? "true" : "false") << ", \"failed\": "
+                    << (objEntry.second.failed ? "true" : "false") << "}";
+            }
+            out << "], \"aliases\": {";
+            bool firstAl = true;
+            for (const auto &al : qs.aliases) {
+                if (!firstAl)
+                    out << ", ";
+                firstAl = false;
+                out << "\"" << JsonEscape(al.first) << "\": \"" << JsonEscape(al.second) << "\"";
+            }
+            out << "}}";
+        }
+    }
+    out << "],\n";
+    out << "  \"activeScenes\": [";
+    {
+        bool firstSc = true;
+        for (const Impl::ActiveSceneState &sc : mImpl->activeScenes) {
+            if (!firstSc)
+                out << ", ";
+            firstSc = false;
+            out << "{\"editorId\": \"" << JsonEscape(sc.scene.editorId) << "\", \"formId\": " << sc.scene.formId
+                << ", \"active\": " << (sc.active ? "true" : "false") << ", \"currentPhase\": " << sc.currentPhase
+                << ", \"actionsCompleted\": " << sc.actionsCompleted << ", \"actionStates\": [";
+            for (size_t ai = 0; ai < sc.actionStates.size(); ++ai) {
+                if (ai != 0)
+                    out << ", ";
+                const Impl::ActiveSceneActionState &ast = sc.actionStates[ai];
+                out << "{\"actionIndex\": " << ast.actionIndex << ", \"started\": "
+                    << (ast.started ? "true" : "false") << ", \"completed\": "
+                    << (ast.completed ? "true" : "false") << ", \"remainingSeconds\": " << ast.remainingSeconds
+                    << ", \"packageElapsed\": " << ast.packageElapsed << ", \"waitForPackageDone\": "
+                    << (ast.waitForPackageDone ? "true" : "false") << ", \"resolvedActorRef\": \""
+                    << JsonEscape(ast.resolvedActorRef) << "\"}";
+            }
+            out << "], \"log\": [";
+            for (size_t li = 0; li < sc.log.size(); ++li) {
+                if (li != 0)
+                    out << ", ";
+                out << "\"" << JsonEscape(sc.log[li]) << "\"";
+            }
+            out << "]}";
+        }
+    }
+    out << "],\n";
+    out << "  \"sceneLog\": [";
+    for (size_t i = 0; i < mImpl->sceneHistoryLog.size(); ++i) {
+        if (i != 0)
+            out << ", ";
+        out << "\"" << JsonEscape(mImpl->sceneHistoryLog[i]) << "\"";
+    }
+    out << "],\n";
+    out << "  \"obScripts\": [";
+    {
+        bool firstOb = true;
+        for (const auto &entry : mImpl->obScriptInstances) {
+            if (!firstOb)
+                out << ", ";
+            firstOb = false;
+            const ObScriptInstance &ob = entry.second;
+            out << "{\"key\": \"" << JsonEscape(entry.first) << "\", \"scriptId\": \"" << JsonEscape(ob.scriptId)
+                << "\", \"ownerRef\": \"" << JsonEscape(ob.ownerRef) << "\", \"varsByIndex\": {";
+            bool firstVar = true;
+            for (const auto &v : ob.varsByIndex) {
+                if (!firstVar)
+                    out << ", ";
+                firstVar = false;
+                out << "\"" << v.first << "\": " << v.second;
+            }
+            out << "}, \"varNameToIndex\": {";
+            bool firstMap = true;
+            for (const auto &m : ob.varNameToIndex) {
+                if (!firstMap)
+                    out << ", ";
+                firstMap = false;
+                out << "\"" << JsonEscape(m.first) << "\": " << m.second;
+            }
+            out << "}, \"refHandles\": {";
+            bool firstRh = true;
+            for (const auto &rh : ob.refHandlesByIndex) {
+                if (!firstRh)
+                    out << ", ";
+                firstRh = false;
+                out << "\"" << rh.first << "\": \"" << JsonEscape(rh.second) << "\"";
+            }
+            out << "}}";
+        }
+    }
+    out << "],\n";
+    out << "  \"pexVm\": {";
+    if (mImpl->persistentPexVm) {
+        const PexVm::StateSnapshot snap = mImpl->persistentPexVm->SnapshotState();
+        out << "\"primaryInstanceKey\": \"" << JsonEscape(snap.primaryInstanceKey) << "\", \"instances\": [";
+        for (size_t ii = 0; ii < snap.instances.size(); ++ii) {
+            if (ii != 0)
+                out << ", ";
+            const PexVm::InstanceStateSnapshot &inst = snap.instances[ii];
+            out << "{\"key\": \"" << JsonEscape(inst.key) << "\", \"className\": \"" << JsonEscape(inst.className)
+                << "\", \"activeState\": \"" << JsonEscape(inst.activeState) << "\", \"lockedGuards\": [";
+            for (size_t gi = 0; gi < inst.lockedGuards.size(); ++gi) {
+                if (gi != 0)
+                    out << ", ";
+                out << "\"" << JsonEscape(inst.lockedGuards[gi]) << "\"";
+            }
+            out << "], \"varTypes\": {";
+            bool firstVt = true;
+            for (const auto &vt : inst.varTypes) {
+                if (!firstVt)
+                    out << ", ";
+                firstVt = false;
+                out << "\"" << JsonEscape(vt.first) << "\": \"" << JsonEscape(vt.second) << "\"";
+            }
+            out << "}, \"variables\": {";
+            bool firstPv = true;
+            for (const auto &pv : inst.variables) {
+                if (!firstPv)
+                    out << ", ";
+                firstPv = false;
+                out << "\"" << JsonEscape(pv.first) << "\": {\"type\": ";
+                switch (pv.second.type) {
+                case PexValue::Type::Int:
+                    out << "\"int\", \"intValue\": " << pv.second.intValue;
+                    break;
+                case PexValue::Type::Float:
+                    out << "\"float\", \"floatValue\": " << pv.second.floatValue;
+                    break;
+                case PexValue::Type::Bool:
+                    out << "\"bool\", \"boolValue\": " << (pv.second.boolValue ? "true" : "false");
+                    break;
+                case PexValue::Type::String:
+                    out << "\"string\", \"stringValue\": \"" << JsonEscape(pv.second.stringValue) << "\"";
+                    break;
+                case PexValue::Type::Ident:
+                    out << "\"ident\", \"stringValue\": \"" << JsonEscape(pv.second.stringValue) << "\"";
+                    break;
+                case PexValue::Type::Object:
+                    out << "\"object\", \"stringValue\": \"" << JsonEscape(pv.second.stringValue) << "\"";
+                    break;
+                default:
+                    out << "\"none\"";
+                    break;
+                }
+                out << "}";
+            }
+            out << "}}";
+        }
+        out << "], \"timers\": [";
+        for (size_t ti = 0; ti < snap.timers.size(); ++ti) {
+            if (ti != 0)
+                out << ", ";
+            const PexVm::TimerSnapshot &tm = snap.timers[ti];
+            out << "{\"instanceKey\": \"" << JsonEscape(tm.instanceKey) << "\", \"eventName\": \""
+                << JsonEscape(tm.eventName) << "\", \"interval\": " << tm.interval
+                << ", \"remaining\": " << tm.remaining << ", \"repeating\": "
+                << (tm.repeating ? "true" : "false") << "}";
+        }
+        out << "]";
+    }
+    out << "},\n";
+    out << "  \"dynamicTransforms\": [";
+    if (mImpl->world != nullptr) {
+        bool firstDyn = true;
+        const EsmCell *activeCell = mImpl->ActiveEsmCell();
+        for (const GameInstance &inst : mImpl->world->cell.instances) {
+            if (inst.refEditorId.empty() || mImpl->npcByRef.count(inst.refEditorId) != 0)
+                continue;
+            bool changed = !mImpl->scriptAngles.empty() && mImpl->scriptAngles.count(inst.refEditorId) != 0;
+            if (!changed && activeCell != nullptr) {
+                const std::string lower = LowerAscii(inst.refEditorId);
+                for (const EsmRef &er : activeCell->refs) {
+                    if (LowerAscii(er.editorId) == lower) {
+                        const Vec3 spawnPos = GameToEnginePoint(er.position);
+                        if (Length(Sub(inst.position, spawnPos)) > 1.0e-3f)
+                            changed = true;
+                        break;
+                    }
+                }
+            }
+            if (!changed && inst.body.IsValid() && inst.dynamic)
+                changed = true;
+            if (!changed)
+                continue;
+            if (!firstDyn)
+                out << ", ";
+            firstDyn = false;
+            out << "{\"ref\": \"" << JsonEscape(inst.refEditorId) << "\", \"x\": " << inst.position.x
+                << ", \"y\": " << inst.position.y << ", \"z\": " << inst.position.z << ", \"qx\": "
+                << inst.rotation.x << ", \"qy\": " << inst.rotation.y << ", \"qz\": " << inst.rotation.z
+                << ", \"qw\": " << inst.rotation.w << "}";
+        }
+    }
+    out << "],\n";
+    out << "  \"spaceship\": {"
+        << "\"active\": " << ((mImpl->world && mImpl->world->spaceshipActive) ? "true" : "false")
+        << ", \"formId\": " << mImpl->loadOptions.spaceshipTestFormId
+        << ", \"view\": " << mImpl->loadOptions.spaceshipView
+        << ", \"dockStation\": " << mImpl->loadOptions.spaceshipDockStationFormId
+        << ", \"combatTest\": " << (mImpl->loadOptions.spaceshipCombatTest ? "true" : "false")
+        << ", \"hull\": " << (mImpl->world ? mImpl->world->shipRuntime.hull : 0.0f)
+        << ", \"shield\": " << (mImpl->world ? mImpl->world->shipRuntime.shield : 0.0f)
+        << "}\n";
     out << "}\n";
     return WriteFileAtomic(path, out.str(), error);
 }
@@ -16845,6 +17501,316 @@ bool GameSession::Load(const std::string &path, std::string *error)
     mImpl->stolenItems = std::move(savedStolenItems);
     mImpl->regionForcedWeather = std::move(savedRegionForcedWeather);
     mImpl->regionWeatherMods = std::move(savedRegionWeatherMods);
+
+    // Schema v3 state restoration (safe defaults when loading migrated v1/v2 saves).
+    if (const JsonValue *waterVal = root.Find("waterLevel")) {
+        float wl = 0.0f;
+        if (JsonFloat(waterVal, wl) && std::isfinite(wl) && mImpl->world != nullptr)
+            mImpl->world->waterLevel = wl;
+    }
+    if (const JsonValue *hasWaterVal = root.Find("hasWaterLevel");
+        hasWaterVal != nullptr && hasWaterVal->type == JsonValue::Type::Bool && mImpl->world != nullptr) {
+        mImpl->world->hasWater = hasWaterVal->boolean;
+    }
+
+    if (const JsonValue *qsVal = root.Find("questStates"); qsVal != nullptr && qsVal->type == JsonValue::Type::Array) {
+        mImpl->questStates.clear();
+        for (const JsonValue &entry : qsVal->array) {
+            if (entry.type != JsonValue::Type::Object)
+                continue;
+            const JsonValue *idVal = entry.Find("id");
+            if (idVal == nullptr || idVal->type != JsonValue::Type::String || idVal->string.empty())
+                continue;
+            Impl::QuestRuntimeState qs;
+            if (const JsonValue *b = entry.Find("running"); b != nullptr && b->type == JsonValue::Type::Bool)
+                qs.running = b->boolean;
+            if (const JsonValue *b = entry.Find("completed"); b != nullptr && b->type == JsonValue::Type::Bool)
+                qs.completed = b->boolean;
+            if (const JsonValue *b = entry.Find("active"); b != nullptr && b->type == JsonValue::Type::Bool)
+                qs.active = b->boolean;
+            (void)JsonInt(entry.Find("currentStage"), qs.currentStage);
+            if (const JsonValue *stagesArr = entry.Find("completedStages");
+                stagesArr != nullptr && stagesArr->type == JsonValue::Type::Array) {
+                for (const JsonValue &stVal : stagesArr->array) {
+                    int st = 0;
+                    if (JsonInt(&stVal, st))
+                        qs.completedStages.insert(st);
+                }
+            }
+            if (const JsonValue *objArr = entry.Find("objectives");
+                objArr != nullptr && objArr->type == JsonValue::Type::Array) {
+                for (const JsonValue &oEntry : objArr->array) {
+                    if (oEntry.type != JsonValue::Type::Object)
+                        continue;
+                    int objId = 0;
+                    if (!JsonInt(oEntry.Find("id"), objId))
+                        continue;
+                    Impl::QuestObjectiveState oState;
+                    if (const JsonValue *b = oEntry.Find("displayed"); b != nullptr && b->type == JsonValue::Type::Bool)
+                        oState.displayed = b->boolean;
+                    if (const JsonValue *b = oEntry.Find("completed"); b != nullptr && b->type == JsonValue::Type::Bool)
+                        oState.completed = b->boolean;
+                    if (const JsonValue *b = oEntry.Find("failed"); b != nullptr && b->type == JsonValue::Type::Bool)
+                        oState.failed = b->boolean;
+                    qs.objectives[objId] = oState;
+                }
+            }
+            if (const JsonValue *alObj = entry.Find("aliases");
+                alObj != nullptr && alObj->type == JsonValue::Type::Object) {
+                for (const auto &al : alObj->object) {
+                    if (al.second.type == JsonValue::Type::String)
+                        qs.aliases[al.first] = al.second.string;
+                }
+            }
+            mImpl->questStates[LowerAscii(idVal->string)] = std::move(qs);
+        }
+    }
+
+    if (const JsonValue *scArr = root.Find("activeScenes"); scArr != nullptr && scArr->type == JsonValue::Type::Array) {
+        mImpl->activeScenes.clear();
+        for (const JsonValue &scVal : scArr->array) {
+            if (scVal.type != JsonValue::Type::Object)
+                continue;
+            const JsonValue *edVal = scVal.Find("editorId");
+            uint32_t formIdU32 = 0;
+            if (const JsonValue *fidVal = scVal.Find("formId");
+                fidVal != nullptr && fidVal->type == JsonValue::Type::Number && std::isfinite(fidVal->number) &&
+                fidVal->number >= 0.0 && fidVal->number <= 4294967295.0) {
+                formIdU32 = static_cast<uint32_t>(std::llround(fidVal->number));
+            }
+            const EsmScene *found = nullptr;
+            EsmScene lazyScene;
+            if (mImpl->world != nullptr) {
+                if (edVal != nullptr && edVal->type == JsonValue::Type::String && !edVal->string.empty())
+                    found = mImpl->world->esm.FindScene(edVal->string);
+                if (found == nullptr && formIdU32 != 0) {
+                    found = mImpl->world->esm.FindSceneByFormId(formIdU32);
+                    if (found == nullptr && EsmReader::LoadScene(mImpl->world->esm, formIdU32, lazyScene, nullptr))
+                        found = &lazyScene;
+                }
+            }
+            if (found == nullptr)
+                continue;
+            Impl::ActiveSceneState sc;
+            sc.scene = *found;
+            if (const JsonValue *b = scVal.Find("active"); b != nullptr && b->type == JsonValue::Type::Bool)
+                sc.active = b->boolean;
+            int phaseInt = 0;
+            if (JsonInt(scVal.Find("currentPhase"), phaseInt) && phaseInt >= 0)
+                sc.currentPhase = static_cast<uint32_t>(phaseInt);
+            int doneInt = 0;
+            if (JsonInt(scVal.Find("actionsCompleted"), doneInt) && doneInt >= 0)
+                sc.actionsCompleted = static_cast<size_t>(doneInt);
+            sc.actionStates.resize(found->actions.size());
+            for (size_t ai = 0; ai < sc.actionStates.size(); ++ai)
+                sc.actionStates[ai].actionIndex = ai;
+            if (const JsonValue *astArr = scVal.Find("actionStates");
+                astArr != nullptr && astArr->type == JsonValue::Type::Array) {
+                for (size_t ai = 0; ai < astArr->array.size() && ai < sc.actionStates.size(); ++ai) {
+                    const JsonValue &astObj = astArr->array[ai];
+                    if (astObj.type != JsonValue::Type::Object)
+                        continue;
+                    if (const JsonValue *b = astObj.Find("started"); b != nullptr && b->type == JsonValue::Type::Bool)
+                        sc.actionStates[ai].started = b->boolean;
+                    if (const JsonValue *b = astObj.Find("completed"); b != nullptr && b->type == JsonValue::Type::Bool)
+                        sc.actionStates[ai].completed = b->boolean;
+                    (void)JsonFloat(astObj.Find("remainingSeconds"), sc.actionStates[ai].remainingSeconds);
+                    (void)JsonFloat(astObj.Find("packageElapsed"), sc.actionStates[ai].packageElapsed);
+                    if (const JsonValue *b = astObj.Find("waitForPackageDone");
+                        b != nullptr && b->type == JsonValue::Type::Bool)
+                        sc.actionStates[ai].waitForPackageDone = b->boolean;
+                    if (const JsonValue *r = astObj.Find("resolvedActorRef");
+                        r != nullptr && r->type == JsonValue::Type::String)
+                        sc.actionStates[ai].resolvedActorRef = r->string;
+                }
+            }
+            if (const JsonValue *logArr = scVal.Find("log");
+                logArr != nullptr && logArr->type == JsonValue::Type::Array) {
+                for (const JsonValue &le : logArr->array) {
+                    if (le.type == JsonValue::Type::String)
+                        sc.log.push_back(le.string);
+                }
+            }
+            mImpl->activeScenes.push_back(std::move(sc));
+        }
+    }
+    if (const JsonValue *slArr = root.Find("sceneLog"); slArr != nullptr && slArr->type == JsonValue::Type::Array) {
+        mImpl->sceneHistoryLog.clear();
+        for (const JsonValue &le : slArr->array) {
+            if (le.type == JsonValue::Type::String)
+                mImpl->sceneHistoryLog.push_back(le.string);
+        }
+    }
+
+    for (auto &obEntry : mImpl->obScriptInstances) {
+        obEntry.second.varsByIndex.clear();
+        obEntry.second.refHandlesByIndex.clear();
+    }
+    if (const JsonValue *obArr = root.Find("obScripts"); obArr != nullptr && obArr->type == JsonValue::Type::Array) {
+        for (const JsonValue &obObj : obArr->array) {
+            if (obObj.type != JsonValue::Type::Object)
+                continue;
+            const JsonValue *keyVal = obObj.Find("key");
+            if (keyVal == nullptr || keyVal->type != JsonValue::Type::String || keyVal->string.empty())
+                continue;
+            auto it = mImpl->obScriptInstances.find(keyVal->string);
+            if (it == mImpl->obScriptInstances.end()) {
+                ObScriptInstance inst;
+                if (const JsonValue *sv = obObj.Find("scriptId"); sv != nullptr && sv->type == JsonValue::Type::String)
+                    inst.scriptId = sv->string;
+                if (const JsonValue *ov = obObj.Find("ownerRef"); ov != nullptr && ov->type == JsonValue::Type::String)
+                    inst.ownerRef = ov->string;
+                it = mImpl->obScriptInstances.emplace(keyVal->string, std::move(inst)).first;
+            }
+            if (const JsonValue *nm = obObj.Find("varNameToIndex"); nm != nullptr && nm->type == JsonValue::Type::Object) {
+                for (const auto &kv : nm->object) {
+                    int idx = 0;
+                    if (JsonInt(&kv.second, idx) && idx >= 0)
+                        it->second.varNameToIndex[kv.first] = static_cast<uint32_t>(idx);
+                }
+            }
+            if (const JsonValue *vm = obObj.Find("varsByIndex"); vm != nullptr && vm->type == JsonValue::Type::Object) {
+                for (const auto &kv : vm->object) {
+                    char *end = nullptr;
+                    const unsigned long idx = std::strtoul(kv.first.c_str(), &end, 10);
+                    float fv = 0.0f;
+                    if (end != kv.first.c_str() && *end == '\0' && kv.second.type == JsonValue::Type::Number)
+                        it->second.varsByIndex[static_cast<uint32_t>(idx)] = kv.second.number;
+                    else if (end != kv.first.c_str() && *end == '\0' && JsonFloat(&kv.second, fv))
+                        it->second.varsByIndex[static_cast<uint32_t>(idx)] = static_cast<double>(fv);
+                }
+            }
+            if (const JsonValue *rm = obObj.Find("refHandles"); rm != nullptr && rm->type == JsonValue::Type::Object) {
+                for (const auto &kv : rm->object) {
+                    char *end = nullptr;
+                    const unsigned long idx = std::strtoul(kv.first.c_str(), &end, 10);
+                    if (end != kv.first.c_str() && *end == '\0' && kv.second.type == JsonValue::Type::String)
+                        it->second.refHandlesByIndex[static_cast<uint32_t>(idx)] = kv.second.string;
+                }
+            }
+        }
+    }
+
+    if (const JsonValue *pexObj = root.Find("pexVm");
+        pexObj != nullptr && pexObj->type == JsonValue::Type::Object && !pexObj->object.empty()) {
+        PexVm::StateSnapshot snap;
+        if (const JsonValue *pk = pexObj->Find("primaryInstanceKey"); pk != nullptr && pk->type == JsonValue::Type::String)
+            snap.primaryInstanceKey = pk->string;
+        if (const JsonValue *instArr = pexObj->Find("instances");
+            instArr != nullptr && instArr->type == JsonValue::Type::Array) {
+            for (const JsonValue &iv : instArr->array) {
+                if (iv.type != JsonValue::Type::Object)
+                    continue;
+                const JsonValue *kv = iv.Find("key");
+                if (kv == nullptr || kv->type != JsonValue::Type::String || kv->string.empty())
+                    continue;
+                PexVm::InstanceStateSnapshot is;
+                is.key = kv->string;
+                if (const JsonValue *cn = iv.Find("className"); cn != nullptr && cn->type == JsonValue::Type::String)
+                    is.className = cn->string;
+                if (const JsonValue *as = iv.Find("activeState"); as != nullptr && as->type == JsonValue::Type::String)
+                    is.activeState = as->string;
+                if (const JsonValue *lg = iv.Find("lockedGuards"); lg != nullptr && lg->type == JsonValue::Type::Array) {
+                    for (const JsonValue &g : lg->array) {
+                        if (g.type == JsonValue::Type::String)
+                            is.lockedGuards.push_back(g.string);
+                    }
+                }
+                if (const JsonValue *vt = iv.Find("varTypes"); vt != nullptr && vt->type == JsonValue::Type::Object) {
+                    for (const auto &ve : vt->object) {
+                        if (ve.second.type == JsonValue::Type::String)
+                            is.varTypes[ve.first] = ve.second.string;
+                    }
+                }
+                if (const JsonValue *vars = iv.Find("variables"); vars != nullptr && vars->type == JsonValue::Type::Object) {
+                    for (const auto &ve : vars->object) {
+                        if (ve.second.type != JsonValue::Type::Object)
+                            continue;
+                        const JsonValue *tv = ve.second.Find("type");
+                        if (tv == nullptr || tv->type != JsonValue::Type::String)
+                            continue;
+                        PexValue pv;
+                        if (tv->string == "int") {
+                            pv.type = PexValue::Type::Int;
+                            (void)JsonInt(ve.second.Find("intValue"), pv.intValue);
+                        } else if (tv->string == "float") {
+                            pv.type = PexValue::Type::Float;
+                            (void)JsonFloat(ve.second.Find("floatValue"), pv.floatValue);
+                        } else if (tv->string == "bool") {
+                            pv.type = PexValue::Type::Bool;
+                            if (const JsonValue *bv = ve.second.Find("boolValue");
+                                bv != nullptr && bv->type == JsonValue::Type::Bool)
+                                pv.boolValue = bv->boolean;
+                        } else if (tv->string == "string" || tv->string == "ident" || tv->string == "object") {
+                            pv.type = tv->string == "object"
+                                          ? PexValue::Type::Object
+                                          : (tv->string == "ident" ? PexValue::Type::Ident : PexValue::Type::String);
+                            if (const JsonValue *sv = ve.second.Find("stringValue");
+                                sv != nullptr && sv->type == JsonValue::Type::String)
+                                pv.stringValue = sv->string;
+                        }
+                        is.variables[ve.first] = std::move(pv);
+                    }
+                }
+                snap.instances.push_back(std::move(is));
+            }
+        }
+        if (const JsonValue *tmArr = pexObj->Find("timers"); tmArr != nullptr && tmArr->type == JsonValue::Type::Array) {
+            for (const JsonValue &tv : tmArr->array) {
+                if (tv.type != JsonValue::Type::Object)
+                    continue;
+                PexVm::TimerSnapshot ts;
+                if (const JsonValue *s = tv.Find("instanceKey"); s != nullptr && s->type == JsonValue::Type::String)
+                    ts.instanceKey = s->string;
+                if (const JsonValue *s = tv.Find("eventName"); s != nullptr && s->type == JsonValue::Type::String)
+                    ts.eventName = s->string;
+                (void)JsonFloat(tv.Find("interval"), ts.interval);
+                (void)JsonFloat(tv.Find("remaining"), ts.remaining);
+                if (const JsonValue *b = tv.Find("repeating"); b != nullptr && b->type == JsonValue::Type::Bool)
+                    ts.repeating = b->boolean;
+                snap.timers.push_back(std::move(ts));
+            }
+        }
+        mImpl->EnsurePersistentPexVm().RestoreState(snap);
+    } else if (mImpl->persistentPexVm) {
+        mImpl->persistentPexVm->ClearState();
+    }
+
+    if (const JsonValue *dynArr = root.Find("dynamicTransforms");
+        dynArr != nullptr && dynArr->type == JsonValue::Type::Array && mImpl->world != nullptr) {
+        for (const JsonValue &dv : dynArr->array) {
+            if (dv.type != JsonValue::Type::Object)
+                continue;
+            const JsonValue *rv = dv.Find("ref");
+            if (rv == nullptr || rv->type != JsonValue::Type::String || rv->string.empty())
+                continue;
+            Vec3 pos{};
+            Quat rot{};
+            if (!JsonFloat(dv.Find("x"), pos.x) || !JsonFloat(dv.Find("y"), pos.y) ||
+                !JsonFloat(dv.Find("z"), pos.z) || !JsonFloat(dv.Find("qx"), rot.x) ||
+                !JsonFloat(dv.Find("qy"), rot.y) || !JsonFloat(dv.Find("qz"), rot.z) ||
+                !JsonFloat(dv.Find("qw"), rot.w))
+                continue;
+            const std::string lower = LowerAscii(rv->string);
+            for (GameInstance &inst : mImpl->world->cell.instances) {
+                if (LowerAscii(inst.refEditorId) != lower)
+                    continue;
+                inst.position = pos;
+                inst.rotation = rot;
+                if (inst.body.IsValid()) {
+                    mImpl->world->physics.SetBodyPosition(inst.body, pos);
+                    mImpl->world->physics.SetBodyRotation(inst.body, rot);
+                }
+            }
+        }
+    }
+
+    if (const JsonValue *shipObj = root.Find("spaceship");
+        shipObj != nullptr && shipObj->type == JsonValue::Type::Object && mImpl->world != nullptr &&
+        mImpl->world->spaceshipActive) {
+        (void)JsonFloat(shipObj->Find("hull"), mImpl->world->shipRuntime.hull);
+        (void)JsonFloat(shipObj->Find("shield"), mImpl->world->shipRuntime.shield);
+    }
     mImpl->playingSounds.clear();
     for (const GameInstance &inst : mImpl->world->cell.instances) {
         if (!mImpl->world->IsInActiveCell(inst) || inst.isTerrain)
@@ -17019,27 +17985,73 @@ bool GameSession::StopScene(const std::string &editorIdOrFormId)
 
 bool GameSession::IsSceneActive() const
 {
-    return IsInitialized() && mImpl->activeScene.active;
+    if (!IsInitialized())
+        return false;
+    for (const Impl::ActiveSceneState &sc : mImpl->activeScenes) {
+        if (sc.active)
+            return true;
+    }
+    return false;
+}
+
+bool GameSession::IsSceneActive(const std::string &editorIdOrFormId) const
+{
+    if (!IsInitialized() || editorIdOrFormId.empty())
+        return IsSceneActive();
+    const std::string lower = LowerAscii(editorIdOrFormId);
+    char *end = nullptr;
+    const unsigned long fid = std::strtoul(editorIdOrFormId.c_str(), &end, 16);
+    const uint32_t matchFid = (end != editorIdOrFormId.c_str() && *end == '\0') ? static_cast<uint32_t>(fid) : 0u;
+    for (const Impl::ActiveSceneState &sc : mImpl->activeScenes) {
+        if (!sc.active)
+            continue;
+        if (LowerAscii(sc.scene.editorId) == lower || (matchFid != 0 && sc.scene.formId == matchFid))
+            return true;
+    }
+    return false;
+}
+
+size_t GameSession::ActiveSceneCount() const
+{
+    if (!IsInitialized())
+        return 0u;
+    size_t count = 0u;
+    for (const Impl::ActiveSceneState &sc : mImpl->activeScenes) {
+        if (sc.active)
+            ++count;
+    }
+    return count;
 }
 
 std::string GameSession::ActiveSceneId() const
 {
-    return IsInitialized() ? mImpl->activeScene.scene.editorId : std::string();
+    if (!IsInitialized())
+        return std::string();
+    const Impl::ActiveSceneState *sc = mImpl->PrimaryScene(true);
+    return sc != nullptr ? sc->scene.editorId : std::string();
 }
 
 uint32_t GameSession::ActiveScenePhase() const
 {
-    return IsInitialized() ? mImpl->activeScene.currentPhase : 0u;
+    if (!IsInitialized())
+        return 0u;
+    const Impl::ActiveSceneState *sc = mImpl->PrimaryScene(true);
+    return sc != nullptr ? sc->currentPhase : 0u;
 }
 
 size_t GameSession::SceneActionsCompleted() const
 {
-    return IsInitialized() ? mImpl->activeScene.actionsCompleted : 0u;
+    if (!IsInitialized())
+        return 0u;
+    const Impl::ActiveSceneState *sc = mImpl->PrimaryScene(true);
+    return sc != nullptr ? sc->actionsCompleted : 0u;
 }
 
 std::vector<std::string> GameSession::SceneLog() const
 {
-    return IsInitialized() ? mImpl->activeScene.log : std::vector<std::string>{};
+    if (!IsInitialized())
+        return {};
+    return mImpl->sceneHistoryLog;
 }
 
 std::string GameSession::SaveDirectory()
@@ -17782,9 +18794,10 @@ PexValue GameSession::Impl::DispatchPapyrusNative(const std::string &scriptName,
             return MakePexBool(owner != nullptr && owner->StartScene(selfKey));
         if (m == "stop")
             return MakePexBool(owner != nullptr && owner->StopScene(selfKey));
-        if (m == "isplaying")
-            return MakePexBool(activeScene.active &&
-                               (selfLower.empty() || LowerAscii(activeScene.scene.editorId) == selfLower));
+        if (m == "isplaying") {
+            return MakePexBool(owner != nullptr &&
+                               (selfLower.empty() ? owner->IsSceneActive() : owner->IsSceneActive(selfKey)));
+        }
     }
 
     // 7. Form methods.

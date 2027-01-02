@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 
 namespace openck {
@@ -46,6 +47,7 @@ struct SkyrimConditionContext {
     uint32_t activeLocationFormId = 0;
     bool scenePlaying = false;
     uint32_t sceneFormId = 0;
+    std::set<uint32_t> activeSceneFormIds;
     float timeDead = 0.0f;
 };
 
@@ -219,8 +221,12 @@ inline bool EvaluateSkyrimCondition(const EsmSkyrimCondition &cond, const Skyrim
     case 289: // IsInCombat
         actual = ctx.actorInCombat ? 1.0 : 0.0;
         break;
-    case 248: // IsScenePlaying(scene): no scene runtime; every scene is not playing.
-        actual = (ctx.scenePlaying && (cond.param1 == 0 || ctx.sceneFormId == cond.param1)) ? 1.0 : 0.0;
+    case 248: // IsScenePlaying(scene)
+        actual = (ctx.scenePlaying &&
+                  (cond.param1 == 0 || ctx.sceneFormId == cond.param1 ||
+                   ctx.activeSceneFormIds.count(cond.param1) != 0))
+                     ? 1.0
+                     : 0.0;
         break;
     case 10: // GetKnockedState (0 = normal)
     case 13: // GetSitting (0 = not sitting)
@@ -279,6 +285,19 @@ inline bool SkyrimEvaluateConditionChain(const ConditionList &conditions, EvalOk
         }
     }
     return !inOrGroup || orGroupPassed;
+}
+
+// Evaluates a general CTDA condition list (empty list passes).
+inline bool SkyrimConditionsPass(const std::vector<EsmSkyrimCondition> &conditions,
+                                 const SkyrimConditionContext &context)
+{
+    if (conditions.empty())
+        return true;
+    return SkyrimEvaluateConditionChain(conditions, [&](const EsmSkyrimCondition &cond) {
+        bool supported = false;
+        const bool passed = EvaluateSkyrimCondition(cond, context, &supported);
+        return supported && passed;
+    });
 }
 
 // Evaluates conditions respecting CTDA OR (0x01) chaining; unknown functions fail conservatively.

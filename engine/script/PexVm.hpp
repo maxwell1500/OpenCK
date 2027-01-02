@@ -240,6 +240,29 @@ public:
     void SetActiveState(const std::string &stateName, const std::string &instanceKey = std::string());
     bool IsGuardLocked(const std::string &guardName, const std::string &instanceKey = std::string()) const;
 
+    struct InstanceStateSnapshot {
+        std::string key;
+        std::string className;
+        std::string activeState;
+        std::map<std::string, PexValue> variables;
+        std::map<std::string, std::string> varTypes;
+        std::vector<std::string> lockedGuards;
+    };
+    struct TimerSnapshot {
+        std::string instanceKey;
+        std::string eventName;
+        float interval = 0.0f;
+        float remaining = 0.0f;
+        bool repeating = false;
+    };
+    struct StateSnapshot {
+        std::string primaryInstanceKey;
+        std::vector<InstanceStateSnapshot> instances;
+        std::vector<TimerSnapshot> timers;
+    };
+    StateSnapshot SnapshotState() const;
+    void RestoreState(const StateSnapshot &snapshot);
+
     // Live debugging hooks (zero-Qt): breakpoints, stepping, and local inspection.
     using DebugCallback = std::function<PexDebugAction(const PexDebugFrame &)>;
     void SetDebugCallback(DebugCallback callback);

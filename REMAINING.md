@@ -117,7 +117,7 @@ Single tracker for Phase 6; one local commit per sub-phase, strict `6a → 6b �
 - [x] **6b — Papyrus Standard Native Library + `GameSession` Host Wiring**: `callNative` dispatch (`Math`, `Utility`, `Game`, `Debug`, `Form`, `ObjectReference`, full `Actor` AVs/spells/combat/factions, `Quest` per-stage bitset/objectives/aliases, `Scene`, `GlobalVariable`) + persistent actor/quest/ref script pool.
 - [x] **6c — `ObScript` Bytecode & Source VM**: TES4/FO3 `SCPT`/`QUST`/`INFO` `SCHR`/`SCDA`/`SCTX`/`SLSD`/`SCVR`/`SCRO`/`SCRV` parsing, `ObScriptVm`, `GameSession` wiring, retail `Oblivion.esm` & `Fallout3.esm` bytecode sweep.
 - [x] **6d — `MwScript` & `SCDT` Parity**: fix `0x10dc`/`0x1138`/`0x56`/`0x6d`/`0x72`, `evalExpr` precedence/`&&`/`||`/unary`-`, missing commands, host fallback parity.
-- [ ] **6e — `VMAD` Multi-Fragment, Full `SCEN` Playback & `Save/Load v3`**: `QUST`/`PACK`/greeting/`INFO` fragment chains + aliases, live `Dialogue`/`Package`/`Timer` `SCEN` actions + `CTDA`/`COND` + `HNAM`, and `Save/Load v3` schema.
+- [x] **6e — `VMAD` Multi-Fragment, Full `SCEN` Playback & `Save/Load v3`**: `QUST`/`PACK`/greeting/`INFO` fragment chains + aliases, live `Dialogue`/`Package`/`Timer` `SCEN` actions + `CTDA`/`COND` + `HNAM`, and `Save/Load v3` schema.
 
 ### Active Paste-Ready Worker Prompt — Milestone `M2`
 

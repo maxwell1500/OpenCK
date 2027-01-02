@@ -3035,4 +3035,64 @@ void PexVm::RequestStep()
     mStepping = true;
 }
 
+PexVm::StateSnapshot PexVm::SnapshotState() const
+{
+    StateSnapshot out;
+    if (!mImpl)
+        return out;
+    out.primaryInstanceKey = mImpl->primaryInstanceKey;
+    out.instances.reserve(mImpl->instances.size());
+    for (const auto &entry : mImpl->instances) {
+        InstanceStateSnapshot snap;
+        snap.key = entry.second.key.empty() ? entry.first : entry.second.key;
+        snap.className = entry.second.className;
+        snap.activeState = entry.second.activeState;
+        for (const auto &v : entry.second.variables) {
+            if (v.second.type == PexValue::Type::Int || v.second.type == PexValue::Type::Float ||
+                v.second.type == PexValue::Type::Bool || v.second.type == PexValue::Type::String ||
+                v.second.type == PexValue::Type::Ident || v.second.type == PexValue::Type::Object ||
+                v.second.type == PexValue::Type::Null) {
+                snap.variables[v.first] = v.second;
+            }
+        }
+        for (const auto &vt : entry.second.varTypes)
+            snap.varTypes[vt.first] = vt.second;
+        snap.lockedGuards.assign(entry.second.lockedGuards.begin(), entry.second.lockedGuards.end());
+        std::sort(snap.lockedGuards.begin(), snap.lockedGuards.end());
+        out.instances.push_back(std::move(snap));
+    }
+    out.timers.reserve(mImpl->timers.size());
+    for (const TimerEntry &t : mImpl->timers)
+        out.timers.push_back({t.instanceKey, t.eventName, t.interval, t.remaining, t.repeating});
+    return out;
+}
+
+void PexVm::RestoreState(const StateSnapshot &snapshot)
+{
+    if (!mImpl)
+        return;
+    mImpl->instances.clear();
+    mImpl->latentTasks.clear();
+    mImpl->timers.clear();
+    mImpl->primaryInstanceKey = LowerAscii(snapshot.primaryInstanceKey);
+    for (const InstanceStateSnapshot &snap : snapshot.instances) {
+        const std::string key = LowerAscii(snap.key);
+        if (key.empty())
+            continue;
+        InstanceState st;
+        st.key = key;
+        st.className = snap.className;
+        st.activeState = snap.activeState;
+        for (const auto &v : snap.variables)
+            st.variables[v.first] = v.second;
+        for (const auto &vt : snap.varTypes)
+            st.varTypes[vt.first] = vt.second;
+        for (const std::string &g : snap.lockedGuards)
+            st.lockedGuards.insert(g);
+        mImpl->instances[key] = std::move(st);
+    }
+    for (const TimerSnapshot &t : snapshot.timers)
+        mImpl->timers.push_back({t.instanceKey, t.eventName, t.interval, t.remaining, t.repeating});
+}
+
 } // namespace openck

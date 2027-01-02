@@ -354,8 +354,8 @@ void TestM49Hardening::testUnicodePathSaveLoad()
 
         const std::string jsonText = ReadTextUtf8(savePath);
         QVERIFY(!jsonText.empty());
-        QVERIFY2(jsonText.find("\"saveSchemaVersion\": 2") != std::string::npos,
-                 "Saved JSON must contain saveSchemaVersion: 2");
+        QVERIFY2(jsonText.find("\"saveSchemaVersion\": 3") != std::string::npos,
+                 "Saved JSON must contain saveSchemaVersion: 3");
     }
 
     {
@@ -413,16 +413,16 @@ void TestM49Hardening::testSaveSchemaMigrationAndRejection()
     QCOMPARE(session.ItemCount("AncientCoin"), 7);
     QCOMPARE(session.GetQuestStage("LegacyQuest"), 10);
 
-    // Re-saving upgrades on-disk JSON to schema v2.
-    const std::string upgradedPath = tempDir.filePath(QStringLiteral("upgraded_v2.json")).toStdString();
+    // Re-saving upgrades on-disk JSON to schema v3.
+    const std::string upgradedPath = tempDir.filePath(QStringLiteral("upgraded_v3.json")).toStdString();
     error.clear();
     QVERIFY2(session.Save(upgradedPath, &error), error.c_str());
     const std::string upgradedText = ReadTextUtf8(upgradedPath);
-    QVERIFY(upgradedText.find("\"saveSchemaVersion\": 2") != std::string::npos);
+    QVERIFY(upgradedText.find("\"saveSchemaVersion\": 3") != std::string::npos);
 
     error.clear();
     QVERIFY2(session.Load(upgradedPath, &error), error.c_str());
-    QCOMPARE(session.LastLoadedSaveSchemaVersion(), 2);
+    QCOMPARE(session.LastLoadedSaveSchemaVersion(), GameSession::kCurrentSaveSchemaVersion);
 
     // 2. Reject unsupported future schema version (99) without clobbering lastLoadedSaveSchemaVersion.
     const std::string futurePath = tempDir.filePath(QStringLiteral("future_v99.json")).toStdString();
@@ -439,7 +439,7 @@ void TestM49Hardening::testSaveSchemaMigrationAndRejection()
     error.clear();
     QVERIFY(!session.Load(futurePath, &error));
     QVERIFY2(error.find("unsupported save schema version 99") != std::string::npos, error.c_str());
-    QCOMPARE(session.LastLoadedSaveSchemaVersion(), 2);
+    QCOMPARE(session.LastLoadedSaveSchemaVersion(), GameSession::kCurrentSaveSchemaVersion);
 
     // 3. Reject non-positive schema version (0).
     const std::string zeroPath = tempDir.filePath(QStringLiteral("zero_v0.json")).toStdString();
