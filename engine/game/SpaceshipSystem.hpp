@@ -1,6 +1,7 @@
 // OpenCK Phase 2: Starfield spaceship assembly and stats aggregation (GBFM/BUO4/PKIN/PRPS/SHWB).
 #pragma once
 
+#include "game/StarMap.hpp"
 #include "io/EsmReader.hpp"
 #include "physics/PhysicsWorld.hpp"
 
@@ -36,6 +37,8 @@ struct SpaceshipModuleInfo {
     float shield = 0.0f;
     float reactorPower = 0.0f;
     float fuel = 0.0f;
+    float gravThrust = 0.0f;
+    float gravMaxPower = 0.0f;
     float cargo = 0.0f;
     float crew = 0.0f;
     Vec3 enginePosition{}; // game position converted to engine space (Y-up, -Z forward)
@@ -48,6 +51,8 @@ struct SpaceshipStats {
     float engineThrust = 0.0f;
     float reactorPower = 0.0f;
     float fuel = 0.0f;
+    float gravJumpThrust = 0.0f;
+    float gravJumpMaxPower = 0.0f;
     float crewSlots = 0.0f;
     float cargoCapacity = 0.0f;
     float maxForwardSpeed = 0.0f;
@@ -204,7 +209,50 @@ struct ShipRuntime {
     int hits = 0;
     float damageDealt = 0.0f;
     int targetModelIndex = -1;
+
+    // Phase 5c: Grav Jump navigation & orbital visuals.
+    int currentSystemIndex = -1;
+    int currentPlanetIndex = 0;
+    bool gravJumping = false;
+    int gravTargetSystem = -1;
+    int gravTargetPlanet = 0;
+    float gravSpoolElapsed = 0.0f;
+    float gravSpoolDuration = 0.0f;
+    float gravWarpEffect = 0.0f;
+    float gravFlashTimer = 0.0f;
+    float remainingFuel = 0.0f;
+    int gravPowerPips = 4;
+    int gravJumpCount = 0;
+    std::array<float, 3> spaceSunColor{1.20f, 1.12f, 0.96f};
+    std::array<float, 3> spacePlanetColor{0.35f, 0.42f, 0.52f};
+    float spacePlanetRadius = 0.11f;
+    std::string currentSystemName = "Alpha Centauri";
+    std::string currentPlanetName = "Jemison";
 };
+
+// Phase 5c: Grav Jump helpers driven by STDT parsec coordinates, PNDT bodies, and ship stats.
+constexpr float kLightYearsPerParsec = 3.26156f;
+constexpr float kGravJumpFuelPerLy = 0.4f;
+
+struct GravJumpPlan {
+    bool canJump = false;
+    float distanceLy = 0.0f;
+    float fuelCost = 0.0f;
+    float maxRangeLy = 0.0f;
+    float spoolSeconds = 0.0f;
+    std::string reason;
+};
+
+float StarSystemDistanceLy(const StarMapSystem &a, const StarMapSystem &b);
+float MaxGravJumpRangeLy(const SpaceshipStats &stats, int grvPips);
+float GravJumpFuelCost(float distanceLy);
+float GravJumpSpoolDuration(int grvPips);
+GravJumpPlan EvaluateGravJump(const StarMap &map, int currentSystemIndex, int targetSystemIndex,
+                              const SpaceshipStats &stats, float currentFuel, int grvPips);
+void ApplySystemOrbitVisuals(ShipRuntime &rt, const StarMap &map, int systemIndex, int planetIndex);
+bool StartGravJump(ShipRuntime &rt, const StarMap &map, int targetSystemIndex, int targetPlanetIndex,
+                   const SpaceshipStats &stats, int grvPips, std::string *outReason = nullptr);
+bool StepGravJump(ShipRuntime &rt, const StarMap &map, float dt, std::string *outArrivedSystem = nullptr);
 
 // Builds the ship kinematic parent body, attaches ship instances, derives the cockpit
 // seat/hab spawn anchors from the interior PKIN cells and spawns target asteroids.
@@ -225,7 +273,7 @@ void MaintainShipCharacterAnchor(PhysicsWorld &physics, CharacterId character, B
                                  Vec3 seatLocal);
 
 // Pure input mapping shared by the interactive loop and headless input tests.
-enum class ShipControlAction { None, ToggleCamera, ToggleSeat, ToggleDampeners, QueueMissile };
+enum class ShipControlAction { None, ToggleCamera, ToggleSeat, ToggleDampeners, QueueMissile, GravJump };
 ShipControlAction ClassifyShipControlKey(const ShipRuntime &rt, char key, bool seatNear);
 void ApplyShipControlAction(ShipRuntime &rt, ShipControlAction action, int &shipFireMask);
 int ResolveShipHoldFireMask(int queuedMask, bool leftMouse, bool rightMouse, bool uiCaptureMouse);

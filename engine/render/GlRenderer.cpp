@@ -913,6 +913,7 @@ uniform int uSpaceMode;
 uniform vec3 uPlanetDir;
 uniform vec3 uPlanetColor;
 uniform float uPlanetRadius;
+uniform float uSpaceWarp;
 out vec4 fragColor;
 
 vec3 toLinear(vec3 c) {
@@ -988,12 +989,13 @@ void main() {
         space += vec3(0.14, 0.08, 0.26) * band1 * 0.34;
         float band2 = exp(-pow(dot(dir, normalize(vec3(-0.6, -0.3, 0.7))) * 2.6, 2.0));
         space += vec3(0.06, 0.13, 0.22) * band2 * 0.26;
-        // Solar disc + halo.
+        // Solar disc + halo (tinted by active STDT SUNP sun color).
         vec3 sunDirS = length(uSunDir) > 1e-5 ? normalize(uSunDir) : vec3(0.35, 0.5, 0.7);
+        vec3 sunColS = max(uSunColor, vec3(0.25));
         float sdot = max(dot(dir, sunDirS), 0.0);
-        space += vec3(1.0, 0.96, 0.85) * smoothstep(0.9992, 0.9997, sdot) * 6.0;
-        space += vec3(1.0, 0.85, 0.65) * pow(sdot, 180.0) * 0.8;
-        space += vec3(0.7, 0.6, 0.45) * pow(sdot, 16.0) * 0.12;
+        space += sunColS * smoothstep(0.9992, 0.9997, sdot) * 5.2;
+        space += sunColS * pow(sdot, 180.0) * 0.72;
+        space += sunColS * 0.75 * pow(sdot, 16.0) * 0.12;
         // Optional nearby planet sphere.
         if (uPlanetRadius > 0.001) {
             vec3 pdir = normalize(uPlanetDir);
@@ -1004,8 +1006,20 @@ void main() {
                 float lit = clamp(0.45 + 0.55 * dot(nd, normalize(sunDirS)), 0.0, 1.0);
                 space = uPlanetColor * lit * 0.9;
                 float rim = smoothstep(edge, edge + 0.006, pdot) * (1.0 - smoothstep(edge + 0.006, edge + 0.02, pdot));
-                space += vec3(0.35, 0.5, 0.75) * rim * 0.5;
+                space += mix(vec3(0.35, 0.5, 0.75), sunColS, 0.35) * rim * 0.5;
             }
+        }
+        // Phase 5c: grav-jump radial star streaks + arrival burst.
+        if (uSpaceWarp > 0.001) {
+            float cdot = clamp(dot(dir, normalize(uCamForward)), 0.0, 1.0);
+            vec3 tang = dir - normalize(uCamForward) * cdot;
+            float tLen = length(tang);
+            vec3 warpDir = tLen > 1e-4 ? normalize(mix(dir, tang / tLen, 0.38 * uSpaceWarp)) : dir;
+            vec3 wt1, wt2;
+            space += starField(warpDir, 85.0, 0.032, wt1) * wt1 * (1.6 * uSpaceWarp);
+            space += starField(warpDir, 150.0, 0.024, wt2) * vec3(0.65, 0.88, 1.0) * (1.1 * uSpaceWarp);
+            float ring = smoothstep(0.45, 0.98, cdot) * (1.0 - smoothstep(0.98, 1.0, cdot));
+            space += vec3(0.45, 0.78, 1.0) * (ring * 0.30 + 0.08) * uSpaceWarp;
         }
         fragColor = vec4(encodeDisplay(space), 1.0);
         return;
@@ -1620,6 +1634,7 @@ struct GlRenderer::Impl {
     int uSkyForward = -1, uSkyRight = -1, uSkyUp = -1, uSkyTanHalfFov = -1, uSkyAspect = -1;
     int uSkyZenith = -1, uSkyHorizon = -1, uSkyGround = -1, uSkyFogColor = -1;
     int uSkySpaceMode = -1, uSkyPlanetDir = -1, uSkyPlanetColor = -1, uSkyPlanetRadius = -1;
+    int uSkySpaceWarp = -1;
     int uSkySunDir = -1, uSkySunColor = -1, uSkyDayFactor = -1, uSkyCloudCover = -1;
     int uSkyMoonRed = -1, uSkyTime = -1;
     int uWaterViewProj = -1, uWaterCenter = -1, uWaterHalfExtent = -1, uWaterY = -1, uWaterCameraPos = -1;
@@ -2721,6 +2736,7 @@ bool GlRenderer::Initialize(std::string &error)
     mImpl->uSkyPlanetDir = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uPlanetDir");
     mImpl->uSkyPlanetColor = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uPlanetColor");
     mImpl->uSkyPlanetRadius = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uPlanetRadius");
+    mImpl->uSkySpaceWarp = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uSpaceWarp");
     mImpl->uSkyHorizon = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uSkyHorizon");
     mImpl->uSkyGround = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uGroundColor");
     mImpl->uSkyFogColor = mImpl->gl.glGetUniformLocation(mImpl->skyProgram, "uFogColor");
@@ -3696,6 +3712,8 @@ void GlRenderer::RenderFrame(const GameWorld &world, const std::vector<RenderMes
         mImpl->gl.glUniform3f(mImpl->uSkyPlanetDir, env.planetDir.x, env.planetDir.y, env.planetDir.z);
         mImpl->gl.glUniform3f(mImpl->uSkyPlanetColor, env.planetColor.x, env.planetColor.y, env.planetColor.z);
         mImpl->gl.glUniform1f(mImpl->uSkyPlanetRadius, env.planetRadius);
+        if (mImpl->uSkySpaceWarp >= 0)
+            mImpl->gl.glUniform1f(mImpl->uSkySpaceWarp, std::clamp(env.spaceWarpEffect, 0.0f, 1.0f));
         mImpl->gl.glUniform3f(mImpl->uSkySunDir, sunDir.x, sunDir.y, sunDir.z);
         mImpl->gl.glUniform3f(mImpl->uSkySunColor, env.sunColor.x, env.sunColor.y, env.sunColor.z);
         mImpl->gl.glUniform1f(mImpl->uSkyDayFactor, std::clamp((sunDir.y + 0.08f) / 0.30f, 0.0f, 1.0f));

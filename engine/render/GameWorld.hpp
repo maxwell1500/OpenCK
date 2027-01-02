@@ -66,6 +66,7 @@ struct RenderEnvironment {
     Vec3 planetDir{0.0f, -0.35f, 1.0f}; // optional nearby planet direction
     Vec3 planetColor{0.35f, 0.42f, 0.52f};
     float planetRadius = 0.18f;         // angular radius in dot space (0 disables)
+    float spaceWarpEffect = 0.0f;       // 0..1 grav-jump radial star streaks + arrival flash
 };
 
 struct GameModel {

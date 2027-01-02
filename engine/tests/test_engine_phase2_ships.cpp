@@ -690,10 +690,112 @@ int main() {
         CHECK(ResolveShipHoldFireMask(fireMask, true, true, true) == 4);
         const ShipControlAction seat = ClassifyShipControlKey(rt, 'c', false);
         CHECK(seat == ShipControlAction::ToggleSeat);
+        CHECK(ClassifyShipControlKey(rt, 'j', false) == ShipControlAction::GravJump);
         rt.piloting = !rt.piloting; // setSeated(false)
         CHECK(!rt.piloting);
         CHECK(ClassifyShipControlKey(rt, 'v', false) == ShipControlAction::None);
-        std::printf("Phase4 ship input smoke: V/C/E/X/G + LMB/RMB hold-to-fire ok\n");
+        CHECK(ClassifyShipControlKey(rt, 'j', false) == ShipControlAction::None);
+        std::printf("Phase4 ship input smoke: V/C/E/X/G/J + LMB/RMB hold-to-fire ok\n");
+    }
+
+    // Phase 5c: Grav Jump range, fuel cost, spool timing, and backdrop visuals.
+    {
+        StarMap map;
+        StarMapSystem sol;
+        sol.formId = 0x5e5cb;
+        sol.systemId = 0;
+        sol.editorId = "SolStar";
+        sol.name = "SOL";
+        sol.parsecPosition = {5e-6f, 0.0f, 0.0f};
+        sol.hasPosition = true;
+        sol.sunColor = {1.0f, 0.96f, 0.88f, 1.0f};
+        sol.hasSunColor = true;
+        StarMapPlanet earth;
+        earth.name = "Earth";
+        earth.type = "Rock";
+        sol.planets.push_back(earth);
+
+        StarMapSystem alpha;
+        alpha.formId = 0x5e60a;
+        alpha.systemId = 71456;
+        alpha.editorId = "AlphaCentauriStar";
+        alpha.name = "Alpha Centauri";
+        alpha.parsecPosition = {-0.495203f, -0.414084f, -1.156625f};
+        alpha.hasPosition = true;
+        alpha.sunColor = {0.82f, 0.90f, 1.0f, 1.0f};
+        alpha.hasSunColor = true;
+        StarMapPlanet jemison;
+        jemison.name = "Jemison";
+        jemison.type = "Ice G.";
+        alpha.planets.push_back(jemison);
+
+        StarMapSystem farSys;
+        farSys.formId = 0x99999;
+        farSys.systemId = 99999;
+        farSys.editorId = "FarStar";
+        farSys.name = "Far Star";
+        farSys.parsecPosition = {30.0f, 0.0f, 0.0f};
+        farSys.hasPosition = true;
+
+        map.systems.push_back(sol);
+        map.systems.push_back(alpha);
+        map.systems.push_back(farSys);
+
+        const float distLy = StarSystemDistanceLy(sol, alpha);
+        CHECK(std::fabs(distLy - 4.32015f) < 0.01f);
+
+        SpaceshipStats st;
+        st.mass = 359.0f;
+        st.gravJumpThrust = 13.0f;
+        st.gravJumpMaxPower = 8.0f;
+        st.fuel = 50.0f;
+
+        CHECK(MaxGravJumpRangeLy(st, 0) == 0.0f);
+        CHECK(MaxGravJumpRangeLy(st, 4) > 20.0f);
+        CHECK(GravJumpSpoolDuration(8) < GravJumpSpoolDuration(1));
+
+        // 0 GRV pips blocked
+        const GravJumpPlan noPower = EvaluateGravJump(map, 0, 1, st, 50.0f, 0);
+        CHECK(!noPower.canJump);
+        // Same system blocked
+        const GravJumpPlan sameSys = EvaluateGravJump(map, 0, 0, st, 50.0f, 4);
+        CHECK(!sameSys.canJump);
+        // Out of range blocked
+        const GravJumpPlan outRange = EvaluateGravJump(map, 0, 2, st, 50.0f, 4);
+        CHECK(!outRange.canJump);
+        // Low fuel blocked
+        const GravJumpPlan lowFuel = EvaluateGravJump(map, 0, 1, st, 0.5f, 4);
+        CHECK(!lowFuel.canJump);
+        // Valid jump Sol -> Alpha Centauri
+        const GravJumpPlan validPlan = EvaluateGravJump(map, 0, 1, st, 50.0f, 4);
+        CHECK(validPlan.canJump && std::fabs(validPlan.fuelCost - distLy * kGravJumpFuelPerLy) < 0.01f);
+
+        ShipRuntime rt;
+        ApplySystemOrbitVisuals(rt, map, 0, 0);
+        rt.remainingFuel = 50.0f;
+        CHECK(rt.currentSystemName == "SOL" && rt.currentPlanetName == "Earth");
+        std::string reason;
+        CHECK(StartGravJump(rt, map, 1, 0, st, 4, &reason));
+        CHECK(rt.gravJumping && rt.gravSpoolDuration > 0.0f);
+        std::string arrived;
+        bool jumped = false;
+        for (int i = 0; i < 400; ++i) {
+            if (StepGravJump(rt, map, 0.02f, &arrived)) {
+                jumped = true;
+                break;
+            }
+        }
+        CHECK(jumped);
+        CHECK(!rt.gravJumping && rt.gravJumpCount == 1);
+        CHECK(arrived == "Alpha Centauri" && rt.currentSystemName == "Alpha Centauri");
+        CHECK(rt.currentPlanetName == "Jemison");
+        CHECK(std::fabs(rt.remainingFuel - (50.0f - validPlan.fuelCost)) < 0.01f);
+        CHECK(rt.gravWarpEffect > 0.9f);
+        CHECK(rt.spaceSunColor[2] > rt.spaceSunColor[0]); // blue-tinted Alpha Centauri SUNP
+        CHECK(rt.spacePlanetColor[2] > rt.spacePlanetColor[0]); // Ice G. tint
+        for (int i = 0; i < 60; ++i)
+            StepGravJump(rt, map, 0.02f, nullptr);
+        CHECK(rt.gravWarpEffect == 0.0f);
     }
 
     PhysicsWorld::ShutdownJolt();

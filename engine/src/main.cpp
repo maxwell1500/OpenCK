@@ -140,6 +140,7 @@ namespace {
         uint32_t shipFormId = 0x0000b730u;
         int shipView = 0; // 0 exterior, 1 interior
         bool playerAvatar = false; // opt-in first-person player avatar rig/visibility
+        std::string gravJumpTarget; // --grav-jump <STDT EditorId>: test/screenshot jump
     };
 
     bool ParseFiniteFloat(const std::string &text, float &out) {
@@ -460,13 +461,14 @@ namespace {
         }
     }
 
-    void ConfigureShipEnvironment(openck::RenderEnvironment &env, bool interiorView) {
+    void ConfigureShipEnvironment(openck::RenderEnvironment &env, bool interiorView,
+                                  const openck::ShipRuntime *rt = nullptr) {
         env.spaceMode = true;
         env.sunDirection = {-0.55f, 0.12f, -0.82f};
         // Framed inside the exterior chase-camera view (up-right of the ship) for a clear
         // planet disc against the dark space/stars gradient.
         env.planetDir = {-0.30f, -0.08f, -0.95f};
-        env.planetRadius = 0.11f;
+        env.planetRadius = rt != nullptr ? rt->spacePlanetRadius : 0.11f;
         env.fogStart = 5000.0f;
         env.fogEnd = 20000.0f;
         if (interiorView) {
@@ -477,9 +479,16 @@ namespace {
             env.skyZenith = {0.002f, 0.003f, 0.006f};
             env.skyHorizon = {0.003f, 0.004f, 0.008f};
             env.groundColor = {0.001f, 0.001f, 0.002f};
+            env.spaceWarpEffect = 0.0f;
         } else {
             env.ambient = {0.28f, 0.30f, 0.33f};
-            env.sunColor = {1.20f, 1.12f, 0.96f};
+            if (rt != nullptr) {
+                env.sunColor = {rt->spaceSunColor[0], rt->spaceSunColor[1], rt->spaceSunColor[2]};
+                env.planetColor = {rt->spacePlanetColor[0], rt->spacePlanetColor[1], rt->spacePlanetColor[2]};
+                env.spaceWarpEffect = rt->gravWarpEffect;
+            } else {
+                env.sunColor = {1.20f, 1.12f, 0.96f};
+            }
             env.sunDirection = {0.45f, 0.35f, 0.82f};
             env.skyZenith = {0.004f, 0.006f, 0.012f};
             env.skyHorizon = {0.006f, 0.008f, 0.016f};
@@ -503,7 +512,7 @@ namespace {
         const float speedFrac = std::clamp(speed / (maxSpeed * boostMul), 0.0f, 1.0f);
 
         ImGui::SetNextWindowPos(ImVec2(18.0f, 18.0f), ImGuiCond_Always);
-        ImGui::SetNextWindowSize(ImVec2(440.0f, 254.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(520.0f, 295.0f), ImGuiCond_Always);
         ImGui::SetNextWindowBgAlpha(0.82f);
         ImGui::Begin("Ship HUD", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove |
@@ -512,7 +521,8 @@ namespace {
         ImGui::Text("FRONTIER // PILOTING");
         ImGui::PopStyleColor();
         ImGui::SameLine();
-        ImGui::TextDisabled("%s", !rt.thirdPerson ? "COCKPIT 1ST-PERSON" : "CHASE CAM 3RD-PERSON");
+        ImGui::TextDisabled("%s | %s (%s)", !rt.thirdPerson ? "1ST-PERSON" : "3RD-PERSON",
+                            rt.currentSystemName.c_str(), rt.currentPlanetName.c_str());
         ImGui::Separator();
 
         char label[128];
@@ -529,8 +539,20 @@ namespace {
         ImGui::SameLine();
         std::snprintf(label, sizeof(label), "SHIELD  %.0f / %.0f", rt.shield, st.shieldCapacity);
         bar(label, shieldFrac, ImVec4(0.22f, 0.62f, 0.92f, 1.0f), 178.0f, 14.0f);
-        ImGui::Text("MASS %.0f  THRUST %.0f  CREW %.0f  FUEL %.0f  REACTOR %.0f  CARGO %.0f", st.mass, st.engineThrust,
-                    st.crewSlots, st.fuel, st.reactorPower, st.cargoCapacity);
+        ImGui::Text("MASS %.0f  THRUST %.0f  CREW %.0f  FUEL %.1f/%.0f  REACTOR %.0f  CARGO %.0f", st.mass,
+                    st.engineThrust, st.crewSlots, rt.remainingFuel, st.fuel, st.reactorPower, st.cargoCapacity);
+        if (rt.gravJumping) {
+            const float gf = rt.gravSpoolDuration > 1e-4f
+                                   ? std::clamp(rt.gravSpoolElapsed / rt.gravSpoolDuration, 0.0f, 1.0f)
+                                   : 1.0f;
+            std::snprintf(label, sizeof(label), "GRAV DRIVE SPOOLING  %.0f%%  (GRV %d)", gf * 100.0f,
+                          rt.gravPowerPips);
+            bar(label, gf, ImVec4(0.45f, 0.85f, 1.0f, 1.0f), 360.0f, 13.0f);
+        } else {
+            const float maxLy = openck::MaxGravJumpRangeLy(st, rt.gravPowerPips);
+            ImGui::Text("GRAV DRIVE READY  GRV %d  RANGE %.1f ly  JUMPS %d", rt.gravPowerPips, maxLy,
+                        rt.gravJumpCount);
+        }
         std::snprintf(label, sizeof(label), "BOOST  %.0f%%", rt.flight.boostFuel * 100.0f);
         bar(label, rt.flight.boostFuel, ImVec4(0.92f, 0.62f, 0.18f, 1.0f), 178.0f, 12.0f);
         ImGui::SameLine();
@@ -561,7 +583,7 @@ namespace {
         ImGui::Separator();
         ImGui::TextDisabled("W/S thrust  A/D strafe  SPACE/CTRL vertical  Q/E roll");
         ImGui::TextDisabled("MOUSE pitch+yaw  SHIFT boost  X dampeners  V camera  C seat");
-        ImGui::TextDisabled("LMB laser  RMB ballistic  G missile  E board near seat");
+        ImGui::TextDisabled("LMB laser  RMB ballistic  G missile  M map  J grav jump  E board");
         ImGui::End();
     }
 
@@ -835,6 +857,20 @@ namespace {
             return 1;
         }
         openck::StarMap starMap = openck::StarMap::Build(session.World().esm);
+        openck::StarMapJumpContext starMapJumpCtx;
+        if (session.World().spaceshipActive && !starMap.systems.empty()) {
+            const int startSys = (!cli.gravJumpTarget.empty() && cli.gravJumpTarget != "SolStar")
+                                     ? starMap.FindSystem("SolStar")
+                                     : starMap.FindSystem("AlphaCentauriStar");
+            const int resolvedStart = startSys >= 0 ? startSys : 0;
+            const int initPlanet =
+                (!starMap.systems[size_t(resolvedStart)].planets.empty() &&
+                 starMap.systems[size_t(resolvedStart)].editorId == "SolStar")
+                    ? 2
+                    : 0;
+            openck::ApplySystemOrbitVisuals(session.World().shipRuntime, starMap, resolvedStart, initPlanet);
+            starMap.selected = resolvedStart;
+        }
         if (cli.aiVerifyTicks > 0 && !session.Npcs().empty()) {
             const auto &initialNpcs = session.Npcs();
             std::vector<openck::Vec3> startPos(initialNpcs.size());
@@ -1929,11 +1965,16 @@ namespace {
                 camera.pitch = cli.hasPitch ? cli.pitch : -0.04f;
                 if (cli.shipTest) {
                     openck::Vec3 eye{}, target{};
-                    if (world.spaceshipActive && cli.shipFire) {
+                    if (world.spaceshipActive && (cli.shipFire || !cli.gravJumpTarget.empty())) {
                         const openck::ShipRuntime &rt = world.shipRuntime;
                         openck::Quat wr;
-                        world.physics.LocalToWorld(rt.body, {42.0f, 10.0f, -2.0f}, openck::Quat{}, eye, wr);
-                        world.physics.LocalToWorld(rt.body, {0.0f, 1.0f, -18.0f}, openck::Quat{}, target, wr);
+                        if (cli.shipFire) {
+                            world.physics.LocalToWorld(rt.body, {42.0f, 10.0f, -2.0f}, openck::Quat{}, eye, wr);
+                            world.physics.LocalToWorld(rt.body, {0.0f, 1.0f, -18.0f}, openck::Quat{}, target, wr);
+                        } else {
+                            world.physics.LocalToWorld(rt.body, {10.0f, 7.5f, 34.0f}, openck::Quat{}, eye, wr);
+                            world.physics.LocalToWorld(rt.body, {-4.0f, 0.0f, -16.0f}, openck::Quat{}, target, wr);
+                        }
                     } else if (world.spaceshipActive && cli.shipView != 0) {
                         // Cockpit interior view: stand behind the pilot seat looking forward at the chair.
                         const openck::ShipRuntime &rt = world.shipRuntime;
@@ -1997,9 +2038,44 @@ namespace {
                 }
                 camera.aspect = dh > 0 ? float(dw) / float(dh) : 1.0f;
                 const std::vector<openck::SkinnedDraw> skinnedDraws = buildSkinnedDraws(0.0f);
+                if (world.spaceshipActive && !cli.gravJumpTarget.empty() && !starMap.systems.empty()) {
+                    openck::ShipRuntime &rt = world.shipRuntime;
+                    rt.thirdPerson = true;
+                    rt.piloting = true;
+                    const int dstSys = starMap.FindSystem(cli.gravJumpTarget);
+                    const std::string preSys = rt.currentSystemName;
+                    const float preFuel = rt.remainingFuel;
+                    const auto preSun = rt.spaceSunColor;
+                    std::string jumpErr;
+                    if (dstSys < 0 ||
+                        !openck::StartGravJump(rt, starMap, dstSys, 0, world.spaceship.stats, rt.gravPowerPips,
+                                               &jumpErr)) {
+                        std::fprintf(stderr, "openck_engine: --grav-jump '%s' failed: %s\n",
+                                     cli.gravJumpTarget.c_str(),
+                                     dstSys < 0 ? "system not found" : jumpErr.c_str());
+                        exitCode = 1;
+                        break;
+                    }
+                    const float dt = openck::PhysicsWorld::FixedDeltaSeconds;
+                    std::string arrived;
+                    for (int step = 0; step < 600 && rt.gravJumping; ++step) {
+                        openck::TickShip(world, openck::ShipFlightInput{}, 0, dt);
+                        openck::StepGravJump(rt, starMap, dt, &arrived);
+                    }
+                    for (int step = 0; step < 12; ++step)
+                        openck::StepGravJump(rt, starMap, dt, nullptr);
+                    std::printf("grav-jump-telemetry: from=%s to=%s planet=%s fuel=%.2f->%.2f "
+                                "jumps=%d sun=(%.2f,%.2f,%.2f)->(%.2f,%.2f,%.2f) warp=%.2f\n",
+                                preSys.c_str(), rt.currentSystemName.c_str(), rt.currentPlanetName.c_str(),
+                                preFuel, rt.remainingFuel, rt.gravJumpCount, preSun[0], preSun[1], preSun[2],
+                                rt.spaceSunColor[0], rt.spaceSunColor[1], rt.spaceSunColor[2],
+                                rt.gravWarpEffect);
+                    std::fflush(stdout);
+                }
                 openck::RenderEnvironment screenshotEnvironment = session.CurrentEnvironment();
                 if (cli.shipTest)
-                    ConfigureShipEnvironment(screenshotEnvironment, cli.shipView != 0);
+                    ConfigureShipEnvironment(screenshotEnvironment, cli.shipView != 0,
+                                             world.spaceshipActive ? &world.shipRuntime : nullptr);
                 // Static exterior hero shot: hide the firing-range targets for a clean ship view
                 // (they stay live for interactive --ship-test and --ship-fire).
                 if (world.spaceshipActive && cli.shipTest && !cli.shipFire && cli.shipView == 0) {
@@ -2036,7 +2112,7 @@ namespace {
                 renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &screenshotEnvironment, 0.0f,
                                      shipVfx);
                 glFinish();
-                if (world.spaceshipActive && cli.shipFire) {
+                if (world.spaceshipActive && (cli.shipFire || !cli.gravJumpTarget.empty())) {
                     if (!imguiInit) {
                         IMGUI_CHECKVERSION();
                         ImGui::CreateContext();
@@ -2444,6 +2520,17 @@ namespace {
                                 if (shipAction == openck::ShipControlAction::ToggleSeat) {
                                     setSeated(!rt.piloting);
                                     shipKeyHandled = true;
+                                } else if (shipAction == openck::ShipControlAction::GravJump) {
+                                    std::string jErr;
+                                    const int dst = starMap.selected;
+                                    const int dstPl = starMapJumpCtx.selectedPlanetIndex;
+                                    if (!openck::StartGravJump(rt, starMap, dst, dstPl, shipWorld.spaceship.stats,
+                                                               rt.gravPowerPips, &jErr)) {
+                                        session.ShowMessage(jErr);
+                                    } else if (dst >= 0 && size_t(dst) < starMap.systems.size()) {
+                                        session.ShowMessage("Spooling Grav Drive -> " + starMap.systems[size_t(dst)].name);
+                                    }
+                                    shipKeyHandled = true;
                                 } else if (shipAction != openck::ShipControlAction::None) {
                                     openck::ApplyShipControlAction(rt, shipAction, shipFireMask);
                                     shipKeyHandled = true;
@@ -2714,6 +2801,11 @@ namespace {
                             }
                             const int hitsBefore = rt.hits;
                             openck::TickShip(world, shipIn, fire, float(openck::PhysicsWorld::FixedDeltaSeconds));
+                            std::string arrivedSys;
+                            if (openck::StepGravJump(rt, starMap, float(openck::PhysicsWorld::FixedDeltaSeconds),
+                                                     &arrivedSys)) {
+                                session.ShowMessage("Arrived in " + arrivedSys);
+                            }
                             if (rt.hits > hitsBefore) {
                                 int aliveTargets = 0;
                                 for (const openck::ShipTarget &t : rt.targets)
@@ -2881,7 +2973,7 @@ namespace {
                 }
                 openck::RenderEnvironment environment = session.CurrentEnvironment();
                 if (world.spaceshipActive)
-                    ConfigureShipEnvironment(environment, world.shipRuntime.interiorView);
+                    ConfigureShipEnvironment(environment, world.shipRuntime.interiorView, &world.shipRuntime);
                 openck::ApplyViewDistanceFog(environment.fogStart, environment.fogEnd, fogEndScale, viewDistanceMeters,
                                              environment.fogStart, environment.fogEnd);
                 const bool talkingNow = session.Dialogue().active;
@@ -3590,7 +3682,36 @@ namespace {
                 }
 
                 if (showMap && uiState != UiState::Title && !starMap.systems.empty()) {
-                    openck::DrawStarMapWindow(starMap, &showMap);
+                    if (world.spaceshipActive) {
+                        openck::ShipRuntime &rt = world.shipRuntime;
+                        const openck::GravJumpPlan plan = openck::EvaluateGravJump(
+                            starMap, rt.currentSystemIndex, starMap.selected, world.spaceship.stats,
+                            rt.remainingFuel, rt.gravPowerPips);
+                        starMapJumpCtx.currentSystemIndex = rt.currentSystemIndex;
+                        starMapJumpCtx.maxRangeLy = plan.maxRangeLy;
+                        starMapJumpCtx.fuelRemaining = rt.remainingFuel;
+                        starMapJumpCtx.gravPowerPips = rt.gravPowerPips;
+                        starMapJumpCtx.jumpSpooling = rt.gravJumping;
+                        starMapJumpCtx.canJump = plan.canJump;
+                        starMapJumpCtx.distanceLy = plan.distanceLy;
+                        starMapJumpCtx.fuelCost = plan.fuelCost;
+                        starMapJumpCtx.spoolSeconds = plan.spoolSeconds;
+                        starMapJumpCtx.statusMessage = plan.reason;
+                        starMapJumpCtx.requestJump = false;
+                        openck::DrawStarMapWindow(starMap, &showMap, 0, &starMapJumpCtx);
+                        if (starMapJumpCtx.requestJump) {
+                            std::string jErr;
+                            if (openck::StartGravJump(rt, starMap, starMap.selected,
+                                                      starMapJumpCtx.selectedPlanetIndex, world.spaceship.stats,
+                                                      rt.gravPowerPips, &jErr)) {
+                                showMap = false;
+                            } else if (!jErr.empty()) {
+                                session.ShowMessage(jErr);
+                            }
+                        }
+                    } else {
+                        openck::DrawStarMapWindow(starMap, &showMap);
+                    }
                 }
                 if (showMap && uiState != UiState::Title && starMap.systems.empty()) {
                     ImGui::SetNextWindowPos(ImVec2(14.0f, 300.0f), ImGuiCond_FirstUseEver);
@@ -4493,6 +4614,7 @@ namespace {
             "  --star-map [--screenshot <ppm>]   real STDT/PNDT/SUNP star map (requires --game plugin.esm)\n"
             "  --ship-interior                   render/enter the ship's hab + cockpit interior cells\n"
             "  --ship-fire --screenshot <ppm>    scripted in-flight firing shot at target asteroids + HUD\n"
+            "  --grav-jump <sys> [--screenshot <ppm>] spool and execute a Starfield grav jump\n"
             "  --player-avatar                   opt-in player avatar rig/visibility (Starfield)\n"
                      "  --cell <editorId>                override start cell\n"
                      "  --play-in-editor                 skip title and enter gameplay immediately\n"
@@ -4566,6 +4688,10 @@ int main(int argc, char **argv) {
             cli.shipTest = true;
             cli.shipFire = true;
             cli.shipView = 0;
+        } else if (arg == "--grav-jump" && i + 1 < argc) {
+            cli.shipTest = true;
+            cli.shipView = 0;
+            cli.gravJumpTarget = argv[++i];
         } else if (arg == "--ship-formid" && i + 1 < argc) {
             cli.shipFormId = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
             cli.shipTest = true;

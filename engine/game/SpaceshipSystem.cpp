@@ -123,6 +123,8 @@ bool AssembleSpaceship(const EsmPlugin &esm, uint32_t templateFormId, AssembledS
             else if (name == "shieldmaxhealth" || name == "shieldhealth") info.shield += v;
             else if (name == "spaceshipmaxavailablepower") info.reactorPower += v;
             else if (name == "spaceshipgravjumpfuel") info.fuel += v;
+            else if (name == "spaceshipgravjumpthrust") info.gravThrust += v;
+            else if (name == "spaceshipgravjumpmaxpower") info.gravMaxPower += v;
             else if (name == "carryweight") info.cargo += v;
             else if (name == "spaceshipcrew" || name == "spaceshipcrewslots") info.crew += v;
         }
@@ -140,6 +142,8 @@ bool AssembleSpaceship(const EsmPlugin &esm, uint32_t templateFormId, AssembledS
         out.stats.engineThrust += m.engineThrust;
         out.stats.reactorPower += m.reactorPower;
         out.stats.fuel += m.fuel;
+        out.stats.gravJumpThrust += m.gravThrust;
+        out.stats.gravJumpMaxPower += m.gravMaxPower;
         out.stats.crewSlots += m.crew;
         out.stats.cargoCapacity += m.cargo;
         out.stats.maxForwardSpeed = std::max(out.stats.maxForwardSpeed, m.maxForwardSpeed);
@@ -506,6 +510,11 @@ bool InitializeShipRuntime(GameWorld &world, bool interiorView) {
     rt.dampeners = true;
     rt.hull = world.spaceship.stats.hullHealth;
     rt.shield = world.spaceship.stats.shieldCapacity;
+    rt.remainingFuel = world.spaceship.stats.fuel;
+    rt.gravJumping = false;
+    rt.gravSpoolElapsed = 0.0f;
+    rt.gravWarpEffect = 0.0f;
+    rt.gravFlashTimer = 0.0f;
 
     // Derive the cockpit seat anchor from the cockpit module placement and its
     // interior PKIN PilotSeatFurniture REFR; derive the hab spawn from its XMarkerHeading.
@@ -819,6 +828,7 @@ ShipControlAction ClassifyShipControlKey(const ShipRuntime &rt, char key, bool s
     case 'e': return (!rt.piloting && seatNear) ? ShipControlAction::ToggleSeat : ShipControlAction::None;
     case 'x': return rt.piloting ? ShipControlAction::ToggleDampeners : ShipControlAction::None;
     case 'g': return rt.piloting ? ShipControlAction::QueueMissile : ShipControlAction::None;
+    case 'j': return rt.piloting ? ShipControlAction::GravJump : ShipControlAction::None;
     default: return ShipControlAction::None;
     }
 }
@@ -835,10 +845,193 @@ void ApplyShipControlAction(ShipRuntime &rt, ShipControlAction action, int &ship
     case ShipControlAction::QueueMissile:
         if (rt.piloting) shipFireMask |= 4;
         break;
+    case ShipControlAction::GravJump:
     case ShipControlAction::ToggleSeat:
     case ShipControlAction::None:
         break;
     }
+}
+
+float StarSystemDistanceLy(const StarMapSystem &a, const StarMapSystem &b)
+{
+    if (!a.hasPosition || !b.hasPosition)
+        return 0.0f;
+    const float dx = b.parsecPosition[0] - a.parsecPosition[0];
+    const float dy = b.parsecPosition[1] - a.parsecPosition[1];
+    const float dz = b.parsecPosition[2] - a.parsecPosition[2];
+    return std::sqrt(dx * dx + dy * dy + dz * dz) * kLightYearsPerParsec;
+}
+
+float MaxGravJumpRangeLy(const SpaceshipStats &stats, int grvPips)
+{
+    if (grvPips <= 0 || stats.gravJumpThrust <= 0.0f)
+        return 0.0f;
+    const float mass = std::max(100.0f, stats.mass);
+    const int cappedPips = std::min(grvPips, std::max(1, static_cast<int>(std::lround(stats.gravJumpMaxPower))));
+    const float pipFactor = 0.72f + 0.08f * float(cappedPips);
+    const float thrustRatio = (stats.gravJumpThrust * 650.0f) / mass;
+    return std::clamp(thrustRatio * pipFactor, 12.0f, 36.0f);
+}
+
+float GravJumpFuelCost(float distanceLy)
+{
+    return std::max(0.0f, distanceLy) * kGravJumpFuelPerLy;
+}
+
+float GravJumpSpoolDuration(int grvPips)
+{
+    if (grvPips <= 0)
+        return 0.0f;
+    return std::clamp(5.2f - 0.5f * float(grvPips), 1.0f, 6.0f);
+}
+
+GravJumpPlan EvaluateGravJump(const StarMap &map, int currentSystemIndex, int targetSystemIndex,
+                              const SpaceshipStats &stats, float currentFuel, int grvPips)
+{
+    GravJumpPlan plan;
+    plan.maxRangeLy = MaxGravJumpRangeLy(stats, grvPips);
+    plan.spoolSeconds = GravJumpSpoolDuration(grvPips);
+    if (targetSystemIndex < 0 || static_cast<size_t>(targetSystemIndex) >= map.systems.size()) {
+        plan.reason = "No destination system selected";
+        return plan;
+    }
+    if (currentSystemIndex < 0 || static_cast<size_t>(currentSystemIndex) >= map.systems.size()) {
+        plan.reason = "Current star system unknown";
+        return plan;
+    }
+    if (targetSystemIndex == currentSystemIndex) {
+        plan.reason = "Already in target system";
+        return plan;
+    }
+    const StarMapSystem &src = map.systems[static_cast<size_t>(currentSystemIndex)];
+    const StarMapSystem &dst = map.systems[static_cast<size_t>(targetSystemIndex)];
+    plan.distanceLy = StarSystemDistanceLy(src, dst);
+    plan.fuelCost = GravJumpFuelCost(plan.distanceLy);
+    if (grvPips <= 0 || stats.gravJumpThrust <= 0.0f) {
+        plan.reason = "Grav Drive unpowered (need >= 1 GRV pip)";
+        return plan;
+    }
+    if (plan.distanceLy > plan.maxRangeLy + 1e-4f) {
+        plan.reason = "Out of Grav Drive range";
+        return plan;
+    }
+    if (currentFuel + 1e-4f < plan.fuelCost) {
+        plan.reason = "Insufficient He-3 fuel";
+        return plan;
+    }
+    plan.canJump = true;
+    return plan;
+}
+
+void ApplySystemOrbitVisuals(ShipRuntime &rt, const StarMap &map, int systemIndex, int planetIndex)
+{
+    if (systemIndex < 0 || static_cast<size_t>(systemIndex) >= map.systems.size())
+        return;
+    const StarMapSystem &sys = map.systems[static_cast<size_t>(systemIndex)];
+    rt.currentSystemIndex = systemIndex;
+    rt.currentSystemName = sys.name;
+    if (sys.hasSunColor) {
+        rt.spaceSunColor = {std::clamp(sys.sunColor[0] * 1.25f, 0.2f, 2.0f),
+                            std::clamp(sys.sunColor[1] * 1.25f, 0.2f, 2.0f),
+                            std::clamp(sys.sunColor[2] * 1.25f, 0.2f, 2.0f)};
+    } else {
+        const float r = float(sys.color & 0xffu) / 255.0f;
+        const float g = float((sys.color >> 8) & 0xffu) / 255.0f;
+        const float b = float((sys.color >> 16) & 0xffu) / 255.0f;
+        rt.spaceSunColor = {std::max(0.25f, r * 1.2f), std::max(0.25f, g * 1.2f), std::max(0.25f, b * 1.2f)};
+    }
+
+    if (!sys.planets.empty()) {
+        const int clampedPlanet =
+            std::clamp(planetIndex, 0, static_cast<int>(sys.planets.size()) - 1);
+        rt.currentPlanetIndex = clampedPlanet;
+        const StarMapPlanet &pl = sys.planets[static_cast<size_t>(clampedPlanet)];
+        rt.currentPlanetName = pl.name;
+        const std::string t = LowerAscii(pl.type);
+        if (t.find("gas") != std::string::npos) {
+            rt.spacePlanetColor = {0.66f, 0.54f, 0.40f};
+            rt.spacePlanetRadius = 0.16f;
+        } else if (t.find("ice") != std::string::npos) {
+            rt.spacePlanetColor = {0.48f, 0.68f, 0.86f};
+            rt.spacePlanetRadius = 0.14f;
+        } else if (t.find("barren") != std::string::npos) {
+            rt.spacePlanetColor = {0.42f, 0.40f, 0.38f};
+            rt.spacePlanetRadius = 0.09f;
+        } else if (t.find("asteroid") != std::string::npos) {
+            rt.spacePlanetColor = {0.34f, 0.32f, 0.30f};
+            rt.spacePlanetRadius = 0.06f;
+        } else {
+            // Temperate/rocky world (e.g. Jemison / Earth / Akila).
+            rt.spacePlanetColor = {0.32f, 0.46f, 0.62f};
+            rt.spacePlanetRadius = 0.12f;
+        }
+    } else {
+        rt.currentPlanetIndex = 0;
+        rt.currentPlanetName = sys.name;
+        rt.spacePlanetRadius = 0.0f;
+    }
+}
+
+bool StartGravJump(ShipRuntime &rt, const StarMap &map, int targetSystemIndex, int targetPlanetIndex,
+                   const SpaceshipStats &stats, int grvPips, std::string *outReason)
+{
+    if (rt.gravJumping) {
+        if (outReason) *outReason = "Grav Jump already spooling";
+        return false;
+    }
+    const GravJumpPlan plan =
+        EvaluateGravJump(map, rt.currentSystemIndex, targetSystemIndex, stats, rt.remainingFuel, grvPips);
+    if (!plan.canJump) {
+        if (outReason) *outReason = plan.reason;
+        return false;
+    }
+    rt.gravJumping = true;
+    rt.gravTargetSystem = targetSystemIndex;
+    rt.gravTargetPlanet = targetPlanetIndex;
+    rt.gravSpoolElapsed = 0.0f;
+    rt.gravSpoolDuration = plan.spoolSeconds;
+    if (outReason) outReason->clear();
+    return true;
+}
+
+bool StepGravJump(ShipRuntime &rt, const StarMap &map, float dt, std::string *outArrivedSystem)
+{
+    bool arrived = false;
+    if (rt.gravFlashTimer > 0.0f)
+        rt.gravFlashTimer = std::max(0.0f, rt.gravFlashTimer - std::max(0.0f, dt));
+
+    if (rt.gravJumping) {
+        rt.gravSpoolElapsed += std::max(0.0f, dt);
+        const float frac = rt.gravSpoolDuration > 1e-4f
+                               ? std::clamp(rt.gravSpoolElapsed / rt.gravSpoolDuration, 0.0f, 1.0f)
+                               : 1.0f;
+        // Ramp star streaks smoothly in final 40% of spool.
+        rt.gravWarpEffect = std::clamp((frac - 0.55f) / 0.45f, 0.0f, 1.0f) * 0.65f;
+        if (rt.gravSpoolElapsed >= rt.gravSpoolDuration) {
+            if (rt.currentSystemIndex >= 0 &&
+                static_cast<size_t>(rt.currentSystemIndex) < map.systems.size() &&
+                rt.gravTargetSystem >= 0 &&
+                static_cast<size_t>(rt.gravTargetSystem) < map.systems.size()) {
+                const float ly = StarSystemDistanceLy(map.systems[static_cast<size_t>(rt.currentSystemIndex)],
+                                                      map.systems[static_cast<size_t>(rt.gravTargetSystem)]);
+                rt.remainingFuel = std::max(0.0f, rt.remainingFuel - GravJumpFuelCost(ly));
+            }
+            ApplySystemOrbitVisuals(rt, map, rt.gravTargetSystem, rt.gravTargetPlanet);
+            ++rt.gravJumpCount;
+            rt.gravJumping = false;
+            rt.gravSpoolElapsed = 0.0f;
+            rt.gravFlashTimer = 0.85f;
+            rt.gravWarpEffect = 1.0f;
+            arrived = true;
+            if (outArrivedSystem != nullptr)
+                *outArrivedSystem = rt.currentSystemName;
+        }
+    } else if (rt.gravFlashTimer > 0.0f) {
+        rt.gravWarpEffect = std::clamp(rt.gravFlashTimer / 0.85f, 0.0f, 1.0f);
+    } else {
+        rt.gravWarpEffect = 0.0f;
+    }
+    return arrived;
 }
 
 int ResolveShipHoldFireMask(int queuedMask, bool leftMouse, bool rightMouse, bool uiCaptureMouse)
