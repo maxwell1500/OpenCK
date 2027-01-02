@@ -1,12 +1,14 @@
 #include "audio/AudioEngine.hpp"
 #include "game/GameSession.hpp"
 #include "game/SpaceshipSystem.hpp"
+#include "game/StarMap.hpp"
 #include "io/EsmReader.hpp"
 #include "io/GameManifest.hpp"
 #include "render/CharacterAssembly.hpp"
 #include "render/GameWorld.hpp"
 #include "render/GlRenderer.hpp"
 #include "render/ImageLoader.hpp"
+#include "render/StarMapView.hpp"
 #include "security/OwnershipGuard.hpp"
 #include "src/CrashHandler.hpp"
 
@@ -133,6 +135,7 @@ namespace {
         std::vector<std::string> masterPaths;
         std::string stringsLanguage = "en";
         bool shipTest = false;
+        bool starMap = false; // standalone STDT/PNDT/SUNP star map (--star-map)
         bool shipFire = false; // scripted in-flight firing capture with HUD
         uint32_t shipFormId = 0x0000b730u;
         int shipView = 0; // 0 exterior, 1 interior
@@ -674,6 +677,140 @@ namespace {
         return true;
     }
 
+    int RunStarMapMode(const std::string &pluginPath, const std::string &screenshotPath,
+                       const EngineCliOptions &cli) {
+        openck::EsmPlugin plugin;
+        std::string error;
+        std::string dataDir = cli.dataDir;
+        if (dataDir.empty())
+            dataDir = std::filesystem::u8path(pluginPath).parent_path().u8string();
+        const std::string language = cli.stringsLanguage.empty() ? "en" : cli.stringsLanguage;
+        if (!openck::EsmReader::LoadWithOverlay(pluginPath, cli.masterPaths, dataDir, plugin, error, language)) {
+            std::fprintf(stderr, "openck_engine: star-map load failed: %s\n", error.c_str());
+            return 1;
+        }
+        openck::StarMap map = openck::StarMap::Build(plugin);
+        if (map.systems.empty()) {
+            std::fprintf(stderr, "openck_engine: no STDT star systems found in %s\n", pluginPath.c_str());
+            return 1;
+        }
+        if (map.selected < 0) {
+            const int sol = map.FindSystem("SolStar");
+            map.selected = sol >= 0 ? sol : 0;
+        }
+
+        bool sdlInit = false, windowCreated = false, contextCreated = false, imguiInit = false;
+        SDL_Window *window = nullptr;
+        SDL_GLContext glContext = nullptr;
+        int exitCode = 1;
+        do {
+            if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
+                std::fprintf(stderr, "openck_engine: SDL_Init failed: %s\n", SDL_GetError());
+                break;
+            }
+            sdlInit = true;
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+            SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+            window = SDL_CreateWindow("OpenCK Star Map", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 800,
+                                      SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+            if (window == nullptr) {
+                std::fprintf(stderr, "openck_engine: SDL_CreateWindow failed: %s\n", SDL_GetError());
+                break;
+            }
+            windowCreated = true;
+            glContext = SDL_GL_CreateContext(window);
+            if (glContext == nullptr) {
+                std::fprintf(stderr, "openck_engine: SDL_GL_CreateContext failed: %s\n", SDL_GetError());
+                break;
+            }
+            contextCreated = true;
+            SDL_GL_MakeCurrent(window, glContext);
+            SDL_GL_SetSwapInterval(screenshotPath.empty() ? 1 : 0);
+
+            IMGUI_CHECKVERSION();
+            ImGui::CreateContext();
+            ImGui::StyleColorsDark();
+            if (!ImGui_ImplSDL2_InitForOpenGL(window, glContext) ||
+                !ImGui_ImplOpenGL3_Init("#version 330 core")) {
+                std::fprintf(stderr, "openck_engine: ImGui initialization failed\n");
+                ImGui_ImplSDL2_Shutdown();
+                ImGui::DestroyContext();
+                break;
+            }
+            imguiInit = true;
+
+            bool running = true;
+            while (running) {
+                SDL_Event event;
+                while (SDL_PollEvent(&event)) {
+                    ImGui_ImplSDL2_ProcessEvent(&event);
+                    if (event.type == SDL_QUIT)
+                        running = false;
+                    if (event.type == SDL_WINDOWEVENT &&
+                        event.window.event == SDL_WINDOWEVENT_CLOSE &&
+                        event.window.windowID == SDL_GetWindowID(window))
+                        running = false;
+                }
+                int drawableWidth = 0, drawableHeight = 0;
+                SDL_GL_GetDrawableSize(window, &drawableWidth, &drawableHeight);
+                int windowWidth = 0, windowHeight = 0;
+                SDL_GetWindowSize(window, &windowWidth, &windowHeight);
+                ImGui_ImplOpenGL3_NewFrame();
+                ImGui_ImplSDL2_NewFrame();
+                ImGui::NewFrame();
+                ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+                ImGui::SetNextWindowSize(ImVec2(static_cast<float>(windowWidth), static_cast<float>(windowHeight)));
+                openck::DrawStarMapWindow(map, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                                                           ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+                ImGui::Render();
+                glViewport(0, 0, drawableWidth, drawableHeight);
+                glClearColor(0.015f, 0.02f, 0.035f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+                if (!screenshotPath.empty()) {
+                    glFinish();
+                    std::vector<unsigned char> pixels(size_t(drawableWidth) * size_t(drawableHeight) * 4u);
+                    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                    glReadBuffer(GL_BACK);
+                    glReadPixels(0, 0, drawableWidth, drawableHeight, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+                    size_t litPixels = 0;
+                    std::string writeError;
+                    if (!WriteScreenshotPpm(screenshotPath, drawableWidth, drawableHeight, pixels, litPixels,
+                                            writeError)) {
+                        std::fprintf(stderr, "openck_engine: %s\n", writeError.c_str());
+                        break;
+                    }
+                    std::printf("openck_engine star-map screenshot: %s (%dx%d)\n", screenshotPath.c_str(),
+                                drawableWidth, drawableHeight);
+                    std::printf("star-map systems: %zu\n", map.systems.size());
+                    std::printf("screenshot lit pixels: %zu / %d\n", litPixels, drawableWidth * drawableHeight);
+                    exitCode = 0;
+                    running = false;
+                } else {
+                    SDL_GL_SwapWindow(window);
+                }
+            }
+            if (screenshotPath.empty())
+                exitCode = 0;
+        } while (false);
+
+        if (imguiInit) {
+            ImGui_ImplOpenGL3_Shutdown();
+            ImGui_ImplSDL2_Shutdown();
+            ImGui::DestroyContext();
+        }
+        if (contextCreated)
+            SDL_GL_DeleteContext(glContext);
+        if (windowCreated)
+            SDL_DestroyWindow(window);
+        if (sdlInit)
+            SDL_Quit();
+        return exitCode;
+    }
+
     int RunGame(const std::string &gameJson, const std::string &cellOverride, const std::string &screenshotPath,
                 float startupHour, const std::string &startupWeather, bool autoSmoke,
                 const std::string &smokeShotPath, const std::string &travelBenchmarkCells,
@@ -697,6 +834,7 @@ namespace {
             openck::PhysicsWorld::ShutdownJolt();
             return 1;
         }
+        openck::StarMap starMap = openck::StarMap::Build(session.World().esm);
         if (cli.aiVerifyTicks > 0 && !session.Npcs().empty()) {
             const auto &initialNpcs = session.Npcs();
             std::vector<openck::Vec3> startPos(initialNpcs.size());
@@ -3451,7 +3589,10 @@ namespace {
                     ImGui::End();
                 }
 
-                if (showMap && uiState != UiState::Title) {
+                if (showMap && uiState != UiState::Title && !starMap.systems.empty()) {
+                    openck::DrawStarMapWindow(starMap, &showMap);
+                }
+                if (showMap && uiState != UiState::Title && starMap.systems.empty()) {
                     ImGui::SetNextWindowPos(ImVec2(14.0f, 300.0f), ImGuiCond_FirstUseEver);
                     ImGui::SetNextWindowSize(ImVec2(320.0f, 260.0f), ImGuiCond_FirstUseEver);
                     ImGui::Begin("World Map", &showMap, ImGuiWindowFlags_NoCollapse);
@@ -4349,6 +4490,7 @@ namespace {
                      "  --game <path/to/game.json|plugin.esm>  run the cell in an OpenGL window\n"
                      "  --headless-load <game.json|plugin.esm> load ESM + NIFs + Jolt collision and verify\n"
                      "  --ship-test [--ship-formid <hex>]  assemble a Starfield GBFM ship and print modules/stats\n"
+            "  --star-map [--screenshot <ppm>]   real STDT/PNDT/SUNP star map (requires --game plugin.esm)\n"
             "  --ship-interior                   render/enter the ship's hab + cockpit interior cells\n"
             "  --ship-fire --screenshot <ppm>    scripted in-flight firing shot at target asteroids + HUD\n"
             "  --player-avatar                   opt-in player avatar rig/visibility (Starfield)\n"
@@ -4415,6 +4557,8 @@ int main(int argc, char **argv) {
             cli.playerAvatar = true;
         } else if (arg == "--ship-test") {
             cli.shipTest = true;
+        } else if (arg == "--star-map") {
+            cli.starMap = true;
         } else if (arg == "--ship-interior") {
             cli.shipTest = true;
             cli.shipView = 1;
@@ -4621,12 +4765,18 @@ int main(int argc, char **argv) {
         return RunHeadlessLoad(headlessLoadPath, cellOverride, cli);
     }
     if (wantHeadlessTicks) return RunHeadless(ticks);
+    if (cli.starMap && gamePath.empty()) {
+        std::fprintf(stderr, "--star-map requires --game <plugin.esm>\n");
+        return 2;
+    }
     if (!gamePath.empty()) {
         std::string blockReason;
         if (!CheckOwnershipForTarget(gamePath, cli.masterPaths, cli.dataDir, blockReason)) {
             std::fprintf(stderr, "Ownership verification failed: %s\n", blockReason.c_str());
             return 2;
         }
+        if (cli.starMap)
+            return RunStarMapMode(gamePath, screenshotPath, cli);
         if (autoSmoke) {
             // Keep the scripted title-button smoke independent from the player's real saves.
             std::error_code smokeEc;

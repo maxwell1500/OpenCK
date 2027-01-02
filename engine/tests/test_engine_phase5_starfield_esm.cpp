@@ -1,5 +1,6 @@
-// Phase 5a: Starfield ESM space data layer (STDT/PNDT/SUNP + GBFM SAIA).
+// Phase 5a/5b: Starfield ESM space data layer (STDT/PNDT/SUNP + GBFM SAIA) and StarMap projection/picking.
 // Synthetic fixtures cover every parsed field plus optional retail checks via OPENCK_TEST_STARFIELD_ESM.
+#include "game/StarMap.hpp"
 #include "io/EsmReader.hpp"
 
 #include <array>
@@ -219,6 +220,27 @@ Bytes BuildSunBlob(bool diff)
     return blob;
 }
 
+Bytes MakePndtGnam(uint32_t systemId, uint32_t parentOrder, uint32_t orderIndex)
+{
+    Bytes body;
+    body.U32(systemId);
+    body.U32(parentOrder);
+    body.U32(orderIndex);
+    return MakeSub("GNAM", body);
+}
+
+Bytes MakePndtHnam(const std::string &planetType)
+{
+    Bytes body;
+    body.U32(0); // 4 ignored header bytes
+    for (int k = 0; k < 7; ++k) {
+        const std::string s = (k == 5) ? planetType : ("s" + std::to_string(k));
+        body.U32(uint32_t(s.size()));
+        body.Str(s.data(), s.size());
+    }
+    return MakeSub("HNAM", body);
+}
+
 Bytes BuildSyntheticEsm()
 {
     Bytes hedr;
@@ -273,16 +295,58 @@ Bytes BuildSyntheticEsm()
         p.Append(MakeSub("BNAM", bnam));
         p.Append(MakeSubU32("DNAM", 0x1234));
         p.Append(MakeSubU32("ENAM", 0xAABBCCDDu));
-        p.Append(MakeSubU32("PNAM", 0x5678));
+        p.Append(MakeSubU32("PNAM", 0x103u)); // Diff SUNP 0x103 -> parent 0x102 resolves SunColor
         objects.Append(MakeRecord("STDT", 0x100, p));
     }
 
-    // PNDT 0x101.
+    // Second playable star STDT 0x105.
+    {
+        Bytes p;
+        p.Append(MakeSubStr("EDID", "SecondStar"));
+        p.Append(MakeSubStr("FULL", "Second Star System"));
+        p.Append(MakeSubStr("ANAM", "Second System"));
+        Bytes bnam;
+        bnam.F32(-4.0f);
+        bnam.F32(6.0f);
+        bnam.F32(1.0f);
+        p.Append(MakeSub("BNAM", bnam));
+        p.Append(MakeSubU32("DNAM", 0x2000u));
+        p.Append(MakeSubU32("ENAM", 0xFF336699u));
+        p.Append(MakeSubU32("PNAM", 0x102u));
+        objects.Append(MakeRecord("STDT", 0x105, p));
+    }
+
+    // Underscore test star (should be filtered from StarMap).
+    {
+        Bytes p;
+        p.Append(MakeSubStr("EDID", "_TestStar"));
+        p.Append(MakeSubStr("ANAM", "Hidden Test Star"));
+        Bytes bnam;
+        bnam.F32(99.0f);
+        bnam.F32(99.0f);
+        bnam.F32(0.0f);
+        p.Append(MakeSub("BNAM", bnam));
+        p.Append(MakeSubU32("DNAM", 0x3000u));
+        objects.Append(MakeRecord("STDT", 0x106, p));
+    }
+
+    // Positionless placeholder star (should be filtered from StarMap).
+    {
+        Bytes p;
+        p.Append(MakeSubStr("EDID", "NoPosStar"));
+        p.Append(MakeSubStr("ANAM", "Positionless Star"));
+        p.Append(MakeSubU32("DNAM", 0x4000u));
+        objects.Append(MakeRecord("STDT", 0x107, p));
+    }
+
+    // PNDT 0x101 (primary planet in TestStar).
     {
         Bytes p;
         p.Append(MakeSubStr("EDID", "TestPlanet"));
         p.Append(MakeSubU32("FNAM", 0x1357u));
         p.Append(MakeSubStr("ANAM", "Test Planet"));
+        p.Append(MakePndtGnam(0x1234u, 0u, 1u));
+        p.Append(MakePndtHnam("Rock"));
         Bytes f1;
         for (int i = 0; i < 24; ++i)
             f1.U8(uint8_t(i + 1));
@@ -296,6 +360,39 @@ Bytes BuildSyntheticEsm()
         p.Append(MakeSubF32("PHLA", 0.5f));
         p.Append(MakeSubU32("RSCS", 0xCAFEBABEu));
         objects.Append(MakeRecord("PNDT", 0x101, p));
+    }
+
+    // PNDT 0x108 (moon orbiting TestPlanet orderIndex 1).
+    {
+        Bytes p;
+        p.Append(MakeSubStr("EDID", "TestMoon"));
+        p.Append(MakeSubStr("ANAM", "Test Moon"));
+        p.Append(MakePndtGnam(0x1234u, 1u, 2u));
+        p.Append(MakePndtHnam("Barren"));
+        p.Append(MakeSubF32("TEMP", -40.0f));
+        objects.Append(MakeRecord("PNDT", 0x108, p));
+    }
+
+    // PNDT 0x109 (underscore helper record -> excluded from StarMap planets).
+    {
+        Bytes p;
+        p.Append(MakeSubStr("EDID", "_HelperOrbitalMarker"));
+        p.Append(MakeSubStr("ANAM", "Helper Marker"));
+        p.Append(MakePndtGnam(0x1234u, 0u, 3u));
+        p.Append(MakePndtHnam("Gas G."));
+        objects.Append(MakeRecord("PNDT", 0x109, p));
+    }
+
+    // PNDT 0x10A (planet in SecondStar).
+    {
+        Bytes p;
+        p.Append(MakeSubStr("EDID", "SecondPlanet"));
+        p.Append(MakeSubStr("FULL", "Second Planet"));
+        p.Append(MakeSubU32("FNAM", 0u));
+        p.Append(MakePndtGnam(0x2000u, 0u, 1u));
+        p.Append(MakePndtHnam("Ice G."));
+        p.Append(MakeSubF32("TEMP", -120.0f));
+        objects.Append(MakeRecord("PNDT", 0x10A, p));
     }
 
     // SUNP 0x102 full REFL.
@@ -386,7 +483,7 @@ void TestSynthetic()
         CHECK(s.systemId == 0x1234u);
         CHECK(s.color == 0xAABBCCDDu);
         CHECK(s.binaryStar == 0u);
-        CHECK(s.sunPreset == 0x5678u);
+        CHECK(s.sunPreset == 0x103u);
         CHECK(s.catalogueId == "TESTCAT");
         CHECK(s.spectralClass == "G5");
         CHECK(Near(s.magnitude, 4.25f));
@@ -406,6 +503,11 @@ void TestSynthetic()
         CHECK(p.present);
         CHECK(p.flags == 0x1357u);
         CHECK(p.starSystem == "Test Planet");
+        CHECK(p.hasSystemLink);
+        CHECK(p.systemId == 0x1234u);
+        CHECK(p.parentOrder == 0u);
+        CHECK(p.orderIndex == 1u);
+        CHECK(p.planetType == "Rock");
         CHECK(Near(p.temperature, 12.5f));
         CHECK(Near(p.density, 2.25f));
         CHECK(Near(p.phase, 0.5f));
@@ -458,6 +560,61 @@ void TestSynthetic()
         CHECK(shipObj->spaceship.present);
         CHECK(shipObj->spaceship.hasAiActor);
         CHECK(shipObj->spaceship.aiActor == 0xA1B2C3D4u);
+    }
+
+    // StarMap build, SUNP parent-chain resolution, filtering, moon parentage, projection and picking.
+    StarMap map = StarMap::Build(plugin);
+    CHECK(map.systems.size() == 2u);
+    CHECK(map.FindSystem("_TestStar") == -1);
+    CHECK(map.FindSystem("NoPosStar") == -1);
+    const int idx0 = map.FindSystem("TestStar");
+    const int idx1 = map.FindSystem("SecondStar");
+    CHECK(idx0 >= 0 && idx1 >= 0 && idx0 != idx1);
+    if (idx0 >= 0) {
+        const StarMapSystem &sys = map.systems[size_t(idx0)];
+        CHECK(sys.systemId == 0x1234u);
+        CHECK(sys.hasSunColor);
+        CHECK(Near(sys.sunColor[0], 1.0f) && Near(sys.sunColor[1], 0.5f) && Near(sys.sunColor[2], 0.25f));
+        CHECK(sys.planets.size() == 2u);
+        if (sys.planets.size() == 2u) {
+            CHECK(sys.planets[0].editorId == "TestPlanet" && sys.planets[0].parentOrder == 0u &&
+                  sys.planets[0].orderIndex == 1u && sys.planets[0].type == "Rock");
+            CHECK(sys.planets[1].editorId == "TestMoon" && sys.planets[1].parentOrder == 1u &&
+                  sys.planets[1].orderIndex == 2u && sys.planets[1].type == "Barren");
+        }
+    }
+    if (idx1 >= 0) {
+        const StarMapSystem &sys = map.systems[size_t(idx1)];
+        CHECK(sys.planets.size() == 1u);
+        if (sys.planets.size() == 1u)
+            CHECK(sys.planets[0].name == "Second Planet" && sys.planets[0].type == "Ice G.");
+    }
+
+    CHECK(!map.HasView());
+    CHECK(map.SetViewport(10.0f, 20.0f, 800.0f, 600.0f));
+    CHECK(!map.SetViewport(10.0f, 20.0f, 800.0f, 600.0f));
+    map.Frame(24.0f);
+    CHECK(map.HasView());
+    if (idx0 >= 0 && idx1 >= 0) {
+        float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+        CHECK(map.Project(size_t(idx0), x0, y0));
+        CHECK(map.Project(size_t(idx1), x1, y1));
+        CHECK(x0 > x1 && y0 > y1); // TestStar (1.5,-2.5) is bottom-right of SecondStar (-4,6) in screen space
+        CHECK(map.Pick(x0 + 3.0f, y0 - 2.0f, 12.0f) == idx0);
+        CHECK(map.Pick(x1, y1, 12.0f) == idx1);
+        CHECK(map.Pick(-5000.0f, -5000.0f, 12.0f) == -1);
+
+        const float prePanX = x0;
+        map.Pan(50.0f, 0.0f);
+        float postPanX = 0.0f, postPanY = 0.0f;
+        CHECK(map.Project(size_t(idx0), postPanX, postPanY));
+        CHECK(Near(postPanX, prePanX + 50.0f, 1e-2f));
+
+        // Zooming centered on (postPanX, postPanY) keeps that screen point anchored.
+        map.ZoomAt(postPanX, postPanY, 2.0f);
+        float postZoomX = 0.0f, postZoomY = 0.0f;
+        CHECK(map.Project(size_t(idx0), postZoomX, postZoomY));
+        CHECK(Near(postZoomX, postPanX, 1e-2f) && Near(postZoomY, postPanY, 1e-2f));
     }
 }
 
@@ -613,6 +770,44 @@ void TestRetail()
         CHECK(Near(s.duskDawnColor[0], 0.928573f) && Near(s.duskDawnColor[1], 0.778744f) &&
               Near(s.duskDawnColor[2], 0.658854f) && Near(s.duskDawnColor[3], 1.0f));
     }
+
+    // Retail StarMap verification: playable count, Sol 39 bodies, moons, SUNP resolution, projection/picking.
+    StarMap map = StarMap::Build(plugin);
+    CHECK(map.systems.size() == 120u);
+    const int solIdx = map.FindSystem("SolStar");
+    const int alphaIdx = map.FindSystem("AlphaCentauriStar");
+    const int voliiIdx = map.FindSystem("VoliiStar");
+    const int cheyenneIdx = map.FindSystem("CheyenneStar");
+    CHECK(solIdx >= 0 && alphaIdx >= 0 && voliiIdx >= 0 && cheyenneIdx >= 0);
+    if (solIdx >= 0) {
+        const StarMapSystem &solMap = map.systems[size_t(solIdx)];
+        CHECK(solMap.hasSunColor);
+        CHECK(solMap.planets.size() == 30u);
+        bool foundEarth = false, foundLunaMoon = false;
+        for (const StarMapPlanet &bp : solMap.planets) {
+            if (bp.editorId == "EarthPlanetData")
+                foundEarth = (bp.parentOrder == 0u && !bp.type.empty());
+            else if (bp.editorId == "LunaPlanetData")
+                foundLunaMoon = (bp.parentOrder != 0u);
+        }
+        CHECK(foundEarth);
+        CHECK(foundLunaMoon);
+    }
+    if (alphaIdx >= 0) {
+        const StarMapSystem &a = map.systems[size_t(alphaIdx)];
+        bool hasJemison = false;
+        for (const StarMapPlanet &bp : a.planets)
+            if (bp.editorId == "JemisonPlanetData") hasJemison = true;
+        CHECK(hasJemison);
+    }
+    map.SetViewport(0.0f, 0.0f, 1000.0f, 700.0f);
+    map.Frame(24.0f);
+    CHECK(map.HasView());
+    if (solIdx >= 0) {
+        float sx = 0.0f, sy = 0.0f;
+        CHECK(map.Project(size_t(solIdx), sx, sy));
+        CHECK(map.Pick(sx, sy, 12.0f) == solIdx);
+    }
 }
 
 } // namespace
@@ -622,9 +817,9 @@ int main()
     TestSynthetic();
     TestRetail();
     if (gFailures != 0) {
-        std::fprintf(stderr, "Phase5a Starfield ESM: %d/%d checks failed\n", gFailures, gChecks);
+        std::fprintf(stderr, "Phase5 Starfield ESM & StarMap: %d/%d checks failed\n", gFailures, gChecks);
         return 1;
     }
-    std::fprintf(stderr, "Phase5a Starfield ESM: %d checks passed\n", gChecks);
+    std::fprintf(stderr, "Phase5 Starfield ESM & StarMap: %d checks passed\n", gChecks);
     return 0;
 }

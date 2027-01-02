@@ -149,7 +149,7 @@ if(NOT WIN32)
 endif()
 
 # Pure C++17 (zero Qt) gameplay session: stats, inventory, quests, combat, doors, atomic saves.
-add_library(openck_game STATIC game/GameSession.cpp game/DialogueSystem.cpp game/RpgSystem.cpp game/EconomySystem.cpp script/PexVm.cpp)
+add_library(openck_game STATIC game/GameSession.cpp game/DialogueSystem.cpp game/RpgSystem.cpp game/EconomySystem.cpp game/StarMap.cpp script/PexVm.cpp)
 target_include_directories(openck_game PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(openck_game PRIVATE NOMINMAX)
 target_link_libraries(openck_game PUBLIC openck_world openck_ai openck_physics)
@@ -167,6 +167,7 @@ add_executable(openck_engine
     src/main.cpp
     src/CrashHandler.cpp
     render/GlRenderer.cpp
+    render/StarMapView.cpp
     ${imgui_SOURCE_DIR}/imgui.cpp
     ${imgui_SOURCE_DIR}/imgui_draw.cpp
     ${imgui_SOURCE_DIR}/imgui_tables.cpp
@@ -452,9 +453,9 @@ add_executable(test_engine_phase2_ships tests/test_engine_phase2_ships.cpp)
 target_compile_definitions(test_engine_phase2_ships PRIVATE NOMINMAX)
 target_link_libraries(test_engine_phase2_ships PRIVATE openck_game openck_world openck_io_core openck_physics zlibstatic)
 
-add_executable(test_engine_phase5a_starfield_esm tests/test_engine_phase5a_starfield_esm.cpp)
-target_compile_definitions(test_engine_phase5a_starfield_esm PRIVATE NOMINMAX)
-target_link_libraries(test_engine_phase5a_starfield_esm PRIVATE openck_world zlibstatic)
+add_executable(test_engine_phase5_starfield_esm tests/test_engine_phase5_starfield_esm.cpp)
+target_compile_definitions(test_engine_phase5_starfield_esm PRIVATE NOMINMAX)
+target_link_libraries(test_engine_phase5_starfield_esm PRIVATE openck_world openck_game zlibstatic)
 
 if(BUILD_TESTS)
     add_test(NAME test_engine_m0 COMMAND test_engine_m0)
@@ -497,5 +498,5 @@ if(BUILD_TESTS)
     add_test(NAME test_engine_m64_sf_parity COMMAND test_engine_m64_sf_parity)
     add_test(NAME test_engine_phase1 COMMAND test_engine_phase1)
     add_test(NAME test_engine_phase2_ships COMMAND test_engine_phase2_ships)
-    add_test(NAME test_engine_phase5a_starfield_esm COMMAND test_engine_phase5a_starfield_esm)
+    add_test(NAME test_engine_phase5_starfield_esm COMMAND test_engine_phase5_starfield_esm)
 endif()

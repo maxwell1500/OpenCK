@@ -714,6 +714,11 @@ struct EsmPlanetData {
     bool present = false;
     uint32_t flags = 0;
     std::string starSystem;
+    bool hasSystemLink = false; // PNDT GNAM present
+    uint32_t systemId = 0;      // PNDT GNAM: STDT DNAM this planet belongs to
+    uint32_t parentOrder = 0;   // 0 = orbits the star, else parent body's order index
+    uint32_t orderIndex = 0;  // body order inside the system
+    std::string planetType;   // PNDT HNAM planet-type string
     float temperature = 0.0f;
     float density = 1.0f;
     float phase = 1.0f;
@@ -725,6 +730,7 @@ struct EsmSunPresetData {
     bool present = false;
     bool isDiff = false;
     uint32_t parentFormId = 0;
+    bool hasSunColor = false;
     std::array<float, 4> sunColor{1.0f, 1.0f, 1.0f, 1.0f};
     float sunIlluminance = 1.0f;
     std::array<float, 4> sunGlareColor{1.0f, 1.0f, 1.0f, 1.0f};

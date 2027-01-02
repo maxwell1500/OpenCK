@@ -101,7 +101,7 @@
 Single tracker for Phase 5; one local commit per sub-phase, strict order, no push.
 
 - [x] **5a — ESM space data layer**: `EsmReader` STDT/PNDT/SUNP + GBFM `SAIA` capture, BETH high-word padding, `test_engine_phase5a_starfield_esm` (synthetic + optional retail via `OPENCK_TEST_STARFIELD_ESM`).
-- [ ] **5b — Star map**: render/select real star systems and planets from STDT/PNDT data.
+- [x] **5b — Star map**: render/select real star systems and planets from STDT/PNDT data.
 - [ ] **5c — Grav jump**: star-map target selection, jump range/cost and travel.
 - [ ] **5d — Ship power & damage model**: reactor/shield/hull/subsystem power allocation and damage.
 - [ ] **5e — Enemy ships & AI**: two real retail enemy `GBFM` templates, AI/combat behavior.

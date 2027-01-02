@@ -2138,6 +2138,9 @@ struct ParsedSubrecords {
     bool hasPndtFnam = false;
     uint32_t pndtFlags = 0;
     std::string pndtAnam;
+    bool hasPndtGnam = false;
+    std::array<uint32_t, 3> pndtGnam{};
+    std::string pndtPlanetType;
     float pndtTemp = 0.0f;
     float pndtDens = 1.0f;
     float pndtPhla = 1.0f;
@@ -2388,7 +2391,24 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
             }
         }
         if (recordType == "PNDT") {
-            if (std::memcmp(type, "FNAM", 4) == 0 && size >= 4 && !out.hasPndtFnam) {
+            if (std::memcmp(type, "GNAM", 4) == 0 && size >= 12) {
+                out.hasPndtGnam = true;
+                for (int k = 0; k < 3; ++k)
+                    out.pndtGnam[k] = LeU32(body + k * 4);
+            } else if (std::memcmp(type, "HNAM", 4) == 0 && size >= 4) {
+                // Four ignored bytes, then seven u32-length-prefixed strings;
+                // string 5 is the planet type (Rock, Gas G., Ice G., ...).
+                size_t cursor = 4;
+                for (int k = 0; k < 7 && cursor + 4 <= size; ++k) {
+                    const uint32_t len = LeU32(body + cursor);
+                    cursor += 4;
+                    if (len > size - cursor)
+                        break;
+                    if (k == 5)
+                        out.pndtPlanetType = ZString(body + cursor, len);
+                    cursor += len;
+                }
+            } else if (std::memcmp(type, "FNAM", 4) == 0 && size >= 4 && !out.hasPndtFnam) {
                 out.pndtFlags = LeU32(body);
                 out.hasPndtFnam = true;
             } else if (std::memcmp(type, "FNAM", 4) == 0) {
@@ -3541,6 +3561,13 @@ struct Parser {
             planet.present = true;
             planet.flags = sub.hasPndtFnam ? sub.pndtFlags : 0;
             planet.starSystem = sub.pndtAnam;
+            if (sub.hasPndtGnam) {
+                planet.hasSystemLink = true;
+                planet.systemId = sub.pndtGnam[0];
+                planet.parentOrder = sub.pndtGnam[1];
+                planet.orderIndex = sub.pndtGnam[2];
+            }
+            planet.planetType = sub.pndtPlanetType;
             planet.temperature = sub.pndtTemp;
             planet.density = sub.pndtDens;
             planet.phase = sub.pndtPhla;
@@ -3556,22 +3583,26 @@ struct Parser {
             if (bPtr != nullptr && bSz >= 24) {
                 BethValue root;
                 if (ParseBethReflection(bPtr, bSz, root)) {
-                    auto readVec4 = [](const BethValue *owner, const char *name, std::array<float, 4> &dst) {
+                    auto readVec4 = [](const BethValue *owner, const char *name,
+                                       std::array<float, 4> &dst) -> bool {
                         if (owner == nullptr)
-                            return;
+                            return false;
                         const BethValue *v = owner->Find(name);
                         if (v == nullptr)
-                            return;
+                            return false;
                         const BethValue *vx = v->Find("x");
                         const BethValue *vy = v->Find("y");
                         const BethValue *vz = v->Find("z");
                         const BethValue *vw = v->Find("w");
                         float x = 0.0f, y = 0.0f, z = 0.0f, w = 0.0f;
                         if (vx && vy && vz && vw && vx->GetFloat(x) && vy->GetFloat(y) && vz->GetFloat(z) &&
-                            vw->GetFloat(w))
+                            vw->GetFloat(w)) {
                             dst = {x, y, z, w};
+                            return true;
+                        }
+                        return false;
                     };
-                    readVec4(&root, "SunColor", sp.sunColor);
+                    sp.hasSunColor = readVec4(&root, "SunColor", sp.sunColor);
                     if (const BethValue *v = root.Find("SunIlluminance"))
                         v->GetFloat(sp.sunIlluminance);
                     readVec4(&root, "SunGlareColor", sp.sunGlareColor);
