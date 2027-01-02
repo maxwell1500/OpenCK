@@ -419,6 +419,10 @@ public:
     bool DisarmTrap(const std::string &refEditorId, std::string *error = nullptr);
     bool Interact();
     bool TeleportThroughDoor(const std::string &doorRefEditorId, std::string *error = nullptr);
+    bool TransitionToStarfieldCell(uint32_t cellFormId, uint32_t shipFormId, int shipView,
+                                   const Vec3 *spawnPos, bool preserveSpawn, float gravity,
+                                   std::string *error = nullptr, bool combatTest = false,
+                                   uint32_t dockStationFormId = 0);
 
     // TES5 SCEN playback state machine (HNAM phases + ANAM Dialogue/Package/Timer actions).
     bool StartScene(const std::string &editorIdOrFormId);

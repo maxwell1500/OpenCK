@@ -13469,6 +13469,34 @@ bool GameSession::TeleportThroughDoor(const std::string &doorRefEditorId, std::s
     return true;
 }
 
+bool GameSession::TransitionToStarfieldCell(uint32_t cellFormId, uint32_t shipFormId, int shipView,
+                                            const Vec3 *spawnPos, bool preserveSpawn, float gravity,
+                                            std::string *error, bool combatTest, uint32_t dockStationFormId)
+{
+    if (error != nullptr)
+        error->clear();
+    if (!IsInitialized())
+        return Fail(error, "game session is not initialized");
+    mImpl->loadOptions.cellFormIdOverride = cellFormId;
+    mImpl->loadOptions.spaceshipTestFormId = shipFormId;
+    mImpl->loadOptions.spaceshipView = shipView;
+    mImpl->loadOptions.spaceshipCombatTest = combatTest;
+    mImpl->loadOptions.spaceshipDockStationFormId = dockStationFormId;
+    if (spawnPos != nullptr) {
+        mImpl->loadOptions.hasSpawn = true;
+        mImpl->loadOptions.spawnPosition = *spawnPos;
+        mImpl->loadOptions.groundSnap = !preserveSpawn;
+    } else {
+        mImpl->loadOptions.hasSpawn = false;
+        mImpl->loadOptions.groundSnap = true;
+    }
+    if (!mImpl->LoadCell("", error, false, 0, 0))
+        return false;
+    mImpl->world->gravity = gravity;
+    mImpl->world->physics.SetGravity(gravity);
+    return true;
+}
+
 bool GameSession::IsOverEncumbered() const
 {
     return IsInitialized() && EffectiveWeight() > MaxEncumbrance() + 1.0e-4f;

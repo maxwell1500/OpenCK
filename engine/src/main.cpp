@@ -138,6 +138,8 @@ namespace {
         bool starMap = false; // standalone STDT/PNDT/SUNP star map (--star-map)
         bool shipFire = false; // scripted in-flight firing capture with HUD
         bool shipCombat = false; // Phase 5e: combat vs two real retail enemy GBFM ships
+        uint32_t shipDockStationFormId = 0; // Phase 5f: --dock-test orbital station (SM020_TheDen)
+        bool shipDockTest = false;
         uint32_t shipFormId = 0x0000b730u;
         int shipView = 0; // 0 exterior, 1 interior
         bool playerAvatar = false; // opt-in first-person player avatar rig/visibility
@@ -513,7 +515,7 @@ namespace {
         const float speedFrac = std::clamp(speed / (maxSpeed * boostMul), 0.0f, 1.0f);
 
         ImGui::SetNextWindowPos(ImVec2(18.0f, 18.0f), ImGuiCond_Always);
-        ImGui::SetNextWindowSize(ImVec2(530.0f, 415.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(530.0f, 430.0f), ImGuiCond_Always);
         ImGui::SetNextWindowBgAlpha(0.84f);
         ImGui::Begin("Ship HUD", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove |
@@ -630,9 +632,20 @@ namespace {
         else
             ImGui::Text("TARGETS %d / %zu   HITS %d   DAMAGE %.0f", aliveTargets, rt.targets.size(), rt.hits,
                         rt.damageDealt);
+        if (rt.docked) {
+            ImGui::TextColored(ImVec4(0.36f, 0.95f, 0.65f, 1.0f), "DOCKED: %s  [R] BOARD  [U] UNDOCK",
+                               rt.dockedTargetName.c_str());
+        } else {
+            const int nearDock = openck::FindNearestDockingTarget(rt, 180.0f);
+            if (nearDock >= 0) {
+                ImGui::TextColored(ImVec4(0.96f, 0.85f, 0.32f, 1.0f),
+                                   "DOCKING READY: %s  [R] DOCK",
+                                   rt.dockingTargets[static_cast<size_t>(nearDock)].name.c_str());
+            }
+        }
         ImGui::Separator();
-        ImGui::TextDisabled("W/S A/D SPACE/CTRL Q/E flight | 1-6 (+SHIFT) power | LMB/RMB/G weapons");
-        ImGui::TextDisabled("T target  Y subsys  SHIFT boost  X damp  V cam  C seat  M map  J jump");
+        ImGui::TextDisabled("W/S A/D SPACE/CTRL Q/E | 1-6 power | LMB/RMB/G | T tgt  Y subsys");
+        ImGui::TextDisabled("R dock/board  U undock  V cam  C seat  M map  J grav jump");
         ImGui::End();
 
         if (!rt.enemies.empty()) {
@@ -943,6 +956,7 @@ namespace {
         worldOptions.spaceshipTestFormId = cli.shipTest ? cli.shipFormId : 0u;
         worldOptions.spaceshipView = cli.shipView;
         worldOptions.spaceshipCombatTest = cli.shipCombat;
+        worldOptions.spaceshipDockStationFormId = cli.shipDockStationFormId;
         worldOptions.playerAvatar = cli.playerAvatar;
         if (!session.Initialize(gameJson, &error, cellOverride, &worldOptions)) {
             std::fprintf(stderr, "openck_engine: load failed: %s\n", error.c_str());
@@ -951,6 +965,88 @@ namespace {
         }
         openck::StarMap starMap = openck::StarMap::Build(session.World().esm);
         openck::StarMapJumpContext starMapJumpCtx;
+        struct SavedShipSession {
+            bool valid = false;
+            uint32_t shipFormId = 0x0000b730u;
+            bool combatTest = false;
+            uint32_t dockStationFormId = 0u;
+            int systemIndex = 0;
+            int planetIndex = 0;
+            float hull = 0.0f;
+            float shield = 0.0f;
+            float remainingFuel = 0.0f;
+            openck::ShipPowerState power;
+            openck::ShipSubsystemHealth subsystems;
+            bool docked = false;
+        };
+        SavedShipSession savedShipSession;
+        auto saveOrbitShipState = [&](const openck::GameWorld &w) {
+            if (!w.spaceshipActive)
+                return;
+            const openck::ShipRuntime &r = w.shipRuntime;
+            savedShipSession.valid = true;
+            savedShipSession.shipFormId = w.spaceship.templateFormId;
+            savedShipSession.combatTest = cli.shipCombat;
+            savedShipSession.dockStationFormId = cli.shipDockStationFormId;
+            savedShipSession.systemIndex = r.currentSystemIndex;
+            savedShipSession.planetIndex = r.currentPlanetIndex;
+            savedShipSession.hull = r.hull;
+            savedShipSession.shield = r.shield;
+            savedShipSession.remainingFuel = r.remainingFuel;
+            savedShipSession.power = r.power;
+            savedShipSession.subsystems = r.subsystems;
+            savedShipSession.docked = r.docked;
+        };
+        auto doBoardDockedTarget = [&](std::string &outErr) -> bool {
+            openck::GameWorld &w = session.World();
+            if (!w.spaceshipActive || !w.shipRuntime.docked) {
+                outErr = "Not docked";
+                return false;
+            }
+            const uint32_t targetCell = w.shipRuntime.dockedInteriorCellId;
+            const uint32_t targetGbfm = w.shipRuntime.dockedTargetGbfmId;
+            const bool isStation = w.shipRuntime.dockedTargetIsStation;
+            const openck::Vec3 targetSpawn = w.shipRuntime.dockedInteriorSpawn;
+            const std::string targetName = w.shipRuntime.dockedTargetName;
+            saveOrbitShipState(w);
+            const bool ok = isStation
+                                ? session.TransitionToStarfieldCell(targetCell, 0u, 0, &targetSpawn, true,
+                                                                      openck::PhysicsWorld::DefaultGravity, &outErr)
+                                : session.TransitionToStarfieldCell(0u, targetGbfm, 1, nullptr, false,
+                                                                      openck::PhysicsWorld::DefaultGravity, &outErr);
+            if (ok) {
+                session.ShowMessage("Boarded " + targetName + " ([U] Undock to return)");
+            }
+            return ok;
+        };
+        auto doUndockBackToShip = [&](std::string &outErr) -> bool {
+            if (!savedShipSession.valid) {
+                outErr = "No docked ship to return to";
+                return false;
+            }
+            if (!session.TransitionToStarfieldCell(0u, savedShipSession.shipFormId, 0, nullptr, false, 0.0f,
+                                                   &outErr, savedShipSession.combatTest,
+                                                   savedShipSession.dockStationFormId))
+                return false;
+            openck::GameWorld &w = session.World();
+            if (w.spaceshipActive) {
+                openck::ShipRuntime &r = w.shipRuntime;
+                if (savedShipSession.systemIndex >= 0 && !starMap.systems.empty())
+                    openck::ApplySystemOrbitVisuals(r, starMap, savedShipSession.systemIndex,
+                                                    savedShipSession.planetIndex);
+                r.hull = savedShipSession.hull;
+                r.shield = savedShipSession.shield;
+                r.remainingFuel = savedShipSession.remainingFuel;
+                r.power = savedShipSession.power;
+                r.subsystems = savedShipSession.subsystems;
+                r.gravPowerPips = r.power.pips[openck::kSubGravDrive];
+                if (savedShipSession.docked && !r.dockingTargets.empty())
+                    openck::UndockShip(w);
+            }
+            savedShipSession.valid = false;
+            session.ShowMessage("Undocked — back in orbit");
+            return true;
+        };
         if (session.World().spaceshipActive && !starMap.systems.empty()) {
             const int startSys = (!cli.gravJumpTarget.empty() && cli.gravJumpTarget != "SolStar")
                                      ? starMap.FindSystem("SolStar")
@@ -2005,7 +2101,25 @@ namespace {
                     }
                 }
                 openck::SyncDynamicInstances(world);
-                if (cli.shipCombat && world.spaceshipActive) {
+                if (cli.shipDockTest && world.spaceshipActive) {
+                    openck::ShipRuntime &rt = world.shipRuntime;
+                    rt.thirdPerson = true;
+                    rt.piloting = true;
+                    std::string dockErr;
+                    const int nearIdx = openck::FindNearestDockingTarget(rt, 180.0f);
+                    if (nearIdx < 0 || !openck::DockShipToTarget(world, nearIdx, &dockErr)) {
+                        std::fprintf(stderr, "openck_engine: --dock-test dock failed: %s\n",
+                                     nearIdx < 0 ? "no docking target within 180m" : dockErr.c_str());
+                        exitCode = 1;
+                        break;
+                    }
+                    std::printf("ship-dock: target=%s ext=0x%08x int=0x%08x docked=%d shipPos=(%.2f,%.2f,%.2f)\n",
+                                rt.dockedTargetName.c_str(),
+                                rt.dockingTargets[static_cast<size_t>(nearIdx)].exteriorCellFormId,
+                                rt.dockedInteriorCellId, rt.docked ? 1 : 0, rt.flight.position.x,
+                                rt.flight.position.y, rt.flight.position.z);
+                    std::fflush(stdout);
+                } else if (cli.shipCombat && world.spaceshipActive) {
                     openck::ShipRuntime &rt = world.shipRuntime;
                     rt.thirdPerson = true;
                     rt.piloting = true;
@@ -2097,10 +2211,14 @@ namespace {
                 camera.pitch = cli.hasPitch ? cli.pitch : -0.04f;
                 if (cli.shipTest) {
                     openck::Vec3 eye{}, target{};
-                    if (world.spaceshipActive && (cli.shipFire || cli.shipCombat || !cli.gravJumpTarget.empty())) {
+                    if (world.spaceshipActive &&
+                        (cli.shipFire || cli.shipCombat || cli.shipDockTest || !cli.gravJumpTarget.empty())) {
                         const openck::ShipRuntime &rt = world.shipRuntime;
                         openck::Quat wr;
-                        if (cli.shipCombat) {
+                        if (cli.shipDockTest) {
+                            world.physics.LocalToWorld(rt.body, {24.0f, 16.0f, 22.0f}, openck::Quat{}, eye, wr);
+                            world.physics.LocalToWorld(rt.body, {0.0f, 5.0f, -14.0f}, openck::Quat{}, target, wr);
+                        } else if (cli.shipCombat) {
                             world.physics.LocalToWorld(rt.body, {14.0f, 14.0f, 38.0f}, openck::Quat{}, eye, wr);
                             world.physics.LocalToWorld(rt.body, {0.0f, 2.0f, -82.0f}, openck::Quat{}, target, wr);
                         } else if (cli.shipFire) {
@@ -2247,7 +2365,8 @@ namespace {
                 renderer.RenderFrame(world, meshes, camera, dw, dh, skinnedDraws, &screenshotEnvironment, 0.0f,
                                      shipVfx);
                 glFinish();
-                if (world.spaceshipActive && (cli.shipFire || cli.shipCombat || !cli.gravJumpTarget.empty())) {
+                if (world.spaceshipActive &&
+                    (cli.shipFire || cli.shipCombat || cli.shipDockTest || !cli.gravJumpTarget.empty())) {
                     if (!imguiInit) {
                         IMGUI_CHECKVERSION();
                         ImGui::CreateContext();
@@ -2283,6 +2402,51 @@ namespace {
                 std::printf("render: avg_ms_per_frame=%.2f (%.1f fps over %d frames)\n", avgFrameMs,
                             1000.0 / std::max(avgFrameMs, 0.001), kBenchFrames);
                 std::printf("memory: working_set_mb=%.1f\n", WorkingSetMb());
+                if (cli.shipDockTest) {
+                    std::string bErr;
+                    if (!doBoardDockedTarget(bErr)) {
+                        std::fprintf(stderr, "openck_engine: --dock-test board failed: %s\n", bErr.c_str());
+                        exitCode = 1;
+                        break;
+                    }
+                    std::string meshErr;
+                    if (!rebuildMeshes(meshErr)) {
+                        std::fprintf(stderr, "openck_engine: boarded rebuildMeshes failed: %s\n", meshErr.c_str());
+                        exitCode = 1;
+                        break;
+                    }
+                    openck::GameWorld &bw = session.World();
+                    const openck::CharacterState bSt = bw.physics.GetCharacterState(bw.player);
+                    openck::RenderCamera bCam;
+                    bCam.eye = {bSt.position.x, bSt.position.y + 1.6f, bSt.position.z};
+                    bCam.yaw = 0.0f;
+                    bCam.pitch = -0.05f;
+                    bCam.aspect = dh > 0 ? float(dw) / float(dh) : 1.0f;
+                    openck::RenderEnvironment bEnv = session.CurrentEnvironment();
+                    renderer.RenderFrame(bw, meshes, bCam, dw, dh, {}, &bEnv);
+                    glFinish();
+                    glReadPixels(0, 0, dw, dh, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+                    const std::string boardPath =
+                        screenshotPath.size() > 4 && screenshotPath.substr(screenshotPath.size() - 4) == ".ppm"
+                            ? screenshotPath.substr(0, screenshotPath.size() - 4) + "_boarded.ppm"
+                            : screenshotPath + "_boarded.ppm";
+                    size_t bLit = 0;
+                    WriteScreenshotPpm(boardPath, dw, dh, pixels, bLit, bErr);
+                    std::printf("ship-board: cell=%s instances=%zu spawn=(%.2f,%.2f,%.2f) lit=%zu shot=%s\n",
+                                bw.cell.editorId.c_str(), bw.cell.instances.size(), bSt.position.x,
+                                bSt.position.y, bSt.position.z, bLit, boardPath.c_str());
+                    if (!doUndockBackToShip(bErr)) {
+                        std::fprintf(stderr, "openck_engine: --dock-test undock failed: %s\n", bErr.c_str());
+                        exitCode = 1;
+                        break;
+                    }
+                    openck::GameWorld &uw = session.World();
+                    std::printf("ship-undock: active=%d docked=%d shipPos=(%.2f,%.2f,%.2f)\n",
+                                uw.spaceshipActive ? 1 : 0, uw.shipRuntime.docked ? 1 : 0,
+                                uw.shipRuntime.flight.position.x, uw.shipRuntime.flight.position.y,
+                                uw.shipRuntime.flight.position.z);
+                    std::fflush(stdout);
+                }
                 exitCode = 0;
                 break;
             }
@@ -2663,6 +2827,32 @@ namespace {
                                 } else if (shipAction == openck::ShipControlAction::ToggleSeat) {
                                     setSeated(!rt.piloting);
                                     shipKeyHandled = true;
+                                } else if (shipAction == openck::ShipControlAction::DockOrBoard) {
+                                    std::string dErr;
+                                    if (!rt.docked) {
+                                        const int nearIdx = openck::FindNearestDockingTarget(rt, 180.0f);
+                                        if (nearIdx >= 0 && openck::DockShipToTarget(shipWorld, nearIdx, &dErr)) {
+                                            session.ShowMessage("Docked with " + rt.dockedTargetName +
+                                                                " ([R] Board / [U] Undock)");
+                                        } else {
+                                            session.ShowMessage(dErr.empty() ? "No docking port within 180 m" : dErr);
+                                        }
+                                    } else {
+                                        if (!doBoardDockedTarget(dErr)) {
+                                            session.ShowMessage(dErr);
+                                        } else {
+                                            std::string meshErr;
+                                            rebuildMeshes(meshErr);
+                                            yaw = session.PlayerYaw();
+                                            pitch = session.PlayerPitch();
+                                            uploadedRevision = session.WorldRevision();
+                                        }
+                                    }
+                                    shipKeyHandled = true;
+                                } else if (shipAction == openck::ShipControlAction::Undock) {
+                                    if (rt.docked && openck::UndockShip(shipWorld))
+                                        session.ShowMessage("Undocked from station");
+                                    shipKeyHandled = true;
                                 } else if (shipAction == openck::ShipControlAction::GravJump) {
                                     std::string jErr;
                                     const int dst = starMap.selected;
@@ -2681,6 +2871,18 @@ namespace {
                             }
                             if (shipKeyHandled) {
                                 triggerSfx("Sound/OpenCK/UI/Click");
+                            } else if (!shipWorld.spaceshipActive && savedShipSession.valid && sym == SDLK_u) {
+                                std::string uErr;
+                                if (doUndockBackToShip(uErr)) {
+                                    std::string meshErr;
+                                    rebuildMeshes(meshErr);
+                                    yaw = session.PlayerYaw();
+                                    pitch = session.PlayerPitch();
+                                    uploadedRevision = session.WorldRevision();
+                                    triggerSfx("Sound/OpenCK/UI/Click");
+                                } else {
+                                    session.ShowMessage(uErr);
+                                }
                             } else if (sym == SDLK_SPACE) {
                                 if (session.PlayerMovementEnabled())
                                     jumpQueued = true;
@@ -4758,6 +4960,7 @@ namespace {
             "  --ship-interior                   render/enter the ship's hab + cockpit interior cells\n"
             "  --ship-fire --screenshot <ppm>    scripted in-flight firing shot at target asteroids + HUD\n"
             "  --ship-combat [--screenshot <ppm>] spawn 2 real retail enemy GBFM ships + combat AI\n"
+            "  --dock-test [--screenshot <ppm>]  dock with orbital station SM020_TheDen, board & undock\n"
             "  --grav-jump <sys> [--screenshot <ppm>] spool and execute a Starfield grav jump\n"
             "  --player-avatar                   opt-in player avatar rig/visibility (Starfield)\n"
                      "  --cell <editorId>                override start cell\n"
@@ -4835,6 +5038,11 @@ int main(int argc, char **argv) {
         } else if (arg == "--ship-combat") {
             cli.shipTest = true;
             cli.shipCombat = true;
+            cli.shipView = 0;
+        } else if (arg == "--dock-test") {
+            cli.shipTest = true;
+            cli.shipDockTest = true;
+            cli.shipDockStationFormId = openck::kStarStationTheDen;
             cli.shipView = 0;
         } else if (arg == "--grav-jump" && i + 1 < argc) {
             cli.shipTest = true;

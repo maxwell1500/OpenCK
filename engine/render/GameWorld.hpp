@@ -229,6 +229,12 @@ struct EnemyShipSpawnInfo {
     Quat spawnRotation{};
 };
 
+struct DockStationSpawnInfo {
+    DockingStationInfo info;
+    Vec3 spawnPosition{};
+    Quat spawnRotation{};
+};
+
 struct GameWorld {
     GameManifest manifest;
     EsmPlugin esm;
@@ -306,6 +312,7 @@ struct GameWorld {
     AssembledSpaceship spaceship;  // Phase 2 assembled Starfield ship (when spaceshipActive)
     bool spaceshipActive = false;
     std::vector<EnemyShipSpawnInfo> enemyShipSpawns; // Phase 5e assembled enemy GBFM ships
+    std::vector<DockStationSpawnInfo> dockStationSpawns; // Phase 5f orbital stations for docking
     ShipRuntime shipRuntime;       // Phase 2b kinematic flight/weapons/targets runtime
     std::vector<std::string> shipFilteredHelpers; // REFR/base/model lines skipped by IsSpaceshipHelperRef
     uint64_t revision = 0; // bumped on cell/world reload/streaming changes (render cache invalidation)
@@ -327,6 +334,8 @@ struct GameWorldLoadOptions {
     uint32_t spaceshipTestFormId = 0;     // Phase 2: assemble a Starfield GBFM ship into the cell
     int spaceshipView = 0;                // 0 = exterior modules, 1 = interior modules
     bool spaceshipCombatTest = false;     // Phase 5e: spawn retail enemy ships alongside Frontier
+    uint32_t spaceshipDockStationFormId = 0; // Phase 5f: spawn orbital station GBFM (e.g. SM020_TheDen)
+    uint32_t cellFormIdOverride = 0;      // Phase 5f/5g: load exact interior/exterior CELL by FormID
     bool playerAvatar = false;            // opt-in first-person player avatar rig/visibility (Starfield)
 };
 

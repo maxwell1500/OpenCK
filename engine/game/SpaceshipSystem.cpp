@@ -711,6 +711,7 @@ bool InitializeShipRuntime(GameWorld &world, bool interiorView) {
     for (const SpaceshipModuleInfo &m : world.spaceship.modules)
         maxPlayerModR = std::max(maxPlayerModR, VLen(m.enginePosition));
     rt.playerHitRadius = std::clamp(maxPlayerModR * 0.85f, 12.0f, 32.0f);
+    rt.dockerLocal = ResolveShipDockerLocal(world.esm, world.spaceship);
 
     const size_t enemyCount = world.enemyShipSpawns.size();
     rt.enemies.resize(enemyCount);
@@ -743,6 +744,7 @@ bool InitializeShipRuntime(GameWorld &world, bool interiorView) {
                     enemyIdx = parsed;
             }
         }
+        const bool isDockStation = inst.refEditorId.rfind("DockStation_", 0) == 0;
         if (enemyIdx >= 0) {
             ShipEnemy &en = rt.enemies[static_cast<size_t>(enemyIdx)];
             const EnemyShipSpawnInfo &sp = world.enemyShipSpawns[static_cast<size_t>(enemyIdx)];
@@ -755,6 +757,8 @@ bool InitializeShipRuntime(GameWorld &world, bool interiorView) {
             en.localRot.push_back(localR);
             if (inst.body.IsValid())
                 world.physics.AttachToParent(inst.body, en.body, localP, localR);
+        } else if (isDockStation) {
+            // Static orbital station remains stationary at its orbit pose.
         } else {
             rt.shipInstances.push_back(i);
             rt.shipLocalPos.push_back(inst.position);
@@ -765,8 +769,39 @@ bool InitializeShipRuntime(GameWorld &world, bool interiorView) {
     }
     rt.lockedEnemyIndex = rt.enemies.empty() ? -1 : 0;
 
-    // Target asteroids aligned with the three SHWB mounts' firing lines (-Z) when no enemy ships spawned.
-    if (!interiorView && rt.enemies.empty()) {
+    // Populate docking targets from orbital stations and enemy ships (disabled enemy ships become boardable).
+    for (const DockStationSpawnInfo &ds : world.dockStationSpawns) {
+        DockingTarget dt;
+        dt.gbfmFormId = ds.info.gbfmFormId;
+        dt.name = ds.info.name;
+        dt.exteriorCellFormId = ds.info.exteriorCellFormId;
+        dt.interiorCellFormId = ds.info.interiorCellFormId;
+        dt.position = ds.spawnPosition;
+        dt.rotation = ds.spawnRotation;
+        dt.dockerLocal = ds.info.dockerLocal;
+        dt.interiorSpawn = ds.info.interiorSpawnLocal;
+        dt.isStation = true;
+        dt.boardable = true;
+        rt.dockingTargets.push_back(dt);
+    }
+    for (size_t ei = 0; ei < rt.enemies.size(); ++ei) {
+        const ShipEnemy &en = rt.enemies[ei];
+        DockingTarget dt;
+        dt.gbfmFormId = en.blueprint.templateFormId;
+        dt.name = en.label;
+        dt.position = en.flight.position;
+        dt.rotation = en.flight.rotation;
+        dt.dockerLocal = ResolveShipDockerLocal(world.esm, en.blueprint);
+        dt.body = en.body;
+        dt.isStation = false;
+        dt.boardable = en.enginesDisabled;
+        dt.enemyIndex = static_cast<int>(ei);
+        rt.dockingTargets.push_back(dt);
+    }
+
+    // Target asteroids aligned with the three SHWB mounts' firing lines (-Z) when no enemy ships
+    // and no docking station spawned.
+    if (!interiorView && rt.enemies.empty() && rt.dockingTargets.empty()) {
         GameModel rock;
         rock.path = "__ship_target_rock__";
         rock.relativePath = "__ship_target_rock__";
@@ -808,6 +843,14 @@ bool InitializeShipRuntime(GameWorld &world, bool interiorView) {
 
     // Seat / spawn the character in the ship's local frame.
     world.physics.SetCharacterPosition(world.player, interiorView ? rt.spawnLocal : rt.seatLocal);
+    for (DockingTarget &dt : rt.dockingTargets) {
+        if (dt.enemyIndex >= 0 && static_cast<size_t>(dt.enemyIndex) < rt.enemies.size()) {
+            const ShipEnemy &en = rt.enemies[static_cast<size_t>(dt.enemyIndex)];
+            dt.position = en.flight.position;
+            dt.rotation = en.flight.rotation;
+            dt.boardable = en.alive && en.enginesDisabled;
+        }
+    }
     MaintainShipCharacterAnchor(world.physics, world.player, rt.body, rt.piloting, rt.seatLocal);
     return true;
 }
@@ -866,6 +909,14 @@ void SyncShipRuntime(GameWorld &world) {
             inst.rotation = QuatNormalizeQ(QuatMulQ(er, en.localRot[k]));
         }
     }
+    for (DockingTarget &dt : rt.dockingTargets) {
+        if (dt.enemyIndex >= 0 && static_cast<size_t>(dt.enemyIndex) < rt.enemies.size()) {
+            const ShipEnemy &en = rt.enemies[static_cast<size_t>(dt.enemyIndex)];
+            dt.position = en.flight.position;
+            dt.rotation = en.flight.rotation;
+            dt.boardable = en.alive && en.enginesDisabled;
+        }
+    }
     MaintainShipCharacterAnchor(world.physics, world.player, rt.body, rt.piloting, rt.seatLocal);
 }
 
@@ -877,8 +928,14 @@ void TickShip(GameWorld &world, const ShipFlightInput &input, int fireMask, floa
     }
     rt.dampeners = input.dampeners;
     TickShipSystems(rt, world.spaceship.stats, dt, rt.inCombat);
-    StepShipFlight(rt.flight, input, world.spaceship.stats, dt, EffectiveEngineThrustRatio(rt));
-    world.physics.MoveKinematic(rt.body, rt.flight.velocity, rt.flight.angularVelocity);
+    if (rt.docked) {
+        rt.flight.velocity = {};
+        rt.flight.angularVelocity = {};
+        world.physics.MoveKinematic(rt.body, {}, {});
+    } else {
+        StepShipFlight(rt.flight, input, world.spaceship.stats, dt, EffectiveEngineThrustRatio(rt));
+        world.physics.MoveKinematic(rt.body, rt.flight.velocity, rt.flight.angularVelocity);
+    }
     const float wpnRateScales[3] = {EffectiveWeaponCooldownRate(rt, 0), EffectiveWeaponCooldownRate(rt, 1),
                                     EffectiveWeaponCooldownRate(rt, 2)};
     TickShipWeapons(rt.weapons, dt, wpnRateScales);
@@ -1165,6 +1222,8 @@ ShipControlAction ClassifyShipControlKey(const ShipRuntime &rt, char key, bool s
     case 'j': return rt.piloting ? ShipControlAction::GravJump : ShipControlAction::None;
     case 't': return rt.piloting ? ShipControlAction::CycleTarget : ShipControlAction::None;
     case 'y': return rt.piloting ? ShipControlAction::CycleSubsystem : ShipControlAction::None;
+    case 'r': return ShipControlAction::DockOrBoard;
+    case 'u': return ShipControlAction::Undock;
     default: return ShipControlAction::None;
     }
 }
@@ -1205,6 +1264,8 @@ void ApplyShipControlAction(ShipRuntime &rt, ShipControlAction action, int &ship
         rt.targetedSubsystem = kOrder[(idx + 1) % 5];
         break;
     }
+    case ShipControlAction::DockOrBoard:
+    case ShipControlAction::Undock:
     case ShipControlAction::GravJump:
     case ShipControlAction::ToggleSeat:
     case ShipControlAction::None:
@@ -1734,6 +1795,222 @@ bool ApplyEnemyShipDamage(ShipEnemy &enemy, float hullDamage, float shieldDamage
     if (enemy.subsystems.maxHealth[kSubEngine] > 0.0f && enemy.subsystems.health[kSubEngine] <= 0.0f)
         enemy.enginesDisabled = true;
     return !enemy.alive;
+}
+
+Vec3 ResolveShipDockerLocal(const EsmPlugin &esm, const AssembledSpaceship &ship)
+{
+    for (const SpaceshipModuleInfo &m : ship.modules) {
+        if (m.exteriorCell == 0u)
+            continue;
+        const EsmCell *cell = esm.FindCellByFormId(m.exteriorCell);
+        if (cell == nullptr)
+            continue;
+        const Vec3 modPos =
+            GameToEnginePoint(m.placement.position[0], m.placement.position[1], m.placement.position[2]);
+        const Quat modRot =
+            EngineQuatFromEuler({m.placement.rotation[0], m.placement.rotation[1], m.placement.rotation[2]});
+        for (const EsmRef &r : cell->refs) {
+            if (r.baseFormId == 0x00133678u || r.baseFormId == 0x000140d3u || r.baseFormId == 0x00315fd2u) {
+                const Vec3 local = RotateQ(modRot, GameToEnginePoint(r.position.x, r.position.y, r.position.z));
+                return VecAdd(modPos, local);
+            }
+            const EsmObject *base = esm.FindObject(r.baseFormId);
+            if (base != nullptr && LowerAscii(base->editorId).find("shipdocking") != std::string::npos) {
+                const Vec3 local = RotateQ(modRot, GameToEnginePoint(r.position.x, r.position.y, r.position.z));
+                return VecAdd(modPos, local);
+            }
+        }
+    }
+    return {0.0f, 3.5f, 0.0f};
+}
+
+bool ResolveDockingStation(const EsmPlugin &esm, uint32_t gbfmFormId, DockingStationInfo &out)
+{
+    out = DockingStationInfo{};
+    const EsmObject *tpl = esm.FindObject(gbfmFormId);
+    if (tpl == nullptr || tpl->type != "GBFM" || !tpl->spaceship.present)
+        return false;
+    out.gbfmFormId = gbfmFormId;
+    out.name = !tpl->fullName.empty() ? tpl->fullName : tpl->editorId;
+
+    auto resolveCellLink = [&](uint32_t kw, uint32_t form) {
+        const EsmObject *obj = esm.FindObject(form);
+        uint32_t cid = 0u;
+        if (obj != nullptr && obj->type == "PKIN" && obj->packIn.present)
+            cid = obj->packIn.cellFormId;
+        else if (esm.FindCellByFormId(form) != nullptr)
+            cid = form;
+        if (cid == 0u)
+            return;
+        if (kw == 0x0000662fu && out.exteriorCellFormId == 0u)
+            out.exteriorCellFormId = cid;
+        else if (kw == 0x000055e9u && out.interiorCellFormId == 0u)
+            out.interiorCellFormId = cid;
+    };
+    if (!tpl->spaceship.flSequence.empty()) {
+        bool haveKw = false;
+        uint32_t kw = 0;
+        for (const auto &ev : tpl->spaceship.flSequence) {
+            if (ev.first == 0u) {
+                kw = ev.second;
+                haveKw = true;
+            } else if (haveKw) {
+                resolveCellLink(kw, ev.second);
+                haveKw = false;
+            }
+        }
+    } else {
+        const size_t pairs = std::min(tpl->spaceship.flkw.size(), tpl->spaceship.flfm.size());
+        for (size_t k = 0; k < pairs; ++k)
+            resolveCellLink(tpl->spaceship.flkw[k], tpl->spaceship.flfm[k]);
+    }
+
+    if (out.exteriorCellFormId != 0u) {
+        if (const EsmCell *extCell = esm.FindCellByFormId(out.exteriorCellFormId)) {
+            for (const EsmRef &r : extCell->refs) {
+                if (r.baseFormId == 0x00133678u || r.baseFormId == 0x000140d3u || r.baseFormId == 0x00315fd2u) {
+                    out.dockerLocal = GameToEnginePoint(r.position.x, r.position.y, r.position.z);
+                    break;
+                }
+                const EsmObject *base = esm.FindObject(r.baseFormId);
+                if (base != nullptr && LowerAscii(base->editorId).find("shipdocking") != std::string::npos) {
+                    out.dockerLocal = GameToEnginePoint(r.position.x, r.position.y, r.position.z);
+                    break;
+                }
+            }
+        }
+    }
+    if (out.interiorCellFormId != 0u) {
+        if (const EsmCell *intCell = esm.FindCellByFormId(out.interiorCellFormId)) {
+            bool foundPrimary = false;
+            for (const EsmRef &r : intCell->refs) {
+                if (r.formId == 0x00214003u) { // StationTheDen primary docking arrival marker
+                    out.interiorSpawnLocal = GameToEnginePoint(r.position.x, r.position.y, r.position.z);
+                    foundPrimary = true;
+                    break;
+                }
+                const EsmObject *base = esm.FindObject(r.baseFormId);
+                if (!foundPrimary && base != nullptr && LowerAscii(base->editorId) == "xmarkerheading") {
+                    out.interiorSpawnLocal = GameToEnginePoint(r.position.x, r.position.y, r.position.z);
+                    foundPrimary = true;
+                }
+            }
+        }
+    }
+    out.valid = (out.exteriorCellFormId != 0u || out.interiorCellFormId != 0u);
+    return out.valid;
+}
+
+Vec3 DockingTargetWorldDocker(const DockingTarget &target)
+{
+    return VecAdd(target.position, RotateQ(target.rotation, target.dockerLocal));
+}
+
+Vec3 ShipWorldDocker(const ShipRuntime &rt)
+{
+    return VecAdd(rt.flight.position, RotateQ(rt.flight.rotation, rt.dockerLocal));
+}
+
+bool CanDockWithTarget(const ShipRuntime &rt, const DockingTarget &target, float maxRangeMeters,
+                       std::string *outReason)
+{
+    if (!rt.piloting) {
+        if (outReason) *outReason = "Must be seated at pilot controls";
+        return false;
+    }
+    if (rt.docked) {
+        if (outReason) *outReason = "Already docked";
+        return false;
+    }
+    const bool allowBoard =
+        target.boardable || (target.enemyIndex >= 0 && static_cast<size_t>(target.enemyIndex) < rt.enemies.size() &&
+                             rt.enemies[static_cast<size_t>(target.enemyIndex)].enginesDisabled);
+    if (!allowBoard) {
+        if (outReason) *outReason = "Disable enemy engines before docking";
+        return false;
+    }
+    const Vec3 a = ShipWorldDocker(rt);
+    const Vec3 b = DockingTargetWorldDocker(target);
+    const float dist = VLen(VecSub(b, a));
+    if (dist > maxRangeMeters) {
+        if (outReason) *outReason = "Too far to dock (move within 180 m)";
+        return false;
+    }
+    if (outReason) outReason->clear();
+    return true;
+}
+
+int FindNearestDockingTarget(const ShipRuntime &rt, float maxRangeMeters)
+{
+    int best = -1;
+    float bestDist = maxRangeMeters;
+    const Vec3 sd = ShipWorldDocker(rt);
+    for (size_t i = 0; i < rt.dockingTargets.size(); ++i) {
+        const DockingTarget &dt = rt.dockingTargets[i];
+        std::string ignored;
+        if (!CanDockWithTarget(rt, dt, maxRangeMeters, &ignored))
+            continue;
+        const float d = VLen(VecSub(DockingTargetWorldDocker(dt), sd));
+        if (d <= bestDist) {
+            bestDist = d;
+            best = static_cast<int>(i);
+        }
+    }
+    return best;
+}
+
+bool DockShipToTarget(GameWorld &world, int targetIndex, std::string *outReason)
+{
+    ShipRuntime &rt = world.shipRuntime;
+    if (targetIndex < 0 || static_cast<size_t>(targetIndex) >= rt.dockingTargets.size()) {
+        if (outReason) *outReason = "No docking target available";
+        return false;
+    }
+    const DockingTarget &dt = rt.dockingTargets[static_cast<size_t>(targetIndex)];
+    if (!CanDockWithTarget(rt, dt, 180.0f, outReason))
+        return false;
+    const Vec3 targetDocker = DockingTargetWorldDocker(dt);
+    const Quat shipRot = QuatNormalizeQ(world.physics.GetRotation(rt.body));
+    const Vec3 shipDockerOffset = RotateQ(shipRot, rt.dockerLocal);
+    // Align ship docker slightly below/against station docking collar with zeroed drift.
+    const Vec3 alignedShipPos = VecSub(VecSub(targetDocker, shipDockerOffset), Vec3{0.0f, 1.2f, 0.0f});
+    rt.flight.velocity = {};
+    rt.flight.angularVelocity = {};
+    world.physics.SetBodyPosition(rt.body, alignedShipPos);
+    world.physics.MoveKinematic(rt.body, {}, {});
+    if (dt.body.IsValid())
+        world.physics.AttachToParent(rt.body, dt.body,
+                                     VecSub(alignedShipPos, dt.position), Quat{});
+    rt.docked = true;
+    rt.dockedTargetIndex = targetIndex;
+    rt.dockedTargetName = dt.name;
+    rt.dockedInteriorCellId = dt.interiorCellFormId;
+    rt.dockedTargetGbfmId = dt.gbfmFormId;
+    rt.dockedInteriorSpawn = dt.interiorSpawn;
+    rt.dockedTargetIsStation = dt.isStation;
+    SyncShipRuntime(world);
+    if (outReason) outReason->clear();
+    return true;
+}
+
+bool UndockShip(GameWorld &world)
+{
+    ShipRuntime &rt = world.shipRuntime;
+    if (!rt.docked)
+        return false;
+    if (rt.body.IsValid()) {
+        world.physics.DetachFromParent(rt.body);
+        const Vec3 curPos = world.physics.GetPosition(rt.body);
+        world.physics.SetBodyPosition(rt.body, VecAdd(curPos, Vec3{0.0f, -4.5f, 8.0f}));
+        world.physics.MoveKinematic(rt.body, {}, {});
+    }
+    rt.docked = false;
+    rt.dockedTargetIndex = -1;
+    rt.dockedTargetName.clear();
+    rt.dockedInteriorCellId = 0u;
+    rt.dockedTargetGbfmId = 0u;
+    SyncShipRuntime(world);
+    return true;
 }
 
 } // namespace openck

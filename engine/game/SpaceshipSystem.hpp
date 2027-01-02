@@ -98,6 +98,8 @@ struct SpaceshipWeaponGroup {
 
 constexpr uint32_t kEnemyShipEclipticScimitar01 = 0x00322c07u;
 constexpr uint32_t kEnemyShipCfPrototype01 = 0x00214d8eu;
+constexpr uint32_t kStarStationTheDen = 0x00128d5eu;
+constexpr uint32_t kStarStationTheEye = 0x00012863u;
 
 struct AssembledSpaceship {
     uint32_t templateFormId = 0;
@@ -279,6 +281,32 @@ struct ShipEnemy {
     std::vector<Quat> localRot;
 };
 
+// Phase 5f: Orbital station & ship-to-ship docking/boarding metadata resolved from SMS_Docker_* / FLKW.
+struct DockingStationInfo {
+    bool valid = false;
+    uint32_t gbfmFormId = 0;
+    std::string name;
+    uint32_t exteriorCellFormId = 0;
+    uint32_t interiorCellFormId = 0;
+    Vec3 dockerLocal{};
+    Vec3 interiorSpawnLocal{};
+};
+
+struct DockingTarget {
+    uint32_t gbfmFormId = 0;
+    std::string name;
+    uint32_t exteriorCellFormId = 0;
+    uint32_t interiorCellFormId = 0;
+    Vec3 position{};
+    Quat rotation{};
+    Vec3 dockerLocal{};
+    Vec3 interiorSpawn{};
+    BodyId body;
+    bool isStation = false;
+    bool boardable = false;
+    int enemyIndex = -1;
+};
+
 struct ShipImpact {
     Vec3 position{};
     float r = 1.0f, g = 0.8f, b = 0.4f;
@@ -318,6 +346,16 @@ struct ShipRuntime {
     int targetedSubsystem = -1; // -1 = HULL, else kSubWeapon0..kSubReactor
     int enemyKills = 0;
     float playerHitRadius = 15.0f;
+    // Phase 5f: Docking & boarding state.
+    Vec3 dockerLocal{0.0f, 3.5f, 0.0f};
+    std::vector<DockingTarget> dockingTargets;
+    bool docked = false;
+    int dockedTargetIndex = -1;
+    std::string dockedTargetName;
+    uint32_t dockedInteriorCellId = 0;
+    uint32_t dockedTargetGbfmId = 0;
+    Vec3 dockedInteriorSpawn{};
+    bool dockedTargetIsStation = false;
     std::vector<ShipBolt> bolts;
     std::vector<ShipImpact> impacts;
     float muzzleLife[3] = {0.0f, 0.0f, 0.0f};
@@ -409,6 +447,17 @@ void ComputeEnemyShipAiInput(const ShipEnemy &enemy, Vec3 targetPos, Vec3 target
                              ShipFlightInput &outInput, int &outFireMask);
 bool ApplyEnemyShipDamage(ShipEnemy &enemy, float hullDamage, float shieldDamage, int targetSubsystem = -1);
 
+// Phase 5f: Docking markers, station resolution, latch/undock flow.
+Vec3 ResolveShipDockerLocal(const EsmPlugin &esm, const AssembledSpaceship &ship);
+bool ResolveDockingStation(const EsmPlugin &esm, uint32_t gbfmFormId, DockingStationInfo &out);
+Vec3 DockingTargetWorldDocker(const DockingTarget &target);
+Vec3 ShipWorldDocker(const ShipRuntime &rt);
+bool CanDockWithTarget(const ShipRuntime &rt, const DockingTarget &target, float maxRangeMeters = 180.0f,
+                       std::string *outReason = nullptr);
+int FindNearestDockingTarget(const ShipRuntime &rt, float maxRangeMeters = 180.0f);
+bool DockShipToTarget(GameWorld &world, int targetIndex, std::string *outReason = nullptr);
+bool UndockShip(GameWorld &world);
+
 // Pure input mapping shared by the interactive loop and headless input tests.
 enum class ShipControlAction {
     None,
@@ -418,7 +467,9 @@ enum class ShipControlAction {
     QueueMissile,
     GravJump,
     CycleTarget,
-    CycleSubsystem
+    CycleSubsystem,
+    DockOrBoard,
+    Undock
 };
 ShipControlAction ClassifyShipControlKey(const ShipRuntime &rt, char key, bool seatNear);
 void ApplyShipControlAction(ShipRuntime &rt, ShipControlAction action, int &shipFireMask);

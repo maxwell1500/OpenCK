@@ -3270,6 +3270,41 @@ void EnginePositionToCellGrid(const EsmPlugin &esm, Vec3 enginePosition, int32_t
     gridY = static_cast<int32_t>(std::floor(gameY / units));
 }
 
+static void AppendCellRefsAtOffset(const EsmPlugin &esm, const EsmCell &src, Vec3 originEngine, Quat rotEngine,
+                                     const std::string &refPrefix, EsmCell &dst,
+                                     std::vector<std::string> *filteredOut)
+{
+    for (const EsmRef &r : src.refs) {
+        if (IsSpaceshipHelperRef(esm, r)) {
+            if (filteredOut != nullptr) {
+                const EsmObject *base = esm.FindObject(r.baseFormId);
+                char line[512];
+                std::snprintf(line, sizeof(line), "REFR=0x%08x cell=0x%08x base=0x%08x type=%s edid=%s model=%s%s",
+                              r.formId, src.formId, r.baseFormId, base ? base->type.c_str() : "?",
+                              base ? base->editorId.c_str() : "", base ? base->modelPath.c_str() : "",
+                              r.initiallyDisabled ? " [initially-disabled]" : "");
+                filteredOut->push_back(line);
+            }
+            continue;
+        }
+        EsmRef nr = r;
+        if (!refPrefix.empty())
+            nr.editorId = refPrefix + r.editorId;
+        const Vec3 localE = GameToEnginePoint(r.position, 1.0f);
+        const Vec3 shift = Rotate(rotEngine, localE);
+        const Vec3 targetE{originEngine.x + shift.x, originEngine.y + shift.y, originEngine.z + shift.z};
+        nr.position = Vec3{targetE.x, -targetE.z, targetE.y};
+        const Quat composed = Multiply(rotEngine, EngineQuatFromGameEuler(r.rotation));
+        nr.hasEngineRotation = true;
+        nr.engineRotation[0] = composed.x;
+        nr.engineRotation[1] = composed.y;
+        nr.engineRotation[2] = composed.z;
+        nr.engineRotation[3] = composed.w;
+        nr.rotation = Vec3{};
+        dst.refs.push_back(nr);
+    }
+}
+
 static void AppendShipModulesToCell(const EsmPlugin &esm, const AssembledSpaceship &ship, bool interior,
                                       Vec3 originEngine, Quat rotEngine, const std::string &refPrefix,
                                       EsmCell &cell, std::vector<std::string> *filteredOut)
@@ -3289,35 +3324,7 @@ static void AppendShipModulesToCell(const EsmPlugin &esm, const AssembledSpacesh
                           originEngine.y + Rotate(rotEngine, modLocal).y,
                           originEngine.z + Rotate(rotEngine, modLocal).z};
         const Quat modRot = Multiply(rotEngine, modLocalRot);
-        for (const EsmRef &r : src->refs) {
-            if (IsSpaceshipHelperRef(esm, r)) {
-                if (filteredOut != nullptr) {
-                    const EsmObject *base = esm.FindObject(r.baseFormId);
-                    char line[512];
-                    std::snprintf(line, sizeof(line), "REFR=0x%08x cell=0x%08x base=0x%08x type=%s edid=%s model=%s%s",
-                                  r.formId, cid, r.baseFormId, base ? base->type.c_str() : "?",
-                                  base ? base->editorId.c_str() : "", base ? base->modelPath.c_str() : "",
-                                  r.initiallyDisabled ? " [initially-disabled]" : "");
-                    filteredOut->push_back(line);
-                }
-                continue;
-            }
-            EsmRef nr = r;
-            if (!refPrefix.empty())
-                nr.editorId = refPrefix + r.editorId;
-            const Vec3 localE = GameToEnginePoint(r.position, 1.0f);
-            const Vec3 shift = Rotate(modRot, localE);
-            const Vec3 targetE{modPos.x + shift.x, modPos.y + shift.y, modPos.z + shift.z};
-            nr.position = Vec3{targetE.x, -targetE.z, targetE.y};
-            const Quat composed = Multiply(modRot, EngineQuatFromGameEuler(r.rotation));
-            nr.hasEngineRotation = true;
-            nr.engineRotation[0] = composed.x;
-            nr.engineRotation[1] = composed.y;
-            nr.engineRotation[2] = composed.z;
-            nr.engineRotation[3] = composed.w;
-            nr.rotation = Vec3{};
-            cell.refs.push_back(nr);
-        }
+        AppendCellRefsAtOffset(esm, *src, modPos, modRot, refPrefix, cell, filteredOut);
     }
 }
 
@@ -3447,6 +3454,7 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
 
     std::string shipCellOverride;
     world.enemyShipSpawns.clear();
+    world.dockStationSpawns.clear();
     const uint32_t shipTestFormId = loadOptions != nullptr ? loadOptions->spaceshipTestFormId : 0u;
     if (shipTestFormId != 0u) {
         AssembledSpaceship ship;
@@ -3484,9 +3492,32 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
                 world.enemyShipSpawns.push_back(std::move(info));
             }
         }
-        world.esm.cells.push_back(std::move(shipCell));
-        world.esm.cellIndex[0xFEEB0001u] = world.esm.cells.size() - 1;
-        shipCellOverride = world.esm.cells.back().editorId;
+        if (!interiorView && loadOptions != nullptr && loadOptions->spaceshipDockStationFormId != 0u) {
+            DockingStationInfo stInfo;
+            if (!ResolveDockingStation(world.esm, loadOptions->spaceshipDockStationFormId, stInfo))
+                return Fail(error, "docking station GBFM not found or has no linked cell");
+            const Vec3 dockerTargetPos{0.0f, 5.0f, -70.0f};
+            const Vec3 stationOrigin{dockerTargetPos.x - stInfo.dockerLocal.x,
+                                     dockerTargetPos.y - stInfo.dockerLocal.y,
+                                     dockerTargetPos.z - stInfo.dockerLocal.z};
+            if (const EsmCell *extCell = world.esm.FindCellByFormId(stInfo.exteriorCellFormId)) {
+                AppendCellRefsAtOffset(world.esm, *extCell, stationOrigin, Quat{}, "DockStation_0_", shipCell,
+                                       &world.shipFilteredHelpers);
+            }
+            DockStationSpawnInfo spawn;
+            spawn.info = stInfo;
+            spawn.spawnPosition = stationOrigin;
+            spawn.spawnRotation = Quat{};
+            world.dockStationSpawns.push_back(std::move(spawn));
+        }
+        if (const auto existing = world.esm.cellIndex.find(0xFEEB0001u);
+            existing != world.esm.cellIndex.end() && existing->second < world.esm.cells.size()) {
+            world.esm.cells[existing->second] = std::move(shipCell);
+        } else {
+            world.esm.cells.push_back(std::move(shipCell));
+            world.esm.cellIndex[0xFEEB0001u] = world.esm.cells.size() - 1;
+        }
+        shipCellOverride = world.esm.FindCellByFormId(0xFEEB0001u)->editorId;
         world.gravity = 0.0f;
         world.physics.SetGravity(0.0f);
     }
@@ -3499,6 +3530,10 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     const EsmCell *sourceCell = nullptr;
     if (hasGridOverride) {
         sourceCell = world.esm.FindExteriorCell(cellGridX, cellGridY);
+    } else if (shipCellOverride.empty() && loadOptions != nullptr && loadOptions->cellFormIdOverride != 0u) {
+        sourceCell = world.esm.FindCellByFormId(loadOptions->cellFormIdOverride);
+        if (sourceCell == nullptr)
+            return Fail(error, "cell formId 0x" + std::to_string(loadOptions->cellFormIdOverride) + " not found");
     } else {
         if (!wantedCell.empty()) {
             sourceCell = world.esm.FindCell(wantedCell);

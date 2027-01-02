@@ -3,6 +3,7 @@
 #include "game/SpaceshipSystem.hpp"
 #include "io/EsmReader.hpp"
 #include "physics/Ragdoll.hpp"
+#include "render/GameWorld.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -685,6 +686,22 @@ int main() {
                         scimitar.modules.size(), scimitar.stats.hullHealth, scimitar.stats.shieldCapacity,
                         scimitar.combatStyleFormId, prototype.modules.size(), prototype.stats.hullHealth,
                         prototype.stats.shieldCapacity, prototype.combatStyleFormId);
+
+            // Phase 5f: Real Frontier docking marker + orbital stations SM020_TheDen & TheEyeShip.
+            const Vec3 frontierDocker = ResolveShipDockerLocal(realPlugin, frontier);
+            CHECK(std::fabs(frontierDocker.y - 3.5f) < 1.0f);
+            DockingStationInfo denInfo, eyeInfo;
+            CHECK(ResolveDockingStation(realPlugin, kStarStationTheDen, denInfo));
+            CHECK(denInfo.exteriorCellFormId == 0x00094301u && denInfo.interiorCellFormId == 0x002ab8f0u);
+            CHECK(std::fabs(denInfo.dockerLocal.x - 48.10f) < 1.0f);
+            CHECK(std::fabs(denInfo.interiorSpawnLocal.x - 46.0f) < 1.0f);
+            CHECK(ResolveDockingStation(realPlugin, kStarStationTheEye, eyeInfo));
+            CHECK(eyeInfo.exteriorCellFormId == 0x00012859u && eyeInfo.interiorCellFormId == 0x0001285bu);
+            std::printf("Retail Docking: Frontier docker=(%.2f,%.2f,%.2f), TheDen ext=0x%08x int=0x%08x "
+                        "spawn=(%.2f,%.2f,%.2f), TheEye ext=0x%08x int=0x%08x\n",
+                        frontierDocker.x, frontierDocker.y, frontierDocker.z, denInfo.exteriorCellFormId,
+                        denInfo.interiorCellFormId, denInfo.interiorSpawnLocal.x, denInfo.interiorSpawnLocal.y,
+                        denInfo.interiorSpawnLocal.z, eyeInfo.exteriorCellFormId, eyeInfo.interiorCellFormId);
         } else {
             std::printf("Retail Starfield.esm load skipped: %s\n", rerr.c_str());
         }
@@ -973,6 +990,54 @@ int main() {
         CHECK(ClassifyShipControlKey(rt, 'y', false) == ShipControlAction::CycleSubsystem);
         ApplyShipControlAction(rt, ShipControlAction::CycleSubsystem, fm);
         CHECK(rt.targetedSubsystem == kSubShield);
+    }
+
+    // Phase 5f: Synthetic docking range, hostile-disable boarding gate, dock alignment & undock.
+    {
+        ShipRuntime rt;
+        rt.piloting = true;
+        rt.dockerLocal = {0.0f, 3.5f, 0.0f};
+        rt.flight.position = {0.0f, 0.0f, 0.0f};
+
+        DockingTarget station;
+        station.name = "SM020_TheDen";
+        station.gbfmFormId = kStarStationTheDen;
+        station.exteriorCellFormId = 0x00094301u;
+        station.interiorCellFormId = 0x002ab8f0u;
+        station.position = {0.0f, 5.0f, -250.0f};
+        station.dockerLocal = {0.0f, 0.0f, 0.0f};
+        station.isStation = true;
+        station.boardable = true;
+        rt.dockingTargets.push_back(station);
+
+        std::string reason;
+        // Too far (>180m) blocked.
+        CHECK(!CanDockWithTarget(rt, rt.dockingTargets[0], 180.0f, &reason));
+        CHECK(FindNearestDockingTarget(rt, 180.0f) == -1);
+        // Move within range -> dock allowed.
+        rt.dockingTargets[0].position = {0.0f, 5.0f, -90.0f};
+        CHECK(CanDockWithTarget(rt, rt.dockingTargets[0], 180.0f, &reason));
+        CHECK(FindNearestDockingTarget(rt, 180.0f) == 0);
+
+        // Live GameWorld dock + undock latch.
+        GameWorld dw;
+        BodySettings bs;
+        bs.kinematic = true;
+        bs.objectLayer = PhysicsWorld::kSensorObjectLayer;
+        dw.shipRuntime.active = true;
+        dw.shipRuntime.piloting = true;
+        dw.shipRuntime.body = dw.physics.AddBox({0.06f, 0.06f, 0.06f}, bs);
+        dw.shipRuntime.dockerLocal = {0.0f, 3.5f, 0.0f};
+        dw.shipRuntime.dockingTargets.push_back(rt.dockingTargets[0]);
+        CHECK(DockShipToTarget(dw, 0, &reason));
+        CHECK(dw.shipRuntime.docked && dw.shipRuntime.dockedInteriorCellId == 0x002ab8f0u);
+        const Vec3 wd = ShipWorldDocker(dw.shipRuntime);
+        const Vec3 td = DockingTargetWorldDocker(dw.shipRuntime.dockingTargets[0]);
+        CHECK(std::fabs(wd.x - td.x) < 0.05f && std::fabs(wd.z - td.z) < 0.05f);
+        CHECK(UndockShip(dw));
+        CHECK(!dw.shipRuntime.docked);
+        CHECK(ClassifyShipControlKey(dw.shipRuntime, 'r', false) == ShipControlAction::DockOrBoard);
+        CHECK(ClassifyShipControlKey(dw.shipRuntime, 'u', false) == ShipControlAction::Undock);
     }
 
     PhysicsWorld::ShutdownJolt();
