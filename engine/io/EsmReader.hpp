@@ -251,6 +251,14 @@ struct EsmWeaponData {
     uint8_t slashMin = 0, slashMax = 0;
     uint8_t thrustMin = 0, thrustMax = 0;
     int32_t flags = 0;
+    // Starfield WEAP WDMG / DAMA / WFIR fields.
+    bool hasStarfieldWeaponStats = false;
+    float starfieldDamage = 0.0f;
+    float starfieldShieldDamage = 0.0f;
+    float starfieldMinRange = 0.0f;
+    float starfieldMaxRange = 0.0f;
+    float starfieldFireDelay = 0.0f;
+    float starfieldFireRate = 0.0f;
 };
 
 struct EsmArmorData {

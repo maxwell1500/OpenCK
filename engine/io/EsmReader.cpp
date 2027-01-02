@@ -2146,6 +2146,15 @@ struct ParsedSubrecords {
     float pndtPhla = 1.0f;
     uint32_t pndtRscs = 0;
     std::vector<std::vector<uint8_t>> pndtRepeatedFnam;
+    // Starfield WEAP subrecords (WDMG / DAMA / WFIR).
+    bool hasWeapWdmg = false;
+    float weapDamage = 0.0f;
+    float weapMinRange = 0.0f;
+    float weapMaxRange = 0.0f;
+    bool hasWeapWfir = false;
+    float weapFireDelay = 0.0f;
+    float weapFireRate = 0.0f;
+    float weapShieldDamage = 0.0f;
 };
 
 bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::string &recordType, bool localized,
@@ -2315,6 +2324,26 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
         } else if ((recordType == "WTHS" || recordType == "IMGS" || recordType == "VOLI" || recordType == "SUNP") &&
                    std::memcmp(type, "RFDP", 4) == 0 && size >= 4) {
             out.rfdp = LeU32(body);
+        }
+        if (recordType == "WEAP") {
+            if (std::memcmp(type, "WDMG", 4) == 0 && size >= 12) {
+                out.hasWeapWdmg = true;
+                std::memcpy(&out.weapDamage, body, 4);
+                std::memcpy(&out.weapMinRange, body + 4, 4);
+                std::memcpy(&out.weapMaxRange, body + 8, 4);
+            } else if (std::memcmp(type, "WFIR", 4) == 0 && size >= 25) {
+                out.hasWeapWfir = true;
+                std::memcpy(&out.weapFireDelay, body + 11, 4);
+                std::memcpy(&out.weapFireRate, body + 21, 4);
+            } else if (std::memcmp(type, "DAMA", 4) == 0 && size >= 8) {
+                const size_t stride = (size % 12u == 0u) ? 12u : 8u;
+                for (size_t d = 0; d + 8 <= size; d += stride) {
+                    const uint32_t dmgt = LeU32(body + d);
+                    const uint32_t amount = LeU32(body + d + 4);
+                    if (dmgt == 0x0001ede8u) // dtShield
+                        out.weapShieldDamage += static_cast<float>(amount);
+                }
+            }
         }
         if (recordType == "GBFM") {
             if (std::memcmp(type, "BUO4", 4) == 0) {
@@ -3626,6 +3655,17 @@ struct Parser {
                         readVec4(night, "GlareColor", sp.nightGlareColor);
                     }
                 }
+            }
+        } else if (type == "WEAP") {
+            if (sub.hasWeapWdmg || sub.hasWeapWfir || sub.weapShieldDamage > 0.0f) {
+                obj.weapon.present = true;
+                obj.weapon.hasStarfieldWeaponStats = true;
+                obj.weapon.starfieldDamage = sub.weapDamage;
+                obj.weapon.starfieldShieldDamage = sub.weapShieldDamage;
+                obj.weapon.starfieldMinRange = sub.weapMinRange;
+                obj.weapon.starfieldMaxRange = sub.weapMaxRange;
+                obj.weapon.starfieldFireDelay = sub.weapFireDelay;
+                obj.weapon.starfieldFireRate = sub.weapFireRate;
             }
         } else if (type == "WATR") {
             obj.water.present = true;

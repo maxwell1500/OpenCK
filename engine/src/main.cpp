@@ -512,8 +512,8 @@ namespace {
         const float speedFrac = std::clamp(speed / (maxSpeed * boostMul), 0.0f, 1.0f);
 
         ImGui::SetNextWindowPos(ImVec2(18.0f, 18.0f), ImGuiCond_Always);
-        ImGui::SetNextWindowSize(ImVec2(520.0f, 295.0f), ImGuiCond_Always);
-        ImGui::SetNextWindowBgAlpha(0.82f);
+        ImGui::SetNextWindowSize(ImVec2(530.0f, 415.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowBgAlpha(0.84f);
         ImGui::Begin("Ship HUD", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove |
                          ImGuiWindowFlags_NoSavedSettings);
@@ -531,30 +531,71 @@ namespace {
             ImGui::ProgressBar(std::clamp(frac, 0.0f, 1.0f), ImVec2(width, height), text);
             ImGui::PopStyleColor();
         };
-        std::snprintf(label, sizeof(label), "SPEED  %.1f m/s  (cap %.0f / boost %.0f)", speed, maxSpeed,
-                      maxSpeed * boostMul);
-        bar(label, speedFrac, ImVec4(0.20f, 0.70f, 0.86f, 1.0f), 360.0f, 15.0f);
+        std::snprintf(label, sizeof(label), "SPEED  %.1f m/s  (cap %.0f / boost %.0f | ENG %.0f%%)", speed, maxSpeed,
+                      maxSpeed * boostMul, openck::EffectiveEngineThrustRatio(rt) * 100.0f);
+        bar(label, speedFrac, ImVec4(0.20f, 0.70f, 0.86f, 1.0f), 495.0f, 15.0f);
         std::snprintf(label, sizeof(label), "HULL  %.0f / %.0f", rt.hull, st.hullHealth);
-        bar(label, hullFrac, ImVec4(0.78f, 0.26f, 0.22f, 1.0f), 178.0f, 14.0f);
+        bar(label, hullFrac, ImVec4(0.78f, 0.26f, 0.22f, 1.0f), 244.0f, 14.0f);
         ImGui::SameLine();
-        std::snprintf(label, sizeof(label), "SHIELD  %.0f / %.0f", rt.shield, st.shieldCapacity);
-        bar(label, shieldFrac, ImVec4(0.22f, 0.62f, 0.92f, 1.0f), 178.0f, 14.0f);
-        ImGui::Text("MASS %.0f  THRUST %.0f  CREW %.0f  FUEL %.1f/%.0f  REACTOR %.0f  CARGO %.0f", st.mass,
-                    st.engineThrust, st.crewSlots, rt.remainingFuel, st.fuel, st.reactorPower, st.cargoCapacity);
+        if (rt.shieldRegenDelay > 0.05f && rt.shield < st.shieldCapacity)
+            std::snprintf(label, sizeof(label), "SHD %.0f/%.0f (WAIT %.1fs)", rt.shield, st.shieldCapacity,
+                          rt.shieldRegenDelay);
+        else if (rt.shield < st.shieldCapacity && rt.power.pips[openck::kSubShield] > 0 &&
+                 rt.subsystems.health[openck::kSubShield] > 0.0f)
+            std::snprintf(label, sizeof(label), "SHD %.0f/%.0f (REGEN)", rt.shield, st.shieldCapacity);
+        else
+            std::snprintf(label, sizeof(label), "SHD %.0f/%.0f", rt.shield, st.shieldCapacity);
+        bar(label, shieldFrac, ImVec4(0.22f, 0.62f, 0.92f, 1.0f), 244.0f, 14.0f);
+        ImGui::Text("MASS %.0f  THRUST %.0f  CREW %.0f  FUEL %.1f/%.0f  CARGO %.0f", st.mass, st.engineThrust,
+                    st.crewSlots, rt.remainingFuel, st.fuel, st.cargoCapacity);
+
+        const int availPips = openck::AvailablePowerPips(rt.power, rt.subsystems);
+        const int effReactor = openck::EffectiveReactorCapacity(rt.power, rt.subsystems);
+        const float rcrHpFrac = rt.subsystems.maxHealth[openck::kSubReactor] > 0.0f
+                                    ? std::clamp(rt.subsystems.health[openck::kSubReactor] /
+                                                     rt.subsystems.maxHealth[openck::kSubReactor],
+                                                 0.0f, 1.0f)
+                                    : 1.0f;
+        ImGui::Text("REACTOR POWER: FREE %d / CAP %d  (BASE %d | RCR HP %.0f%%)", availPips, effReactor,
+                    rt.power.reactorCapacity, rcrHpFrac * 100.0f);
+        static const char *kSubLabels[openck::kShipSubsystemPowerCount] = {"[1] LAS", "[2] BAL", "[3] MSL",
+                                                                          "[4] ENG", "[5] SHD", "[6] GRV"};
+        static const ImVec4 kSubCols[openck::kShipSubsystemPowerCount] = {
+            ImVec4(0.22f, 0.78f, 1.0f, 1.0f), ImVec4(0.96f, 0.70f, 0.24f, 1.0f),
+            ImVec4(0.96f, 0.36f, 0.18f, 1.0f), ImVec4(0.35f, 0.90f, 0.55f, 1.0f),
+            ImVec4(0.28f, 0.64f, 0.98f, 1.0f), ImVec4(0.70f, 0.58f, 1.0f, 1.0f)};
+        for (int s = 0; s < openck::kShipSubsystemPowerCount; ++s) {
+            const int effMax = openck::EffectiveSubsystemMaxPips(rt.power, rt.subsystems, s);
+            const int cur = rt.power.pips[s];
+            const int capMax = std::max(1, rt.power.maxPips[s]);
+            std::string pipStr;
+            for (int p = 0; p < capMax; ++p)
+                pipStr += (p < cur) ? '|' : (p < effMax ? '.' : 'x');
+            const float hpPct = rt.subsystems.maxHealth[s] > 0.0f
+                                    ? std::clamp(rt.subsystems.health[s] / rt.subsystems.maxHealth[s], 0.0f, 1.0f) *
+                                          100.0f
+                                    : 100.0f;
+            std::snprintf(label, sizeof(label), "%s [%s] %d/%d  HP %.0f%%", kSubLabels[s], pipStr.c_str(), cur,
+                          effMax, hpPct);
+            const float frac = float(cur) / float(capMax);
+            bar(label, frac, kSubCols[s], 244.0f, 12.0f);
+            if ((s % 2) == 0)
+                ImGui::SameLine();
+        }
         if (rt.gravJumping) {
             const float gf = rt.gravSpoolDuration > 1e-4f
                                    ? std::clamp(rt.gravSpoolElapsed / rt.gravSpoolDuration, 0.0f, 1.0f)
                                    : 1.0f;
             std::snprintf(label, sizeof(label), "GRAV DRIVE SPOOLING  %.0f%%  (GRV %d)", gf * 100.0f,
                           rt.gravPowerPips);
-            bar(label, gf, ImVec4(0.45f, 0.85f, 1.0f, 1.0f), 360.0f, 13.0f);
+            bar(label, gf, ImVec4(0.45f, 0.85f, 1.0f, 1.0f), 495.0f, 13.0f);
         } else {
             const float maxLy = openck::MaxGravJumpRangeLy(st, rt.gravPowerPips);
             ImGui::Text("GRAV DRIVE READY  GRV %d  RANGE %.1f ly  JUMPS %d", rt.gravPowerPips, maxLy,
                         rt.gravJumpCount);
         }
         std::snprintf(label, sizeof(label), "BOOST  %.0f%%", rt.flight.boostFuel * 100.0f);
-        bar(label, rt.flight.boostFuel, ImVec4(0.92f, 0.62f, 0.18f, 1.0f), 178.0f, 12.0f);
+        bar(label, rt.flight.boostFuel, ImVec4(0.92f, 0.62f, 0.18f, 1.0f), 244.0f, 12.0f);
         ImGui::SameLine();
         if (rt.dampeners)
             ImGui::TextColored(ImVec4(0.35f, 0.9f, 0.5f, 1.0f), "DAMPENERS ON");
@@ -562,18 +603,19 @@ namespace {
             ImGui::TextColored(ImVec4(0.98f, 0.55f, 0.25f, 1.0f), "NEWTONIAN DRIFT");
         ImGui::Separator();
         static const char *kWeaponNames[3] = {"LMB LASER", "RMB BALLISTIC", "G  MISSILE"};
-        static const float kBaseCooldown[3] = {0.08f, 0.25f, 1.2f};
         static const ImVec4 kWeaponCol[3] = {ImVec4(0.22f, 0.78f, 1.0f, 1.0f), ImVec4(0.96f, 0.70f, 0.24f, 1.0f),
                                              ImVec4(0.96f, 0.36f, 0.18f, 1.0f)};
         for (int g = 0; g < 3; ++g) {
-            const float ready = 1.0f - std::clamp(rt.weapons.cooldown[g] / kBaseCooldown[g], 0.0f, 1.0f);
+            float wHullDmg = 0.0f, wShieldDmg = 0.0f, wBaseCd = 0.1f, wRange = 100.0f;
+            openck::EffectiveShipWeaponStats(world.spaceship, g, wHullDmg, wShieldDmg, wBaseCd, wRange);
+            const float ready = 1.0f - std::clamp(rt.weapons.cooldown[g] / std::max(0.01f, wBaseCd), 0.0f, 1.0f);
             if (rt.weapons.ammo[g] >= 100000)
-                std::snprintf(label, sizeof(label), "%s [%u]  READY  AMMO INF", kWeaponNames[g],
-                              world.spaceship.shwb[g]);
+                std::snprintf(label, sizeof(label), "%s [%u] %.0f/%.0f  INF", kWeaponNames[g],
+                              world.spaceship.shwb[g], wHullDmg, wShieldDmg);
             else
-                std::snprintf(label, sizeof(label), "%s [%u]  READY  AMMO %d", kWeaponNames[g],
-                              world.spaceship.shwb[g], rt.weapons.ammo[g]);
-            bar(label, ready, kWeaponCol[g], 360.0f, 13.0f);
+                std::snprintf(label, sizeof(label), "%s [%u] %.0f/%.0f  AMMO %d", kWeaponNames[g],
+                              world.spaceship.shwb[g], wHullDmg, wShieldDmg, rt.weapons.ammo[g]);
+            bar(label, ready, kWeaponCol[g], 495.0f, 13.0f);
         }
         int aliveTargets = 0;
         for (const openck::ShipTarget &t : rt.targets)
@@ -581,9 +623,8 @@ namespace {
         ImGui::Text("TARGETS %d / %zu   HITS %d   DAMAGE %.0f", aliveTargets, rt.targets.size(), rt.hits,
                     rt.damageDealt);
         ImGui::Separator();
-        ImGui::TextDisabled("W/S thrust  A/D strafe  SPACE/CTRL vertical  Q/E roll");
-        ImGui::TextDisabled("MOUSE pitch+yaw  SHIFT boost  X dampeners  V camera  C seat");
-        ImGui::TextDisabled("LMB laser  RMB ballistic  G missile  M map  J grav jump  E board");
+        ImGui::TextDisabled("W/S A/D SPACE/CTRL Q/E flight | 1-6 (+SHIFT) power | LMB/RMB/G weapons");
+        ImGui::TextDisabled("SHIFT boost | X damp | V cam | C seat | M map | J grav jump | E board");
         ImGui::End();
     }
 
@@ -1937,6 +1978,8 @@ namespace {
                             mask |= 1; // laser beam
                         openck::TickShip(world, coastIn, mask, dt);
                     }
+                    // Exercise incoming shield hit so HUD shows active regen wait & subsystem status.
+                    openck::ApplyShipDamage(rt, world.spaceship.stats, 160.0f, 160.0f, openck::kSubEngine);
                     std::printf("ship-telemetry: start=(%.2f,%.2f,%.2f) after_thrust=(%.2f,%.2f,%.2f) "
                                 "vel=(%.2f,%.2f,%.2f) final=(%.2f,%.2f,%.2f) speed=%.2f\n",
                                 startPos.x, startPos.y, startPos.z, thrustPos.x, thrustPos.y, thrustPos.z,
@@ -1945,6 +1988,14 @@ namespace {
                                 std::sqrt(rt.flight.velocity.x * rt.flight.velocity.x +
                                           rt.flight.velocity.y * rt.flight.velocity.y +
                                           rt.flight.velocity.z * rt.flight.velocity.z));
+                    std::printf("ship-power: free=%d/%d hull=%.0f/%.0f shield=%.0f/%.0f regenDelay=%.1f "
+                                "pips=[%d,%d,%d,%d,%d,%d]\n",
+                                openck::AvailablePowerPips(rt.power, rt.subsystems),
+                                openck::EffectiveReactorCapacity(rt.power, rt.subsystems), rt.hull,
+                                world.spaceship.stats.hullHealth, rt.shield,
+                                world.spaceship.stats.shieldCapacity, rt.shieldRegenDelay, rt.power.pips[0],
+                                rt.power.pips[1], rt.power.pips[2], rt.power.pips[3], rt.power.pips[4],
+                                rt.power.pips[5]);
                     std::printf("ship-weapons: hits=%d damage=%.0f bolts=%zu impacts=%zu ammo=[%d,%d,%d]\n", rt.hits,
                                 rt.damageDealt, rt.bolts.size(), rt.impacts.size(), rt.weapons.ammo[0],
                                 rt.weapons.ammo[1], rt.weapons.ammo[2]);
@@ -2515,9 +2566,17 @@ namespace {
                                     shipYawLast = yaw;
                                     shipPitchLast = pitch;
                                 };
+                                int pwrSlot = -1, pwrDelta = 0;
+                                const bool shiftHeld = (SDL_GetModState() & KMOD_SHIFT) != 0;
                                 const openck::ShipControlAction shipAction =
                                     openck::ClassifyShipControlKey(rt, static_cast<char>(sym), seatDistanceSq() < 9.0f);
-                                if (shipAction == openck::ShipControlAction::ToggleSeat) {
+                                if (sym >= SDLK_1 && sym <= SDLK_6 &&
+                                    openck::ClassifyShipPowerKey(static_cast<char>(sym), shiftHeld, pwrSlot,
+                                                                 pwrDelta)) {
+                                    openck::AdjustSubsystemPower(rt.power, rt.subsystems, pwrSlot, pwrDelta);
+                                    rt.gravPowerPips = rt.power.pips[openck::kSubGravDrive];
+                                    shipKeyHandled = true;
+                                } else if (shipAction == openck::ShipControlAction::ToggleSeat) {
                                     setSeated(!rt.piloting);
                                     shipKeyHandled = true;
                                 } else if (shipAction == openck::ShipControlAction::GravJump) {

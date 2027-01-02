@@ -644,12 +644,26 @@ int main() {
             CHECK(frontier.stats.mass > 0.0f);
             CHECK(frontier.stats.hullHealth > 0.0f);
             CHECK(frontier.stats.crewSlots > 0.0f);
+            CHECK(frontier.stats.engineMaxPower >= 6.0f);
+            CHECK(frontier.stats.shieldMaxPower >= 3.0f);
+            CHECK(frontier.stats.shieldRegenRate > 0.0f);
+            CHECK(frontier.stats.repairRate > 0.0f);
+            CHECK(frontier.stats.engineSystemHealth > 0.0f);
+            CHECK(frontier.stats.reactorSystemHealth > 0.0f);
+            CHECK(frontier.weapons[0].linkedWeaponFormId != 0u && frontier.weapons[0].hullDamage > 0.0f &&
+                  frontier.weapons[0].shieldDamage > 0.0f && frontier.weapons[0].fireRate > 0.0f);
+            CHECK(frontier.weapons[1].linkedWeaponFormId != 0u && frontier.weapons[1].hullDamage > 0.0f &&
+                  frontier.weapons[1].fireRate > 0.0f);
+            CHECK(frontier.weapons[2].linkedWeaponFormId != 0u && frontier.weapons[2].hullDamage > 0.0f);
             std::printf("Retail Frontier: modules=%zu ext=%d int=%d mass=%.0f hull=%.0f crew=%.0f thrust=%.0f "
-                        "reactor=%.0f shield=%.0f cargo=%.0f fuel=%.0f shwb=[%u,%u,%u]\n",
+                        "reactor=%.0f shield=%.0f cargo=%.0f fuel=%.0f shwb=[%u,%u,%u] wpnDmg=[%.0f/%.0f, %.0f/%.0f, %.0f]\n",
                         frontier.modules.size(), extModules, intModules, frontier.stats.mass,
                         frontier.stats.hullHealth, frontier.stats.crewSlots, frontier.stats.engineThrust,
                         frontier.stats.reactorPower, frontier.stats.shieldCapacity, frontier.stats.cargoCapacity,
-                        frontier.stats.fuel, frontier.shwb[0], frontier.shwb[1], frontier.shwb[2]);
+                        frontier.stats.fuel, frontier.shwb[0], frontier.shwb[1], frontier.shwb[2],
+                        frontier.weapons[0].hullDamage, frontier.weapons[0].shieldDamage,
+                        frontier.weapons[1].hullDamage, frontier.weapons[1].shieldDamage,
+                        frontier.weapons[2].hullDamage);
         } else {
             std::printf("Retail Starfield.esm load skipped: %s\n", rerr.c_str());
         }
@@ -796,6 +810,88 @@ int main() {
         for (int i = 0; i < 60; ++i)
             StepGravJump(rt, map, 0.02f, nullptr);
         CHECK(rt.gravWarpEffect == 0.0f);
+    }
+
+    // Phase 5d: Reactor power distribution, WEAP stats, shield absorb/regen delay & subsystem damage.
+    {
+        SpaceshipStats st;
+        st.mass = 359.0f;
+        st.hullHealth = 365.0f;
+        st.shieldCapacity = 310.0f;
+        st.shieldMaxPower = 3.0f;
+        st.shieldRegenRate = 0.10f;
+        st.shieldRegenRateNonCombat = 0.20f;
+        st.engineThrust = 8190.0f;
+        st.engineMaxPower = 6.0f;
+        st.reactorPower = 14.0f;
+        st.repairRate = 1.15f;
+        st.gravJumpMaxPower = 8.0f;
+        st.weaponMaxPower[0] = 6.0f;
+        st.weaponMaxPower[1] = 4.0f;
+        st.weaponMaxPower[2] = 4.0f;
+        st.engineSystemHealth = 116.0f;
+        st.shieldSystemHealth = 50.0f;
+        st.gravDriveSystemHealth = 52.0f;
+        st.reactorSystemHealth = 23.0f;
+        st.weaponSystemHealth[0] = 90.0f;
+        st.weaponSystemHealth[1] = 50.0f;
+        st.weaponSystemHealth[2] = 50.0f;
+
+        ShipRuntime rt;
+        rt.hull = st.hullHealth;
+        rt.shield = st.shieldCapacity;
+        InitializeShipPower(st, rt.power, rt.subsystems);
+        CHECK(AllocatedPowerPips(rt.power) == 14);
+        CHECK(AvailablePowerPips(rt.power, rt.subsystems) == 0);
+        // Key classification for 1..6 and Shift+1..6.
+        int slot = -1, delta = 0;
+        CHECK(ClassifyShipPowerKey('1', false, slot, delta) && slot == kSubWeapon0 && delta == 1);
+        CHECK(ClassifyShipPowerKey('4', true, slot, delta) && slot == kSubEngine && delta == -1);
+        CHECK(!ClassifyShipPowerKey('7', false, slot, delta));
+
+        // Remove 2 GRV pips and allocate 2 to ENG.
+        CHECK(AdjustSubsystemPower(rt.power, rt.subsystems, kSubGravDrive, -2));
+        CHECK(AvailablePowerPips(rt.power, rt.subsystems) == 2);
+        CHECK(AdjustSubsystemPower(rt.power, rt.subsystems, kSubEngine, 2));
+        CHECK(AvailablePowerPips(rt.power, rt.subsystems) == 0);
+
+        // Shield absorb + 8s damaged delay.
+        CHECK(!ApplyShipDamage(rt, st, 120.0f, 120.0f, kSubEngine));
+        CHECK(std::fabs(rt.shield - 190.0f) < 0.01f);
+        CHECK(std::fabs(rt.hull - 365.0f) < 0.01f);
+        CHECK(std::fabs(rt.shieldRegenDelay - kShieldRegenDelayDamagedSec) < 0.01f);
+        // Shield does NOT regen while delay remains.
+        TickShipSystems(rt, st, 5.0f, true);
+        CHECK(std::fabs(rt.shield - 190.0f) < 0.01f);
+        // After remaining 3s + 2s regen, shield recharges at 10%/s scaled by SHD pips.
+        TickShipSystems(rt, st, 5.0f, true);
+        CHECK(rt.shield > 190.0f);
+
+        // Shield break -> 15s delay + overflow into hull + engine damage trims ENG pips.
+        const int engBefore = rt.power.pips[kSubEngine];
+        CHECK(!ApplyShipDamage(rt, st, 320.0f, 320.0f, kSubEngine));
+        CHECK(rt.shield == 0.0f);
+        CHECK(rt.hull < 365.0f && rt.hull > 100.0f);
+        CHECK(std::fabs(rt.shieldRegenDelay - kShieldRegenDelayDestroyedSec) < 0.01f);
+        CHECK(rt.subsystems.health[kSubEngine] < 116.0f);
+        // Heavy engine hit drops max pips and reclaims excess.
+        ApplyShipDamage(rt, st, 120.0f, 0.0f, kSubEngine);
+        CHECK(rt.power.pips[kSubEngine] <= engBefore);
+        CHECK(EffectiveEngineThrustRatio(rt) < 1.0f);
+
+        // Unpowered weapon cooldown rate is 0; powered is > 0.35.
+        rt.power.pips[kSubWeapon0] = 0;
+        CHECK(EffectiveWeaponCooldownRate(rt, 0) == 0.0f);
+        rt.power.pips[kSubWeapon1] = 2;
+        CHECK(EffectiveWeaponCooldownRate(rt, 1) > 0.5f);
+
+        // Reactor damage shrinks effective reactor capacity and trims excess pips.
+        rt.subsystems.health[kSubReactor] = 10.0f;
+        ReclaimExcessPowerPips(rt.power, rt.subsystems);
+        CHECK(AllocatedPowerPips(rt.power) <= EffectiveReactorCapacity(rt.power, rt.subsystems));
+        // Fatal damage marks ship destroyed.
+        CHECK(ApplyShipDamage(rt, st, 1000.0f, 0.0f, -1));
+        CHECK(rt.destroyed && rt.hull == 0.0f);
     }
 
     PhysicsWorld::ShutdownJolt();

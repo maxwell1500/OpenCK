@@ -84,6 +84,10 @@ bool AssembleSpaceship(const EsmPlugin &esm, uint32_t templateFormId, AssembledS
         // tag cannot shift later links onto the wrong keyword; fall back to array zipping
         // for programmatically built objects without a recorded sequence.
         auto applyLink = [&](uint32_t kw, uint32_t form) {
+            if (kw == 0x000179ddu) { // SpaceshipPartLinkedWeapon -> WEAP
+                info.linkedWeaponFormId = form;
+                return;
+            }
             const EsmObject *pkin = esm.FindObject(form);
             if (pkin == nullptr || pkin->type != "PKIN" || !pkin->packIn.present)
                 return;
@@ -118,13 +122,24 @@ bool AssembleSpaceship(const EsmPlugin &esm, uint32_t templateFormId, AssembledS
             else if (name == "spaceshippartmass") info.mass += v;
             else if (name == "spaceshipenginepartforce") info.engineThrust += v;
             else if (name == "spaceshipthrusterpartforce") info.engineThrust += v;
+            else if (name == "spaceshipenginepartmaxpower") info.engineMaxPower += v;
             else if (name == "spaceshipenginepartmaxforwardspeed") info.maxForwardSpeed = std::max(info.maxForwardSpeed, v);
             else if (name == "spaceshipboostspeed") info.boostSpeed = std::max(info.boostSpeed, v);
             else if (name == "shieldmaxhealth" || name == "shieldhealth") info.shield += v;
+            else if (name == "spaceshipshieldpartmaxpower") info.shieldMaxPower += v;
+            else if (name == "shieldregenrate") info.shieldRegenRate = std::max(info.shieldRegenRate, v);
+            else if (name == "shieldregenratenoncombat") info.shieldRegenRateNonCombat = std::max(info.shieldRegenRateNonCombat, v);
             else if (name == "spaceshipmaxavailablepower") info.reactorPower += v;
+            else if (name == "spaceshiprepairrate") info.repairRate = std::max(info.repairRate, v);
             else if (name == "spaceshipgravjumpfuel") info.fuel += v;
             else if (name == "spaceshipgravjumpthrust") info.gravThrust += v;
             else if (name == "spaceshipgravjumpmaxpower") info.gravMaxPower += v;
+            else if (name == "spaceshipweaponpower") info.weaponPower += v;
+            else if (name == "shipsystemenginehealth") info.engineHealth += v;
+            else if (name == "shipsystemshieldshealth") info.shieldSystemHealth += v;
+            else if (name == "shipsystemgravdrivehealth") info.gravDriveHealth += v;
+            else if (name == "shipsystemreactorhealth") info.reactorHealth += v;
+            else if (name == "shipsystemweaponhealth") info.weaponSystemHealth += v;
             else if (name == "carryweight") info.cargo += v;
             else if (name == "spaceshipcrew" || name == "spaceshipcrewslots") info.crew += v;
         }
@@ -139,11 +154,21 @@ bool AssembleSpaceship(const EsmPlugin &esm, uint32_t templateFormId, AssembledS
         out.stats.mass += m.mass;
         out.stats.hullHealth += m.health;
         out.stats.shieldCapacity += m.shield;
+        out.stats.shieldMaxPower += m.shieldMaxPower;
+        out.stats.shieldRegenRate = std::max(out.stats.shieldRegenRate, m.shieldRegenRate);
+        out.stats.shieldRegenRateNonCombat =
+            std::max(out.stats.shieldRegenRateNonCombat, m.shieldRegenRateNonCombat);
         out.stats.engineThrust += m.engineThrust;
+        out.stats.engineMaxPower += m.engineMaxPower;
         out.stats.reactorPower += m.reactorPower;
+        out.stats.repairRate = std::max(out.stats.repairRate, m.repairRate);
         out.stats.fuel += m.fuel;
         out.stats.gravJumpThrust += m.gravThrust;
         out.stats.gravJumpMaxPower += m.gravMaxPower;
+        out.stats.engineSystemHealth += m.engineHealth;
+        out.stats.shieldSystemHealth += m.shieldSystemHealth;
+        out.stats.gravDriveSystemHealth += m.gravDriveHealth;
+        out.stats.reactorSystemHealth += m.reactorHealth;
         out.stats.crewSlots += m.crew;
         out.stats.cargoCapacity += m.cargo;
         out.stats.maxForwardSpeed = std::max(out.stats.maxForwardSpeed, m.maxForwardSpeed);
@@ -155,8 +180,42 @@ bool AssembleSpaceship(const EsmPlugin &esm, uint32_t templateFormId, AssembledS
         SpaceshipWeaponGroup &wg = out.weapons[w];
         wg.weaponType = w;
         if (slot < out.modules.size()) {
-            wg.moduleFormId = out.modules[slot].formId;
-            wg.mountPosition = out.modules[slot].enginePosition;
+            const SpaceshipModuleInfo &mod = out.modules[slot];
+            wg.moduleFormId = mod.formId;
+            wg.linkedWeaponFormId = mod.linkedWeaponFormId;
+            wg.mountPosition = mod.enginePosition;
+            wg.maxPower = mod.weaponPower;
+            float groupSysHp = mod.weaponSystemHealth;
+            if (wg.linkedWeaponFormId != 0u) {
+                float sumPower = 0.0f;
+                float sumHp = 0.0f;
+                for (const SpaceshipModuleInfo &other : out.modules) {
+                    if (other.linkedWeaponFormId == wg.linkedWeaponFormId) {
+                        sumPower += other.weaponPower;
+                        sumHp += other.weaponSystemHealth;
+                    }
+                }
+                if (sumPower > 0.0f)
+                    wg.maxPower = sumPower;
+                if (sumHp > 0.0f)
+                    groupSysHp = sumHp;
+                const EsmObject *weap = esm.FindObject(wg.linkedWeaponFormId);
+                if (weap != nullptr) {
+                    wg.name = !weap->fullName.empty() ? weap->fullName : weap->editorId;
+                    if (weap->weapon.hasStarfieldWeaponStats) {
+                        wg.hullDamage = weap->weapon.starfieldDamage;
+                        wg.shieldDamage = weap->weapon.starfieldShieldDamage > 0.0f
+                                              ? weap->weapon.starfieldShieldDamage
+                                              : weap->weapon.starfieldDamage;
+                        wg.fireRate = weap->weapon.starfieldFireRate;
+                        wg.maxRange = weap->weapon.starfieldMaxRange;
+                    }
+                }
+            }
+            if (wg.name.empty())
+                wg.name = mod.editorId;
+            out.stats.weaponMaxPower[w] = wg.maxPower > 0.0f ? wg.maxPower : 4.0f;
+            out.stats.weaponSystemHealth[w] = groupSysHp;
         }
     }
     return true;
@@ -231,10 +290,12 @@ Quat QuatNormalizeQ(Quat q) {
 float VLen(Vec3 v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); }
 } // namespace
 
-void StepShipFlight(ShipFlightState &state, const ShipFlightInput &input, const SpaceshipStats &stats, float dt) {
+void StepShipFlight(ShipFlightState &state, const ShipFlightInput &input, const SpaceshipStats &stats, float dt,
+                    float thrustPowerScale) {
     if (dt <= 0.0f) return;
     const float mass = std::max(1.0f, stats.mass);
-    const float baseAccel = stats.engineThrust > 0.0f ? stats.engineThrust / mass : 10.0f;
+    const float pwrScale = std::clamp(thrustPowerScale, 0.0f, 1.5f);
+    const float baseAccel = (stats.engineThrust > 0.0f ? stats.engineThrust / mass : 10.0f) * pwrScale;
     const float boostMul = input.boost && state.boostFuel > 0.0f ? (1.0f + 0.5f * std::max(0.0f, stats.boostSpeed)) : 1.0f;
     const float accel = baseAccel * boostMul;
     const Vec3 fwd = RotateQ(state.rotation, Vec3{0.0f, 0.0f, -1.0f});
@@ -293,13 +354,26 @@ void IntegrateShipKinematics(ShipFlightState &state, float dt) {
     state.position.z += state.velocity.z * dt;
 }
 
-void TickShipWeapons(ShipWeaponState &state, float dt) {
-    for (int i = 0; i < 3; ++i)
-        state.cooldown[i] = std::max(0.0f, state.cooldown[i] - std::max(0.0f, dt));
+void TickShipWeapons(ShipWeaponState &state, float dt, const float rateScales[3]) {
+    for (int i = 0; i < 3; ++i) {
+        const float scale = rateScales != nullptr ? std::max(0.0f, rateScales[i]) : 1.0f;
+        state.cooldown[i] = std::max(0.0f, state.cooldown[i] - std::max(0.0f, dt) * scale);
+    }
+}
+
+void EffectiveShipWeaponStats(const AssembledSpaceship &ship, int group, float &outHullDamage,
+                              float &outShieldDamage, float &outBaseCooldown, float &outRange) {
+    static const float kDefaultCooldown[3] = {0.08f, 0.25f, 1.2f};
+    const int g = std::clamp(group, 0, 2);
+    const SpaceshipWeaponGroup &wg = ship.weapons[g];
+    outHullDamage = wg.hullDamage > 0.0f ? wg.hullDamage : ShipWeaponDamage(g);
+    outShieldDamage = wg.shieldDamage > 0.0f ? wg.shieldDamage : outHullDamage;
+    outBaseCooldown = wg.fireRate > 0.0f ? std::clamp(1.0f / wg.fireRate, 0.06f, 2.5f) : kDefaultCooldown[g];
+    outRange = wg.maxRange > 0.0f ? std::max(ShipWeaponRange(g), wg.maxRange) : ShipWeaponRange(g);
 }
 
 bool FireShipWeapon(ShipWeaponState &state, int group, const AssembledSpaceship &ship, Vec3 &muzzle,
-                    Vec3 &direction) {
+                    Vec3 &direction, float customBaseCooldown) {
     if (group < 0 || group > 2)
         return false;
     if (state.cooldown[group] > 0.0f)
@@ -310,7 +384,7 @@ bool FireShipWeapon(ShipWeaponState &state, int group, const AssembledSpaceship 
     muzzle = wg.mountPosition;
     direction = Vec3{0.0f, 0.0f, -1.0f}; // ship-local forward; caller rotates by ship pose
     static const float kCooldown[3] = {0.08f, 0.25f, 1.2f};
-    state.cooldown[group] = kCooldown[group];
+    state.cooldown[group] = customBaseCooldown > 0.0f ? customBaseCooldown : kCooldown[group];
     if (state.ammo[group] < 100000)
         --state.ammo[group];
     return true;
@@ -510,6 +584,10 @@ bool InitializeShipRuntime(GameWorld &world, bool interiorView) {
     rt.dampeners = true;
     rt.hull = world.spaceship.stats.hullHealth;
     rt.shield = world.spaceship.stats.shieldCapacity;
+    rt.shieldRegenDelay = 0.0f;
+    rt.destroyed = false;
+    InitializeShipPower(world.spaceship.stats, rt.power, rt.subsystems);
+    rt.gravPowerPips = rt.power.pips[kSubGravDrive];
     rt.remainingFuel = world.spaceship.stats.fuel;
     rt.gravJumping = false;
     rt.gravSpoolElapsed = 0.0f;
@@ -685,9 +763,12 @@ void TickShip(GameWorld &world, const ShipFlightInput &input, int fireMask, floa
         return;
     }
     rt.dampeners = input.dampeners;
-    StepShipFlight(rt.flight, input, world.spaceship.stats, dt);
+    TickShipSystems(rt, world.spaceship.stats, dt, rt.inCombat);
+    StepShipFlight(rt.flight, input, world.spaceship.stats, dt, EffectiveEngineThrustRatio(rt));
     world.physics.MoveKinematic(rt.body, rt.flight.velocity, rt.flight.angularVelocity);
-    TickShipWeapons(rt.weapons, dt);
+    const float wpnRateScales[3] = {EffectiveWeaponCooldownRate(rt, 0), EffectiveWeaponCooldownRate(rt, 1),
+                                    EffectiveWeaponCooldownRate(rt, 2)};
+    TickShipWeapons(rt.weapons, dt, wpnRateScales);
 
     const Vec3 shipPos = world.physics.GetPosition(rt.body);
     const Quat shipRot = QuatNormalizeQ(world.physics.GetRotation(rt.body));
@@ -712,8 +793,12 @@ void TickShip(GameWorld &world, const ShipFlightInput &input, int fireMask, floa
     for (int g = 0; g < 3; ++g) {
         if ((fireMask & (1 << g)) == 0)
             continue;
+        if (rt.power.pips[g] <= 0 || rt.subsystems.health[g] <= 0.0f)
+            continue;
+        float wHullDmg = 0.0f, wShieldDmg = 0.0f, wBaseCooldown = 0.0f, wRange = 0.0f;
+        EffectiveShipWeaponStats(world.spaceship, g, wHullDmg, wShieldDmg, wBaseCooldown, wRange);
         Vec3 muzzleLocal{}, dirLocal{};
-        if (!FireShipWeapon(rt.weapons, g, world.spaceship, muzzleLocal, dirLocal))
+        if (!FireShipWeapon(rt.weapons, g, world.spaceship, muzzleLocal, dirLocal, wBaseCooldown))
             continue;
         Vec3 muzzleWorld{}, dirWorld{};
         TransformShipMount(muzzleLocal, dirLocal, shipPos, shipRot, muzzleWorld, dirWorld);
@@ -730,8 +815,7 @@ void TickShip(GameWorld &world, const ShipFlightInput &input, int fireMask, floa
             targetMap.push_back(static_cast<int>(i));
         }
         float tHit = 0.0f;
-        const int hitLocal = TestShipProjectileHit(muzzleWorld, dirWorld, ShipWeaponRange(g), targetPositions,
-                                                   targetRadii, tHit);
+        const int hitLocal = TestShipProjectileHit(muzzleWorld, dirWorld, wRange, targetPositions, targetRadii, tHit);
         const int targetIndex = hitLocal >= 0 ? targetMap[static_cast<size_t>(hitLocal)] : -1;
         ShipBolt bolt;
         bolt.position = muzzleWorld;
@@ -745,14 +829,15 @@ void TickShip(GameWorld &world, const ShipFlightInput &input, int fireMask, floa
         } else {
             bolt.r = 1.0f; bolt.g = 0.42f; bolt.b = 0.14f; bolt.size = 0.58f;
         }
+        const float dmgToApply = std::max(wHullDmg, wShieldDmg);
         if (ShipWeaponIsHitscan(g)) {
             // Instant beam: damage and visible beam appear on the same tick.
-            float length = ShipWeaponRange(g);
+            float length = wRange;
             if (targetIndex >= 0) {
                 length = tHit;
                 const Vec3 impactPos = VecAdd(muzzleWorld, VecScale(dirWorld, tHit));
                 float dealt = 0.0f;
-                const bool killed = ApplyShipTargetDamage(rt.targets, targetIndex, ShipWeaponDamage(g), dealt);
+                const bool killed = ApplyShipTargetDamage(rt.targets, targetIndex, dmgToApply, dealt);
                 if (dealt > 0.0f) {
                     ++rt.hits;
                     rt.damageDealt += dealt;
@@ -771,11 +856,11 @@ void TickShip(GameWorld &world, const ShipFlightInput &input, int fireMask, floa
             rt.bolts.push_back(bolt);
         } else {
             // Missile: travels to the target and applies damage on arrival.
-            const float travel = targetIndex >= 0 ? tHit : ShipWeaponRange(g);
+            const float travel = targetIndex >= 0 ? tHit : wRange;
             bolt.hasImpact = targetIndex >= 0;
             bolt.impactPosition = VecAdd(muzzleWorld, VecScale(dirWorld, travel));
             bolt.targetIndex = targetIndex;
-            bolt.damage = ShipWeaponDamage(g);
+            bolt.damage = dmgToApply;
             bolt.life = bolt.maxLife = std::max(0.02f, travel / std::max(1.0f, bolt.speed));
             rt.bolts.push_back(bolt);
         }
@@ -1042,6 +1127,234 @@ int ResolveShipHoldFireMask(int queuedMask, bool leftMouse, bool rightMouse, boo
         if (rightMouse) mask |= 2;
     }
     return mask;
+}
+
+int AllocatedPowerPips(const ShipPowerState &power)
+{
+    int sum = 0;
+    for (int i = 0; i < kShipSubsystemPowerCount; ++i)
+        sum += std::max(0, power.pips[i]);
+    return sum;
+}
+
+int EffectiveReactorCapacity(const ShipPowerState &power, const ShipSubsystemHealth &subHealth)
+{
+    const float maxHp = subHealth.maxHealth[kSubReactor];
+    if (maxHp <= 0.0f)
+        return std::max(0, power.reactorCapacity);
+    const float ratio = std::clamp(subHealth.health[kSubReactor] / maxHp, 0.0f, 1.0f);
+    if (ratio <= 0.0f)
+        return 0;
+    return std::clamp(static_cast<int>(std::ceil(float(power.reactorCapacity) * ratio)), 1,
+                      std::max(1, power.reactorCapacity));
+}
+
+int EffectiveSubsystemMaxPips(const ShipPowerState &power, const ShipSubsystemHealth &subHealth, int slot)
+{
+    if (slot < 0 || slot >= kShipSubsystemPowerCount)
+        return 0;
+    const int baseMax = std::max(0, power.maxPips[slot]);
+    const float maxHp = subHealth.maxHealth[slot];
+    if (maxHp <= 0.0f)
+        return baseMax;
+    const float ratio = std::clamp(subHealth.health[slot] / maxHp, 0.0f, 1.0f);
+    if (ratio <= 0.0f)
+        return 0;
+    return std::clamp(static_cast<int>(std::ceil(float(baseMax) * ratio)), 1, baseMax);
+}
+
+int AvailablePowerPips(const ShipPowerState &power, const ShipSubsystemHealth &subHealth)
+{
+    return std::max(0, EffectiveReactorCapacity(power, subHealth) - AllocatedPowerPips(power));
+}
+
+void ReclaimExcessPowerPips(ShipPowerState &power, const ShipSubsystemHealth &subHealth)
+{
+    for (int i = 0; i < kShipSubsystemPowerCount; ++i)
+        power.pips[i] = std::clamp(power.pips[i], 0, EffectiveSubsystemMaxPips(power, subHealth, i));
+    const int cap = EffectiveReactorCapacity(power, subHealth);
+    static const int kTrimOrder[kShipSubsystemPowerCount] = {kSubGravDrive, kSubWeapon2, kSubWeapon1,
+                                                             kSubWeapon0,   kSubShield,  kSubEngine};
+    while (AllocatedPowerPips(power) > cap) {
+        bool trimmed = false;
+        for (int idx : kTrimOrder) {
+            if (power.pips[idx] > 0) {
+                --power.pips[idx];
+                trimmed = true;
+                break;
+            }
+        }
+        if (!trimmed)
+            break;
+    }
+}
+
+bool AdjustSubsystemPower(ShipPowerState &power, const ShipSubsystemHealth &subHealth, int slot, int delta)
+{
+    if (slot < 0 || slot >= kShipSubsystemPowerCount || delta == 0)
+        return false;
+    bool changed = false;
+    const int steps = std::abs(delta);
+    for (int s = 0; s < steps; ++s) {
+        if (delta > 0) {
+            if (power.pips[slot] < EffectiveSubsystemMaxPips(power, subHealth, slot) &&
+                AvailablePowerPips(power, subHealth) > 0) {
+                ++power.pips[slot];
+                changed = true;
+            } else {
+                break;
+            }
+        } else {
+            if (power.pips[slot] > 0) {
+                --power.pips[slot];
+                changed = true;
+            } else {
+                break;
+            }
+        }
+    }
+    return changed;
+}
+
+void InitializeShipPower(const SpaceshipStats &stats, ShipPowerState &power, ShipSubsystemHealth &subHealth)
+{
+    power.reactorCapacity =
+        stats.reactorPower > 0.0f ? static_cast<int>(std::lround(stats.reactorPower)) : 14;
+    power.maxPips[kSubWeapon0] = std::max(1, static_cast<int>(std::lround(stats.weaponMaxPower[0])));
+    power.maxPips[kSubWeapon1] = std::max(1, static_cast<int>(std::lround(stats.weaponMaxPower[1])));
+    power.maxPips[kSubWeapon2] = std::max(1, static_cast<int>(std::lround(stats.weaponMaxPower[2])));
+    power.maxPips[kSubEngine] =
+        stats.engineMaxPower > 0.0f ? static_cast<int>(std::lround(stats.engineMaxPower)) : 6;
+    power.maxPips[kSubShield] =
+        stats.shieldMaxPower > 0.0f ? static_cast<int>(std::lround(stats.shieldMaxPower)) : 3;
+    power.maxPips[kSubGravDrive] =
+        stats.gravJumpMaxPower > 0.0f ? static_cast<int>(std::lround(stats.gravJumpMaxPower)) : 8;
+
+    auto setHp = [&](int idx, float v, float fallback) {
+        const float m = v > 0.0f ? v : fallback;
+        subHealth.maxHealth[idx] = m;
+        subHealth.health[idx] = m;
+    };
+    setHp(kSubWeapon0, stats.weaponSystemHealth[0], 50.0f);
+    setHp(kSubWeapon1, stats.weaponSystemHealth[1], 50.0f);
+    setHp(kSubWeapon2, stats.weaponSystemHealth[2], 50.0f);
+    setHp(kSubEngine, stats.engineSystemHealth, 100.0f);
+    setHp(kSubShield, stats.shieldSystemHealth, 50.0f);
+    setHp(kSubGravDrive, stats.gravDriveSystemHealth, 50.0f);
+    setHp(kSubReactor, stats.reactorSystemHealth, 50.0f);
+
+    for (int i = 0; i < kShipSubsystemPowerCount; ++i)
+        power.pips[i] = 0;
+    const int desired[kShipSubsystemPowerCount] = {2, 1, 1, 3, 3, 4};
+    const int fillOrder[kShipSubsystemPowerCount] = {kSubShield,  kSubEngine,  kSubGravDrive,
+                                                     kSubWeapon0, kSubWeapon1, kSubWeapon2};
+    for (int idx : fillOrder) {
+        AdjustSubsystemPower(power, subHealth, idx, desired[idx]);
+    }
+    // Distribute any leftover capacity (for higher-reactor ships) across weapons then engines.
+    static const int kTopUp[kShipSubsystemPowerCount] = {kSubWeapon0, kSubWeapon1, kSubWeapon2,
+                                                         kSubEngine,  kSubShield,  kSubGravDrive};
+    for (int idx : kTopUp) {
+        if (AvailablePowerPips(power, subHealth) <= 0)
+            break;
+        AdjustSubsystemPower(power, subHealth, idx, power.maxPips[idx]);
+    }
+}
+
+bool ApplyShipDamage(ShipRuntime &rt, const SpaceshipStats &stats, float hullDamage, float shieldDamage,
+                     int targetSubsystem)
+{
+    const float hDmg = std::max(0.0f, hullDamage);
+    const float sDmg = std::max(0.0f, shieldDamage);
+    if (hDmg <= 0.0f && sDmg <= 0.0f)
+        return rt.destroyed;
+    rt.inCombat = true;
+    float overflowHull = hDmg;
+    if (rt.shield > 0.0f) {
+        const float shieldHit = sDmg > 0.0f ? sDmg : hDmg;
+        const float absorbed = std::min(rt.shield, shieldHit);
+        rt.shield = std::max(0.0f, rt.shield - absorbed);
+        const float overflowFrac = shieldHit > 1e-5f ? std::max(0.0f, (shieldHit - absorbed) / shieldHit) : 0.0f;
+        overflowHull = hDmg * overflowFrac;
+        rt.shieldRegenDelay = rt.shield > 0.0f ? kShieldRegenDelayDamagedSec : kShieldRegenDelayDestroyedSec;
+    } else {
+        rt.shieldRegenDelay = std::max(rt.shieldRegenDelay, kShieldRegenDelayDestroyedSec);
+    }
+
+    if (overflowHull > 0.0f) {
+        rt.hull = std::max(0.0f, rt.hull - overflowHull);
+        if (targetSubsystem >= 0 && targetSubsystem < kShipSubsystemHealthCount) {
+            rt.subsystems.health[targetSubsystem] =
+                std::max(0.0f, rt.subsystems.health[targetSubsystem] - overflowHull * 0.65f);
+            ReclaimExcessPowerPips(rt.power, rt.subsystems);
+            rt.gravPowerPips = rt.power.pips[kSubGravDrive];
+        }
+        if (rt.hull <= 0.0f) {
+            rt.hull = 0.0f;
+            rt.destroyed = true;
+        }
+    }
+    (void)stats;
+    return rt.destroyed;
+}
+
+void TickShipSystems(ShipRuntime &rt, const SpaceshipStats &stats, float dt, bool inCombat)
+{
+    if (dt <= 0.0f || rt.destroyed)
+        return;
+    ReclaimExcessPowerPips(rt.power, rt.subsystems);
+    rt.gravPowerPips = rt.power.pips[kSubGravDrive];
+
+    rt.shieldRegenDelay = std::max(0.0f, rt.shieldRegenDelay - dt);
+    if (rt.shieldRegenDelay <= 0.0f && stats.shieldCapacity > 0.0f && rt.shield < stats.shieldCapacity &&
+        rt.subsystems.health[kSubShield] > 0.0f && rt.power.pips[kSubShield] > 0) {
+        const float rate = inCombat
+                               ? (stats.shieldRegenRate > 0.0f ? stats.shieldRegenRate : 0.10f)
+                               : (stats.shieldRegenRateNonCombat > 0.0f ? stats.shieldRegenRateNonCombat : 0.20f);
+        const float powerFrac =
+            float(rt.power.pips[kSubShield]) / float(std::max(1, rt.power.maxPips[kSubShield]));
+        rt.shield = std::min(stats.shieldCapacity, rt.shield + stats.shieldCapacity * rate * powerFrac * dt);
+    }
+
+    const float repairRate = stats.repairRate > 0.0f ? stats.repairRate : 1.15f;
+    for (int i = 0; i < kShipSubsystemHealthCount; ++i) {
+        if (rt.subsystems.health[i] < rt.subsystems.maxHealth[i])
+            rt.subsystems.health[i] = std::min(rt.subsystems.maxHealth[i], rt.subsystems.health[i] + repairRate * dt);
+    }
+}
+
+float EffectiveEngineThrustRatio(const ShipRuntime &rt)
+{
+    if (rt.subsystems.maxHealth[kSubEngine] > 0.0f && rt.subsystems.health[kSubEngine] <= 0.0f)
+        return 0.0f;
+    const float hpFrac = rt.subsystems.maxHealth[kSubEngine] > 0.0f
+                             ? std::clamp(rt.subsystems.health[kSubEngine] / rt.subsystems.maxHealth[kSubEngine],
+                                          0.0f, 1.0f)
+                             : 1.0f;
+    const float pFrac =
+        float(rt.power.pips[kSubEngine]) / float(std::max(1, rt.power.maxPips[kSubEngine]));
+    return std::clamp(pFrac * hpFrac, 0.0f, 1.0f);
+}
+
+float EffectiveWeaponCooldownRate(const ShipRuntime &rt, int group)
+{
+    if (group < 0 || group > 2)
+        return 0.0f;
+    if (rt.subsystems.maxHealth[group] > 0.0f && rt.subsystems.health[group] <= 0.0f)
+        return 0.0f;
+    if (rt.power.pips[group] <= 0)
+        return 0.0f;
+    const float pFrac = float(rt.power.pips[group]) / float(std::max(1, rt.power.maxPips[group]));
+    return 0.35f + 0.65f * pFrac;
+}
+
+bool ClassifyShipPowerKey(char key, bool shiftHeld, int &outSlot, int &outDelta)
+{
+    if (key < '1' || key > '6')
+        return false;
+    outSlot = int(key - '1');
+    outDelta = shiftHeld ? -1 : 1;
+    return true;
 }
 
 } // namespace openck

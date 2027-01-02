@@ -29,16 +29,28 @@ struct SpaceshipModuleInfo {
     SpaceshipBlueprintEntry placement;
     uint32_t exteriorCell = 0;
     uint32_t interiorCell = 0;
+    uint32_t linkedWeaponFormId = 0;
     float mass = 0.0f;
     float health = 0.0f;
     float engineThrust = 0.0f;
+    float engineMaxPower = 0.0f;
     float maxForwardSpeed = 0.0f;
     float boostSpeed = 0.0f;
     float shield = 0.0f;
+    float shieldMaxPower = 0.0f;
+    float shieldRegenRate = 0.0f;
+    float shieldRegenRateNonCombat = 0.0f;
     float reactorPower = 0.0f;
+    float repairRate = 0.0f;
     float fuel = 0.0f;
     float gravThrust = 0.0f;
     float gravMaxPower = 0.0f;
+    float weaponPower = 0.0f;
+    float engineHealth = 0.0f;
+    float shieldSystemHealth = 0.0f;
+    float gravDriveHealth = 0.0f;
+    float reactorHealth = 0.0f;
+    float weaponSystemHealth = 0.0f;
     float cargo = 0.0f;
     float crew = 0.0f;
     Vec3 enginePosition{}; // game position converted to engine space (Y-up, -Z forward)
@@ -48,11 +60,22 @@ struct SpaceshipStats {
     float mass = 0.0f;
     float hullHealth = 0.0f;
     float shieldCapacity = 0.0f;
+    float shieldMaxPower = 0.0f;
+    float shieldRegenRate = 0.0f;
+    float shieldRegenRateNonCombat = 0.0f;
     float engineThrust = 0.0f;
+    float engineMaxPower = 0.0f;
     float reactorPower = 0.0f;
+    float repairRate = 0.0f;
     float fuel = 0.0f;
     float gravJumpThrust = 0.0f;
     float gravJumpMaxPower = 0.0f;
+    float weaponMaxPower[3] = {4.0f, 4.0f, 4.0f};
+    float engineSystemHealth = 0.0f;
+    float shieldSystemHealth = 0.0f;
+    float gravDriveSystemHealth = 0.0f;
+    float reactorSystemHealth = 0.0f;
+    float weaponSystemHealth[3] = {0.0f, 0.0f, 0.0f};
     float crewSlots = 0.0f;
     float cargoCapacity = 0.0f;
     float maxForwardSpeed = 0.0f;
@@ -62,8 +85,15 @@ struct SpaceshipStats {
 
 struct SpaceshipWeaponGroup {
     uint32_t moduleFormId = 0;
+    uint32_t linkedWeaponFormId = 0;
+    std::string name;
     Vec3 mountPosition{}; // engine space
     int weaponType = 0;   // 0 laser, 1 ballistic, 2 missile
+    float hullDamage = 0.0f;
+    float shieldDamage = 0.0f;
+    float fireRate = 0.0f;
+    float maxRange = 0.0f;
+    float maxPower = 0.0f;
 };
 
 struct AssembledSpaceship {
@@ -113,10 +143,46 @@ struct ShipFlightState {
 
 // Advances ship linear/angular velocity (mass & thrust stats, dampeners, boost fuel,
 // maxSpeed/angular clamps) only; pose integration is done by PhysicsWorld::MoveKinematic.
-void StepShipFlight(ShipFlightState &state, const ShipFlightInput &input, const SpaceshipStats &stats, float dt);
+void StepShipFlight(ShipFlightState &state, const ShipFlightInput &input, const SpaceshipStats &stats, float dt,
+                    float thrustPowerScale = 1.0f);
 // Integrates rotation (normalized) and position from the flight velocities for standalone
 // prediction/tests; the live ship runtime leaves pose integration to the kinematic body.
 void IntegrateShipKinematics(ShipFlightState &state, float dt);
+
+// Phase 5d: Reactor power distribution & subsystem health/damage model.
+constexpr int kShipSubsystemPowerCount = 6;   // WPN0, WPN1, WPN2, ENG, SHD, GRV
+constexpr int kShipSubsystemHealthCount = 7;  // + Reactor at index 6
+constexpr float kShieldRegenDelayDamagedSec = 8.0f;
+constexpr float kShieldRegenDelayDestroyedSec = 15.0f;
+
+enum ShipSubsystemSlot {
+    kSubWeapon0 = 0,
+    kSubWeapon1 = 1,
+    kSubWeapon2 = 2,
+    kSubEngine = 3,
+    kSubShield = 4,
+    kSubGravDrive = 5,
+    kSubReactor = 6,
+};
+
+struct ShipPowerState {
+    int reactorCapacity = 14;
+    int maxPips[kShipSubsystemPowerCount] = {4, 4, 4, 6, 3, 8};
+    int pips[kShipSubsystemPowerCount] = {2, 1, 1, 3, 3, 4};
+};
+
+struct ShipSubsystemHealth {
+    float health[kShipSubsystemHealthCount] = {50.0f, 50.0f, 50.0f, 100.0f, 50.0f, 50.0f, 50.0f};
+    float maxHealth[kShipSubsystemHealthCount] = {50.0f, 50.0f, 50.0f, 100.0f, 50.0f, 50.0f, 50.0f};
+};
+
+int AllocatedPowerPips(const ShipPowerState &power);
+int EffectiveReactorCapacity(const ShipPowerState &power, const ShipSubsystemHealth &subHealth);
+int EffectiveSubsystemMaxPips(const ShipPowerState &power, const ShipSubsystemHealth &subHealth, int slot);
+int AvailablePowerPips(const ShipPowerState &power, const ShipSubsystemHealth &subHealth);
+void ReclaimExcessPowerPips(ShipPowerState &power, const ShipSubsystemHealth &subHealth);
+bool AdjustSubsystemPower(ShipPowerState &power, const ShipSubsystemHealth &subHealth, int slot, int delta);
+void InitializeShipPower(const SpaceshipStats &stats, ShipPowerState &power, ShipSubsystemHealth &subHealth);
 
 // SHWB weapon group cooldowns/ammo and firing helpers.
 struct ShipWeaponState {
@@ -124,10 +190,13 @@ struct ShipWeaponState {
     int ammo[3] = {999999, 300, 12}; // laser effectively infinite, ballistic, missile
 };
 
-void TickShipWeapons(ShipWeaponState &state, float dt);
+void TickShipWeapons(ShipWeaponState &state, float dt, const float rateScales[3] = nullptr);
 // Fires group 0..2 if ready; outputs engine-space mount position/direction and weapon type.
 bool FireShipWeapon(ShipWeaponState &state, int group, const AssembledSpaceship &ship, Vec3 &muzzle,
-                    Vec3 &direction);
+                    Vec3 &direction, float customBaseCooldown = -1.0f);
+// Resolves effective WEAP-backed stats for group 0..2 (falling back to defaults when no WEAP is linked).
+void EffectiveShipWeaponStats(const AssembledSpaceship &ship, int group, float &outHullDamage,
+                              float &outShieldDamage, float &outBaseCooldown, float &outRange);
 // Returns index of first target sphere hit along a ray (or -1); tHit is distance.
 int TestShipProjectileHit(Vec3 origin, Vec3 direction, float range, const std::vector<Vec3> &targets,
                           const std::vector<float> &radii, float &tHit);
@@ -189,11 +258,16 @@ struct ShipRuntime {
     bool piloting = false;
     bool thirdPerson = true;
     bool dampeners = true;
+    bool destroyed = false;
     BodyId body;          // kinematic parent body (ship origin frame)
     ShipFlightState flight;
     ShipWeaponState weapons;
+    ShipPowerState power;
+    ShipSubsystemHealth subsystems;
     float hull = 0.0f;
     float shield = 0.0f;
+    float shieldRegenDelay = 0.0f;
+    bool inCombat = false;
     Vec3 seatLocal{}; // seated character feet anchor (ship space)
     Vec3 eyeLocal{};  // cockpit first-person eye (ship space)
     Vec3 standLocal{}; // free-walk standing spot beside the seat
@@ -271,6 +345,15 @@ void SyncShipRuntime(GameWorld &world);
 // free-walk local position after a physics step.
 void MaintainShipCharacterAnchor(PhysicsWorld &physics, CharacterId character, BodyId parent, bool seated,
                                  Vec3 seatLocal);
+
+// Phase 5d: Damage application (shield absorb -> delay -> hull overflow -> subsystem damage)
+// and continuous shield regeneration / subsystem repair / effective power multipliers.
+bool ApplyShipDamage(ShipRuntime &rt, const SpaceshipStats &stats, float hullDamage, float shieldDamage,
+                     int targetSubsystem = -1);
+void TickShipSystems(ShipRuntime &rt, const SpaceshipStats &stats, float dt, bool inCombat = true);
+float EffectiveEngineThrustRatio(const ShipRuntime &rt);
+float EffectiveWeaponCooldownRate(const ShipRuntime &rt, int group);
+bool ClassifyShipPowerKey(char key, bool shiftHeld, int &outSlot, int &outDelta);
 
 // Pure input mapping shared by the interactive loop and headless input tests.
 enum class ShipControlAction { None, ToggleCamera, ToggleSeat, ToggleDampeners, QueueMissile, GravJump };
