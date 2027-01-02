@@ -24,9 +24,14 @@ bool ExtractFuzPayload(const uint8_t *data, size_t size, std::vector<uint8_t> &o
                        std::vector<uint8_t> &outLipBytes, std::string &error);
 
 // Decodes a RIFF/XWMA (WMAv2 0x0161 / WMA Pro 0x0162, with dpds packet timings) audio stream
-// into signed 16-bit interleaved PCM. Uses dynamically loaded Media Foundation DLLs on Windows;
-// returns false with a diagnostic message on non-Windows (no bundled WMA codec), when MF DLLs
-// are unavailable, or on malformed/truncated input.
+// into signed 16-bit interleaved PCM. Uses dynamically loaded Media Foundation DLLs on Windows,
+// or runtime dlopen of system libavcodec/libavutil on non-Windows (zero bundled/static codecs);
+// returns false with a diagnostic message when the backend is unavailable or input is malformed.
 bool DecodeXwm(const uint8_t *data, size_t size, PcmClip &out, std::string &error);
+
+// Returns true on non-Windows platforms when system libavcodec + libavutil can be dlopen'd
+// with WMAv2/WMA Pro decoders present. Always true check helper on non-Windows; on Windows
+// use AudioEngine::SupportsXwmaDecoding().
+bool HasRuntimeFfmpegXwmaBackend();
 
 } // namespace openck

@@ -2339,8 +2339,7 @@ bool AudioEngine::SupportsXwmaDecoding()
     }();
     return available;
 #else
-    // No clean-room WMAv2 (0x0161) / WMA Pro (0x0162) + dpds decoder is bundled.
-    return false;
+    return HasRuntimeFfmpegXwmaBackend();
 #endif
 }
 

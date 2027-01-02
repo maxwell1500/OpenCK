@@ -287,9 +287,28 @@ void TestCorruptFuzAndInvalidXwm()
 
 #if defined(_WIN32)
     CHECK(openck::AudioEngine::SupportsXwmaDecoding());
+    CHECK(!openck::HasRuntimeFfmpegXwmaBackend());
 #else
-    CHECK(!openck::AudioEngine::SupportsXwmaDecoding());
+    CHECK(openck::AudioEngine::SupportsXwmaDecoding() == openck::HasRuntimeFfmpegXwmaBackend());
 #endif
+    // Also reject zero-blockAlign or out-of-range sample rates in RIFF/XWMA before hitting backend.
+    std::vector<uint8_t> badAlignXwm;
+    AppendTag(badAlignXwm, "RIFF");
+    AppendU32(badAlignXwm, 40u);
+    AppendTag(badAlignXwm, "XWMA");
+    AppendTag(badAlignXwm, "fmt ");
+    AppendU32(badAlignXwm, 16u);
+    AppendU16(badAlignXwm, 0x0161u); // WMAv2
+    AppendU16(badAlignXwm, 2u);
+    AppendU32(badAlignXwm, 44100u);
+    AppendU32(badAlignXwm, 16000u);
+    AppendU16(badAlignXwm, 0u); // invalid zero blockAlign
+    AppendU16(badAlignXwm, 16u);
+    AppendTag(badAlignXwm, "data");
+    AppendU32(badAlignXwm, 4u);
+    AppendU32(badAlignXwm, 0u);
+    CHECK(!openck::DecodeXwm(badAlignXwm.data(), badAlignXwm.size(), clip, err));
+
     std::printf("M46 corrupt FUZE/XWMA rejection: ok (xwma_supported=%d)\n",
                 openck::AudioEngine::SupportsXwmaDecoding() ? 1 : 0);
 }

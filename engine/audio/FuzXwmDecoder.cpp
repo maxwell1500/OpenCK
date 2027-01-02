@@ -24,6 +24,8 @@
 #include <mfobjects.h>
 #include <mfreadwrite.h>
 #include <mftransform.h>
+#else
+#include <dlfcn.h>
 #endif
 
 namespace openck {
@@ -834,6 +836,310 @@ bool TryDecodeViaWmaMft(const MfDynamicApi &api, const XwmaInfo &info, PcmClip &
     return true;
 }
 
+#else
+
+// Runtime-loaded FFmpeg (libavcodec + libavutil) backend for non-Windows platforms.
+// Zero bundled binaries and zero static LGPL/GPL linkage.
+struct FfmpegDynamicApi {
+    void *avcodecSo = nullptr;
+    void *avutilSo = nullptr;
+
+    // libavcodec entry points
+    const void *(*findDecoderByName)(const char *name) = nullptr;
+    void *(*allocContext3)(const void *codec) = nullptr;
+    void (*freeContext)(void **avctx) = nullptr;
+    int (*open2)(void *avctx, const void *codec, void **options) = nullptr;
+    void *(*parametersAlloc)(void) = nullptr;
+    void (*parametersFree)(void **par) = nullptr;
+    int (*parametersToContext)(void *avctx, const void *par) = nullptr;
+    void *(*packetAlloc)(void) = nullptr;
+    void (*packetFree)(void **pkt) = nullptr;
+    int (*newPacket)(void *pkt, int size) = nullptr;
+    void (*packetUnref)(void *pkt) = nullptr;
+    int (*sendPacket)(void *avctx, const void *pkt) = nullptr;
+    int (*receiveFrame)(void *avctx, void *frame) = nullptr;
+
+    // libavutil entry points
+    void *(*avMallocz)(size_t size) = nullptr;
+    void (*avFree)(void *ptr) = nullptr;
+    void *(*frameAlloc)(void) = nullptr;
+    void (*frameFree)(void **frame) = nullptr;
+    void (*frameUnref)(void *frame) = nullptr;
+    int (*optSetInt)(void *obj, const char *name, int64_t val, int searchFlags) = nullptr;
+    int (*optSet)(void *obj, const char *name, const char *val, int searchFlags) = nullptr;
+    int (*sampleFmtIsPlanar)(int fmt) = nullptr;
+    int (*getBytesPerSample)(int fmt) = nullptr;
+
+    void Unload()
+    {
+        if (avcodecSo != nullptr) {
+            dlclose(avcodecSo);
+            avcodecSo = nullptr;
+        }
+        if (avutilSo != nullptr) {
+            dlclose(avutilSo);
+            avutilSo = nullptr;
+        }
+    }
+
+    ~FfmpegDynamicApi() { Unload(); }
+
+    bool Load(std::string &error)
+    {
+        static const char *const kUtilNames[] = {
+#if defined(__APPLE__)
+            "libavutil.59.dylib", "libavutil.58.dylib", "libavutil.57.dylib",
+            "libavutil.56.dylib", "libavutil.dylib",
+            "/opt/homebrew/lib/libavutil.dylib", "/usr/local/lib/libavutil.dylib",
+#else
+            "libavutil.so.59", "libavutil.so.58", "libavutil.so.57",
+            "libavutil.so.56", "libavutil.so",
+#endif
+        };
+        static const char *const kCodecNames[] = {
+#if defined(__APPLE__)
+            "libavcodec.61.dylib", "libavcodec.60.dylib", "libavcodec.59.dylib",
+            "libavcodec.58.dylib", "libavcodec.dylib",
+            "/opt/homebrew/lib/libavcodec.dylib", "/usr/local/lib/libavcodec.dylib",
+#else
+            "libavcodec.so.61", "libavcodec.so.60", "libavcodec.so.59",
+            "libavcodec.so.58", "libavcodec.so",
+#endif
+        };
+        for (const char *name : kUtilNames) {
+            avutilSo = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+            if (avutilSo != nullptr)
+                break;
+        }
+        for (const char *name : kCodecNames) {
+            avcodecSo = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+            if (avcodecSo != nullptr)
+                break;
+        }
+        if (avutilSo == nullptr || avcodecSo == nullptr) {
+            Unload();
+            return SetError(&error, "system libavcodec/libavutil shared libraries unavailable via dlopen");
+        }
+        auto sym = [](void *lib, const char *name, auto &fn) -> bool {
+            fn = reinterpret_cast<std::decay_t<decltype(fn)>>(dlsym(lib, name));
+            return fn != nullptr;
+        };
+        const bool ok =
+            sym(avcodecSo, "avcodec_find_decoder_by_name", findDecoderByName) &&
+            sym(avcodecSo, "avcodec_alloc_context3", allocContext3) &&
+            sym(avcodecSo, "avcodec_free_context", freeContext) &&
+            sym(avcodecSo, "avcodec_open2", open2) &&
+            sym(avcodecSo, "avcodec_parameters_alloc", parametersAlloc) &&
+            sym(avcodecSo, "avcodec_parameters_free", parametersFree) &&
+            sym(avcodecSo, "avcodec_parameters_to_context", parametersToContext) &&
+            sym(avcodecSo, "av_packet_alloc", packetAlloc) &&
+            sym(avcodecSo, "av_packet_free", packetFree) &&
+            sym(avcodecSo, "av_new_packet", newPacket) &&
+            sym(avcodecSo, "av_packet_unref", packetUnref) &&
+            sym(avcodecSo, "avcodec_send_packet", sendPacket) &&
+            sym(avcodecSo, "avcodec_receive_frame", receiveFrame) &&
+            sym(avutilSo, "av_mallocz", avMallocz) &&
+            sym(avutilSo, "av_free", avFree) &&
+            sym(avutilSo, "av_frame_alloc", frameAlloc) &&
+            sym(avutilSo, "av_frame_free", frameFree) &&
+            sym(avutilSo, "av_frame_unref", frameUnref) &&
+            sym(avutilSo, "av_opt_set_int", optSetInt) &&
+            sym(avutilSo, "av_opt_set", optSet) &&
+            sym(avutilSo, "av_sample_fmt_is_planar", sampleFmtIsPlanar) &&
+            sym(avutilSo, "av_get_bytes_per_sample", getBytesPerSample);
+        if (!ok) {
+            Unload();
+            return SetError(&error, "system libavcodec/libavutil is missing required symbols");
+        }
+        return true;
+    }
+};
+
+int16_t ClampPcm16Float(float v)
+{
+    if (v <= -1.0f) return -32768;
+    if (v >= 1.0f) return 32767;
+    return static_cast<int16_t>(v * 32767.0f);
+}
+
+bool AppendDecodedFfmpegFrame(const FfmpegDynamicApi &api, const void *frame, int channels,
+                              std::vector<int16_t> &outSamples)
+{
+    // Stable LP64 AVFrame prefix across FFmpeg 4.x..7.x:
+    // +0 uint8_t* data[8] (64B), +64 int linesize[8] (32B), +96 uint8_t** extended_data (8B),
+    // +104 int width (4B), +108 int height (4B), +112 int nb_samples (4B), +116 int format (4B).
+    const auto *base = static_cast<const uint8_t *>(frame);
+    const int nbSamples = *reinterpret_cast<const int *>(base + 112);
+    const int sampleFmt = *reinterpret_cast<const int *>(base + 116);
+    if (nbSamples <= 0 || sampleFmt < 0)
+        return true;
+
+    uint8_t *const *extData = *reinterpret_cast<uint8_t *const *const *>(base + 96);
+    uint8_t *const *dataPtrs = extData != nullptr ? extData : reinterpret_cast<uint8_t *const *>(base);
+    if (dataPtrs == nullptr || dataPtrs[0] == nullptr)
+        return false;
+
+    const int planar = api.sampleFmtIsPlanar(sampleFmt);
+    const size_t baseOut = outSamples.size();
+    outSamples.resize(baseOut + static_cast<size_t>(nbSamples) * static_cast<size_t>(channels));
+
+    // AVSampleFormat enum values: U8=0, S16=1, S32=2, FLT=3, DBL=4, U8P=5, S16P=6, S32P=7, FLTP=8, DBLP=9.
+    auto readAsS16 = [&](const uint8_t *ptr, int idx) -> int16_t {
+        switch (sampleFmt) {
+        case 0: case 5: return static_cast<int16_t>((static_cast<int>(ptr[idx]) - 128) << 8);
+        case 1: case 6: return reinterpret_cast<const int16_t *>(ptr)[idx];
+        case 2: case 7: return static_cast<int16_t>(reinterpret_cast<const int32_t *>(ptr)[idx] >> 16);
+        case 3: case 8: return ClampPcm16Float(reinterpret_cast<const float *>(ptr)[idx]);
+        case 4: case 9: return ClampPcm16Float(static_cast<float>(reinterpret_cast<const double *>(ptr)[idx]));
+        default: return 0;
+        }
+    };
+    (void)api.getBytesPerSample;
+    for (int s = 0; s < nbSamples; ++s) {
+        for (int ch = 0; ch < channels; ++ch) {
+            if (planar) {
+                const uint8_t *plane = dataPtrs[ch];
+                outSamples[baseOut + static_cast<size_t>(s) * static_cast<size_t>(channels) +
+                           static_cast<size_t>(ch)] = plane != nullptr ? readAsS16(plane, s) : 0;
+            } else {
+                const int idx = s * channels + ch;
+                outSamples[baseOut + static_cast<size_t>(s) * static_cast<size_t>(channels) +
+                           static_cast<size_t>(ch)] = readAsS16(dataPtrs[0], idx);
+            }
+        }
+    }
+    return true;
+}
+
+bool TryDecodeViaFfmpeg(const FfmpegDynamicApi &api, const XwmaInfo &info, PcmClip &out, std::string &error)
+{
+    const char *codecName = (info.formatTag == 0x0162u) ? "wmapro" : "wmav2";
+    const void *codec = api.findDecoderByName(codecName);
+    if (codec == nullptr)
+        return SetError(&error, std::string("FFmpeg decoder '") + codecName + "' not found in libavcodec");
+
+    // Self-check LP64 AVCodec prefix: +16 AVMediaType (AUDIO==1), +20 AVCodecID.
+    const auto *codecBytes = static_cast<const uint8_t *>(codec);
+    if (*reinterpret_cast<const int *>(codecBytes + 16) != 1)
+        return SetError(&error, "libavcodec AVCodec header ABI mismatch");
+    const int codecId = *reinterpret_cast<const int *>(codecBytes + 20);
+
+    void *ctx = api.allocContext3(codec);
+    void *par = api.parametersAlloc();
+    void *pkt = api.packetAlloc();
+    void *frame = api.frameAlloc();
+    struct Guard {
+        const FfmpegDynamicApi &api;
+        void *ctx;
+        void *par;
+        void *pkt;
+        void *frame;
+        ~Guard()
+        {
+            if (frame != nullptr) api.frameFree(&frame);
+            if (pkt != nullptr) api.packetFree(&pkt);
+            if (par != nullptr) api.parametersFree(&par);
+            if (ctx != nullptr) api.freeContext(&ctx);
+        }
+    } guard{api, ctx, par, pkt, frame};
+
+    if (ctx == nullptr || par == nullptr || pkt == nullptr || frame == nullptr)
+        return SetError(&error, "FFmpeg allocation failed");
+
+    // Extract candidate WMA extradata blob for headerless RIFF/XWMA or fmt-embedded payload.
+    std::vector<uint8_t> extradata;
+    if (info.fmtSize > 18) {
+        const uint16_t cbSize = LeU16(info.fmtData + 16);
+        if (cbSize > 0 && static_cast<size_t>(18) + cbSize <= info.fmtSize)
+            extradata.assign(info.fmtData + 18, info.fmtData + 18 + cbSize);
+    }
+    if (extradata.empty()) {
+        if (info.formatTag == 0x0162u) {
+            static const uint8_t kWmaProBlob18[18] = {0x10, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                                      0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0x00, 0x00, 0x00};
+            extradata.assign(kWmaProBlob18, kWmaProBlob18 + sizeof(kWmaProBlob18));
+        } else {
+            static const uint8_t kWmaV2Blob6[6] = {0x00, 0x00, 0x00, 0x00, 0x1F, 0x00};
+            extradata.assign(kWmaV2Blob6, kWmaV2Blob6 + sizeof(kWmaV2Blob6));
+        }
+    }
+
+    // Transfer extradata cleanly via AVCodecParameters top 28 bytes (unchanged FFmpeg 4..7):
+    // +0 codec_type, +4 codec_id, +8 codec_tag, +16 uint8_t* extradata, +24 int extradata_size.
+    auto *parBytes = static_cast<uint8_t *>(par);
+    uint8_t *extraMem = static_cast<uint8_t *>(api.avMallocz(extradata.size() + 64u));
+    if (extraMem == nullptr)
+        return SetError(&error, "av_mallocz(extradata) failed");
+    std::memcpy(extraMem, extradata.data(), extradata.size());
+    *reinterpret_cast<int *>(parBytes + 0) = 1; // AVMEDIA_TYPE_AUDIO
+    *reinterpret_cast<int *>(parBytes + 4) = codecId;
+    *reinterpret_cast<uint8_t **>(parBytes + 16) = extraMem;
+    *reinterpret_cast<int *>(parBytes + 24) = static_cast<int>(extradata.size());
+    api.parametersToContext(ctx, par);
+
+    // Configure stream properties cleanly by option name (works across FFmpeg 4..7).
+    api.optSetInt(ctx, "ar", static_cast<int64_t>(info.sampleRate), 0);
+    api.optSetInt(ctx, "b", static_cast<int64_t>(info.avgBytesPerSec) * 8, 0);
+    api.optSetInt(ctx, "block_align", static_cast<int64_t>(info.blockAlign), 0);
+    api.optSetInt(ctx, "bits_per_coded_sample",
+                  static_cast<int64_t>(info.bitsPerSample != 0 ? info.bitsPerSample : 16), 0);
+    api.optSetInt(ctx, "ac", static_cast<int64_t>(info.channels), 0);
+    const char *chLayout = info.channels == 1 ? "mono"
+                           : info.channels == 2 ? "stereo"
+                           : info.channels == 6 ? "5.1"
+                                                : "stereo";
+    api.optSet(ctx, "ch_layout", chLayout, 0);
+
+    if (api.open2(ctx, codec, nullptr) < 0)
+        return SetError(&error, std::string("avcodec_open2(") + codecName + ") failed");
+
+    std::vector<int16_t> samples;
+    auto drainFrames = [&]() -> bool {
+        for (;;) {
+            const int rc = api.receiveFrame(ctx, frame);
+            if (rc == 0) {
+                const bool ok = AppendDecodedFfmpegFrame(api, frame, info.channels, samples);
+                api.frameUnref(frame);
+                if (!ok) {
+                    error = "invalid decoded AVFrame payload";
+                    return false;
+                }
+            } else {
+                break; // EAGAIN or EOF
+            }
+        }
+        return true;
+    };
+
+    const size_t stride = info.blockAlign;
+    for (size_t off = 0; off < info.audioSize;) {
+        const size_t chunk = std::min(stride, info.audioSize - off);
+        if (api.newPacket(pkt, static_cast<int>(chunk)) < 0)
+            return SetError(&error, "av_new_packet failed");
+        // Stable LP64 AVPacket prefix: +0 buf, +8 pts, +16 dts, +24 uint8_t* data, +32 int size.
+        auto *pktBytes = static_cast<uint8_t *>(pkt);
+        uint8_t *pktData = *reinterpret_cast<uint8_t **>(pktBytes + 24);
+        std::memcpy(pktData, info.audioData + off, chunk);
+        const int sendRc = api.sendPacket(ctx, pkt);
+        api.packetUnref(pkt);
+        if (sendRc < 0 && sendRc != -11 /* EAGAIN */)
+            return SetError(&error, "avcodec_send_packet failed");
+        if (!drainFrames())
+            return false;
+        off += chunk;
+    }
+    api.sendPacket(ctx, nullptr);
+    if (!drainFrames())
+        return false;
+    if (samples.empty())
+        return SetError(&error, "FFmpeg decoder produced no PCM samples");
+
+    out.sampleRate = static_cast<int>(info.sampleRate);
+    out.channels = static_cast<int>(info.channels);
+    out.samples = std::move(samples);
+    return true;
+}
+
 #endif // _WIN32
 
 } // namespace
@@ -935,9 +1241,26 @@ bool DecodeXwm(const uint8_t *data, size_t size, PcmClip &out, std::string &erro
     return SetError(&error, "XWMA decode failed (SourceReader: " + srError +
                                 "; WMA MFT: " + mftError + ")");
 #else
-    (void)info;
-    return SetError(&error,
-                    "XWMA decoding requires Windows Media Foundation (unavailable on this platform)");
+    FfmpegDynamicApi api;
+    if (!api.Load(error))
+        return false;
+    return TryDecodeViaFfmpeg(api, info, out, error);
+#endif
+}
+
+bool HasRuntimeFfmpegXwmaBackend()
+{
+#if defined(_WIN32)
+    return false;
+#else
+    static const bool available = [] {
+        FfmpegDynamicApi api;
+        std::string err;
+        if (!api.Load(err))
+            return false;
+        return api.findDecoderByName("wmav2") != nullptr || api.findDecoderByName("wmapro") != nullptr;
+    }();
+    return available;
 #endif
 }
 
