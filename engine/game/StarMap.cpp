@@ -68,6 +68,14 @@ StarMap StarMap::Build(const EsmPlugin &esm)
                                                        : obj.editorId;
         planet.type = obj.planet.planetType;
         planet.temperature = obj.planet.temperature;
+        planet.surfaceGravityG = obj.planet.surfaceGravityG;
+        planet.hasSurfaceGravity = obj.planet.hasSurfaceGravity;
+        for (const EsmPlanetLandingSite &site : obj.planet.landingSites) {
+            if (site.worldspaceFormId != 0u)
+                planet.landingWorldspaceFormIds.push_back(site.worldspaceFormId);
+        }
+        if (!planet.landingWorldspaceFormIds.empty())
+            planet.landingWorldspaceFormId = planet.landingWorldspaceFormIds.front();
         map.systems[found->second].planets.push_back(std::move(planet));
     }
 

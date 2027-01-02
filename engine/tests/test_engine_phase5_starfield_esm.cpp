@@ -745,6 +745,7 @@ void TestRetail()
         const EsmPlanetData &p = earth->planet;
         CHECK(p.starSystem == "Earth");
         CHECK(Near(p.temperature, -1.0f) && Near(p.density, 5.51f) && Near(p.phase, 335.0f));
+        CHECK(p.hasSurfaceGravity && Near(p.surfaceGravityG, 1.0f));
     }
 
     CHECK(sunTemplate != nullptr);

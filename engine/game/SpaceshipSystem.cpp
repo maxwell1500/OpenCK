@@ -1224,6 +1224,7 @@ ShipControlAction ClassifyShipControlKey(const ShipRuntime &rt, char key, bool s
     case 'y': return rt.piloting ? ShipControlAction::CycleSubsystem : ShipControlAction::None;
     case 'r': return ShipControlAction::DockOrBoard;
     case 'u': return ShipControlAction::Undock;
+    case 'l': return rt.piloting ? ShipControlAction::LandOrTakeoff : ShipControlAction::None;
     default: return ShipControlAction::None;
     }
 }
@@ -1266,6 +1267,7 @@ void ApplyShipControlAction(ShipRuntime &rt, ShipControlAction action, int &ship
     }
     case ShipControlAction::DockOrBoard:
     case ShipControlAction::Undock:
+    case ShipControlAction::LandOrTakeoff:
     case ShipControlAction::GravJump:
     case ShipControlAction::ToggleSeat:
     case ShipControlAction::None:
@@ -2011,6 +2013,67 @@ bool UndockShip(GameWorld &world)
     rt.dockedTargetGbfmId = 0u;
     SyncShipRuntime(world);
     return true;
+}
+
+float PlanetGravityMps2(float earthGravityG)
+{
+    const float clampedG = std::clamp(earthGravityG > 0.0f ? earthGravityG : 1.0f, 0.02f, 10.0f);
+    return PhysicsWorld::DefaultGravity * clampedG;
+}
+
+PlanetLandingInfo ResolvePlanetLandingSite(const EsmPlugin &esm, const StarMapPlanet &planet)
+{
+    PlanetLandingInfo out;
+    out.planetName = planet.name;
+    out.surfaceGravityG = planet.surfaceGravityG > 0.0f ? planet.surfaceGravityG : 1.0f;
+    out.gravityMps2 = PlanetGravityMps2(out.surfaceGravityG);
+    const std::string tLow = LowerAscii(planet.type);
+    if (tLow.find("gas") != std::string::npos) {
+        out.isGasGiant = true;
+        out.reason = "Gas Giant: no solid landing surface";
+        return out;
+    }
+
+    std::vector<uint32_t> candidates = planet.landingWorldspaceFormIds;
+    if (candidates.empty() && planet.landingWorldspaceFormId != 0u)
+        candidates.push_back(planet.landingWorldspaceFormId);
+
+    const EsmCell *bestCell = nullptr;
+    for (uint32_t wrld : candidates) {
+        if (wrld == 0u)
+            continue;
+        for (const EsmCell &c : esm.cells) {
+            if (c.worldspaceFormId != wrld || c.isWorldspacePersistent || c.IsInterior() || c.refs.empty())
+                continue;
+            const std::string ed = LowerAscii(c.editorId);
+            if (ed.find("spaceport") != std::string::npos) {
+                bestCell = &c;
+                out.worldspaceFormId = wrld;
+                break;
+            }
+            if (bestCell == nullptr) {
+                bestCell = &c;
+                out.worldspaceFormId = wrld;
+            }
+        }
+        if (bestCell != nullptr && LowerAscii(bestCell->editorId).find("spaceport") != std::string::npos)
+            break;
+    }
+    if (bestCell != nullptr) {
+        out.canLand = true;
+        out.cellFormId = bestCell->formId;
+        out.cellEditorId = bestCell->editorId;
+    } else {
+        out.reason = "No surveyed landing worldspace in PNDT CNAM";
+    }
+    return out;
+}
+
+float ApplyPlanetGravity(PhysicsWorld &physics, const StarMapPlanet &planet)
+{
+    const float g = PlanetGravityMps2(planet.surfaceGravityG);
+    physics.SetGravity(g);
+    return g;
 }
 
 } // namespace openck

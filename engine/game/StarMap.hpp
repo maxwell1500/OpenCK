@@ -18,6 +18,10 @@ struct StarMapPlanet {
     std::string name;
     std::string type;
     float temperature = 0.0f;
+    float surfaceGravityG = 1.0f;
+    bool hasSurfaceGravity = false;
+    uint32_t landingWorldspaceFormId = 0;
+    std::vector<uint32_t> landingWorldspaceFormIds;
 };
 
 struct StarMapSystem {

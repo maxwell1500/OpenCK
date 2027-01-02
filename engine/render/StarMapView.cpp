@@ -191,6 +191,14 @@ void DrawStarMapWindow(StarMap &map, bool *open, ImGuiWindowFlags windowFlags, S
                     jumpCtx->requestJump = true;
                 }
                 ImGui::EndDisabled();
+                if (jumpCtx->currentSystemIndex == map.selected) {
+                    ImGui::Text("Surface Gravity: %.2f g (%.2f m/s2)", jumpCtx->selectedPlanetGravityG,
+                                -9.81f * jumpCtx->selectedPlanetGravityG);
+                    ImGui::BeginDisabled(!jumpCtx->canLandPlanet);
+                    if (ImGui::Button("Land on Planet (L)", ImVec2(-1.0f, 26.0f)))
+                        jumpCtx->requestLand = true;
+                    ImGui::EndDisabled();
+                }
                 if (!jumpCtx->statusMessage.empty())
                     ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.30f, 1.0f), "%s",
                                        jumpCtx->statusMessage.c_str());

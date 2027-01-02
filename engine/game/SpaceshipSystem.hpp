@@ -458,6 +458,23 @@ int FindNearestDockingTarget(const ShipRuntime &rt, float maxRangeMeters = 180.0
 bool DockShipToTarget(GameWorld &world, int targetIndex, std::string *outReason = nullptr);
 bool UndockShip(GameWorld &world);
 
+// Phase 5g: Planet landing/takeoff & PNDT surface gravity (boost packs/O2 hazards remain Phase 9).
+struct PlanetLandingInfo {
+    bool canLand = false;
+    bool isGasGiant = false;
+    std::string planetName;
+    uint32_t worldspaceFormId = 0;
+    uint32_t cellFormId = 0;
+    std::string cellEditorId;
+    float surfaceGravityG = 1.0f;
+    float gravityMps2 = PhysicsWorld::DefaultGravity;
+    std::string reason;
+};
+
+float PlanetGravityMps2(float earthGravityG);
+PlanetLandingInfo ResolvePlanetLandingSite(const EsmPlugin &esm, const StarMapPlanet &planet);
+float ApplyPlanetGravity(PhysicsWorld &physics, const StarMapPlanet &planet);
+
 // Pure input mapping shared by the interactive loop and headless input tests.
 enum class ShipControlAction {
     None,
@@ -469,7 +486,8 @@ enum class ShipControlAction {
     CycleTarget,
     CycleSubsystem,
     DockOrBoard,
-    Undock
+    Undock,
+    LandOrTakeoff
 };
 ShipControlAction ClassifyShipControlKey(const ShipRuntime &rt, char key, bool seatNear);
 void ApplyShipControlAction(ShipRuntime &rt, ShipControlAction action, int &shipFireMask);

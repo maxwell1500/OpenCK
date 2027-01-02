@@ -702,6 +702,33 @@ int main() {
                         frontierDocker.x, frontierDocker.y, frontierDocker.z, denInfo.exteriorCellFormId,
                         denInfo.interiorCellFormId, denInfo.interiorSpawnLocal.x, denInfo.interiorSpawnLocal.y,
                         denInfo.interiorSpawnLocal.z, eyeInfo.exteriorCellFormId, eyeInfo.interiorCellFormId);
+
+            // Phase 5g: Retail PNDT surface gravity + CNAM landing worldspace resolution.
+            StarMap retailMap = StarMap::Build(realPlugin);
+            auto findBody = [&](const char *sysEdid, const char *plEdid) -> const StarMapPlanet * {
+                const int si = retailMap.FindSystem(sysEdid);
+                if (si < 0) return nullptr;
+                for (const StarMapPlanet &pl : retailMap.systems[size_t(si)].planets) {
+                    if (pl.editorId == plEdid) return &pl;
+                }
+                return nullptr;
+            };
+            const StarMapPlanet *jemisonPl = findBody("AlphaCentauriStar", "JemisonPlanetData");
+            const StarMapPlanet *lunaPl = findBody("SolStar", "LunaPlanetData");
+            const StarMapPlanet *akilaPl = findBody("CheyenneStar", "AkilaPlanetData");
+            const StarMapPlanet *voliiPl = findBody("VoliiStar", "VoliiAlphaPlanetData");
+            CHECK(jemisonPl && std::fabs(jemisonPl->surfaceGravityG - 0.91f) < 0.02f);
+            CHECK(lunaPl && std::fabs(lunaPl->surfaceGravityG - 0.17f) < 0.02f);
+            CHECK(akilaPl && std::fabs(akilaPl->surfaceGravityG - 1.51f) < 0.02f);
+            CHECK(voliiPl && std::fabs(voliiPl->surfaceGravityG - 1.47f) < 0.02f);
+            if (jemisonPl != nullptr) {
+                const PlanetLandingInfo jemLand = ResolvePlanetLandingSite(realPlugin, *jemisonPl);
+                CHECK(jemLand.canLand && jemLand.cellFormId != 0u);
+                CHECK(std::fabs(jemLand.gravityMps2 - (-9.81f * jemisonPl->surfaceGravityG)) < 0.05f);
+                std::printf("Retail Landing: Jemison cell=%s (0x%08x) grav=%.2fg (%.2f m/s2)\n",
+                            jemLand.cellEditorId.c_str(), jemLand.cellFormId, jemLand.surfaceGravityG,
+                            jemLand.gravityMps2);
+            }
         } else {
             std::printf("Retail Starfield.esm load skipped: %s\n", rerr.c_str());
         }
@@ -1038,6 +1065,46 @@ int main() {
         CHECK(!dw.shipRuntime.docked);
         CHECK(ClassifyShipControlKey(dw.shipRuntime, 'r', false) == ShipControlAction::DockOrBoard);
         CHECK(ClassifyShipControlKey(dw.shipRuntime, 'u', false) == ShipControlAction::Undock);
+    }
+
+    // Phase 5g: Synthetic PNDT gravity -> PhysicsWorld::SetGravity & landing/gas-giant guards.
+    {
+        EsmPlugin syn;
+        EsmCell spaceport;
+        spaceport.formId = 0x50001u;
+        spaceport.editorId = "SyntheticSpaceport";
+        spaceport.worldspaceFormId = 0x9001u;
+        spaceport.refs.push_back(EsmRef{});
+        syn.cells.push_back(spaceport);
+
+        StarMapPlanet moon;
+        moon.name = "Luna";
+        moon.type = "Barren";
+        moon.surfaceGravityG = 0.17f;
+        PhysicsWorld gravPw;
+        const float applied = ApplyPlanetGravity(gravPw, moon);
+        CHECK(std::fabs(applied - (-9.81f * 0.17f)) < 0.01f);
+        CHECK(std::fabs(gravPw.Gravity() - (-9.81f * 0.17f)) < 0.01f);
+
+        StarMapPlanet gasGiant;
+        gasGiant.name = "Olivas";
+        gasGiant.type = "Gas G.";
+        const PlanetLandingInfo gasInfo = ResolvePlanetLandingSite(syn, gasGiant);
+        CHECK(!gasInfo.canLand && gasInfo.isGasGiant);
+
+        StarMapPlanet jemison;
+        jemison.name = "Jemison";
+        jemison.type = "Rock";
+        jemison.surfaceGravityG = 0.91f;
+        jemison.landingWorldspaceFormId = 0x9001u;
+        jemison.landingWorldspaceFormIds = {0x9001u};
+        const PlanetLandingInfo jemInfo = ResolvePlanetLandingSite(syn, jemison);
+        CHECK(jemInfo.canLand && jemInfo.cellFormId == 0x50001u);
+        CHECK(std::fabs(jemInfo.gravityMps2 - (-9.81f * 0.91f)) < 0.01f);
+
+        ShipRuntime rt;
+        rt.piloting = true;
+        CHECK(ClassifyShipControlKey(rt, 'l', false) == ShipControlAction::LandOrTakeoff);
     }
 
     PhysicsWorld::ShutdownJolt();

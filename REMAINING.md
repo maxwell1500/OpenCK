@@ -106,7 +106,7 @@ Single tracker for Phase 5; one local commit per sub-phase, strict order, no pus
 - [x] **5d — Ship power & damage model**: reactor/shield/hull/subsystem power allocation and damage.
 - [x] **5e — Enemy ships & AI**: two real retail enemy `GBFM` templates, AI/combat behavior.
 - [x] **5f — Docking & boarding**: docking ports, board/undock flow.
-- [ ] **5g — Landing, takeoff & gravity**: `PNDT` gravity to `PhysicsWorld::SetGravity`, landing/takeoff (boost packs/O2 hazards remain Phase 9).
+- [x] **5g — Landing, takeoff & gravity**: `PNDT` gravity to `PhysicsWorld::SetGravity`, landing/takeoff (boost packs/O2 hazards remain Phase 9).
 - [ ] **5h — Non-Windows XWMA backend**: runtime `dlopen` of `libavcodec`/`libavutil`, keep Windows WMF, no bundled/static codec.
 
 ### Active Paste-Ready Worker Prompt — Milestone `M2`

@@ -140,6 +140,7 @@ namespace {
         bool shipCombat = false; // Phase 5e: combat vs two real retail enemy GBFM ships
         uint32_t shipDockStationFormId = 0; // Phase 5f: --dock-test orbital station (SM020_TheDen)
         bool shipDockTest = false;
+        std::string landPlanetTarget; // Phase 5g: --land-test <planet name/editorId>
         uint32_t shipFormId = 0x0000b730u;
         int shipView = 0; // 0 exterior, 1 interior
         bool playerAvatar = false; // opt-in first-person player avatar rig/visibility
@@ -1018,6 +1019,36 @@ namespace {
                 session.ShowMessage("Boarded " + targetName + " ([U] Undock to return)");
             }
             return ok;
+        };
+        auto doLandOnPlanet = [&](int sysIdx, int planetIdx, std::string &outErr) -> bool {
+            openck::GameWorld &w = session.World();
+            if (!w.spaceshipActive) {
+                outErr = "Not piloting ship";
+                return false;
+            }
+            if (sysIdx < 0 || size_t(sysIdx) >= starMap.systems.size() ||
+                starMap.systems[size_t(sysIdx)].planets.empty()) {
+                outErr = "No planet selected for landing";
+                return false;
+            }
+            const auto &planets = starMap.systems[size_t(sysIdx)].planets;
+            const int pIdx = std::clamp(planetIdx, 0, static_cast<int>(planets.size()) - 1);
+            const openck::StarMapPlanet &pl = planets[size_t(pIdx)];
+            const openck::PlanetLandingInfo landInfo = openck::ResolvePlanetLandingSite(w.esm, pl);
+            if (!landInfo.canLand) {
+                outErr = landInfo.reason.empty() ? "Cannot land on " + pl.name : landInfo.reason;
+                return false;
+            }
+            saveOrbitShipState(w);
+            if (!session.TransitionToStarfieldCell(landInfo.cellFormId, 0u, 0, nullptr, false,
+                                                   landInfo.gravityMps2, &outErr))
+                return false;
+            char msg[160];
+            std::snprintf(msg, sizeof(msg), "Landed on %s (%s | %.2fg / %.2f m/s2 | [U] Takeoff)",
+                          pl.name.c_str(), landInfo.cellEditorId.c_str(), landInfo.surfaceGravityG,
+                          landInfo.gravityMps2);
+            session.ShowMessage(msg);
+            return true;
         };
         auto doUndockBackToShip = [&](std::string &outErr) -> bool {
             if (!savedShipSession.valid) {
@@ -2101,6 +2132,84 @@ namespace {
                     }
                 }
                 openck::SyncDynamicInstances(world);
+                if (!cli.landPlanetTarget.empty() && world.spaceshipActive && !starMap.systems.empty()) {
+                    std::string lowTarget = cli.landPlanetTarget;
+                    for (char &ch : lowTarget)
+                        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    int landSys = -1, landPlanet = -1;
+                    for (size_t si = 0; si < starMap.systems.size() && landSys < 0; ++si) {
+                        for (size_t pi = 0; pi < starMap.systems[si].planets.size(); ++pi) {
+                            const auto &pl = starMap.systems[si].planets[pi];
+                            std::string pn = pl.name, pe = pl.editorId;
+                            for (char &ch : pn) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                            for (char &ch : pe) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                            if (pn == lowTarget || pe == lowTarget || pe.find(lowTarget) != std::string::npos) {
+                                landSys = static_cast<int>(si);
+                                landPlanet = static_cast<int>(pi);
+                                break;
+                            }
+                        }
+                    }
+                    if (landSys < 0) {
+                        std::fprintf(stderr, "openck_engine: --land-test planet '%s' not found\n",
+                                     cli.landPlanetTarget.c_str());
+                        exitCode = 1;
+                        break;
+                    }
+                    openck::ApplySystemOrbitVisuals(world.shipRuntime, starMap, landSys, landPlanet);
+                    const float gPre = world.physics.Gravity();
+                    std::string lErr;
+                    if (!doLandOnPlanet(landSys, landPlanet, lErr)) {
+                        std::fprintf(stderr, "openck_engine: --land-test '%s' failed: %s\n",
+                                     cli.landPlanetTarget.c_str(), lErr.c_str());
+                        exitCode = 1;
+                        break;
+                    }
+                    std::string meshErr;
+                    if (!rebuildMeshes(meshErr)) {
+                        std::fprintf(stderr, "openck_engine: --land-test rebuildMeshes failed: %s\n",
+                                     meshErr.c_str());
+                        exitCode = 1;
+                        break;
+                    }
+                    openck::GameWorld &lw = session.World();
+                    const openck::CharacterState lSt = lw.physics.GetCharacterState(lw.player);
+                    const auto &pl = starMap.systems[size_t(landSys)].planets[size_t(landPlanet)];
+                    std::printf("ship-land: planet=%s cell=%s gravity=%.2f->%.4f (%.2fg) instances=%zu pos=(%.2f,%.2f,%.2f)\n",
+                                pl.name.c_str(), lw.cell.editorId.c_str(), gPre, lw.physics.Gravity(),
+                                pl.surfaceGravityG, lw.cell.instances.size(), lSt.position.x, lSt.position.y,
+                                lSt.position.z);
+                    int dw = 0, dh = 0;
+                    SDL_GL_GetDrawableSize(window, &dw, &dh);
+                    openck::RenderCamera lCam;
+                    lCam.eye = {lSt.position.x, lSt.position.y + 1.6f * session.PlayerScale(), lSt.position.z};
+                    lCam.yaw = 0.0f;
+                    lCam.pitch = -0.05f;
+                    lCam.aspect = dh > 0 ? float(dw) / float(dh) : 1.0f;
+                    openck::RenderEnvironment lEnv = session.CurrentEnvironment();
+                    renderer.RenderFrame(lw, meshes, lCam, dw, dh, {}, &lEnv);
+                    glFinish();
+                    std::vector<unsigned char> pixels(size_t(dw) * size_t(dh) * 4u);
+                    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                    glReadBuffer(GL_BACK);
+                    glReadPixels(0, 0, dw, dh, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+                    size_t lLit = 0;
+                    WriteScreenshotPpm(screenshotPath, dw, dh, pixels, lLit, lErr);
+                    std::printf("openck_engine %s land screenshot: %s (%dx%d, lit=%zu)\n", kEngineVersion,
+                                screenshotPath.c_str(), dw, dh, lLit);
+                    if (!doUndockBackToShip(lErr)) {
+                        std::fprintf(stderr, "openck_engine: --land-test takeoff failed: %s\n", lErr.c_str());
+                        exitCode = 1;
+                        break;
+                    }
+                    openck::GameWorld &tw = session.World();
+                    std::printf("ship-takeoff: active=%d gravity=%.2f planet=%s\n",
+                                tw.spaceshipActive ? 1 : 0, tw.physics.Gravity(),
+                                tw.shipRuntime.currentPlanetName.c_str());
+                    std::fflush(stdout);
+                    exitCode = 0;
+                    break;
+                }
                 if (cli.shipDockTest && world.spaceshipActive) {
                     openck::ShipRuntime &rt = world.shipRuntime;
                     rt.thirdPerson = true;
@@ -2853,6 +2962,18 @@ namespace {
                                     if (rt.docked && openck::UndockShip(shipWorld))
                                         session.ShowMessage("Undocked from station");
                                     shipKeyHandled = true;
+                                } else if (shipAction == openck::ShipControlAction::LandOrTakeoff) {
+                                    std::string lErr;
+                                    if (!doLandOnPlanet(rt.currentSystemIndex, rt.currentPlanetIndex, lErr)) {
+                                        session.ShowMessage(lErr);
+                                    } else {
+                                        std::string meshErr;
+                                        rebuildMeshes(meshErr);
+                                        yaw = session.PlayerYaw();
+                                        pitch = session.PlayerPitch();
+                                        uploadedRevision = session.WorldRevision();
+                                    }
+                                    shipKeyHandled = true;
                                 } else if (shipAction == openck::ShipControlAction::GravJump) {
                                     std::string jErr;
                                     const int dst = starMap.selected;
@@ -2871,7 +2992,8 @@ namespace {
                             }
                             if (shipKeyHandled) {
                                 triggerSfx("Sound/OpenCK/UI/Click");
-                            } else if (!shipWorld.spaceshipActive && savedShipSession.valid && sym == SDLK_u) {
+                            } else if (!shipWorld.spaceshipActive && savedShipSession.valid &&
+                                       (sym == SDLK_u || sym == SDLK_l)) {
                                 std::string uErr;
                                 if (doUndockBackToShip(uErr)) {
                                     std::string meshErr;
@@ -4043,8 +4165,34 @@ namespace {
                         starMapJumpCtx.spoolSeconds = plan.spoolSeconds;
                         starMapJumpCtx.statusMessage = plan.reason;
                         starMapJumpCtx.requestJump = false;
+                        starMapJumpCtx.requestLand = false;
+                        starMapJumpCtx.canLandPlanet = false;
+                        starMapJumpCtx.selectedPlanetGravityG = 1.0f;
+                        if (starMap.selected == rt.currentSystemIndex && starMap.selected >= 0 &&
+                            size_t(starMap.selected) < starMap.systems.size() &&
+                            !starMap.systems[size_t(starMap.selected)].planets.empty()) {
+                            const auto &pls = starMap.systems[size_t(starMap.selected)].planets;
+                            const int pi = std::clamp(starMapJumpCtx.selectedPlanetIndex, 0,
+                                                      static_cast<int>(pls.size()) - 1);
+                            const openck::PlanetLandingInfo linfo =
+                                openck::ResolvePlanetLandingSite(world.esm, pls[size_t(pi)]);
+                            starMapJumpCtx.selectedPlanetGravityG = linfo.surfaceGravityG;
+                            starMapJumpCtx.canLandPlanet = linfo.canLand;
+                        }
                         openck::DrawStarMapWindow(starMap, &showMap, 0, &starMapJumpCtx);
-                        if (starMapJumpCtx.requestJump) {
+                        if (starMapJumpCtx.requestLand && starMap.selected == rt.currentSystemIndex) {
+                            std::string lErr;
+                            if (!doLandOnPlanet(rt.currentSystemIndex, starMapJumpCtx.selectedPlanetIndex, lErr)) {
+                                session.ShowMessage(lErr);
+                            } else {
+                                showMap = false;
+                                std::string meshErr;
+                                rebuildMeshes(meshErr);
+                                yaw = session.PlayerYaw();
+                                pitch = session.PlayerPitch();
+                                uploadedRevision = session.WorldRevision();
+                            }
+                        } else if (starMapJumpCtx.requestJump) {
                             std::string jErr;
                             if (openck::StartGravJump(rt, starMap, starMap.selected,
                                                       starMapJumpCtx.selectedPlanetIndex, world.spaceship.stats,
@@ -4961,6 +5109,7 @@ namespace {
             "  --ship-fire --screenshot <ppm>    scripted in-flight firing shot at target asteroids + HUD\n"
             "  --ship-combat [--screenshot <ppm>] spawn 2 real retail enemy GBFM ships + combat AI\n"
             "  --dock-test [--screenshot <ppm>]  dock with orbital station SM020_TheDen, board & undock\n"
+            "  --land-test <planet> --screenshot <ppm> land with PNDT gravity & take off back to orbit\n"
             "  --grav-jump <sys> [--screenshot <ppm>] spool and execute a Starfield grav jump\n"
             "  --player-avatar                   opt-in player avatar rig/visibility (Starfield)\n"
                      "  --cell <editorId>                override start cell\n"
@@ -5044,6 +5193,10 @@ int main(int argc, char **argv) {
             cli.shipDockTest = true;
             cli.shipDockStationFormId = openck::kStarStationTheDen;
             cli.shipView = 0;
+        } else if (arg == "--land-test" && i + 1 < argc) {
+            cli.shipTest = true;
+            cli.shipView = 0;
+            cli.landPlanetTarget = argv[++i];
         } else if (arg == "--grav-jump" && i + 1 < argc) {
             cli.shipTest = true;
             cli.shipView = 0;

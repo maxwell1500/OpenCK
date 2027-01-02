@@ -19,6 +19,9 @@ struct StarMapJumpContext {
     float spoolSeconds = 0.0f;
     std::string statusMessage;
     bool requestJump = false;
+    bool canLandPlanet = false;
+    float selectedPlanetGravityG = 1.0f;
+    bool requestLand = false;
 };
 
 // Draws the interactive STDT/PNDT/SUNP star map. The map keeps its selection,

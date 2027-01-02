@@ -13482,6 +13482,8 @@ bool GameSession::TransitionToStarfieldCell(uint32_t cellFormId, uint32_t shipFo
     mImpl->loadOptions.spaceshipView = shipView;
     mImpl->loadOptions.spaceshipCombatTest = combatTest;
     mImpl->loadOptions.spaceshipDockStationFormId = dockStationFormId;
+    mImpl->loadOptions.hasGravityOverride = true;
+    mImpl->loadOptions.gravityOverride = gravity;
     if (spawnPos != nullptr) {
         mImpl->loadOptions.hasSpawn = true;
         mImpl->loadOptions.spawnPosition = *spawnPos;

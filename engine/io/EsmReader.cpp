@@ -2147,6 +2147,7 @@ struct ParsedSubrecords {
     float pndtPhla = 1.0f;
     uint32_t pndtRscs = 0;
     std::vector<std::vector<uint8_t>> pndtRepeatedFnam;
+    std::vector<EsmPlanetLandingSite> pndtLandingSites;
     // Starfield WEAP subrecords (WDMG / DAMA / WFIR).
     bool hasWeapWdmg = false;
     float weapDamage = 0.0f;
@@ -2447,11 +2448,24 @@ bool ParseSubrecords(const uint8_t *payload, size_t payloadSize, const std::stri
                         out.pndtPlanetType = ZString(body + cursor, len);
                     cursor += len;
                 }
-            } else if (std::memcmp(type, "FNAM", 4) == 0 && size >= 4 && !out.hasPndtFnam) {
+            } else if (std::memcmp(type, "FNAM", 4) == 0 && size >= 4 && !out.hasPndtFnam && size < 20u) {
                 out.pndtFlags = LeU32(body);
                 out.hasPndtFnam = true;
             } else if (std::memcmp(type, "FNAM", 4) == 0) {
+                if (!out.hasPndtFnam && size >= 4) {
+                    out.pndtFlags = LeU32(body);
+                    out.hasPndtFnam = true;
+                }
                 out.pndtRepeatedFnam.emplace_back(body, body + size);
+            } else if (std::memcmp(type, "CNAM", 4) == 0 && size >= 20) {
+                for (size_t off = 0; off + 20 <= size; off += 20) {
+                    EsmPlanetLandingSite site;
+                    std::memcpy(&site.lat, body + off, 8);
+                    std::memcpy(&site.lon, body + off + 8, 8);
+                    site.worldspaceFormId = LeU32(body + off + 16);
+                    if (site.worldspaceFormId != 0u)
+                        out.pndtLandingSites.push_back(site);
+                }
             } else if (std::memcmp(type, "ANAM", 4) == 0) {
                 out.pndtAnam = ZString(body, size);
             } else if (std::memcmp(type, "TEMP", 4) == 0 && size >= 4) {
@@ -3650,7 +3664,19 @@ struct Parser {
             planet.density = sub.pndtDens;
             planet.phase = sub.pndtPhla;
             planet.resources = sub.pndtRscs;
+            planet.landingSites = std::move(sub.pndtLandingSites);
             planet.repeatedFlagPayloads = std::move(sub.pndtRepeatedFnam);
+            for (const auto &fp : planet.repeatedFlagPayloads) {
+                if (fp.size() >= 20u) {
+                    float grav = 0.0f;
+                    std::memcpy(&grav, fp.data() + 16, 4);
+                    if (std::isfinite(grav) && grav > 0.005f && grav < 25.0f) {
+                        planet.surfaceGravityG = grav;
+                        planet.hasSurfaceGravity = true;
+                        break;
+                    }
+                }
+            }
         } else if (type == "SUNP") {
             EsmSunPresetData &sp = obj.sunPreset;
             sp.present = true;

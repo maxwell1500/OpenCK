@@ -730,6 +730,12 @@ struct EsmStarData {
     bool starDataValid = false;
 };
 
+struct EsmPlanetLandingSite {
+    double lat = 0.0;
+    double lon = 0.0;
+    uint32_t worldspaceFormId = 0;
+};
+
 struct EsmPlanetData {
     bool present = false;
     uint32_t flags = 0;
@@ -743,6 +749,9 @@ struct EsmPlanetData {
     float density = 1.0f;
     float phase = 1.0f;
     uint32_t resources = 0;
+    float surfaceGravityG = 1.0f; // PNDT 24-byte FNAM +16 f32 (Earth g)
+    bool hasSurfaceGravity = false;
+    std::vector<EsmPlanetLandingSite> landingSites; // PNDT CNAM 20-byte entries
     std::vector<std::vector<uint8_t>> repeatedFlagPayloads;
 };
 

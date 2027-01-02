@@ -3383,7 +3383,9 @@ bool LoadGameWorld(const std::string &gameJsonPath, GameWorld &world, std::strin
     world.assembledNpcs = 0;
     world.hasWater = false;
     world.waterLevel = 0.0f;
-    world.gravity = PhysicsWorld::DefaultGravity;
+    world.gravity = (loadOptions != nullptr && loadOptions->hasGravityOverride)
+                        ? loadOptions->gravityOverride
+                        : PhysicsWorld::DefaultGravity;
     world.droppedSerial = 1;
     world.physics.SetGravity(world.gravity);
     world.player = CharacterId{};

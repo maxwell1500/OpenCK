@@ -336,6 +336,8 @@ struct GameWorldLoadOptions {
     bool spaceshipCombatTest = false;     // Phase 5e: spawn retail enemy ships alongside Frontier
     uint32_t spaceshipDockStationFormId = 0; // Phase 5f: spawn orbital station GBFM (e.g. SM020_TheDen)
     uint32_t cellFormIdOverride = 0;      // Phase 5f/5g: load exact interior/exterior CELL by FormID
+    bool hasGravityOverride = false;      // Phase 5g: PNDT surface gravity override (m/s^2)
+    float gravityOverride = PhysicsWorld::DefaultGravity;
     bool playerAvatar = false;            // opt-in first-person player avatar rig/visibility (Starfield)
 };
 
