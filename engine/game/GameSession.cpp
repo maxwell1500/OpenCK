@@ -1522,8 +1522,16 @@ struct GameSession::Impl {
     bool playerFightingEnabled = true;
     bool playerMagicEnabled = true;
     bool playerLookingEnabled = true;
+    bool playerJumpingEnabled = true;
+    bool teleportingEnabled = true;
+    bool playerViewSwitchEnabled = true;
+    bool vanityModeEnabled = true;
     bool levitationEnabled = true;
     bool isWerewolf = false;
+    int werewolfKills = 0;
+    std::map<std::string, int> npcFactionRanks;
+    std::map<std::string, int> factionReputation;
+    std::map<std::pair<std::string, std::string>, int> factionReactions;
     bool moonRed = false;
     bool playerForceRun = false;
     float playerScale = 1.0f;
@@ -1654,7 +1662,8 @@ struct GameSession::Impl {
     void SetWerewolfInternal(bool wolf);
     void ApplyWerewolfAcrobaticsInternal();
     void RebuildScaledInstanceBody(GameInstance &inst, size_t instanceIndex);
-    void HurtCollidingActorsInternal(const std::string &sourceRef, float damageRate);
+    void HurtCollidingActorsInternal(const std::string &sourceRef, float damageRate, bool standingOnly = false);
+    bool SetScriptPositionAxis(const std::string &refEditorId, const std::string &axis, double value, bool relative);
     ScriptResistProfile BuildResistProfile(const EsmObject &base) const;
     void BuildAttackSpells(const EsmObject &base, std::vector<std::string> &out) const;
     uint32_t npcSpellSerial = 0;
@@ -5325,14 +5334,40 @@ void GameSession::Impl::ConfigureScriptHost(MwScriptHost &host, const std::strin
             return true;
         }
         if (name == "geteffect") {
+            auto normalizeEffectKey = [](const std::string &raw) {
+                std::string key;
+                std::string low = LowerAscii(raw);
+                if (low.rfind("seffect", 0) == 0)
+                    low = low.substr(7);
+                for (unsigned char ch : low) {
+                    if (std::isalnum(ch))
+                        key.push_back(static_cast<char>(ch));
+                }
+                return key;
+            };
             bool active = false;
             const std::string wanted = args.empty() ? std::string() : LowerAscii(args[0]);
+            const std::string normWanted = args.empty() ? std::string() : normalizeEffectKey(args[0]);
             for (const RpgActiveEffect &effect : rpg.activeEffects) {
                 if (effect.remaining > 0.0f &&
-                    (LowerAscii(effect.effectName) == wanted || wanted == std::to_string(effect.effectIndex)))
+                    (LowerAscii(effect.effectName) == wanted ||
+                     (!normWanted.empty() && normalizeEffectKey(effect.effectName) == normWanted) ||
+                     wanted == std::to_string(effect.effectIndex)))
                     active = true;
             }
             out = active ? 1.0 : 0.0;
+            return true;
+        }
+        if (name == "getchameleon") {
+            out = RpgSystem::HasEffect(rpg, RpgEffect::Chameleon) ? 1.0 : 0.0;
+            return true;
+        }
+        if (name == "getwerewolfkills") {
+            out = static_cast<double>(werewolfKills);
+            return true;
+        }
+        if (name == "getpcinjail" || name == "getpctraveling") {
+            out = 0.0;
             return true;
         }
         if (name == "getsoundplaying") {
@@ -5476,6 +5511,55 @@ void GameSession::Impl::ConfigureScriptHost(MwScriptHost &host, const std::strin
         }
         if (name == "getsecurity") {
             out = rpgRules ? static_cast<double>(RpgSystem::EffectiveSkill(rpg, RpgSkillSecurity)) : 5.0;
+            return true;
+        }
+        if (name == "getweapontype") {
+            double weaponType = -1.0;
+            auto lookupWeaponType = [&](const std::string &id) -> bool {
+                if (id.empty() || world == nullptr)
+                    return false;
+                const EsmObject *obj = world->esm.FindObjectByEditorId(id);
+                if (obj != nullptr && obj->type == "WEAP" && obj->weapon.present) {
+                    weaponType = static_cast<double>(obj->weapon.type);
+                    return true;
+                }
+                return false;
+            };
+            if (playerContext) {
+                if (const auto it = equipment.find("WEAP"); it != equipment.end())
+                    (void)lookupWeaponType(it->second);
+                else if (const auto legacy = equipment.find("weapon"); legacy != equipment.end())
+                    (void)lookupWeaponType(legacy->second);
+            } else if (NpcEntry *npc = findContextNpc()) {
+                for (const auto &entry : npc->initialInventory) {
+                    if (entry.second > 0 && lookupWeaponType(entry.first))
+                        break;
+                }
+            }
+            out = weaponType;
+            return true;
+        }
+        if (name == "hasitemequipped") {
+            const std::string wanted = args.empty() ? std::string() : LowerAscii(args[0]);
+            bool equipped = false;
+            if (!wanted.empty()) {
+                if (playerContext) {
+                    for (const auto &slot : equipment) {
+                        if (!slot.second.empty() && LowerAscii(slot.second) == wanted) {
+                            equipped = true;
+                            break;
+                        }
+                    }
+                } else if (NpcEntry *npc = findContextNpc()) {
+                    for (const auto &entry : npc->initialInventory) {
+                        if (entry.second > 0 && LowerAscii(entry.first) == wanted) {
+                            equipped = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            out = equipped ? 1.0 : 0.0;
             return true;
         }
         if (name == "getcurrentaipackage") {
@@ -6704,7 +6788,66 @@ void GameSession::Impl::RebuildScaledInstanceBody(GameInstance &inst, size_t ins
     }
 }
 
-void GameSession::Impl::HurtCollidingActorsInternal(const std::string &sourceRef, float damageRate)
+bool GameSession::Impl::SetScriptPositionAxis(const std::string &refEditorId, const std::string &axis,
+                                              double value, bool relative)
+{
+    if (!std::isfinite(value))
+        return false;
+    const std::string ax = LowerAscii(axis);
+    if (ax != "x" && ax != "y" && ax != "z")
+        return false;
+    const float val = static_cast<float>(value * kNifGameUnitToMeters);
+    auto applyGameAxis = [&](Vec3 &enginePos) {
+        // Game (X, Y, Z) maps to Engine (X, Z, -Y).
+        if (ax == "x")
+            enginePos.x = relative ? enginePos.x + val : val;
+        else if (ax == "y")
+            enginePos.z = relative ? enginePos.z - val : -val;
+        else
+            enginePos.y = relative ? enginePos.y + val : val;
+    };
+    const bool player = refEditorId.empty() || LowerAscii(refEditorId) == "player";
+    if (player) {
+        if (owner == nullptr)
+            return false;
+        Vec3 pos = owner->PlayerPosition();
+        applyGameAxis(pos);
+        owner->SetPlayerPosition(pos);
+        return true;
+    }
+    const std::string lower = LowerAscii(refEditorId);
+    for (NpcEntry &npc : npcs) {
+        if (LowerAscii(npc.refEditorId) != lower && LowerAscii(npc.baseEditorId) != lower)
+            continue;
+        Vec3 pos = NpcPosition(npc);
+        applyGameAxis(pos);
+        if (npc.hasAgent)
+            npc.agent.SetPosition(pos);
+        npc.staticPosition = pos;
+        if (world != nullptr && npc.instanceIndex < world->cell.instances.size()) {
+            GameInstance &inst = world->cell.instances[npc.instanceIndex];
+            inst.position = pos;
+            if (inst.body.IsValid())
+                world->physics.SetBodyPosition(inst.body, pos);
+        }
+        SyncNpcSnapshots();
+        return true;
+    }
+    if (world != nullptr) {
+        for (GameInstance &inst : world->cell.instances) {
+            if (LowerAscii(inst.refEditorId) != lower && LowerAscii(inst.baseEditorId) != lower)
+                continue;
+            applyGameAxis(inst.position);
+            if (inst.body.IsValid())
+                world->physics.SetBodyPosition(inst.body, inst.position);
+            return true;
+        }
+    }
+    return false;
+}
+
+void GameSession::Impl::HurtCollidingActorsInternal(const std::string &sourceRef, float damageRate,
+                                                    bool standingOnly)
 {
     if (world == nullptr || !std::isfinite(damageRate) || damageRate == 0.0f)
         return;
@@ -6744,6 +6887,8 @@ void GameSession::Impl::HurtCollidingActorsInternal(const std::string &sourceRef
         return;
     auto colliding = [&](const Vec3 &pos) {
         const Vec3 d = Sub(pos, center);
+        if (standingOnly)
+            return d.x * d.x + d.z * d.z <= 0.81f && d.y >= -0.2f && d.y <= 2.4f;
         return d.x * d.x + d.z * d.z <= 1.21f && std::fabs(d.y) <= 1.6f;
     };
     if (owner != nullptr && !playerSource) {
@@ -7040,16 +7185,21 @@ bool GameSession::Impl::ExecuteScriptCommand(const std::string &selfRef, const s
         }
     }
 
-    if (command == "setfight" || command == "setflee" || command == "sethello") {
+    if (command == "setfight" || command == "modfight" || command == "setflee" || command == "sethello") {
         if (npc == nullptr)
             return false;
-        const int value = std::clamp(argInt(0, 0), 0, 100);
-        if (command == "setfight")
-            npc->fightAi = value;
-        else if (command == "setflee")
-            npc->fleeAi = value;
-        else
-            npc->hello = value;
+        if (command == "modfight")
+            npc->fightAi = std::clamp(npc->fightAi + argInt(0, 0), 0, 100);
+        else {
+            const int value = std::clamp(argInt(0, 0), 0, 100);
+            if (command == "setfight")
+                npc->fightAi = value;
+            else if (command == "setflee")
+                npc->fleeAi = value;
+            else
+                npc->hello = value;
+        }
+        SyncNpcSnapshots();
         return true;
     }
     if (command == "setdisposition" || command == "moddisposition") {
@@ -7143,6 +7293,44 @@ bool GameSession::Impl::ExecuteScriptCommand(const std::string &selfRef, const s
     }
     if (command == "pcraiserank") {
         rpg.factionRank = std::clamp(rpg.factionRank + 1, 0, 9);
+        return true;
+    }
+    if (command == "raiserank") {
+        if (npc != nullptr) {
+            const std::string key = LowerAscii(!npc->refEditorId.empty() ? npc->refEditorId : npc->baseEditorId);
+            npcFactionRanks[key] = std::clamp(npcFactionRanks[key] + 1, 0, 9);
+        } else {
+            rpg.factionRank = std::clamp(rpg.factionRank + 1, 0, 9);
+        }
+        return true;
+    }
+    if (command == "modpcfacrep") {
+        if (args.empty())
+            return false;
+        const int delta = argInt(0, 0);
+        const std::string faction = !argStr(1).empty() ? LowerAscii(argStr(1)) : LowerAscii(rpg.factionId);
+        if (!faction.empty())
+            factionReputation[faction] += delta;
+        if (argStr(1).empty() || faction == LowerAscii(rpg.factionId))
+            rpg.reputation = std::clamp(rpg.reputation + delta, 0, 255);
+        return true;
+    }
+    if (command == "modfactionreaction") {
+        if (args.size() < 3)
+            return false;
+        factionReactions[{LowerAscii(argStr(0)), LowerAscii(argStr(1))}] += argInt(2, 0);
+        return true;
+    }
+    if (command == "resurrect") {
+        if (npc == nullptr)
+            return false;
+        npc->alive = true;
+        npc->health = npc->maxHealth;
+        npc->magicka = npc->maxMagicka;
+        npc->fatigue = npc->maxFatigue;
+        npc->hostile = false;
+        defeatedNpcs.erase(LowerAscii(npc->refEditorId));
+        SyncNpcSnapshots();
         return true;
     }
     if (command == "wakeuppc") {
@@ -7286,9 +7474,61 @@ bool GameSession::Impl::ExecuteScriptCommand(const std::string &selfRef, const s
         pendingSound.clear();
         return true;
     }
-    if (command == "rotate" || command == "setangle") {
+    if (command == "rotate" || command == "rotateworld" || command == "setangle") {
         const std::string ref = targetRef.empty() ? selfRef : targetRef;
-        return SetScriptAngle(ref, argStr(0), argFloat(1, 0.0), command == "rotate");
+        return SetScriptAngle(ref, argStr(0), argFloat(1, 0.0), command != "setangle");
+    }
+    if (command == "setpos" || command == "move" || command == "moveworld") {
+        if (args.size() < 2)
+            return false;
+        const std::string ref = targetRef.empty() ? selfRef : targetRef;
+        const double scalar = command == "setpos" ? argFloat(1, 0.0)
+                                                  : argFloat(1, 0.0) * std::clamp(scriptSecondsPassed, 0.0, 0.25);
+        return SetScriptPositionAxis(ref, argStr(0), scalar, command != "setpos");
+    }
+    if (command == "setatstart") {
+        const std::string ref = targetRef.empty() ? selfRef : targetRef;
+        if (ref.empty() || world == nullptr)
+            return false;
+        const EsmCell *cell = ActiveEsmCell();
+        if (cell == nullptr)
+            return false;
+        const std::string lower = LowerAscii(ref);
+        const EsmRef *matchedRef = nullptr;
+        for (const EsmRef &esmRef : cell->refs) {
+            if (LowerAscii(esmRef.editorId) == lower) {
+                matchedRef = &esmRef;
+                break;
+            }
+            if (matchedRef == nullptr && LowerAscii(esmRef.baseEditorId) == lower)
+                matchedRef = &esmRef;
+        }
+        if (matchedRef != nullptr) {
+            const Vec3 pos = GameToEnginePoint(matchedRef->position);
+            scriptAngles.erase(ref);
+            if (npc != nullptr) {
+                if (npc->hasAgent)
+                    npc->agent.SetPosition(pos);
+                npc->staticPosition = pos;
+                if (npc->instanceIndex < world->cell.instances.size()) {
+                    GameInstance &inst = world->cell.instances[npc->instanceIndex];
+                    inst.position = pos;
+                    if (inst.body.IsValid())
+                        world->physics.SetBodyPosition(inst.body, pos);
+                }
+                SyncNpcSnapshots();
+                return true;
+            }
+            for (GameInstance &inst : world->cell.instances) {
+                if (LowerAscii(inst.refEditorId) == lower || LowerAscii(inst.baseEditorId) == lower) {
+                    inst.position = pos;
+                    if (inst.body.IsValid())
+                        world->physics.SetBodyPosition(inst.body, pos);
+                    return true;
+                }
+            }
+        }
+        return false;
     }
     if (command == "lock") {
         const std::string ref = targetRef.empty() ? selfRef : targetRef;
@@ -7363,6 +7603,16 @@ bool GameSession::Impl::ExecuteScriptCommand(const std::string &selfRef, const s
         chargenMenu = ChargenMenu::Stats;
         return true;
     }
+    if (command == "enablenamemenu") {
+        chargenMenu = ChargenMenu::Name;
+        return true;
+    }
+    if (command == "playbink") {
+        if (args.empty())
+            return false;
+        lastMessage = args[0];
+        return true;
+    }
     if (command == "enableinventorymenu") {
         inventoryMenuEnabled = true;
         return true;
@@ -7375,8 +7625,22 @@ bool GameSession::Impl::ExecuteScriptCommand(const std::string &selfRef, const s
         magicMenuEnabled = true;
         return true;
     }
-    if (command == "enableplayerviewswitch" || command == "enablevanitymode")
+    if (command == "enableplayerviewswitch" || command == "disableplayerviewswitch") {
+        playerViewSwitchEnabled = command == "enableplayerviewswitch";
         return true;
+    }
+    if (command == "enablevanitymode" || command == "disablevanitymode") {
+        vanityModeEnabled = command == "enablevanitymode";
+        return true;
+    }
+    if (command == "enableplayerjumping" || command == "disableplayerjumping") {
+        playerJumpingEnabled = command == "enableplayerjumping";
+        return true;
+    }
+    if (command == "enableteleporting" || command == "disableteleporting") {
+        teleportingEnabled = command == "enableteleporting";
+        return true;
+    }
     if (command == "enableplayermovement" || command == "disableplayermovement") {
         playerMovementEnabled = command == "enableplayermovement";
         return true;
@@ -7746,9 +8010,17 @@ bool GameSession::Impl::ExecuteScriptCommand(const std::string &selfRef, const s
         }
         return true;
     }
-    if (command == "hurtcollidingactor") {
+    if (command == "hurtcollidingactor" || command == "hurtstandingactor") {
         const std::string source = targetRef.empty() ? std::string("player") : targetRef;
-        HurtCollidingActorsInternal(source, static_cast<float>(argFloat(0, 0.0)));
+        HurtCollidingActorsInternal(source, static_cast<float>(argFloat(0, 0.0)), command == "hurtstandingactor");
+        return true;
+    }
+    if (command == "fall") {
+        if (playerTarget && owner != nullptr) {
+            Vec3 p = owner->PlayerPosition();
+            p.y -= 0.05f;
+            owner->SetPlayerPosition(p);
+        }
         return true;
     }
     if (command == "setwerewolfacrobatics") {
@@ -10329,7 +10601,8 @@ std::vector<std::string> GameSession::ChargenMenuChoices() const
 {
     std::vector<std::string> choices;
     if (!mImpl || !mImpl->world || mImpl->chargenMenu == ChargenMenu::None ||
-        mImpl->chargenMenu == ChargenMenu::StatReview || mImpl->chargenMenu == ChargenMenu::Stats)
+        mImpl->chargenMenu == ChargenMenu::StatReview || mImpl->chargenMenu == ChargenMenu::Stats ||
+        mImpl->chargenMenu == ChargenMenu::Name)
         return choices;
     const char *type = mImpl->chargenMenu == ChargenMenu::Race    ? "RACE"
                      : mImpl->chargenMenu == ChargenMenu::Class   ? "CLAS"
@@ -16849,20 +17122,26 @@ bool GameSession::IsScriptCommandSupported(const std::string &command)
         "startscript", "stopscript", "playsound", "addspell", "removespell", "return", "set", "if", "elseif",
         "else", "endif", "while", "endwhile", "begin", "end",
         // GameSession command dispatcher.
-        "setfight", "setflee", "sethello", "setdisposition", "moddisposition", "modreputation", "aitravel",
-        "aiwander", "aifollow", "aiescort", "aiactivate", "pcraiserank", "wakeuppc", "sethealth", "modhealth",
+        "setfight", "modfight", "setflee", "sethello", "setdisposition", "moddisposition", "modreputation",
+        "modpcfacrep", "modfactionreaction", "aitravel",
+        "aiwander", "aifollow", "aiescort", "aiactivate", "pcraiserank", "raiserank", "resurrect", "wakeuppc",
+        "sethealth", "modhealth",
         "modcurrenthealth", "stopcombat", "startcombat", "forcegreeting", "say", "activate", "playsound3d",
         "playsound3dvp", "playsoundvp", "playloopsound3d", "playloopsound3dvp", "streammusic", "stopsound",
-        "rotate", "setangle", "lock", "dontsaveobject", "enablerest", "showrestmenu", "showmap",
+        "rotate", "rotateworld", "setangle", "setpos", "move", "moveworld", "setatstart", "lock", "dontsaveobject",
+        "enablerest", "showrestmenu", "showmap", "playbink", "fall",
         "disableplayercontrols",
         "enableplayercontrols", "enableclassmenu", "enablebirthmenu", "enableracemenu", "enablestatreviewmenu",
-        "enablestatsmenu", "enableinventorymenu", "enablemapmenu", "enablemagicmenu", "enableplayerviewswitch",
-        "enablevanitymode", "enableplayermovement",
+        "enablestatsmenu", "enablenamemenu", "enableinventorymenu", "enablemapmenu", "enablemagicmenu",
+        "enableplayerviewswitch", "disableplayerviewswitch", "enablevanitymode", "disablevanitymode",
+        "enableplayerjumping", "disableplayerjumping", "enableteleporting", "disableteleporting",
+        "enableplayermovement",
         "disableplayermovement", "enableplayerlooking", "disableplayerlooking", "enableplayerfighting",
         "disableplayerfighting", "enableplayermagic", "disableplayermagic", "cast", "addsoulgem", "removesoulgem",
         "playgroup", "loopgroup", "placeatpc", "placeatme", "placeitem", "placeitemcell", "setwaterlevel",
         "modwaterlevel", "setscale", "enablelevitation", "disablelevitation", "exprstmt", "setalarm", "forcerun",
-        "clearforcerun", "hurtcollidingactor", "setwerewolfacrobatics", "modresistmagicka", "modresistfire",
+        "clearforcerun", "hurtcollidingactor", "hurtstandingactor", "setwerewolfacrobatics", "modresistmagicka",
+        "modresistfire",
         "modresistfrost", "modresistpoison", "modresistparalysis", "becomewerewolf", "undowerewolf", "turnmoonred",
         "turnmoonwhite", "gotojail", "face", "setdelete", "explodespell", "forcesneak", "clearforcesneak", "drop",
         "position", "positioncell", "changeweather", "modregion", "fadein", "fadeout", "pcexpelled",

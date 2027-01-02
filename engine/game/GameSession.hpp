@@ -58,6 +58,7 @@ enum class ChargenMenu {
     Birthsign,
     StatReview,
     Stats,
+    Name,
 };
 
 struct SoundEvent {

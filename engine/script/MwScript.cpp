@@ -295,7 +295,7 @@ bool IsStringArgFunction(const std::string &lower, size_t index)
                                              "getpos",         "getangle",    "getstartingangle", "getdeadcount",
                                              "getrace",        "getpcrank",   "pcexpelled",  "getpccell",
                                              "scriptrunning",  "hitonme",     "getdetected", "gettarget",
-                                             "getspelleffects"};
+                                             "getspelleffects", "hasitemequipped"};
     for (const char *name : kStringArg) {
         if (lower == name)
             return true;
@@ -311,7 +311,12 @@ bool IsKnownFunction(const std::string &lower)
         "getstartingangle", "getspell", "hassoulgem", "geteffect", "getcurrentweather", "getpcrank",
         "getaipackagedone", "saydone", "getcommondisease", "getblightdisease", "getweapondrawn",
         "getsoundplaying", "random", "getpccrimelevel", "getpcsneaking", "getpcrunning", "getpcincombat",
-        "getpcjumping", "getcurrentaipackage", "getdeadcount"};
+        "getpcjumping", "getcurrentaipackage", "getdeadcount", "getchameleon", "getweapontype",
+        "hasitemequipped", "getwerewolfkills", "getpcinjail", "getpctraveling", "getattacked",
+        "getdisposition", "getfatigue", "getmagicka", "getinterior", "getparalysis", "getwaterlevel",
+        "iswerewolf", "getpcsleep", "getflee", "getlocked", "cellchanged", "getbuttonpressed", "getlos",
+        "ondeath", "onknockout", "onmurder", "getstandingpc", "getstandingactor", "getcollidingpc",
+        "getcollidingactor", "getsquareroot"};
     for (const char *name : kFunctions) {
         if (lower == name)
             return true;
@@ -557,6 +562,10 @@ private:
                 Value right = ParseUnary();
                 const double divisor = right.asNumber();
                 left = Value::Num(divisor != 0.0 ? left.asNumber() / divisor : 0.0);
+            } else if (MatchOp("%")) {
+                Value right = ParseUnary();
+                const double divisor = right.asNumber();
+                left = Value::Num(divisor != 0.0 ? std::fmod(left.asNumber(), divisor) : 0.0);
             } else {
                 break;
             }
@@ -854,6 +863,7 @@ const BcFuncInfo kBcFunctions[] = {
     {0x109b, "getpccrimelevel", BcFuncArg::None},
     {0x109f, "pcexpelled", BcFuncArg::String},
     {0x10a1, "getcurrentweather", BcFuncArg::None},
+    {0x10c3, "getchameleon", BcFuncArg::None},
     {0x10cd, "getjournalindex", BcFuncArg::String},
     {0x10dc, "getdisabled", BcFuncArg::None},
     {0x10e0, "getpcsleep", BcFuncArg::None},
@@ -890,11 +900,16 @@ const BcFuncInfo kBcFunctions[] = {
     {0x1188, "getsoundplaying", BcFuncArg::String},
     {0x118a, "getpcsneaking", BcFuncArg::None},
     {0x1190, "getwaterlevel", BcFuncArg::None},
+    {0x1197, "getweapontype", BcFuncArg::None},
+    {0x1199, "hasitemequipped", BcFuncArg::String},
     {0x11a3, "getcollidingpc", BcFuncArg::None},
     {0x11a4, "getcollidingactor", BcFuncArg::None},
     {0x11ac, "getsquareroot", BcFuncArg::Operand},
     {0x11ae, "getweapondrawn", BcFuncArg::None},
     {0x11b5, "iswerewolf", BcFuncArg::None},
+    {0x11b6, "getwerewolfkills", BcFuncArg::None},
+    {0x11bb, "getpcinjail", BcFuncArg::None},
+    {0x11bc, "getpctraveling", BcFuncArg::None},
 };
 
 bool BcFindFunction(uint16_t id, const BcFuncInfo *&out)
@@ -1158,9 +1173,9 @@ private:
             var.kind = BcVarRef::Kind::Member;
             var.name = ReadPascalName();
             const uint8_t memberType = U8();
-            if (memberType != 0x73 && memberType != 0x66 && memberType != 0x74)
+            if (memberType != 0x73 && memberType != 0x66 && memberType != 0x74 && memberType != 0x56)
                 throw std::runtime_error("unsupported SCDT member variable token");
-            var.memberIndex = U16();
+            var.memberIndex = memberType == 0x56 ? -static_cast<int>(U16()) : static_cast<int>(U16());
             var.memberFloat = memberType == 0x66;
         } else {
             throw std::runtime_error("unsupported SCDT variable token " + std::to_string(type));
@@ -1284,10 +1299,28 @@ private:
                     v.text = ReadString8();
                     stmt.args.push_back(std::move(v));
                 } else if (type == "f") {
-                    BcArgVal v;
-                    v.kind = BcArgVal::Kind::Number;
-                    v.number = F32();
-                    stmt.args.push_back(std::move(v));
+                    if (mPos + 4 > mBytes.size())
+                        throw std::runtime_error("truncated SCDT float");
+                    const uint8_t b0 = mBytes[mPos];
+                    const uint8_t b1 = mBytes[mPos + 1];
+                    const uint8_t b2 = mBytes[mPos + 2];
+                    const uint8_t b3 = mBytes[mPos + 3];
+                    const int varIdx = b1 | (b2 << 8);
+                    // Morrowind CS encodes local variable arguments to float-typed commands as
+                    // `[type (0x66/0x73/0x74/0x56), idx_lo, idx_hi, 0x00]` (subnormal float slot).
+                    if ((b0 == 0x66 || b0 == 0x73 || b0 == 0x74 || b0 == 0x56) && b3 == 0x00 && b2 < 0x80 &&
+                        varIdx >= 1) {
+                        BcArgVal v;
+                        v.kind = BcArgVal::Kind::ExprToken;
+                        v.token = {b0, b1, b2};
+                        mPos += 4;
+                        stmt.args.push_back(std::move(v));
+                    } else {
+                        BcArgVal v;
+                        v.kind = BcArgVal::Kind::Number;
+                        v.number = F32();
+                        stmt.args.push_back(std::move(v));
+                    }
                 } else if (type == "u16") {
                     BcArgVal v;
                     v.kind = BcArgVal::Kind::Number;
@@ -1386,6 +1419,304 @@ std::string BcCompareValues(const Value &left, const Value &right, const std::st
     return result ? "1" : "0";
 }
 
+struct BcExprTok {
+    enum class Kind { Value, LParen, RParen, Cmp, Arith, And, Or, Not };
+    Kind kind = Kind::Value;
+    Value value;
+    std::string op;
+};
+
+Value EvalBcFlat(const std::vector<BcExprTok> &toks, size_t lo, size_t hi);
+
+Value EvalBcSequence(const std::vector<BcExprTok> &toks, size_t lo, size_t hi)
+{
+    std::vector<BcExprTok> flat;
+    flat.reserve(hi - lo);
+    for (size_t i = lo; i < hi;) {
+        if (toks[i].kind == BcExprTok::Kind::LParen) {
+            int depth = 1;
+            size_t j = i + 1;
+            while (j < hi && depth > 0) {
+                if (toks[j].kind == BcExprTok::Kind::LParen)
+                    ++depth;
+                else if (toks[j].kind == BcExprTok::Kind::RParen)
+                    --depth;
+                ++j;
+            }
+            const size_t innerEnd = depth == 0 ? j - 1 : j;
+            BcExprTok v;
+            v.kind = BcExprTok::Kind::Value;
+            v.value = EvalBcSequence(toks, i + 1, innerEnd);
+            flat.push_back(std::move(v));
+            i = j;
+        } else if (toks[i].kind == BcExprTok::Kind::RParen) {
+            ++i;
+        } else {
+            flat.push_back(toks[i++]);
+        }
+    }
+    return EvalBcFlat(flat, 0, flat.size());
+}
+
+Value EvalBcFlat(const std::vector<BcExprTok> &toks, size_t lo, size_t hi)
+{
+    if (lo >= hi)
+        return Value::Num(0.0);
+    // Split left-to-right from lowest precedence (||, then &&, then comparisons).
+    for (size_t i = hi; i-- > lo;) {
+        if (toks[i].kind == BcExprTok::Kind::Or && i > lo && i + 1 < hi) {
+            const Value lhs = EvalBcFlat(toks, lo, i);
+            if (lhs.truthy())
+                return Value::Num(1.0);
+            const Value rhs = EvalBcFlat(toks, i + 1, hi);
+            return Value::Num(rhs.truthy() ? 1.0 : 0.0);
+        }
+    }
+    for (size_t i = hi; i-- > lo;) {
+        if (toks[i].kind == BcExprTok::Kind::And && i > lo && i + 1 < hi) {
+            const Value lhs = EvalBcFlat(toks, lo, i);
+            if (!lhs.truthy())
+                return Value::Num(0.0);
+            const Value rhs = EvalBcFlat(toks, i + 1, hi);
+            return Value::Num(rhs.truthy() ? 1.0 : 0.0);
+        }
+    }
+    for (size_t i = lo; i < hi; ++i) {
+        if (toks[i].kind == BcExprTok::Kind::Cmp && i > lo && i + 1 < hi) {
+            const Value lhs = EvalBcFlat(toks, lo, i);
+            const Value rhs = EvalBcFlat(toks, i + 1, hi);
+            return Value::Num(BcCompareValues(lhs, rhs, toks[i].op) == "1" ? 1.0 : 0.0);
+        }
+    }
+
+    // Evaluate RPN / unary / fallback logical or comparison tokens within the segment.
+    std::vector<Value> stack;
+    bool pendingNeg = false;
+    bool pendingNot = false;
+    auto pushWithUnary = [&](Value v) {
+        if (pendingNeg) {
+            v = Value::Num(-v.asNumber());
+            pendingNeg = false;
+        }
+        if (pendingNot) {
+            v = Value::Num(v.truthy() ? 0.0 : 1.0);
+            pendingNot = false;
+        }
+        stack.push_back(std::move(v));
+    };
+    auto popStack = [&]() -> Value {
+        if (stack.empty())
+            return Value::Num(0.0);
+        Value v = stack.back();
+        stack.pop_back();
+        return v;
+    };
+    for (size_t i = lo; i < hi; ++i) {
+        const BcExprTok &t = toks[i];
+        if (t.kind == BcExprTok::Kind::Value) {
+            pushWithUnary(t.value);
+        } else if (t.kind == BcExprTok::Kind::Not) {
+            if (!stack.empty() && (i + 1 >= hi || toks[i + 1].kind != BcExprTok::Kind::Value)) {
+                stack.back() = Value::Num(stack.back().truthy() ? 0.0 : 1.0);
+            } else {
+                pendingNot = !pendingNot;
+            }
+        } else if (t.kind == BcExprTok::Kind::Arith) {
+            if (stack.size() >= 2) {
+                const Value rhs = popStack();
+                const Value lhs = popStack();
+                const double a = lhs.asNumber();
+                const double b = rhs.asNumber();
+                double r = 0.0;
+                if (t.op == "+")
+                    r = a + b;
+                else if (t.op == "-")
+                    r = a - b;
+                else if (t.op == "*")
+                    r = a * b;
+                else if (t.op == "/")
+                    r = b != 0.0 ? a / b : 0.0;
+                else if (t.op == "%")
+                    r = b != 0.0 ? std::fmod(a, b) : 0.0;
+                stack.push_back(Value::Num(r));
+            } else if (t.op == "-") {
+                if (!stack.empty() && (i + 1 >= hi || toks[i + 1].kind != BcExprTok::Kind::Value))
+                    stack.back() = Value::Num(-stack.back().asNumber());
+                else
+                    pendingNeg = !pendingNeg;
+            }
+        } else if ((t.kind == BcExprTok::Kind::And || t.kind == BcExprTok::Kind::Or ||
+                    t.kind == BcExprTok::Kind::Cmp) &&
+                   stack.size() >= 2) {
+            const Value rhs = popStack();
+            const Value lhs = popStack();
+            if (t.kind == BcExprTok::Kind::And)
+                stack.push_back(Value::Num(lhs.truthy() && rhs.truthy() ? 1.0 : 0.0));
+            else if (t.kind == BcExprTok::Kind::Or)
+                stack.push_back(Value::Num(lhs.truthy() || rhs.truthy() ? 1.0 : 0.0));
+            else
+                stack.push_back(Value::Num(BcCompareValues(lhs, rhs, t.op) == "1" ? 1.0 : 0.0));
+        }
+    }
+    return stack.empty() ? Value::Num(0.0) : stack.back();
+}
+
+// Shared by MwScript::ExecuteCompiled and MwScript::Execute so host callbacks
+// and executeCommand fallbacks behave identically.
+void DispatchMwCommand(MwScriptHost &host, const std::string &target, const std::string &command,
+                       const std::vector<std::string> &args, MwScriptResult &result)
+{
+    auto argStr = [&](size_t i) { return i < args.size() ? args[i] : std::string(); };
+    auto fallbackExec = [&]() -> bool {
+        return host.executeCommand && host.executeCommand(target, command, args);
+    };
+    if (command == "journal") {
+        if (host.journal && args.size() >= 2) {
+            if (!host.journal(args[0], ToInt(args[1], 0)) && !fallbackExec())
+                ++result.unsupported;
+        } else if (!fallbackExec()) {
+            ++result.unsupported;
+        }
+        return;
+    }
+    if (command == "addtopic") {
+        if (!args.empty() && host.addTopic) {
+            (void)host.addTopic(args[0]);
+        } else if (args.empty() || !fallbackExec()) {
+            ++result.unsupported;
+        }
+        return;
+    }
+    if (command == "messagebox") {
+        const std::string text = argStr(0);
+        result.messages.push_back(text);
+        if (host.messageBox)
+            host.messageBox(text);
+        return;
+    }
+    if (command == "additem" || command == "removeitem") {
+        if (args.empty()) {
+            ++result.unsupported;
+            return;
+        }
+        const int count = args.size() >= 2 ? ToInt(args[1], 1) : 1;
+        if (target.empty() || Lower(target) == "player") {
+            if (command == "additem" && host.addItem)
+                (void)host.addItem(args[0], count);
+            else if (command == "removeitem" && host.removeItem)
+                (void)host.removeItem(args[0], count);
+            else if (!fallbackExec())
+                ++result.unsupported;
+        } else if (!fallbackExec()) {
+            ++result.unsupported;
+        }
+        return;
+    }
+    if (command == "goodbye") {
+        if (host.goodbye)
+            host.goodbye();
+        else if (host.executeCommand)
+            (void)host.executeCommand(target, command, args);
+        return;
+    }
+    if (command == "enable" || command == "disable" || command == "unlock") {
+        const std::string ref = !target.empty() ? target : argStr(0);
+        if (command == "unlock") {
+            if (host.unlockRef)
+                (void)host.unlockRef(ref);
+            else if (!fallbackExec())
+                ++result.unsupported;
+        } else {
+            if (host.setRefEnabled)
+                (void)host.setRefEnabled(ref, command == "enable");
+            else if (!fallbackExec())
+                ++result.unsupported;
+        }
+        return;
+    }
+    if (command == "startscript" || command == "stopscript") {
+        if (args.empty()) {
+            ++result.unsupported;
+            return;
+        }
+        if (command == "startscript" && host.startScript)
+            (void)host.startScript(args[0]);
+        else if (command == "stopscript" && host.stopScript)
+            (void)host.stopScript(args[0]);
+        else if (!fallbackExec())
+            ++result.unsupported;
+        return;
+    }
+    if (command == "playsound") {
+        if (args.empty()) {
+            ++result.unsupported;
+            return;
+        }
+        if (host.playSound)
+            host.playSound(args[0]);
+        else if (!fallbackExec())
+            ++result.unsupported;
+        return;
+    }
+    if (command == "addspell" || command == "removespell") {
+        if (args.empty()) {
+            ++result.unsupported;
+            return;
+        }
+        if (target.empty() || Lower(target) == "player") {
+            if (command == "addspell" && host.addSpell)
+                (void)host.addSpell(args[0]);
+            else if (command == "removespell" && host.removeSpell)
+                (void)host.removeSpell(args[0]);
+            else if (!fallbackExec())
+                ++result.unsupported;
+        } else if (!fallbackExec()) {
+            ++result.unsupported;
+        }
+        return;
+    }
+    if (!fallbackExec())
+        ++result.unsupported;
+}
+
+bool CommandExpectsNumericArg(const std::string &command, size_t argIndex)
+{
+    if (command == "placeitem")
+        return argIndex >= 1 && argIndex <= 4;
+    if (command == "placeitemcell")
+        return argIndex >= 2 && argIndex <= 5;
+    if (command == "position" || command == "positioncell")
+        return argIndex <= 3;
+    if (command == "move" || command == "moveworld" || command == "rotate" || command == "rotateworld" ||
+        command == "setpos" || command == "setangle")
+        return argIndex == 1;
+    if (command == "journal" || command == "additem" || command == "removeitem" || command == "drop")
+        return argIndex == 1;
+    if (command == "placeatpc" || command == "placeatme")
+        return argIndex >= 1 && argIndex <= 3;
+    if (command == "aiescort" || command == "aifollow")
+        return argIndex >= 1 && argIndex <= 4;
+    if (command == "aitravel" || command == "aiwander")
+        return argIndex <= 3;
+    if (command == "changeweather")
+        return argIndex == 1;
+    if (command == "modfactionreaction")
+        return argIndex == 2;
+    if (command == "modpcfacrep")
+        return argIndex == 0;
+    if (command == "lock" || command == "setalarm" || command == "setscale" || command == "setwaterlevel" ||
+        command == "modwaterlevel" || command == "hurtcollidingactor" || command == "hurtstandingactor" ||
+        command == "fadein" || command == "fadeout" || command == "setfight" || command == "modfight" ||
+        command == "setflee" || command == "sethello" || command == "setdisposition" ||
+        command == "moddisposition" || command == "modreputation" || command == "setpccrimelevel" ||
+        command == "setdelete" || command == "sethealth" || command == "modhealth" ||
+        command == "modcurrenthealth" || command == "setmagicka" || command == "modmagicka" ||
+        command == "modcurrentmagicka" || command == "setfatigue" || command == "modfatigue" ||
+        command == "modcurrentfatigue" || command.rfind("modresist", 0) == 0)
+        return argIndex == 0;
+    return false;
+}
+
 } // namespace
 
 MwScriptResult MwScript::ExecuteRecord(const MwScriptRecord &record, MwScriptHost &host,
@@ -1432,74 +1763,124 @@ MwScriptResult MwScript::ExecuteCompiled(const MwScriptRecord &record, MwScriptH
         locals.try_emplace(BcLocalName(record, static_cast<int>(i) + 1, true, false), 0.0);
 
     auto getLocal = [&](int index, bool isFloat, bool isLong) -> double {
-        if (index < 0)
-            return 0.0;
-        const std::string name = BcLocalName(record, index, isFloat, isLong);
+        const std::string name = index < 0 ? ("__unresolved_" + std::to_string(-index))
+                                           : BcLocalName(record, index, isFloat, isLong);
         const auto it = locals.find(name);
         if (it != locals.end())
             return it->second;
-        const double value = 0.0;
-        locals.emplace(name, value);
-        return value;
+        locals.emplace(name, 0.0);
+        return 0.0;
     };
 
     auto evalExpr = [&](const std::vector<uint8_t> &blob, const std::string &target, Value &out) -> bool {
         try {
             size_t p = 0;
-            std::vector<Value> stack;
-            bool haveCompare = false;
-            Value compareLeft;
-            std::string compareOp;
             const size_t n = blob.size();
+            std::vector<BcExprTok> toks;
             auto skipNoise = [&]() {
                 while (p < n && (blob[p] == 0x00 || blob[p] == 0x2c))
                     ++p;
             };
-            auto popValue = [&]() -> Value {
-                if (stack.empty())
-                    return Value::Num(0.0);
-                Value v = stack.back();
-                stack.pop_back();
-                return v;
-            };
             auto isPushType = [](uint8_t t) {
-                return t == 0x47 || t == 0x58 || (t >= 0x61 && t <= 0x6f) || t == 0x72 || t == 0x73 ||
-                       t == 0x74;
+                return t == 0x47 || t == 0x56 || t == 0x58 || (t >= 0x61 && t <= 0x6f) || t == 0x72 ||
+                       t == 0x73 || t == 0x74;
             };
-            auto applyRawToken = [&](const std::string &token) {
+            auto pushValueTok = [&](Value v) {
+                BcExprTok tok;
+                tok.kind = BcExprTok::Kind::Value;
+                tok.value = std::move(v);
+                toks.push_back(std::move(tok));
+            };
+            auto pushOpToken = [&](const std::string &token) {
                 char *end = nullptr;
                 const double number = std::strtod(token.c_str(), &end);
                 const bool numeric = end != token.c_str() && *end == '\0' && std::isfinite(number);
                 if (numeric) {
-                    stack.push_back(Value::Num(number));
+                    pushValueTok(Value::Num(number));
+                } else if (token == "(") {
+                    BcExprTok tok;
+                    tok.kind = BcExprTok::Kind::LParen;
+                    toks.push_back(std::move(tok));
+                } else if (token == ")") {
+                    BcExprTok tok;
+                    tok.kind = BcExprTok::Kind::RParen;
+                    toks.push_back(std::move(tok));
+                } else if (token == "||" || Lower(token) == "or") {
+                    BcExprTok tok;
+                    tok.kind = BcExprTok::Kind::Or;
+                    tok.op = "||";
+                    toks.push_back(std::move(tok));
+                } else if (token == "&&" || Lower(token) == "and") {
+                    BcExprTok tok;
+                    tok.kind = BcExprTok::Kind::And;
+                    tok.op = "&&";
+                    toks.push_back(std::move(tok));
                 } else if (token == "==" || token == "=" || token == "!=" || token == "<" || token == "<=" ||
                            token == ">" || token == ">=") {
-                    compareLeft = popValue();
-                    haveCompare = true;
-                    compareOp = token;
-                } else if (token == "+" || token == "-" || token == "*" || token == "/") {
-                    if (stack.size() >= 2) {
-                        const Value rhs = popValue();
-                        const Value lhs = popValue();
-                        const double a = lhs.asNumber();
-                        const double b = rhs.asNumber();
-                        double r = 0.0;
-                        if (token == "+")
-                            r = a + b;
-                        else if (token == "-")
-                            r = a - b;
-                        else if (token == "*")
-                            r = a * b;
-                        else
-                            r = b != 0.0 ? a / b : 0.0;
-                        stack.push_back(Value::Num(r));
-                    } else if (stack.size() == 1 && token == "-") {
-                        stack.back() = Value::Num(-stack.back().asNumber());
-                    }
+                    BcExprTok tok;
+                    tok.kind = BcExprTok::Kind::Cmp;
+                    tok.op = token;
+                    toks.push_back(std::move(tok));
+                } else if (token == "+" || token == "-" || token == "*" || token == "/" || token == "%") {
+                    BcExprTok tok;
+                    tok.kind = BcExprTok::Kind::Arith;
+                    tok.op = token;
+                    toks.push_back(std::move(tok));
                 } else if (token == "!" || Lower(token) == "not") {
-                    if (!stack.empty())
-                        stack.back() = Value::Num(stack.back().truthy() ? 0.0 : 1.0);
+                    BcExprTok tok;
+                    tok.kind = BcExprTok::Kind::Not;
+                    tok.op = "!";
+                    toks.push_back(std::move(tok));
                 }
+            };
+            auto readGlobalVal = [&](const std::string &rawName) -> double {
+                const std::string name = Lower(BcTrimNuls(rawName));
+                double gv = 0.0;
+                if (host.getGlobal) {
+                    if (!host.getGlobal(name, gv)) {
+                        if (host.getGlobalInt)
+                            gv = static_cast<double>(host.getGlobalInt(name));
+                        else if (const auto it = locals.find(name); it != locals.end())
+                            gv = it->second;
+                    }
+                } else if (host.getGlobalInt) {
+                    gv = static_cast<double>(host.getGlobalInt(name));
+                } else if (const auto it = locals.find(name); it != locals.end()) {
+                    gv = it->second;
+                }
+                return gv;
+            };
+            auto readRefOrMember = [&]() -> bool {
+                if (p >= n)
+                    return false;
+                const uint8_t len = blob[p++];
+                if (p + len > n)
+                    return false;
+                std::string ref(reinterpret_cast<const char *>(blob.data() + p), len);
+                p += len;
+                ref = BcTrimNuls(ref);
+                if (p < n && (blob[p] == 0x73 || blob[p] == 0x66 || blob[p] == 0x74 || blob[p] == 0x56)) {
+                    const uint8_t memberType = blob[p++];
+                    if (p + 2 > n)
+                        return false;
+                    const int index = blob[p] | (blob[p + 1] << 8);
+                    p += 2;
+                    double memberValue = 0.0;
+                    if (memberType == 0x56) {
+                        const auto it = locals.find(Lower(ref) + ".__unresolved_" + std::to_string(index));
+                        if (it != locals.end())
+                            memberValue = it->second;
+                    } else if (!host.getRefLocalIndexed ||
+                               !host.getRefLocalIndexed(ref, index, memberType == 0x66, memberValue)) {
+                        const auto it = locals.find(Lower(ref) + ".__m" + std::to_string(index));
+                        if (it != locals.end())
+                            memberValue = it->second;
+                    }
+                    pushValueTok(Value::Num(memberValue));
+                } else {
+                    pushValueTok(Value::Str(ref));
+                }
+                return true;
             };
             while (p < n) {
                 skipNoise();
@@ -1512,11 +1893,20 @@ MwScriptResult MwScript::ExecuteCompiled(const MwScriptRecord &record, MwScriptH
                     }
                     // Compact operands/operators are stored as raw ASCII with no 0x20 push prefix.
                     const uint8_t c = blob[p];
-                    const bool numStart = (c >= '0' && c <= '9') || c == '.';
+                    const bool negLit = c == '-' && p + 1 < n &&
+                                        ((blob[p + 1] >= '0' && blob[p + 1] <= '9') || blob[p + 1] == '.');
+                    const bool numStart = (c >= '0' && c <= '9') || c == '.' || negLit;
                     size_t q = p + 1;
                     std::string token(1, static_cast<char>(c));
                     if (numStart) {
                         while (q < n && ((blob[q] >= '0' && blob[q] <= '9') || blob[q] == '.')) {
+                            token.push_back(static_cast<char>(blob[q]));
+                            ++q;
+                        }
+                    } else if (c == '(' || c == ')' || c == '!') {
+                        // keep single character
+                    } else if (q < n && std::isalpha(static_cast<unsigned char>(c))) {
+                        while (q < n && std::isalnum(static_cast<unsigned char>(blob[q]))) {
                             token.push_back(static_cast<char>(blob[q]));
                             ++q;
                         }
@@ -1530,7 +1920,7 @@ MwScriptResult MwScript::ExecuteCompiled(const MwScriptRecord &record, MwScriptH
                         }
                     }
                     p = q;
-                    applyRawToken(token);
+                    pushOpToken(token);
                     continue;
                 }
                 ++p;
@@ -1589,21 +1979,18 @@ MwScriptResult MwScript::ExecuteCompiled(const MwScriptRecord &record, MwScriptH
                             const uint8_t len = blob[p++];
                             if (p + len > n)
                                 return false;
-                            const std::string gname =
-                                Lower(BcTrimNuls(std::string(reinterpret_cast<const char *>(blob.data() + p), len)));
+                            const std::string gname(reinterpret_cast<const char *>(blob.data() + p), len);
                             p += len;
-                            double gv = 0.0;
-                            if (host.getGlobal)
-                                (void)host.getGlobal(gname, gv);
-                            else if (host.getGlobalInt)
-                                gv = static_cast<double>(host.getGlobalInt(gname));
-                            fargs.push_back(Value::Num(gv));
+                            fargs.push_back(Value::Num(readGlobalVal(gname)));
                         } else if (p + 3 < n && blob[p] == 0x20 &&
-                                   (blob[p + 1] == 0x66 || blob[p + 1] == 0x73 || blob[p + 1] == 0x74)) {
+                                   (blob[p + 1] == 0x66 || blob[p + 1] == 0x73 || blob[p + 1] == 0x74 ||
+                                    blob[p + 1] == 0x56)) {
                             const uint8_t lt = blob[p + 1];
                             const int index = blob[p + 2] | (blob[p + 3] << 8);
                             p += 4;
-                            fargs.push_back(Value::Num(getLocal(index, lt == 0x66, lt == 0x74)));
+                            fargs.push_back(Value::Num(
+                                lt == 0x56 ? getLocal(-index, false, false)
+                                           : getLocal(index, lt == 0x66, lt == 0x74)));
                         } else if (p < n) {
                             size_t q = p;
                             while (q < n && blob[q] != 0x20 && blob[q] != 0x00 && blob[q] != 0x2c)
@@ -1615,56 +2002,34 @@ MwScriptResult MwScript::ExecuteCompiled(const MwScriptRecord &record, MwScriptH
                     }
                     Value fv;
                     if (!name.empty() && TryCallHostFunction(host, name, fargs, fv, target))
-                        stack.push_back(fv);
+                        pushValueTok(fv);
                     else
-                        stack.push_back(Value::Num(0.0));
+                        pushValueTok(Value::Num(0.0));
                 } else if (type == 0x73 || type == 0x66 || type == 0x74) {
                     if (p + 2 > n)
                         return false;
                     const int index = blob[p] | (blob[p + 1] << 8);
                     p += 2;
-                    stack.push_back(Value::Num(getLocal(index, type == 0x66, type == 0x74)));
+                    pushValueTok(Value::Num(getLocal(index, type == 0x66, type == 0x74)));
+                } else if (type == 0x56) {
+                    if (p + 2 > n)
+                        return false;
+                    const int index = blob[p] | (blob[p + 1] << 8);
+                    p += 2;
+                    pushValueTok(Value::Num(getLocal(-index, false, false)));
                 } else if (type == 0x47) {
                     if (p >= n)
                         return false;
                     const uint8_t len = blob[p++];
                     if (p + len > n)
                         return false;
-                    std::string name(reinterpret_cast<const char *>(blob.data() + p), len);
+                    const std::string name(reinterpret_cast<const char *>(blob.data() + p), len);
                     p += len;
-                    name = Lower(BcTrimNuls(name));
-                    double gv = 0.0;
-                    if (host.getGlobal) {
-                        if (!host.getGlobal(name, gv) && host.getGlobalInt)
-                            gv = static_cast<double>(host.getGlobalInt(name));
-                    } else if (host.getGlobalInt) {
-                        gv = static_cast<double>(host.getGlobalInt(name));
-                    }
-                    stack.push_back(Value::Num(gv));
-                } else if (type == 0x72) {
-                    if (p >= n)
+                    pushValueTok(Value::Num(readGlobalVal(name)));
+                } else if (type == 0x72 || type == 0x6d) {
+                    if (!readRefOrMember())
                         return false;
-                    const uint8_t len = blob[p++];
-                    if (p + len > n)
-                        return false;
-                    std::string ref(reinterpret_cast<const char *>(blob.data() + p), len);
-                    p += len;
-                    ref = BcTrimNuls(ref);
-                    if (p < n && (blob[p] == 0x73 || blob[p] == 0x66 || blob[p] == 0x74)) {
-                        const uint8_t memberType = blob[p++];
-                        if (p + 2 > n)
-                            return false;
-                        const int index = blob[p] | (blob[p + 1] << 8);
-                        p += 2;
-                        double memberValue = 0.0;
-                        if (host.getRefLocalIndexed)
-                            (void)host.getRefLocalIndexed(ref, index, memberType == 0x66, memberValue);
-                        stack.push_back(Value::Num(memberValue));
-                    } else {
-                        stack.push_back(Value::Str(ref));
-                    }
-                } else if (type == 0x61 || type == 0x62 || type == 0x63 || type == 0x64 || type == 0x65 ||
-                           type == 0x6d || type == 0x6e || type == 0x6f || type == 0x74) {
+                } else if ((type >= 0x61 && type <= 0x6f) || type == 0x74) {
                     if (p >= n)
                         return false;
                     const uint8_t len = blob[p++];
@@ -1672,23 +2037,17 @@ MwScriptResult MwScript::ExecuteCompiled(const MwScriptRecord &record, MwScriptH
                         return false;
                     std::string text(reinterpret_cast<const char *>(blob.data() + p), len);
                     p += len;
-                    stack.push_back(Value::Str(BcTrimNuls(text)));
+                    pushValueTok(Value::Str(BcTrimNuls(text)));
                 } else {
                     const size_t start = p - 1;
                     size_t q = p;
                     while (q < n && blob[q] != 0x20 && blob[q] != 0x00 && blob[q] != 0x2c)
                         ++q;
-                    applyRawToken(
-                        std::string(reinterpret_cast<const char *>(blob.data() + start), q - start));
+                    pushOpToken(std::string(reinterpret_cast<const char *>(blob.data() + start), q - start));
                     p = q;
                 }
             }
-            Value rv = stack.empty() ? Value::Num(0.0) : stack.back();
-            if (haveCompare) {
-                const std::string cmp = BcCompareValues(compareLeft, rv, compareOp);
-                rv = Value::Num(cmp == "1" ? 1.0 : 0.0);
-            }
-            out = rv;
+            out = EvalBcSequence(toks, 0, toks.size());
             return true;
         } catch (...) {
             return false;
@@ -1709,15 +2068,12 @@ MwScriptResult MwScript::ExecuteCompiled(const MwScriptRecord &record, MwScriptH
         if (token.empty())
             return false;
         const uint8_t type = token[0];
-        if (type == 0x73 || type == 0x66 || type == 0x74) {
+        if (type == 0x73 || type == 0x66 || type == 0x74 || type == 0x56) {
             if (token.size() < 3)
                 return false;
             const int index = token[1] | (token[2] << 8);
-            out = Value::Num(getLocal(index, type == 0x66, type == 0x74));
-            return true;
-        }
-        if (type == 0x56) {
-            out = Value::Num(0.0);
+            out = Value::Num(type == 0x56 ? getLocal(-index, false, false)
+                                          : getLocal(index, type == 0x66, type == 0x74));
             return true;
         }
         if (type == 0x47) {
@@ -1886,11 +2242,18 @@ MwScriptResult MwScript::ExecuteCompiled(const MwScriptRecord &record, MwScriptH
             const double assigned = value.asNumber();
             const BcVarRef &var = stmt.var;
             if (var.kind == BcVarRef::Kind::Member) {
+                const std::string key = var.memberIndex < 0
+                                            ? (Lower(var.name) + ".__unresolved_" + std::to_string(-var.memberIndex))
+                                            : (Lower(var.name) + ".__m" + std::to_string(var.memberIndex));
                 bool ok = false;
-                if (host.setRefLocalIndexed)
+                if (var.memberIndex < 0) {
+                    locals[key] = assigned;
+                    ok = true;
+                } else if (host.setRefLocalIndexed) {
                     ok = host.setRefLocalIndexed(var.name, var.memberIndex, var.memberFloat, assigned);
+                }
                 if (ok) {
-                    result.locals[Lower(var.name) + ".__m" + std::to_string(var.memberIndex)] = assigned;
+                    result.locals[key] = assigned;
                 } else {
                     ++result.unsupported;
                 }
@@ -1918,104 +2281,8 @@ MwScriptResult MwScript::ExecuteCompiled(const MwScriptRecord &record, MwScriptH
         }
         if (stmt.kind != BcStmt::Kind::Cmd)
             continue;
-        const std::string &command = stmt.command;
         const std::vector<std::string> args = buildArgs(stmt);
-        const std::string &target = stmt.target;
-        auto argStr = [&](size_t i) { return i < args.size() ? args[i] : std::string(); };
-        if (command == "journal") {
-            if (host.journal && args.size() >= 2)
-                host.journal(args[0], ToInt(args[1], 0));
-            else if (host.executeCommand) {
-                if (!host.executeCommand(target, command, args))
-                    ++result.unsupported;
-            } else {
-                ++result.unsupported;
-            }
-            continue;
-        }
-        if (command == "addtopic") {
-            if (!args.empty() && host.addTopic)
-                host.addTopic(args[0]);
-            else
-                ++result.unsupported;
-            continue;
-        }
-        if (command == "messagebox") {
-            const std::string text = argStr(0);
-            result.messages.push_back(text);
-            if (host.messageBox)
-                host.messageBox(text);
-            continue;
-        }
-        if (command == "additem" || command == "removeitem") {
-            if (args.empty()) {
-                ++result.unsupported;
-                continue;
-            }
-            const int count = args.size() >= 2 ? ToInt(args[1], 1) : 1;
-            if (target.empty() || Lower(target) == "player") {
-                if (command == "additem" && host.addItem)
-                    host.addItem(args[0], count);
-                else if (command == "removeitem" && host.removeItem)
-                    host.removeItem(args[0], count);
-            } else if (host.executeCommand) {
-                if (!host.executeCommand(target, command, args))
-                    ++result.unsupported;
-            } else {
-                ++result.unsupported;
-            }
-            continue;
-        }
-        if (command == "goodbye") {
-            if (host.goodbye)
-                host.goodbye();
-            continue;
-        }
-        if (command == "enable" || command == "disable" || command == "unlock") {
-            const std::string ref = !target.empty() ? target : argStr(0);
-            if (command == "unlock") {
-                if (host.unlockRef)
-                    host.unlockRef(ref);
-            } else if (host.setRefEnabled) {
-                host.setRefEnabled(ref, command == "enable");
-            }
-            continue;
-        }
-        if (command == "startscript" || command == "stopscript") {
-            if (args.empty()) {
-                ++result.unsupported;
-                continue;
-            }
-            if (command == "startscript" && host.startScript)
-                host.startScript(args[0]);
-            else if (command == "stopscript" && host.stopScript)
-                host.stopScript(args[0]);
-            continue;
-        }
-        if (command == "playsound") {
-            if (args.empty() || !host.playSound) {
-                ++result.unsupported;
-                continue;
-            }
-            host.playSound(args[0]);
-            continue;
-        }
-        if (command == "addspell" || command == "removespell") {
-            if (args.empty() || (!target.empty() && Lower(target) != "player")) {
-                ++result.unsupported;
-                continue;
-            }
-            if (command == "addspell" && host.addSpell)
-                host.addSpell(args[0]);
-            else if (command == "removespell" && host.removeSpell)
-                host.removeSpell(args[0]);
-            continue;
-        }
-        if (host.executeCommand) {
-            if (host.executeCommand(target, command, args))
-                continue;
-        }
-        ++result.unsupported;
+        DispatchMwCommand(host, stmt.target, stmt.command, args, result);
     }
     result.locals = std::move(locals);
     result.ok = result.error.empty();
@@ -2308,120 +2575,39 @@ MwScriptResult MwScript::Execute(const std::string &source, MwScriptHost &host,
         if (!isActive())
             continue;
 
-        if (command == "journal") {
-            const std::vector<Arg> args = ParseArgs(rest);
-            if (args.size() >= 2 && host.journal)
-                host.journal(args[0].value, ToInt(args[1].value));
-            else
-                result.unsupported++;
-            continue;
-        }
-        if (command == "addtopic") {
-            const std::vector<Arg> args = ParseArgs(rest);
-            if (!args.empty() && host.addTopic)
-                host.addTopic(JoinArgs(args, 0));
-            else
-                result.unsupported++;
-            continue;
-        }
-        if (command == "messagebox") {
-            const std::vector<Arg> args = ParseArgs(rest);
-            const std::string text = JoinArgs(args, 0);
-            result.messages.push_back(text);
-            if (host.messageBox)
-                host.messageBox(text);
-            continue;
-        }
-        if (command == "additem" || command == "removeitem") {
-            const std::vector<Arg> args = ParseArgs(rest);
-            if (args.empty()) {
-                result.unsupported++;
-                continue;
-            }
-            const int count = args.size() >= 2 ? ToInt(args[1].value, 1) : 1;
-            if (target.empty() || Lower(target) == "player") {
-                if (command == "additem" && host.addItem)
-                    host.addItem(args[0].value, count);
-                else if (command == "removeitem" && host.removeItem)
-                    host.removeItem(args[0].value, count);
-            } else if (host.executeCommand) {
-                std::vector<std::string> values;
-                values.reserve(args.size());
-                for (const Arg &arg : args)
-                    values.push_back(arg.value);
-                if (!host.executeCommand(target, command, values))
-                    ++result.unsupported;
-            } else {
-                result.unsupported++;
-            }
-            continue;
-        }
-        if (command == "goodbye") {
-            if (host.goodbye)
-                host.goodbye();
-            continue;
-        }
-        if (command == "enable" || command == "disable" || command == "unlock") {
-            const std::vector<Arg> args = ParseArgs(rest);
-            std::string ref = !target.empty() ? target : (args.empty() ? std::string() : args[0].value);
-            if (command == "unlock") {
-                if (host.unlockRef)
-                    host.unlockRef(ref);
-            } else if (host.setRefEnabled) {
-                host.setRefEnabled(ref, command == "enable");
-            }
-            continue;
-        }
-        if (command == "startscript" || command == "stopscript") {
-            const std::vector<Arg> args = ParseArgs(rest);
-            if (args.empty()) {
-                ++result.unsupported;
-                continue;
-            }
-            const std::string id = args[0].value;
-            if (command == "startscript" && host.startScript)
-                host.startScript(id);
-            else if (command == "stopscript" && host.stopScript)
-                host.stopScript(id);
-            continue;
-        }
-        if (command == "playsound") {
-            const std::vector<Arg> args = ParseArgs(rest);
-            if (args.empty() || !host.playSound) {
-                ++result.unsupported;
-                continue;
-            }
-            host.playSound(JoinArgs(args, 0));
-            continue;
-        }
-        if (command == "addspell" || command == "removespell") {
-            const std::vector<Arg> args = ParseArgs(rest);
-            if (args.empty() || (!target.empty() && Lower(target) != "player")) {
-                ++result.unsupported;
-                continue;
-            }
-            if (command == "addspell" && host.addSpell)
-                host.addSpell(args[0].value);
-            else if (command == "removespell" && host.removeSpell)
-                host.removeSpell(args[0].value);
-            continue;
-        }
-        if (command == "getjournalindex" || command == "getitemcount" || command == "menumode") {
+        if (command == "getjournalindex" || command == "getitemcount" || command == "menumode" ||
+            (command != "onactivate" && command != "pcexpelled" && IsKnownFunction(command))) {
             Value ignored;
             std::string evalError;
-            EvalExpr(line, host, locals, ignored, evalError);
+            const std::string exprLine = target.empty() ? line : (target + "->" + line);
+            EvalExpr(exprLine, host, locals, ignored, evalError);
             continue;
         }
-        if (host.executeCommand) {
-            const std::vector<Arg> args = ParseArgs(rest);
-            std::vector<std::string> values;
+        const std::vector<Arg> args = ParseArgs(rest);
+        std::vector<std::string> values;
+        if (command == "addtopic" || command == "messagebox" || command == "playsound") {
+            if (!args.empty())
+                values.push_back(JoinArgs(args, 0));
+        } else {
             values.reserve(args.size());
-            for (const Arg &arg : args)
+            for (size_t i = 0; i < args.size(); ++i) {
+                const Arg &arg = args[i];
+                if (!arg.quoted && !arg.numeric && CommandExpectsNumericArg(command, i)) {
+                    const std::string lowerVar = Lower(arg.value);
+                    double v = 0.0;
+                    if (const auto it = locals.find(lowerVar); it != locals.end()) {
+                        values.push_back(BcFormatNumber(it->second));
+                        continue;
+                    }
+                    if (host.getGlobal && host.getGlobal(lowerVar, v)) {
+                        values.push_back(BcFormatNumber(v));
+                        continue;
+                    }
+                }
                 values.push_back(arg.value);
-            if (host.executeCommand(target, command, values))
-                continue;
+            }
         }
-        ++result.unsupported;
+        DispatchMwCommand(host, target, command, values, result);
     }
     if (!control.empty() && result.error.empty())
         result.error = "unterminated if block";

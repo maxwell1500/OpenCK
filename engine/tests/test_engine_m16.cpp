@@ -1511,6 +1511,159 @@ void TestSyntheticScriptAndRegion(const std::filesystem::path &tempDir)
             CHECK(commands3[0].first.empty() && commands3[0].second == "setangle");
             CHECK(commands3[1].first == "Fargoth" && commands3[1].second == "forcesneak");
         }
+
+        // Phase 6d MwScript & SCDT parity: 0x56 unresolved locals, 0x6d/0x72 member read+write,
+        // 0x10dc/0x1138/0x10c3/0x1197/0x1199/0x11b6/0x11bb/0x11bc opcodes, unary -1, &&/||/(),
+        // % modulo, PlaceItem 0x66 local args, and source/compiled host fallback parity.
+        {
+            auto appendF32 = [](std::vector<uint8_t> &out, float v) {
+                uint8_t raw[4];
+                std::memcpy(raw, &v, 4);
+                out.insert(out.end(), raw, raw + 4);
+            };
+            MwScriptRecord bc6d;
+            bc6d.present = true;
+            bc6d.numShorts = 2;
+            bc6d.numFloats = 1;
+            bc6d.varNames = {"a", "b", "xposi"};
+            std::vector<uint8_t> prog;
+            auto pushBytes = [&](std::initializer_list<uint8_t> b) {
+                prog.insert(prog.end(), b);
+            };
+            // 1) 0x56 unresolved local: set __unresolved_1 = -1 (with negative literal -1), read back.
+            pushBytes({0x05, 0x01, 0x56, 0x01, 0x00, 0x03, 0x20, 0x2d, 0x31});
+            //    if ( __unresolved_1 == -1 ) -> set a = 7 else set a = 9
+            pushBytes({0x06, 0x01, 0x01, 0x0a, 0x20, 0x56, 0x01, 0x00, 0x20, 0x3d, 0x3d, 0x20, 0x2d, 0x31});
+            pushBytes({0x05, 0x01, 0x73, 0x01, 0x00, 0x02, 0x20, 0x37});
+            pushBytes({0x07, 0x01, 0x01});
+            pushBytes({0x05, 0x01, 0x73, 0x01, 0x00, 0x02, 0x20, 0x39});
+            pushBytes({0x09, 0x01});
+            // 2) Parentheses + && + || precedence: (a == 7 && a == 9 || a == 7) => true -> set b = 10 % 4 (= 2)
+            pushBytes({0x06, 0x01, 0x01, 0x23,
+                       0x28, 0x20, 0x73, 0x01, 0x00, 0x20, 0x3d, 0x3d, 0x20, 0x37,
+                       0x20, 0x26, 0x26,
+                       0x20, 0x73, 0x01, 0x00, 0x20, 0x3d, 0x3d, 0x20, 0x39,
+                       0x20, 0x7c, 0x7c,
+                       0x20, 0x73, 0x01, 0x00, 0x20, 0x3d, 0x3d, 0x20, 0x37, 0x29});
+            pushBytes({0x05, 0x01, 0x73, 0x02, 0x00, 0x07, 0x20, 0x31, 0x30, 0x20, 0x34, 0x20, 0x25});
+            pushBytes({0x09, 0x01});
+            // 3) 0x6d member write + read inside evalExpr (set ref.m1 = 42, read back into xposi).
+            const std::string refId = "ref6d";
+            pushBytes({0x05, 0x01, 0x6d, static_cast<uint8_t>(refId.size())});
+            prog.insert(prog.end(), refId.begin(), refId.end());
+            pushBytes({0x73, 0x01, 0x00, 0x03, 0x20, 0x34, 0x32});
+            pushBytes({0x05, 0x01, 0x66, 0x01, 0x00, static_cast<uint8_t>(3 + refId.size() + 3)});
+            pushBytes({0x20, 0x6d, static_cast<uint8_t>(refId.size())});
+            prog.insert(prog.end(), refId.begin(), refId.end());
+            pushBytes({0x73, 0x01, 0x00});
+            // 4) PlaceItem "rock" xposi 20.0 30.0 40.0 where xposi is encoded as local float slot (66 01 00 00).
+            const std::string rockId = "rock";
+            pushBytes({0x95, 0x11, static_cast<uint8_t>(rockId.size())});
+            prog.insert(prog.end(), rockId.begin(), rockId.end());
+            pushBytes({0x66, 0x01, 0x00, 0x00});
+            appendF32(prog, 20.0f);
+            appendF32(prog, 30.0f);
+            appendF32(prog, 40.0f);
+            // 5) Missing opcodes 0x10c3, 0x1197, 0x1199, 0x11b6, 0x11bb, 0x11bc, 0x1138, 0x10dc.
+            for (int fid : {0x10c3, 0x1197, 0x11b6, 0x11bb, 0x11bc, 0x10dc}) {
+                pushBytes({0x05, 0x01, 0x73, 0x01, 0x00, 0x05, 0x20, 0x58,
+                           static_cast<uint8_t>(fid & 0xff), static_cast<uint8_t>((fid >> 8) & 0xff), 0x00});
+            }
+            const std::string eqItem = "steel saber";
+            pushBytes({0x05, 0x01, 0x73, 0x01, 0x00, static_cast<uint8_t>(7 + eqItem.size()),
+                       0x20, 0x58, 0x99, 0x11, 0x20, 0x6f, static_cast<uint8_t>(eqItem.size())});
+            prog.insert(prog.end(), eqItem.begin(), eqItem.end());
+            pushBytes({0x05, 0x01, 0x73, 0x01, 0x00, 0x05, 0x20, 0x58, 0x38, 0x11, 27}); // GetEffect 27
+            // 6) Host fallback parity: addtopic/startscript/unlock/playsound/addspell fall back to executeCommand.
+            const std::string fbArg = "fb";
+            pushBytes({0x22, 0x10, 0x02, 'f', 'b'}); // AddTopic "fb"
+            pushBytes({0x1b, 0x10, 0x02, 'f', 'b'}); // StartScript "fb"
+            pushBytes({0x37, 0x11});                 // Unlock (with no unlockRef)
+            pushBytes({0x02, 0x10, 0x02, 'f', 'b'}); // PlaySound "fb"
+            pushBytes({0x1d, 0x11, 0x02, 'f', 'b'}); // AddSpell "fb"
+            pushBytes({0x01, 0x01});
+            bc6d.compiled = std::move(prog);
+
+            MwScriptHost h6d;
+            std::map<std::string, double> refMem;
+            std::vector<std::string> evalFns6d;
+            std::vector<std::pair<std::string, std::vector<std::string>>> fbCmds;
+            h6d.setRefLocalIndexed = [&](const std::string &ref, int idx, bool, double val) {
+                refMem[LowerAscii(ref) + ":" + std::to_string(idx)] = val;
+                return true;
+            };
+            h6d.getRefLocalIndexed = [&](const std::string &ref, int idx, bool, double &out) {
+                out = refMem[LowerAscii(ref) + ":" + std::to_string(idx)];
+                return true;
+            };
+            h6d.evaluateFunction = [&](const std::string &name, const std::vector<std::string> &args, double &out) {
+                evalFns6d.push_back(name + (args.empty() ? std::string() : ":" + args[0]));
+                out = name == "geteffect" ? 1.0 : 0.0;
+                return true;
+            };
+            h6d.executeCommand = [&](const std::string &, const std::string &cmd,
+                                     const std::vector<std::string> &args) {
+                fbCmds.emplace_back(cmd, args);
+                return true;
+            };
+            MwScriptResult res6d = MwScript::ExecuteCompiled(bc6d, h6d);
+            CHECK(res6d.ok && res6d.unsupported == 0);
+            CHECK_NEAR(res6d.locals["__unresolved_1"], -1.0, 1e-6);
+            CHECK_NEAR(res6d.locals["b"], 2.0, 1e-6);
+            CHECK_NEAR(res6d.locals["xposi"], 42.0, 1e-6);
+            bool sawPlaceItem42 = false, sawAddTopic = false, sawStartScript = false, sawUnlock = false,
+                 sawPlaySound = false, sawAddSpell = false;
+            for (const auto &c : fbCmds) {
+                if (c.first == "placeitem" && c.second.size() >= 2 && c.second[1] == "42")
+                    sawPlaceItem42 = true;
+                sawAddTopic |= (c.first == "addtopic");
+                sawStartScript |= (c.first == "startscript");
+                sawUnlock |= (c.first == "unlock");
+                sawPlaySound |= (c.first == "playsound");
+                sawAddSpell |= (c.first == "addspell");
+            }
+            CHECK(sawPlaceItem42 && sawAddTopic && sawStartScript && sawUnlock && sawPlaySound && sawAddSpell);
+            auto hasEval = [&](const std::string &needle) {
+                return std::find(evalFns6d.begin(), evalFns6d.end(), needle) != evalFns6d.end();
+            };
+            CHECK(hasEval("getchameleon") && hasEval("getweapontype") && hasEval("getwerewolfkills") &&
+                  hasEval("getpcinjail") && hasEval("getpctraveling") && hasEval("getdisabled") &&
+                  hasEval("hasitemequipped:steel saber") && hasEval("geteffect:27"));
+
+            // Source parity check: modulo %, unary -, variable arg resolution in PlaceItem, fallback.
+            std::vector<std::pair<std::string, std::vector<std::string>>> srcCmds;
+            MwScriptHost hSrc;
+            hSrc.evaluateFunction = [&](const std::string &name, const std::vector<std::string> &args, double &out) {
+                if (name == "geteffect" && !args.empty() && LowerAscii(args[0]) == "seffectpoison") {
+                    out = 1.0;
+                    return true;
+                }
+                return false;
+            };
+            hSrc.executeCommand = [&](const std::string &, const std::string &cmd,
+                                      const std::vector<std::string> &args) {
+                srcCmds.emplace_back(cmd, args);
+                return true;
+            };
+            MwScriptResult src6d = MwScript::Execute(
+                "float xposi\n"
+                "set xposi to 14 % 5 + 38\n"
+                "if ( -xposi == -42 && GetEffect sEffectPoison == 1 )\n"
+                "  PlaceItem \"rock\" xposi 20 30 40\n"
+                "  AddTopic \"fb\"\n"
+                "endif\n",
+                hSrc);
+            CHECK(src6d.ok && src6d.unsupported == 0);
+            CHECK_NEAR(src6d.locals["xposi"], 42.0, 1e-6);
+            bool sawSrcPlaceItem42 = false, sawSrcTopic = false;
+            for (const auto &c : srcCmds) {
+                if (c.first == "placeitem" && c.second.size() >= 2 && c.second[1] == "42")
+                    sawSrcPlaceItem42 = true;
+                if (c.first == "addtopic")
+                    sawSrcTopic = true;
+            }
+            CHECK(sawSrcPlaceItem42 && sawSrcTopic);
+        }
     }
 
     // GameSession script runtime + REGN environment + clock progression.
@@ -1551,6 +1704,49 @@ void TestSyntheticScriptAndRegion(const std::filesystem::path &tempDir)
         error.clear();
         CHECK(session.ExecuteScriptSource("\"TestChest\"->Enable\n", &error));
         CHECK(!session.IsRefDisabled("TestChest"));
+        // Phase 6d GameSession command & function parity checks.
+        {
+            RpgActiveEffect poisonFx;
+            poisonFx.effectIndex = RpgEffect::Poison;
+            poisonFx.effectName = RpgSystem::EffectName(RpgEffect::Poison);
+            poisonFx.remaining = 10.0f;
+            poisonFx.duration = 10.0f;
+            session.Character().activeEffects.push_back(poisonFx);
+            error.clear();
+            CHECK(session.ExecuteScriptSource(
+                "short sawPoison\n"
+                "short noWep\n"
+                "if ( GetEffect sEffectPoison == 1 && GetWeaponType == -1 )\n"
+                "  set sawPoison to 1\n"
+                "  set noWep to 1\n"
+                "endif\n"
+                "if ( GetChameleon == 0 && GetWerewolfKills == 0 && GetPCinJail == 0 && GetPCTraveling == 0 )\n"
+                "  \"TestNpc\"->SetPos x 1200\n"
+                "  \"TestNpc\"->MoveWorld y 100\n"
+                "  \"TestNpc\"->RotateWorld z 15\n"
+                "  ModPCFacRep 5 \"Imperial\"\n"
+                "  ModFactionReaction \"Imperial\" \"Thieves\" -10\n"
+                "  PlayBink \"intro.bik\" 1\n"
+                "  EnablePlayerJumping\n"
+                "  DisableTeleporting\n"
+                "  EnableTeleporting\n"
+                "endif\n",
+                &error));
+            CHECK(error.empty());
+            CHECK(session.UnsupportedScriptCommands().empty());
+            session.Character().activeEffects.pop_back();
+            error.clear();
+            CHECK(session.ExecuteScriptSource("\"TestNpc\"->SetAtStart\n", &error));
+            CHECK(error.empty());
+            CHECK(session.UnsupportedScriptCommands().empty());
+            CHECK(GameSession::IsScriptCommandSupported("EnableNameMenu"));
+            CHECK(GameSession::IsScriptCommandSupported("SetPos"));
+            CHECK(GameSession::IsScriptCommandSupported("MoveWorld"));
+            CHECK(GameSession::IsScriptCommandSupported("Resurrect"));
+            CHECK(GameSession::IsScriptCommandSupported("ModFight"));
+            CHECK(GameSession::IsScriptCommandSupported("RaiseRank"));
+            CHECK(GameSession::IsScriptCommandSupported("SetAtStart"));
+        }
         error.clear();
         CHECK(!session.ExecuteScriptSource("if ( 1 == 1 )\nMessageBox \"broken\"\n", &error));
         CHECK(!error.empty());
@@ -3440,10 +3636,7 @@ void TestRealMorrowindEndToEnd()
             CHECK(totalScripts >= 600);
             CHECK(okScripts == totalScripts);
             {
-                static const std::set<std::string> kDocumentedUnsupported = {
-                    "disableplayerjumping", "disableplayerviewswitch", "disableteleporting", "disablevanitymode",
-                    "enableplayerjumping", "enableteleporting", "fall", "hurtstandingactor",
-                    "move", "onactivate"};
+                static const std::set<std::string> kDocumentedUnsupported = {"onactivate"};
                 std::vector<std::string> coverageGaps;
                 std::vector<std::string> undocumented;
                 for (const std::string &cmd : usedScriptCommands) {
